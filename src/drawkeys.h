@@ -51,6 +51,7 @@ typedef struct {
     int again;
 } DrawToolKey;
 
+// A tool outside the enum is a bug: an assert, NULL under NDEBUG
 const char *DrawToolName(DrawTool t);       // "pencil", "rectangle filled", ... (the panel, the HUD)
 const char *DrawToolScriptName(DrawTool t); // --paint-script `tool <name>`: "pencil", "rectfill", ...
 int DrawToolByScriptName(const char *name); // -1: none

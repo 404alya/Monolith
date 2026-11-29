@@ -69,7 +69,7 @@ void InspectorApply(Inspector *in);
 void InspectorDrawOverlay(const Inspector *in, Camera3D cam, int screenW, int screenH, bool labels);
 void InspectorDrawPanel(Inspector *in, int screenW, int screenH);
 int InspectorDrawHud(const Inspector *in, int x, int y);   // the mode and buffer view line; its height
-const char *InspectorOutputName(R3D_OutputMode mode);
+const char *InspectorOutputName(R3D_OutputMode mode);  // out of the enum: a bug (assert, NULL under NDEBUG)
 void InspectorFree(Inspector *in);
 
 #endif

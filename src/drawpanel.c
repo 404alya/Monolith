@@ -582,7 +582,7 @@ static void SectionTools(Ctx *c)
     // The hint line: the tool's name and its key (the one under the cursor, else the one on)
     DrawTool shown = hover >= 0 ? (DrawTool)hover : dm->tool;
     if (Drawing(c)) {
-        UiTextBold(DrawToolName(shown), c->x, c->y, UI_S, shown == dm->tool ? UI_INK : UI_DIM);
+        UiTextBold(MsgNameOr(DrawToolName(shown)), c->x, c->y, UI_S, shown == dm->tool ? UI_INK : UI_DIM);
         const char *key = DrawToolKeyName(shown);
         const char *plus = strchr(key, '+');
         const char *markup = !key[0] ? "~no key~"

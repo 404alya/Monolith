@@ -1282,10 +1282,11 @@ static int Run(int argc, char **argv)
     if (settingsFile) {
         int ignored;
         if (GfxLoad(&gfx, settingsFile, &ignored)) {
+            const char *quality = MsgNameOr(MS_QualityName(GfxPreset(&gfx)));
             if (ignored)
                 TraceLog(LOG_INFO, "monolith: settings %s: quality %s; %s: %d line%s ignored", settingsFile,
-                         MS_QualityName(GfxPreset(&gfx)), settingsFile, ignored, ignored == 1 ? "" : "s");
-            else TraceLog(LOG_INFO, "monolith: settings %s: quality %s", settingsFile, MS_QualityName(GfxPreset(&gfx)));
+                         quality, settingsFile, ignored, ignored == 1 ? "" : "s");
+            else TraceLog(LOG_INFO, "monolith: settings %s: quality %s", settingsFile, quality);
         }
         else TraceLog(LOG_INFO, "monolith: settings %s: no file yet (defaults; F2 changes them)", settingsFile);
     }
@@ -1314,7 +1315,7 @@ static int Run(int argc, char **argv)
         TraceLog(ok ? LOG_INFO : LOG_WARNING, "monolith: settings %s %s", ok ? "saved to" : "could not be saved to", settingsFile);
         gfxDirty = false;
     }
-    benchQuality = MS_QualityName(GfxPreset(&gfx));
+    benchQuality = MsgNameOr(MS_QualityName(GfxPreset(&gfx)));
 
     // --- Map: parse it before opening a window, so a broken map just prints the error, and
     // the sun's shadow map size (an R3D init hint) is known before R3D_Init
@@ -1405,7 +1406,7 @@ static int Run(int argc, char **argv)
                              .sketches = sketchArgCount, .hit = true };
             ModelChoice c;
             LauncherClassify(&q, &c);       // (the AI classifier runs to its end here: no window to keep alive)
-            printf("tier: %s\nmodel: %s%s\nclassifier: %s\nclassifier model: %s\nreason: %s\n", ModelTierName(c.tier), c.name,
+            printf("tier: %s\nmodel: %s%s\nclassifier: %s\nclassifier model: %s\nreason: %s\n", MsgNameOr(ModelTierName(c.tier)), c.name,
                    c.addFlag ? "" : " (from MONOLITH_CLAUDE_ARGS, no --model added)", c.classifier ? c.classifier : "?",
                    c.classifierModel[0] ? c.classifierModel : "-", MsgText(&c.reason));
             if (c.classifierAccount[0]) printf("classifier account: %s\n", c.classifierAccount);     // (only with MONOLITH_CLAUDE_FALLBACK)
@@ -2433,7 +2434,7 @@ static int Run(int argc, char **argv)
                            TOGGLE_TEXT(env->volumetricFog.enabled, "volFog"), TOGGLE_TEXT(env->fog.mode, "fog"),
                            TOGGLE_TEXT(env->ssao.enabled, "ssao"), TOGGLE_TEXT(env->ssil.enabled, "ssil"),
                            TOGGLE_TEXT(env->bloom.mode, "bloom"), TOGGLE_TEXT(MS_GetRenderSettings(scene).sunOn, "sun"),
-                           MS_QualityName(GfxPreset(&gfx))),
+                           MsgNameOr(MS_QualityName(GfxPreset(&gfx)))),
                            12, 10, UI_HUD_LINE, UI_S, UI_TEXT);
 #undef TOGGLE_TEXT
 

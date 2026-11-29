@@ -1,6 +1,7 @@
 #include "designer.h"
 #include "mapedit.h"
 #include "ui.h"
+#include <assert.h>
 #include <math.h>
 #include <limits.h>
 
@@ -195,7 +196,7 @@ void DesignerPrintHit(DesignerHit hit)
                "pick: point %.3f %.3f %.3f  normal %.3f %.3f %.3f  dist %.3f\n"
                "pick: shape center %.3f %.3f %.3f  size %.3f %.3f %.3f  rot %.3f %.3f %.3f\n"
                "pick: shape bounds min %.3f %.3f %.3f  max %.3f %.3f %.3f\n",
-               hit.obj.index, MS_ShapeKindName(sh->kind), r.group >= 0 ? scene->groups[r.group] : "", DesignerMaterialLabel(hit.obj),
+               hit.obj.index, MsgNameOr(MS_ShapeKindName(sh->kind)), r.group >= 0 ? scene->groups[r.group] : "", DesignerMaterialLabel(hit.obj),
                MAPEDIT_LINE_AT(r.file, r.line), textLen, text, hit.point.x, hit.point.y, hit.point.z, hit.normal.x, hit.normal.y,
                hit.normal.z, hit.dist, t->center.x, t->center.y, t->center.z, t->size.x, t->size.y, t->size.z, t->rotationDeg.x,
                t->rotationDeg.y, t->rotationDeg.z, b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
@@ -2814,7 +2815,7 @@ int DesignerDrawHud(const Designer *d, int x, int y)
                     x, y, dim);
         } else if (d->hit.obj.kind == MS_OBJ_SHAPE)
             HudText(TextFormat("crosshair: %s  |  shape %s  |  material %s  |  line %s%s%d  |  %s  |  shape %d  |  %.1f m", group,
-                    MS_ShapeKindName(scene->shapes[d->hit.obj.index].kind), DesignerMaterialLabel(d->hit.obj),
+                    MsgNameOr(MS_ShapeKindName(scene->shapes[d->hit.obj.index].kind)), DesignerMaterialLabel(d->hit.obj),
                     MAPEDIT_LINE_AT(r.file, r.line), idText, d->hit.obj.index, d->hit.dist), x, y, main);
         else if (d->hit.obj.kind == MS_OBJ_BARRIER)
             HudText(TextFormat("crosshair: %s  |  barrier (invisible wall)  |  line %s%s%d  |  %s  |  barrier %d  |  %.1f m",
@@ -2932,10 +2933,10 @@ void DesignerDrawRegions(const Designer *d, int w, int h, bool marked)
     }
 
     if (!d->promptOpen && d->pen) {
-        static const char *const KINDS[] = { "free", "line", "arrow", "circle" };
         const char *help = TextFormat("drag draw|{1}-{4} colour: %s|{F} {L} {A} {O} kind: %s|{BACKSPACE} undo ({SHIFT}: all)|{D} rectangles|"
                                       "{ENTER} request|{RMB} / {ESC} / {C} cancel   (%d stroke%s, %d region%s)",
-                                      DesignerSketchColorName(d->penColor), KINDS[d->penKind % 4], d->sketchCount,
+                                      MsgNameOr(DesignerSketchColorName(d->penColor)), MsgNameOr(DesignerSketchKindName(d->penKind)),
+                                      d->sketchCount,
                                       d->sketchCount == 1 ? "" : "s", d->regionCount, d->regionCount == 1 ? "" : "s");
         DrawHelpBar("SNIP: PEN", DesignerSketchColor(d->penColor), help, w, h);
     } else if (!d->promptOpen) {
@@ -2950,14 +2951,29 @@ void DesignerDrawRegions(const Designer *d, int w, int h, bool marked)
 static const Color SKETCH_COLORS[SKETCH_COLOR_COUNT] = {
     { 240, 64, 56, 255 }, { 255, 214, 40, 255 }, { 64, 150, 255, 255 }, { 245, 245, 245, 255 },
 };
-static const char *const SKETCH_COLOR_NAMES[SKETCH_COLOR_COUNT] = { "red", "yellow", "blue", "white" };
+// One name per colour and per SketchKind, in order (unsized: a value added without a name fails the assert)
+static const char *const SKETCH_COLOR_NAMES[] = { "red", "yellow", "blue", "white" };
 static const char *const SKETCH_KIND_NAMES[] = { "free", "line", "arrow", "circle" };
+_Static_assert(sizeof(SKETCH_COLOR_NAMES) / sizeof(SKETCH_COLOR_NAMES[0]) == SKETCH_COLOR_COUNT &&
+               sizeof(SKETCH_KIND_NAMES) / sizeof(SKETCH_KIND_NAMES[0]) == SKETCH_CIRCLE + 1,
+               "every sketch colour and kind needs its name");
 #define SKETCH_THICK 3.0f                       // px, the stroke
 #define SKETCH_RIM (Color){ 16, 16, 16, 255 }   // a 1 px dark rim around it (reads on bright fog and in shade)
 
 Color DesignerSketchColor(int color) { return SKETCH_COLORS[(unsigned)color % SKETCH_COLOR_COUNT]; }
-const char *DesignerSketchColorName(int color) { return SKETCH_COLOR_NAMES[(unsigned)color % SKETCH_COLOR_COUNT]; }
-const char *DesignerSketchKindName(SketchKind kind) { return SKETCH_KIND_NAMES[(unsigned)kind % 4]; }
+// A colour or kind outside its range is the caller's bug: the assert, NULL under NDEBUG
+const char *DesignerSketchColorName(int color)
+{
+    assert(color >= 0 && color < SKETCH_COLOR_COUNT);
+    if (color < 0 || color >= SKETCH_COLOR_COUNT) return NULL;
+    return SKETCH_COLOR_NAMES[color];
+}
+const char *DesignerSketchKindName(SketchKind kind)
+{
+    assert((int)kind >= 0 && kind <= SKETCH_CIRCLE);
+    if ((int)kind < 0 || kind > SKETCH_CIRCLE) return NULL;
+    return SKETCH_KIND_NAMES[kind];
+}
 
 // A polyline of thick segments with round joints (closed: back to its start)
 static void StrokeLines(const Vector2 *p, int n, bool closed, float thick, Color c)

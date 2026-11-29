@@ -8,6 +8,7 @@
 // group ops: a group is its name, every `group` statement with it in any file).
 // Reference: docs/code/mapedit.md
 #include "mapedit.h"
+#include <assert.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -2195,7 +2196,7 @@ static bool PaintAdd(Ctx *C, Patch *P, PaintEdit *pe, MS_ObjRef obj, Stmt *st)
     int shapeKind = ObjShapeKind(obj);
     for (int f = 0; shapeKind >= 0 && f < 6; f++)
         if ((op->paint.faces & (1u << f)) && !PaintPartName(shapeKind, f)) {
-            Refuse(C, "paint-add: a %s has %d part%s", MS_ShapeKindName((MS_ShapeKind)shapeKind), MS_ShapePartCount((MS_ShapeKind)shapeKind),
+            Refuse(C, "paint-add: a %s has %d part%s", MsgNameOr(MS_ShapeKindName((MS_ShapeKind)shapeKind)), MS_ShapePartCount((MS_ShapeKind)shapeKind),
                    MS_ShapePartCount((MS_ShapeKind)shapeKind) == 1 ? "" : "s");
             return false;
         }
@@ -5136,10 +5137,13 @@ static void SelectIds(ObjList *l, const MS_EntityId *ids, int n)
     }
 }
 
+// One name per MS_ObjKind, in enum order; a kind outside the enum is a bug: the assert, NULL under NDEBUG
+static const char *const OBJ_KIND_NAMES[] = { "none", "box", "model", "light", "barrier", "shape" };
+_Static_assert(sizeof(OBJ_KIND_NAMES) / sizeof(OBJ_KIND_NAMES[0]) == MS_OBJ_SHAPE + 1, "every MS_ObjKind needs its name");
 static const char *KindName(MS_ObjKind k)
 {
-    return k == MS_OBJ_BOX ? "box" : k == MS_OBJ_MODEL ? "model" : k == MS_OBJ_LIGHT ? "light" : k == MS_OBJ_BARRIER ? "barrier"
-         : k == MS_OBJ_SHAPE ? "shape" : "none";
+    assert((int)k >= 0 && k <= MS_OBJ_SHAPE);
+    return (int)k >= 0 && k <= MS_OBJ_SHAPE ? OBJ_KIND_NAMES[k] : NULL;
 }
 
 // Script words: whitespace-separated, "..." one word, '#' ends the line (in place)
@@ -5360,7 +5364,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             op.kind = EDIT_SHAPE_ADD;
             op.shapeKind = -1;
             for (int k = 0; n == 8 && k < MS_SHAPE_KIND_COUNT; k++)
-                if (strcmp(w[1], MS_ShapeKindName((MS_ShapeKind)k)) == 0) op.shapeKind = k;
+                if (strcmp(w[1], MsgNameOr(MS_ShapeKindName((MS_ShapeKind)k))) == 0) op.shapeKind = k;
             isEdit = n == 8 && op.shapeKind >= 0;
             for (int i = 0; isEdit && i < 3; i++) isEdit = ScriptNum(w[2 + i], &op.pos[i]) && ScriptNum(w[5 + i], &op.size[i]);
             op.anchor = sel.n > 0 ? sel.v[0] : (MS_ObjRef){ MS_OBJ_NONE, -1 };
@@ -5494,7 +5498,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                 int e = MS_ObjectEntity(scene, sel.v[i]);
                 const MS_Source *s = &scene->entitySources[e];
                 printf("edits:   %08x:%d %s %d line %s%s%d copy %d part %d\n", scene->entityIds[e].stmt, scene->entityIds[e].index,
-                       KindName(sel.v[i].kind), sel.v[i].index, LINE_AT(s->file, s->line), s->copy, s->part);
+                       MsgNameOr(KindName(sel.v[i].kind)), sel.v[i].index, LINE_AT(s->file, s->line), s->copy, s->part);
             }
             MsgSetf(&msg, "%d selected", sel.n);
             if (live) {

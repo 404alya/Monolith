@@ -14,6 +14,7 @@
 #include <r3d/r3d_texture.h>
 #include <raymath.h>
 #include <rlgl.h>
+#include <assert.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -1178,8 +1179,18 @@ static int CellKey(float v)
 }
 #endif
 
-// How many values each enum key type has (compiled maps store the index)
-static const int ENUM_COUNT[] = { [T_FOG] = 4, [T_BLOOM] = 4, [T_TONEMAP] = 5, [T_DOF] = 2, [T_SKYMODE] = 3, [T_AMBMODE] = 3 };
+// How many values each enum key type has (compiled maps store the index): taken from the enums, so a
+// value added to one of them must get its name below (the asserts)
+#define FOG_COUNT       (R3D_FOG_EXP + 1)
+#define BLOOM_COUNT     (R3D_BLOOM_SCREEN + 1)
+#define TONEMAP_COUNT   R3D_TONEMAP_COUNT
+#define DOF_COUNT       (R3D_DOF_ENABLED + 1)
+#define SKYMODE_COUNT   (SKY_PANORAMA + 1)
+#define AMBMODE_COUNT   (AMB_OFF + 1)
+static const int ENUM_COUNT[] = {
+    [T_FOG] = FOG_COUNT, [T_BLOOM] = BLOOM_COUNT, [T_TONEMAP] = TONEMAP_COUNT, [T_DOF] = DOF_COUNT,
+    [T_SKYMODE] = SKYMODE_COUNT, [T_AMBMODE] = AMBMODE_COUNT,
+};
 #ifdef MONOLITH_EDITOR
 // Their names in the map text
 static const char *const FOG_NAMES[] = { "disabled", "linear", "exp2", "exp" };
@@ -1188,10 +1199,10 @@ static const char *const TONEMAP_NAMES[] = { "linear", "reinhard", "filmic", "ac
 static const char *const DOF_NAMES[] = { "disabled", "enabled" };
 static const char *const SKYMODE_NAMES[] = { "procedural", "color", "panorama" };
 static const char *const AMBMODE_NAMES[] = { "procedural", "same", "off" };
-_Static_assert(sizeof(FOG_NAMES) / sizeof(FOG_NAMES[0]) == 4 && sizeof(BLOOM_NAMES) / sizeof(BLOOM_NAMES[0]) == 4 &&
-               sizeof(TONEMAP_NAMES) / sizeof(TONEMAP_NAMES[0]) == 5 && sizeof(DOF_NAMES) / sizeof(DOF_NAMES[0]) == 2 &&
-               sizeof(SKYMODE_NAMES) / sizeof(SKYMODE_NAMES[0]) == 3 && sizeof(AMBMODE_NAMES) / sizeof(AMBMODE_NAMES[0]) == 3,
-               "ENUM_COUNT must match the enum names");
+_Static_assert(COUNT(FOG_NAMES) == FOG_COUNT && COUNT(BLOOM_NAMES) == BLOOM_COUNT &&
+               COUNT(TONEMAP_NAMES) == TONEMAP_COUNT && COUNT(DOF_NAMES) == DOF_COUNT &&
+               COUNT(SKYMODE_NAMES) == SKYMODE_COUNT && COUNT(AMBMODE_NAMES) == AMBMODE_COUNT,
+               "every value of the env enums needs its name");
 #endif
 
 static int SkyKeyIndex(const char *name)
@@ -1345,12 +1356,18 @@ static int FormatValue(char *buf, int size, int type, const void *p)
             return 1;
         }
         case T_PATH: snprintf(buf, size, "\"%s\"", (const char *)p); return 1;
-        case T_FOG: snprintf(buf, size, "%s", FOG_NAMES[*(const int *)p & 3]); return 1;
-        case T_BLOOM: snprintf(buf, size, "%s", BLOOM_NAMES[*(const int *)p & 3]); return 1;
-        case T_TONEMAP: { int v = *(const int *)p; snprintf(buf, size, "%s", TONEMAP_NAMES[v >= 0 && v < 5 ? v : 0]); return 1; }
-        case T_DOF: snprintf(buf, size, "%s", DOF_NAMES[*(const int *)p & 1]); return 1;
-        case T_SKYMODE: snprintf(buf, size, "%s", SKYMODE_NAMES[*(const int *)p % 3]); return 1;
-        case T_AMBMODE: snprintf(buf, size, "%s", AMBMODE_NAMES[*(const int *)p % 3]); return 1;
+        case T_FOG: case T_BLOOM: case T_TONEMAP: case T_DOF: case T_SKYMODE: case T_AMBMODE: {
+            // A value outside its enum is a bug: the assert, and nothing printed (0) under NDEBUG
+            static const char *const *const NAMES[] = {
+                [T_FOG] = FOG_NAMES, [T_BLOOM] = BLOOM_NAMES, [T_TONEMAP] = TONEMAP_NAMES, [T_DOF] = DOF_NAMES,
+                [T_SKYMODE] = SKYMODE_NAMES, [T_AMBMODE] = AMBMODE_NAMES,
+            };
+            int v = *(const int *)p;
+            assert(v >= 0 && v < ENUM_COUNT[type]);
+            if (v < 0 || v >= ENUM_COUNT[type]) return 0;
+            snprintf(buf, size, "%s", NAMES[type][v]);
+            return 1;
+        }
     }
     return 0;
 }
@@ -2491,24 +2508,35 @@ static GridSpan BoxFaceSpan(const SceneData *d, int b, int f, bool v, double rho
 #define SHAPE_V_TOTAL       (24 + 17 * 33 + 132 + 98 + 66 + 9 * 33 + 9 * 33 + 8)
 #define SHAPE_T_TOTAL       (12 + 960 + 128 + 64 + 64 + 480 + 480 + 4)
 
-static const char *const SHAPE_KINDS[MS_SHAPE_KIND_COUNT] = { "cube", "sphere", "cylinder", "cone", "capsule", "plane" };
-static const char *const SHAPE_PARTS[MS_SHAPE_KIND_COUNT][6] = {
+// One row per MS_ShapeKind, in enum order (unsized, so a kind added without its row fails the asserts)
+static const char *const SHAPE_KINDS[] = { "cube", "sphere", "cylinder", "cone", "capsule", "plane" };
+static const char *const SHAPE_PARTS[][6] = {
     { "+x", "-x", "+y", "-y", "+z", "-z" }, { "surface" }, { "side", "top", "bottom" }, { "side", "bottom" },
     { "side", "top", "bottom" }, { "top", "bottom" },
 };
-static const int SHAPE_PART_COUNT[MS_SHAPE_KIND_COUNT] = { 6, 1, 3, 2, 3, 2 };
+static const int SHAPE_PART_COUNT[] = { 6, 1, 3, 2, 3, 2 };
+_Static_assert(sizeof(SHAPE_KINDS) / sizeof(SHAPE_KINDS[0]) == MS_SHAPE_KIND_COUNT &&
+               sizeof(SHAPE_PARTS) / sizeof(SHAPE_PARTS[0]) == MS_SHAPE_KIND_COUNT &&
+               sizeof(SHAPE_PART_COUNT) / sizeof(SHAPE_PART_COUNT[0]) == MS_SHAPE_KIND_COUNT,
+               "the shape tables must have a row for every MS_ShapeKind");
 #ifdef MONOLITH_EDITOR
-static const char *const SHAPE_PART_LIST[MS_SHAPE_KIND_COUNT] = {      // (the parser's messages)
+static const char *const SHAPE_PART_LIST[] = {      // (the parser's messages)
     "+x -x +y -y +z -z", "surface", "side top bottom", "side bottom", "side top bottom", "top bottom",
 };
+_Static_assert(sizeof(SHAPE_PART_LIST) / sizeof(SHAPE_PART_LIST[0]) == MS_SHAPE_KIND_COUNT,
+               "SHAPE_PART_LIST must have a row for every MS_ShapeKind");
 #endif
 // Each piece's vertices and triangles (the sums are SHAPE_V_TOTAL and SHAPE_T_TOTAL)
 static const int SHAPE_PIECE_V[SHAPE_PIECE_COUNT] = { 24, 17 * 33, 132, 98, 66, 9 * 33, 9 * 33, 8 };
 static const int SHAPE_PIECE_T[SHAPE_PIECE_COUNT] = { 12, 960, 128, 64, 64, 480, 480, 4 };
 
+// A kind outside the enum is the caller's bug: it stops at the assert, and returns NULL where asserts
+// are compiled out (NDEBUG)
 const char *MS_ShapeKindName(MS_ShapeKind kind)
 {
-    return (int)kind >= 0 && kind < MS_SHAPE_KIND_COUNT ? SHAPE_KINDS[kind] : NULL;
+    assert((int)kind >= 0 && kind < MS_SHAPE_KIND_COUNT);
+    if ((int)kind < 0 || kind >= MS_SHAPE_KIND_COUNT) return NULL;
+    return SHAPE_KINDS[kind];
 }
 
 int MS_ShapePartCount(MS_ShapeKind kind)
@@ -2516,9 +2544,13 @@ int MS_ShapePartCount(MS_ShapeKind kind)
     return (int)kind >= 0 && kind < MS_SHAPE_KIND_COUNT ? SHAPE_PART_COUNT[kind] : 0;
 }
 
+// A kind outside the enum is a bug (as in MS_ShapeKindName); a part the kind doesn't have is an answer
+// (NULL: callers ask for parts 0..5 of every kind)
 const char *MS_ShapePartName(MS_ShapeKind kind, int part)
 {
-    return part >= 0 && part < MS_ShapePartCount(kind) ? SHAPE_PARTS[kind][part] : NULL;
+    assert((int)kind >= 0 && kind < MS_SHAPE_KIND_COUNT);
+    if ((int)kind < 0 || kind >= MS_SHAPE_KIND_COUNT) return NULL;
+    return part >= 0 && part < SHAPE_PART_COUNT[kind] ? SHAPE_PARTS[kind][part] : NULL;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -3235,12 +3267,12 @@ static bool ParseValue(Parser *P, int type, Token *v, int nv, void *dst)
             snprintf(dst, MS_PATH_MAX, "%s", v[0].s);
             return true;
         }
-        case T_FOG:     { int e; if (!Keyword(P, v[0], FOG_NAMES, 4, "fog mode", &e)) return false; *(R3D_Fog *)dst = (R3D_Fog)e; return true; }
-        case T_BLOOM:   { int e; if (!Keyword(P, v[0], BLOOM_NAMES, 4, "bloom mode", &e)) return false; *(R3D_Bloom *)dst = (R3D_Bloom)e; return true; }
-        case T_TONEMAP: { int e; if (!Keyword(P, v[0], TONEMAP_NAMES, 5, "tonemap mode", &e)) return false; *(R3D_Tonemap *)dst = (R3D_Tonemap)e; return true; }
-        case T_DOF:     { int e; if (!Keyword(P, v[0], DOF_NAMES, 2, "dof mode", &e)) return false; *(R3D_DoF *)dst = (R3D_DoF)e; return true; }
-        case T_SKYMODE: return Keyword(P, v[0], SKYMODE_NAMES, 3, "sky mode", dst) == 1;
-        case T_AMBMODE: return Keyword(P, v[0], AMBMODE_NAMES, 3, "ambientSky mode", dst) == 1;
+        case T_FOG:     { int e; if (!Keyword(P, v[0], FOG_NAMES, FOG_COUNT, "fog mode", &e)) return false; *(R3D_Fog *)dst = (R3D_Fog)e; return true; }
+        case T_BLOOM:   { int e; if (!Keyword(P, v[0], BLOOM_NAMES, BLOOM_COUNT, "bloom mode", &e)) return false; *(R3D_Bloom *)dst = (R3D_Bloom)e; return true; }
+        case T_TONEMAP: { int e; if (!Keyword(P, v[0], TONEMAP_NAMES, TONEMAP_COUNT, "tonemap mode", &e)) return false; *(R3D_Tonemap *)dst = (R3D_Tonemap)e; return true; }
+        case T_DOF:     { int e; if (!Keyword(P, v[0], DOF_NAMES, DOF_COUNT, "dof mode", &e)) return false; *(R3D_DoF *)dst = (R3D_DoF)e; return true; }
+        case T_SKYMODE: return Keyword(P, v[0], SKYMODE_NAMES, SKYMODE_COUNT, "sky mode", dst) == 1;
+        case T_AMBMODE: return Keyword(P, v[0], AMBMODE_NAMES, AMBMODE_COUNT, "ambientSky mode", dst) == 1;
     }
     return Fail(P, "internal: unknown value type", NULL);
 }
@@ -13820,16 +13852,23 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
     return q;
 }
 
+// One name per MS_QualityLevel, in enum order: a level added without a name fails the assert
 static const char *const QUALITY_NAMES[] = { "low", "medium", "high", "ultra", "custom" };
+_Static_assert(sizeof(QUALITY_NAMES) / sizeof(QUALITY_NAMES[0]) == MS_QUALITY_CUSTOM + 1,
+               "QUALITY_NAMES must name every MS_QualityLevel");
 
+// A level outside the enum is the caller's bug: it stops at the assert, and returns NULL where
+// asserts are compiled out (NDEBUG), never another level's name
 const char *MS_QualityName(MS_QualityLevel level)
 {
-    return (level >= MS_QUALITY_LOW && level <= MS_QUALITY_CUSTOM) ? QUALITY_NAMES[level] : "custom";
+    assert((int)level >= MS_QUALITY_LOW && level <= MS_QUALITY_CUSTOM);
+    if ((int)level < MS_QUALITY_LOW || level > MS_QUALITY_CUSTOM) return NULL;
+    return QUALITY_NAMES[level];
 }
 
 bool MS_QualityFromName(const char *name, MS_QualityLevel *level)
 {
-    for (int i = 0; i <= MS_QUALITY_CUSTOM; i++)
+    for (int i = MS_QUALITY_LOW; i <= MS_QUALITY_CUSTOM; i++)
         if (strcmp(name, QUALITY_NAMES[i]) == 0) { *level = (MS_QualityLevel)i; return true; }
     return false;
 }
@@ -14958,7 +14997,10 @@ int MS_FindEntity(const MS_Scene *s, MS_EntityId id)
 static void WriteKey(FILE *f, const char *prefix, const char *key, int type, const void *p)
 {
     char v[256];
-    FormatValue(v, sizeof(v), type, p);
+    if (!FormatValue(v, sizeof(v), type, p)) {     // a value outside its enum (a bug): no line, a warning
+        TraceLog(LOG_WARNING, "env %s%s: value out of range, not written", prefix, key);
+        return;
+    }
     fprintf(f, "env %s%s %s\n", prefix, key, v);
 }
 

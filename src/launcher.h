@@ -44,7 +44,7 @@ typedef struct {
 // left out of that build (nob.c); the stubs at the end stand in for the calls its modules keep
 #if MONOLITH_EDITING
 
-const char *ModelTierName(ModelTier tier);
+const char *ModelTierName(ModelTier tier);     // "fast" ...; out of range: a bug (assert, NULL under NDEBUG)
 // The overrides: an @token in the prompt, MONOLITH_MODEL, a --model in MONOLITH_CLAUDE_ARGS
 // (MONOLITH_MODEL_* name the tiers). *out is overwritten (not freed first): free it with
 // ModelChoiceFree. Returns

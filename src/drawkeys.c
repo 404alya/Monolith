@@ -1,12 +1,15 @@
 // drawkeys -- the draw mode's tools and their keys (drawkeys.h; docs/painting.md 18)
 #include "drawkeys.h"
+#include <assert.h>
 #include <raylib.h>
 #include <string.h>
 
+// One row per DrawTool. Unsized, so a tool added at the end without its row fails the assert below;
+// a row missing in the middle is a NULL name, which the drawsettings unit test catches
 static const struct {
     const char *name, *script;
     DrawToolKind kind;
-} TOOLS[TOOL_COUNT] = {
+} TOOLS[] = {
     [TOOL_PENCIL]           = { "pencil", "pencil", TOOLKIND_BRUSH },
     [TOOL_ERASER]           = { "eraser", "eraser", TOOLKIND_BRUSH },
     [TOOL_SPRAY]            = { "spray", "spray", TOOLKIND_BRUSH },
@@ -30,6 +33,7 @@ static const struct {
     [TOOL_JUMBLE]           = { "jumble", "jumble", TOOLKIND_BRUSH },
     [TOOL_EYEDROPPER]       = { "eyedropper", "eyedropper", TOOLKIND_CLICK },
 };
+_Static_assert(sizeof(TOOLS) / sizeof(TOOLS[0]) == TOOL_COUNT, "every DrawTool needs its row in TOOLS");
 
 // Aseprite's default keys, docs/painting.md 18.3 (the developer's call 1: inside draw mode the letters are
 // Aseprite's). One row per key and SHIFT state
@@ -60,8 +64,17 @@ static const DrawToolKey KEYS[] = {
 
 static bool Valid(DrawTool t) { return (int)t >= 0 && t < TOOL_COUNT; }
 
-const char *DrawToolName(DrawTool t) { return Valid(t) ? TOOLS[t].name : "?"; }
-const char *DrawToolScriptName(DrawTool t) { return Valid(t) ? TOOLS[t].script : "?"; }
+// A tool outside the enum is the caller's bug: the assert, NULL under NDEBUG
+const char *DrawToolName(DrawTool t)
+{
+    assert(Valid(t));
+    return Valid(t) ? TOOLS[t].name : NULL;
+}
+const char *DrawToolScriptName(DrawTool t)
+{
+    assert(Valid(t));
+    return Valid(t) ? TOOLS[t].script : NULL;
+}
 DrawToolKind DrawToolKindOf(DrawTool t) { return Valid(t) ? TOOLS[t].kind : TOOLKIND_BRUSH; }
 
 int DrawToolByScriptName(const char *name)

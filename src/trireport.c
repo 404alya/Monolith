@@ -136,7 +136,7 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
             fprintf(f, "shapes %d shape_triangles %lld\n", s->shapeCount, shapeTris);
             for (int k = 0; k < MS_SHAPE_KIND_COUNT * s->materialCount; k++)
                 if (shapeRows[k].boxes > 0)
-                    fprintf(f, "shape %s \"%s\" shapes %d triangles %lld\n", MS_ShapeKindName((MS_ShapeKind)(k / s->materialCount)),
+                    fprintf(f, "shape %s \"%s\" shapes %d triangles %lld\n", MsgNameOr(MS_ShapeKindName((MS_ShapeKind)(k / s->materialCount))),
                             s->materials[k % s->materialCount].name, shapeRows[k].boxes, shapeRows[k].tris);
         }
         free(shapeRows);

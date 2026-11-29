@@ -101,7 +101,7 @@ static int ItemCount(const ModelPicker *p) { return SHAPE_ROWS + p->modelCount; 
 static bool MatchModel(int item, const char *filter, void *user)
 {
     const ModelPicker *p = user;
-    if (item < SHAPE_ROWS) return ContainsNoCase(MS_ShapeKindName((MS_ShapeKind)item), filter) || ContainsNoCase("shape", filter);
+    if (item < SHAPE_ROWS) return ContainsNoCase(MsgNameOr(MS_ShapeKindName((MS_ShapeKind)item)), filter) || ContainsNoCase("shape", filter);
     const PickerModel *pm = &p->models[item - SHAPE_ROWS];
     return ContainsNoCase(pm->path, filter) || ContainsNoCase(pm->licence, filter);
 }
@@ -393,7 +393,7 @@ static void RenderShapeThumb(PickerShape *ps, int kind)
     ps->triangles = mesh.indexCount > 0 ? mesh.indexCount / 3 : mesh.vertexCount / 3;
     ps->thumb = mesh.vertexCount > 0 ? LoadColorTarget(PICKER_THUMB_SIZE) : (RenderTexture2D){ 0 };
     if (ps->thumb.id) StudioRender(ps->thumb, mesh.aabb, NULL, &mesh);
-    TraceLog(LOG_INFO, "monolith: model picker: thumbnail shape %s%s", MS_ShapeKindName((MS_ShapeKind)kind),
+    TraceLog(LOG_INFO, "monolith: model picker: thumbnail shape %s%s", MsgNameOr(MS_ShapeKindName((MS_ShapeKind)kind)),
              ps->thumb.id ? "" : ": no render target");
     if (mesh.vertexCount > 0) R3D_UnloadMesh(mesh);
 }
@@ -487,7 +487,7 @@ static void DrawShapeRow(const PickerShape *ps, int kind, Rectangle row, bool se
         UiText("...", x + (THUMB_SHOW - UiMeasure("...", UI_S)) / 2, y + (THUMB_SHOW - UiLineHeight(UI_S)) / 2, UI_S, UI_FAINT);
     }
     int tx = x + THUMB_SHOW + 16, room = (int)(row.x + row.width) - 10 - tx;
-    FitText(TextFormat("shape: %s", MS_ShapeKindName((MS_ShapeKind)kind)), tx, y + 8, UI_M, room, selected ? UI_HOT : UI_BODY);
+    FitText(TextFormat("shape: %s", MsgNameOr(MS_ShapeKindName((MS_ShapeKind)kind))), tx, y + 8, UI_M, room, selected ? UI_HOT : UI_BODY);
     FitText(kind == MS_SHAPE_PLANE ? "2 x 2 m, flat   material \"default\"" : "1 x 1 x 1 m   material \"default\"",
             tx, y + 8 + 28, UI_S, room, UI_DIM);
     FitMark("built in: no file, no licence row needed", tx, y + 8 + 52, UI_S, room, UI_OK);

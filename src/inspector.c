@@ -19,6 +19,7 @@
 // the overlay's scratch is sized for every object and range at that point, so drawing a frame
 // never allocates.
 #include "inspector.h"
+#include <assert.h>
 #include <ctype.h>
 #include <math.h>
 
@@ -37,9 +38,11 @@ _Static_assert(R3D_OUTPUT_DOF == OUTPUT_COUNT - 1, "R3D_OutputMode changed: upda
 
 // #region Names and state
 
+// A mode outside the enum is the caller's bug: the assert, NULL under NDEBUG
 const char *InspectorOutputName(R3D_OutputMode mode)
 {
-    return (int)mode >= 0 && (int)mode < OUTPUT_COUNT ? OUTPUT_NAMES[mode] : "?";
+    assert((int)mode >= 0 && (int)mode < OUTPUT_COUNT);
+    return (int)mode >= 0 && (int)mode < OUTPUT_COUNT ? OUTPUT_NAMES[mode] : NULL;
 }
 
 bool InspectorSetMode(Inspector *in, const char *name)
@@ -458,7 +461,7 @@ int InspectorDrawHud(const Inspector *in, int x, int y)
     if (in->mode == INSPECT_OFF && in->output == R3D_OUTPUT_SCENE && hidden == 0 && !in->panelOpen) return 0;
     const char *filter = hidden ? TextFormat("|%d of %d draws hidden", hidden, in->rangeCount) : "";
     UiHudHints(TextFormat("inspector|outlines: %s|view: %s%s", MODE_NAMES[in->mode],
-                          InspectorOutputName(in->output), filter),
+                          MsgNameOr(InspectorOutputName(in->output)), filter),
                x, y, UI_HUD_LINE, UI_S, UI_TEXT);
     return UI_HUD_LINE;
 }
@@ -609,9 +612,14 @@ static void DrawModelOutline(const MS_ModelInstance *m, Vector3 eye, Color c)
             if (!(i & b)) DrawLine3D(q[i], q[i | b], c);
 }
 
+// One name per MS_DrawKind, in enum order; a kind outside the enum is a bug: the assert, NULL under NDEBUG
+static const char *const DRAW_KIND_NAMES[] = { "merged cell mesh", "instanced", "model" };
+_Static_assert(sizeof(DRAW_KIND_NAMES) / sizeof(DRAW_KIND_NAMES[0]) == MS_DRAW_MODELS + 1,
+               "every MS_DrawKind needs its name");
 static const char *KindName(MS_DrawKind k)
 {
-    return k == MS_DRAW_BOXES_MERGED ? "merged cell mesh" : k == MS_DRAW_BOXES_INSTANCED ? "instanced" : "model";
+    assert((int)k >= 0 && k <= MS_DRAW_MODELS);
+    return (int)k >= 0 && k <= MS_DRAW_MODELS ? DRAW_KIND_NAMES[k] : NULL;
 }
 
 // A label of range r centred above screen point p: false (nothing drawn) when it would overlap
@@ -627,12 +635,12 @@ static bool DrawLabel(const Inspector *in, int r, Vector2 p, int w, int h, Recta
         for (int s = 0; s < R->slotCount && !sh; s++) if (R->slotMaterials[s] >= 0) sh = scene->materials[R->slotMaterials[s]].shader;
         snprintf(head, sizeof(head), "%s", scene->modelFiles[R->modelFile].path);
         snprintf(line, sizeof(line), "%s%s%s  |  %s  |  %d instance%s  |  %lld tris  |  %s", mat ? "material " : "own materials",
-                 mat ? mat : "", sh ? TextFormat("  |  %s", sh) : "", KindName(R->kind), R->objectCount,
+                 mat ? mat : "", sh ? TextFormat("  |  %s", sh) : "", MsgNameOr(KindName(R->kind)), R->objectCount,
                  R->objectCount == 1 ? "" : "s", R->triangles, R->castShadow ? "shadow" : "no shadow");
     } else {
         const char *sh = R->shader;
         snprintf(head, sizeof(head), "%s", scene->materials[R->material].name);
-        snprintf(line, sizeof(line), "%s  |  %s  |  %d box%s  |  %lld tris  |  %s", sh ? sh : "no shader", KindName(R->kind),
+        snprintf(line, sizeof(line), "%s  |  %s  |  %d box%s  |  %lld tris  |  %s", sh ? sh : "no shader", MsgNameOr(KindName(R->kind)),
                  R->objectCount, R->objectCount == 1 ? "" : "es", R->triangles, R->castShadow ? "shadow" : "no shadow");
     }
     int tw = (int)fmaxf((float)UiMeasureBold(head, UI_S), (float)UiMeasure(line, UI_XS)) + 16;
