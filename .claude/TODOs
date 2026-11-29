@@ -22,3 +22,4 @@
 5351605393565052477 - bug: brush outline has a notch on ±y faces mid-edge seen in draw-mode --shot-hud on a floating box's ±y face, old and new builds; DrawModeDrawCursor (drawmode.c)
 15041885522538042851 - bug: monolith MAP.md reference pick is stale Engine verification: --view 2 --pick now hits box 62 line 264, not box 46 line 193 (before and after barriers)
 10340192497228523638 - Shadow arrays: shrink + reload holds old+new layers Arrays never shrink; reload is new-before-old so layers double. Needs handle indirection: r3d patches.md P34
+523158065875989503 - task: shadow house lamps with small point-light cubes 64 lamps x 48 MiB cube = 3 GiB; needs smaller lamp cubes. Request 2026-11-27_132050_make-sure-house-light-points-are
