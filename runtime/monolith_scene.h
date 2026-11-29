@@ -124,12 +124,14 @@ typedef struct {
     MS_Ref ref;             // line, file, statement, group, material (the active `use`), repeat copy; part 0
 } MS_Shape;
 
-// "cube", "sphere", "cylinder", "cone", "capsule", "plane"; NULL when out of range
+// "cube", "sphere", "cylinder", "cone", "capsule", "plane"; a kind outside the enum is a bug: an
+// assert, NULL under NDEBUG
 const char *MS_ShapeKindName(MS_ShapeKind kind);
 // The paint regions of a kind: a cube's six faces (+x -x +y -y +z -z), a sphere's "surface", a
 // cylinder's / capsule's "side" "top" "bottom", a cone's "side" "bottom", a plane's "top" "bottom"
 int MS_ShapePartCount(MS_ShapeKind kind);
-const char *MS_ShapePartName(MS_ShapeKind kind, int part);     // NULL when out of range
+// NULL for a part the kind doesn't have; a kind outside the enum is a bug (as MS_ShapeKindName)
+const char *MS_ShapePartName(MS_ShapeKind kind, int part);
 
 typedef struct {
     int line, file, prim;   // map line, its map-text file and the statement index (= MS_Ref)
@@ -732,7 +734,8 @@ typedef struct {
 // Low / medium / high / ultra (= the map exactly, but for detailDistance 1 in every preset);
 // MS_QUALITY_CUSTOM returns ultra
 MS_Quality MS_QualityPreset(MS_QualityLevel level);
-const char *MS_QualityName(MS_QualityLevel level);  // "low" .. "ultra", "custom"
+// "low" .. "ultra", "custom"; a level outside the enum is a bug: an assert, NULL under NDEBUG
+const char *MS_QualityName(MS_QualityLevel level);
 bool MS_QualityFromName(const char *name, MS_QualityLevel *level);
 // The preset q equals field by field, else MS_QUALITY_CUSTOM
 MS_QualityLevel MS_QualityMatch(const MS_Quality *q);

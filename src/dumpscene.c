@@ -191,7 +191,7 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
         const MS_Shape *sh = &s->shapes[i];
         fprintf(f, "shape");
         Index(f, diff, i);
-        fprintf(f, " %s center", MS_ShapeKindName(sh->kind));
+        fprintf(f, " %s center", MsgNameOr(MS_ShapeKindName(sh->kind)));
         Hex3(f, sh->shape.center);
         fprintf(f, " size");
         Hex3(f, sh->shape.size);

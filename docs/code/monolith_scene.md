@@ -337,6 +337,8 @@ env <key> <value...>
 
 **Errors** are reported as `file:line: message`. Besides syntax errors (unknown keyword, wrong argument count, bad number) these include a missing file, a path outside the package, an undefined material, too many objects, a spot light whose `inner` angle exceeds `outer` (`spot light: inner must be <= outer`), and a map with no boxes, models or shapes (`map is empty (no boxes, models or shapes)`; the compiled-map reader refuses it too). A line in an imported file is reported with that file's path (`maps/x/parts/lake.map:41: …`); the imports' own messages are in the next section.
 
+**Enum names.** `MS_QualityName` and `MS_ShapeKindName` read a table with one name per enum value; a `_Static_assert` on the table's length ties it to the enum, so a value added without its name doesn't compile (the environment's mode names, `fog.mode` … `ambientSky.mode`, are tied the same way). A value outside the enum is the caller's bug: the function stops at an `assert`, and where asserts are compiled out (`NDEBUG`) it returns NULL, never another value's name, so check the result before passing it to `%s` in such a build. `MS_ShapePartName` returns NULL for a part the kind doesn't have: that is an answer (ask for parts 0..5 of any kind), not an error. `MS_QualityFromName` accepts exactly the names `MS_QualityName` returns (case-sensitive).
+
 ## Imports: a map in several map-text files
 
 The format is [map-format.md §2.10](../map-format.md#210-imports-one-map-in-several-files). This is how the runtime and its API carry it (design of 2026-11-21).

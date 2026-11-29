@@ -36,6 +36,11 @@ const char *MsgText(const MonoMsg *m);
 // Frees the owned text; the message is empty again
 void MsgFree(MonoMsg *m);
 
+// The name an enum-to-name function returned, or "invalid" for its NULL (a value outside the enum: a
+// bug, which shows in the text instead of another value's name). For text people read; a file the
+// editor reads back refuses the write instead.
+static inline const char *MsgNameOr(const char *name) { return name ? name : "invalid"; }
+
 // The view-only build's refusal (MONOLITH_EDITING 0, common.h): the HUD line of a refused key, the
 // error of a refused flag
 #define MSG_VIEW_ONLY "view-only build: editing and requests need the Linux editor"

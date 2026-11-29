@@ -14,6 +14,7 @@
 #include "ui.h"
 #include "png.h"
 #include "dirscan.h"
+#include <assert.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -857,11 +858,22 @@ static bool ClaudeFor(int i, char *out, int outSize)
 // modelling job, "the far wall feels cramped" a design job).
 // --classify "text" (main.c, LauncherClassify) runs the same path synchronously.
 
+// One entry per ModelTier, in enum order (a tier added without its entries fails the assert)
 static const char *const TIER_NAMES[] = { "fast", "default", "heavy" };
 static const char *const TIER_MODELS[] = { "haiku", "sonnet", "opus" };
 static const char *const TIER_ENV[] = { "MONOLITH_MODEL_FAST", "MONOLITH_MODEL_DEFAULT", "MONOLITH_MODEL_HEAVY" };
+_Static_assert(sizeof(TIER_NAMES) / sizeof(TIER_NAMES[0]) == MODEL_TIER_HEAVY + 1 &&
+               sizeof(TIER_MODELS) / sizeof(TIER_MODELS[0]) == MODEL_TIER_HEAVY + 1 &&
+               sizeof(TIER_ENV) / sizeof(TIER_ENV[0]) == MODEL_TIER_HEAVY + 1,
+               "every ModelTier needs its name, model and variable");
 
-const char *ModelTierName(ModelTier tier) { return TIER_NAMES[tier]; }
+// A tier outside the enum is the caller's bug: the assert, NULL under NDEBUG
+const char *ModelTierName(ModelTier tier)
+{
+    assert((int)tier >= 0 && tier <= MODEL_TIER_HEAVY);
+    if ((int)tier < 0 || tier > MODEL_TIER_HEAVY) return NULL;
+    return TIER_NAMES[tier];
+}
 
 static const char *EnvOr(const char *name, const char *fallback)
 {
@@ -1521,7 +1533,8 @@ static void WriteSketchesMd(FILE *f, const Bundle *B)
         const DesignSketch *s = &r->sketches[i];
         const DesignSketchInfo *si = &r->sketchInfos[i];
         int n = s->pointCount;
-        fprintf(f, "### S%d (%s %s)\n\n", i + 1, DesignerSketchColorName(s->color), DesignerSketchKindName(s->kind));
+        fprintf(f, "### S%d (%s %s)\n\n", i + 1, MsgNameOr(DesignerSketchColorName(s->color)),
+                MsgNameOr(DesignerSketchKindName(s->kind)));
         fprintf(f, "| | |\n|---|---|\n");
         fprintf(f, "| points | %d, first (%.0f, %.0f), last (%.0f, %.0f) px; %s |\n", n, s->points[0].x, s->points[0].y,
                 s->points[n - 1].x, s->points[n - 1].y, s->closed ? "closed" : "open");
@@ -2309,7 +2322,8 @@ static void WriteSketchesJson(FILE *f, const DesignRequest *r)
         Color c = DesignerSketchColor(s->color);
         fprintf(f, "%s\n    {\n      \"index\": %d,\n      \"label\": \"S%d\",\n      \"color\": \"%s\",\n      \"rgb\": [%d, %d, %d]"
                    ",\n      \"kind\": \"%s\",\n      \"closed\": %s,\n      \"points\": [", i ? "," : "", i + 1, i + 1,
-                DesignerSketchColorName(s->color), c.r, c.g, c.b, DesignerSketchKindName(s->kind), s->closed ? "true" : "false");
+                MsgNameOr(DesignerSketchColorName(s->color)), c.r, c.g, c.b, MsgNameOr(DesignerSketchKindName(s->kind)),
+                s->closed ? "true" : "false");
         for (int k = 0; k < s->pointCount; k++) {
             fprintf(f, "%s[", k ? ", " : "");
             JsonNum(f, s->points[k].x); fputs(", ", f); JsonNum(f, s->points[k].y);
@@ -2557,15 +2571,15 @@ static void MdModelChoice(FILE *f, const ModelChoice *m)
 {
     bool other = m->classifierAccount[0] && strcmp(m->classifierAccount, "main") != 0;
     if (m->classifier && strcmp(m->classifier, "ai") == 0)
-        fprintf(f, "(%s tier, chosen by the AI classifier %s%s%s in %.1f s: %s)", ModelTierName(m->tier),
+        fprintf(f, "(%s tier, chosen by the AI classifier %s%s%s in %.1f s: %s)", MsgNameOr(ModelTierName(m->tier)),
                 m->classifierModel[0] ? m->classifierModel : "(model unknown)", other ? " on " : "", other ? m->classifierAccount : "",
                 m->seconds, MsgText(&m->reason));
-    else fprintf(f, "(%s tier: %s)", ModelTierName(m->tier), MsgText(&m->reason));
+    else fprintf(f, "(%s tier: %s)", MsgNameOr(ModelTierName(m->tier)), MsgText(&m->reason));
 }
 
 static void JsonModelChoice(FILE *f, const ModelChoice *m)
 {
-    fprintf(f, ",\n  \"model\": { \"tier\": \"%s\", \"name\": ", ModelTierName(m->tier)); JsonStr(f, m->name);
+    fprintf(f, ",\n  \"model\": { \"tier\": \"%s\", \"name\": ", MsgNameOr(ModelTierName(m->tier))); JsonStr(f, m->name);
     fprintf(f, ", \"reason\": "); JsonStr(f, MsgText(&m->reason));
     fprintf(f, ", \"override\": %s, \"source\": \"%s\"", m->override ? "true" : "false", m->source);
     fprintf(f, ", \"classifier\": \"%s\", \"classifierModel\": ", m->classifier ? m->classifier : "failed");
@@ -4490,7 +4504,7 @@ static void NoteModel(const ModelChoice *m)
 // 0: queued / sent (note); 1: not (err, logged)
 static unsigned char FinishBundle(OpenRequest *q, const BundleText *t, const ModelChoice *m)
 {
-    TraceLog(LOG_INFO, "monolith: request %s: model %s (%s tier, classifier %s: %s)", q->id, m->name, ModelTierName(m->tier),
+    TraceLog(LOG_INFO, "monolith: request %s: model %s (%s tier, classifier %s: %s)", q->id, m->name, MsgNameOr(ModelTierName(m->tier)),
              m->classifier ? m->classifier : "?", MsgText(&m->reason));
     if (!WriteBundleFiles(q->dir, q->slug, t, m)) {
         MS_SetError("cannot write the request bundle %s (disk full?)", q->dir);

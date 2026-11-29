@@ -209,7 +209,7 @@ void PanelDraw(const SettingsPanel *p, const GfxSettings *s, int w, int h, bool 
     ref.frameReuse = defaults.frameReuse;
 
     for (int g = 0; g < GFX_GROUP_COUNT; g++)
-        if (L.header[g]) UiTextBold(GfxGroupName((GfxGroup)g), L.headerX[g], L.header[g], FONT, UI_INK);
+        if (L.header[g]) UiTextBold(MsgNameOr(GfxGroupName((GfxGroup)g)), L.headerX[g], L.header[g], FONT, UI_INK);
     for (int r = 0; r < GfxRowCount() && r < 64; r++) {
         Rectangle row = L.row[r];
         bool sel = p->sel == r;
@@ -241,7 +241,7 @@ void PanelDraw(const SettingsPanel *p, const GfxSettings *s, int w, int h, bool 
     int fy = (int)(L.panel.y + L.panel.height) - FOOTER_H + 6;
     DrawRectangle((int)L.panel.x + PAD, fy, (int)L.panel.width - 2 * PAD, 1, UI_LINE);
     const char *hint = p->sel < GfxRowCount() ? GfxRowHint(p->sel)
-                     : p->sel == ResetItem() ? TextFormat("every setting back to the %s preset", MS_QualityName(s->base))
+                     : p->sel == ResetItem() ? TextFormat("every setting back to the %s preset", MsgNameOr(MS_QualityName(s->base)))
                      : "close the panel (F2 / ESC)";
     UiText(hint, tx, fy + 10, UI_S, UI_TEXT);
     if (p->statusTime > 0.0f)       // (the timer is set with the text)

@@ -58,7 +58,7 @@ GfxRowKind GfxRowKindOf(int row);
 const char *GfxRowLabel(int row);
 const char *GfxRowKey(int row);
 const char *GfxRowHint(int row);                // one line: what it does / costs
-const char *GfxGroupName(GfxGroup g);
+const char *GfxGroupName(GfxGroup g);      // out of the enum: a bug (assert, NULL under NDEBUG)
 void GfxRowFormat(const GfxSettings *s, int row, char *out, int outSize);  // the current value
 // Steps the value to the next / previous option (dir +1 / -1). False if it didn't change.
 // The preset row sets the preset. Every value row makes the settings "custom" unless they

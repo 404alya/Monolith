@@ -1877,7 +1877,7 @@ static int RefusalPrint(char *out, size_t size, unsigned char code, const MS_Sur
             int w, hh;
             ShapeRectSize(rho, true, h->hit.obj.index, (unsigned char)(1u << h->face), &w, &hh);
             return snprintf(out, size, "the %s's %s needs %dx%d texels of the grid (%g/m); the most is %d",
-                            MS_ShapeKindName(scene->shapes[h->hit.obj.index].kind), FaceName(h->hit.obj, h->face), w, hh, (double)rho,
+                            MsgNameOr(MS_ShapeKindName(scene->shapes[h->hit.obj.index].kind)), FaceName(h->hit.obj, h->face), w, hh, (double)rho,
                             DRAW_RECT_MAX);
         }
         return snprintf(out, size, "%s slot %d needs more than %d texels a side on the grid (%g/m)", name, h->slot, DRAW_RECT_MAX,
@@ -3871,7 +3871,7 @@ static void TargetText(DrawMode *dm)
         int e = MS_ObjectEntity(scene, h->hit.obj), first = e;
         while (first > 0 && e >= 0 && scene->entitySources[first - 1].prim == scene->entitySources[e].prim) first--;
         const MS_Shape *S = &scene->shapes[h->hit.obj.index];
-        MsgSetf(&T->what, "%s%s %s, line %s%s%d%s", S->turned ? "turned " : "", MS_ShapeKindName(S->kind), FaceName(h->hit.obj, h->face),
+        MsgSetf(&T->what, "%s%s %s, line %s%s%d%s", S->turned ? "turned " : "", MsgNameOr(MS_ShapeKindName(S->kind)), FaceName(h->hit.obj, h->face),
                 MAPEDIT_LINE_AT(r ? r->file : 0, r ? r->line : 0), e > first ? TextFormat(" #%d", e - first) : "");
     } else if (HitIsModel(h)) {
         const MS_Ref *r = MS_ObjectRef(scene, h->hit.obj);
@@ -4112,7 +4112,7 @@ static void ToolKeys(DrawMode *dm, bool shift)
         if (t < 0) return;
         if ((DrawTool)t != dm->tool) ShapeCancel(dm);
         dm->tool = (DrawTool)t;
-        Sayf(dm, false, "tool: %s", DrawToolName(dm->tool));
+        Sayf(dm, false, "tool: %s", MsgNameOr(DrawToolName(dm->tool)));
         return;
     }
 }
@@ -4497,7 +4497,7 @@ int DrawModeDrawHud(const DrawMode *dm, const EditMode *em, int x, int y)
         if (HitIsModel(h))
             snprintf(what, sizeof(what), "%s slot %d", GetFileName(scene->modelFiles[scene->models[h->hit.obj.index].file].path), h->slot);
         else if (HitIsShape(h))
-            snprintf(what, sizeof(what), "%s %s", MS_ShapeKindName(scene->shapes[h->hit.obj.index].kind), FaceName(h->hit.obj, h->face));
+            snprintf(what, sizeof(what), "%s %s", MsgNameOr(MS_ShapeKindName(scene->shapes[h->hit.obj.index].kind)), FaceName(h->hit.obj, h->face));
         else snprintf(what, sizeof(what), "face %s", FACE_NAMES[h->face]);
         AtlasName(h, atlas, (int)sizeof(atlas));
         char grid[40] = "";     // (the paint grid, docs/painting.md 17.7)
@@ -4518,7 +4518,7 @@ int DrawModeDrawHud(const DrawMode *dm, const EditMode *em, int x, int y)
     DrawTool t = dm->tool;
     bool sized = DrawToolKindOf(t) == TOOLKIND_BRUSH || t == TOOL_LINE || t == TOOL_CURVE || t == TOOL_RECT || t == TOOL_ELLIPSE;
     char tool[96], sel[48] = "";
-    snprintf(tool, sizeof(tool), "%s%s%s", DrawToolName(t), t == TOOL_PENCIL ? TextFormat(" (%s)", PEN_NAMES[DrawModeStampPen(dm)]) : "",
+    snprintf(tool, sizeof(tool), "%s%s%s", MsgNameOr(DrawToolName(t)), t == TOOL_PENCIL ? TextFormat(" (%s)", PEN_NAMES[DrawModeStampPen(dm)]) : "",
              t == TOOL_SPRAY ? TextFormat(" %d px, width %d", dm->size, dm->sprayWidth) : sized ? TextFormat(" %d px", dm->size) : "");
     int x0, y0, x1, y1;
     if (dm->sel.active && DtMaskBounds(&dm->sel.mask, &x0, &y0, &x1, &y1)) snprintf(sel, sizeof(sel), "  |  selection %d×%d", x1 - x0 + 1, y1 - y0 + 1);
@@ -5313,7 +5313,7 @@ static void PrintState(DrawMode *dm, EditMode *em)
         char where[64], cells[48] = "";
         if (e->obj.kind == MS_OBJ_BOX) FacesText(e->faces, where, (int)sizeof(where));
         else if (e->obj.kind == MS_OBJ_SHAPE && e->obj.index >= 0 && e->obj.index < scene->shapeCount) {
-            int at = snprintf(where, sizeof(where), "%s ", MS_ShapeKindName(scene->shapes[e->obj.index].kind));
+            int at = snprintf(where, sizeof(where), "%s ", MsgNameOr(MS_ShapeKindName(scene->shapes[e->obj.index].kind)));
             FacesTextOf(e->obj, e->faces, where + at, (int)sizeof(where) - at);
         } else snprintf(where, sizeof(where), "slot %d", e->slot);
         // (a box on a grid: the cells its faces cover, 17.3)
@@ -5362,7 +5362,7 @@ static unsigned char ScriptStroke(DrawMode *dm, EditMode *em, Camera3D cam, int 
     DrawToolKind kind = DrawToolKindOf(dm->tool);
     bool bucket = dm->tool == TOOL_BUCKET && dm->bucket != DRAW_BUCKET_REGION;
     if (kind != TOOLKIND_BRUSH && !(dm->tool == TOOL_BUCKET)) {
-        MsgSetf(line, "%s is not a brush or click tool: use %s", DrawToolScriptName(dm->tool),
+        MsgSetf(line, "%s is not a brush or click tool: use %s", MsgNameOr(DrawToolScriptName(dm->tool)),
                 kind == TOOLKIND_SELECT ? "select" : dm->tool == TOOL_MOVE ? "move" : dm->tool == TOOL_EYEDROPPER ? "pick" : "shape");
         return 1;
     }
@@ -5462,8 +5462,8 @@ static unsigned char ScriptShape(DrawMode *dm, EditMode *em, Camera3D cam, int w
     bool many = tool == TOOL_CONTOUR || tool == TOOL_POLYGON || tool == TOOL_LASSO || tool == TOOL_LASSO_POLY;
     int need = tool == TOOL_CURVE ? 4 : tool == TOOL_WAND ? 1 : 2;
     if (many ? count < 3 : count != need) {
-        if (many) MsgSetf(line, "%s needs 3 or more points, not %d", DrawToolScriptName(tool), count);
-        else MsgSetf(line, "%s needs %d point%s, not %d", DrawToolScriptName(tool), need, need == 1 ? "" : "s", count);
+        if (many) MsgSetf(line, "%s needs 3 or more points, not %d", MsgNameOr(DrawToolScriptName(tool)), count);
+        else MsgSetf(line, "%s needs %d point%s, not %d", MsgNameOr(DrawToolScriptName(tool)), need, need == 1 ? "" : "s", count);
         return 1;
     }
     MS_SurfaceHit hit;
@@ -5487,14 +5487,14 @@ static unsigned char ScriptShape(DrawMode *dm, EditMode *em, Camera3D cam, int w
             DtPoint q;
             if (!ScriptShapeTexel(dm, cam, w, h, uv, obj, fs, pts[i], &q)) {
                 ShapeCancel(dm);
-                MsgSetf(line, "%s: point %d is not on the surface's plane", DrawToolScriptName(tool), i + 1);
+                MsgSetf(line, "%s: point %d is not on the surface's plane", MsgNameOr(DrawToolScriptName(tool)), i + 1);
                 return 1;
             }
             DtPointsPush(&S->pts, q.x, q.y);
         }
         ShapeCommit(dm, em);
     }
-    MsgSetf(line, "%s: %s", DrawToolScriptName(tool), MsgText(&dm->message));
+    MsgSetf(line, "%s: %s", MsgNameOr(DrawToolScriptName(tool)), MsgText(&dm->message));
     return dm->messageError ? 1 : 0;
 }
 
@@ -5503,7 +5503,7 @@ static void PrintTool(const DrawMode *dm)
 {
     static const char *const SHAPES[3] = { "round", "square", "soft" };
     printf("paint:   tool %s brush %s size %d pixelperfect %s fg %d %d %d %d bg %d %d %d %d spray %d %d seed %u bucket %s %d gradient %s palette %d",
-           DrawToolScriptName(dm->tool), SHAPES[DrawModeStampPen(dm) <= PEN_SOFT ? DrawModeStampPen(dm) : 0], dm->size,
+           MsgNameOr(DrawToolScriptName(dm->tool)), SHAPES[DrawModeStampPen(dm) <= PEN_SOFT ? DrawModeStampPen(dm) : 0], dm->size,
            dm->pixelPerfect ? "on" : "off", dm->fg.r, dm->fg.g, dm->fg.b, dm->fg.a, dm->bg.r, dm->bg.g, dm->bg.b, dm->bg.a, dm->sprayWidth,
            dm->spraySpeed, (unsigned int)dm->seed, dm->bucket == DRAW_BUCKET_GLOBAL ? "global" : dm->bucket == DRAW_BUCKET_REGION ? "region" : "contiguous",
            dm->tolerance, dm->gradientRadial ? "radial" : "linear", dm->paletteCount);
@@ -5770,7 +5770,7 @@ int DrawModeRunScript(DrawMode *dm, EditMode *em, Designer *d, Camera3D cam, int
             if (ok) {
                 ShapeCancel(dm);
                 dm->tool = (DrawTool)t;
-                MsgSetf(&msg, "tool %s", DrawToolName(dm->tool));
+                MsgSetf(&msg, "tool %s", MsgNameOr(DrawToolName(dm->tool)));
             } else MsgSetf(&msg, "tool: no tool named %s", wd[1]);
         } else if (strcmp(wd[0], "brush") == 0 && n == 2) {
             static const char *const SHAPES[3] = { "round", "square", "soft" };
@@ -5845,7 +5845,7 @@ int DrawModeRunScript(DrawMode *dm, EditMode *em, Designer *d, Camera3D cam, int
             int count, fs;
             MS_ObjRef obj;
             if (tool < 0 && !sel) MsgSetf(&msg, "shape: %s is not a shape tool (line, curve, rect, rectfill, ellipse, ellipsefill, gradient, contour, polygon)",
-                                          DrawToolScriptName(dm->tool));
+                                          MsgNameOr(DrawToolScriptName(dm->tool)));
             else if (tool < 0) MsgSetStatic(&msg, "select <rect|ellipse|lasso|wand> px|uv ... [add|sub|and]");
             else if (!ScriptPoints(wd, words, sel ? 2 : 1, &uv, &obj, &fs, &pts, &ptCap, &count))
                 MsgSetf(&msg, "%s px <x> <y> ... | %s uv <id N:i | entity HEX:i> <face|slot> <u> <v> ...", wd[0], wd[0]);

@@ -364,7 +364,8 @@ void DesignerFreeSketch(DesignSketch *s);
 void DesignerFreeSketchInfo(DesignSketchInfo *i);
 void DesignerDrawSketches(const Designer *d, int w, int h, bool marked);
 void DesignerDrawSketchesAlone(const Designer *d, int w, int h);
-// A stroke colour (0..SKETCH_COLOR_COUNT-1): its scene-side RGB, its name ("red", ...); a kind's name
+// A stroke colour (0..SKETCH_COLOR_COUNT-1): its scene-side RGB, its name ("red", ...); a kind's name. A
+// colour or kind out of range is a bug: an assert, NULL under NDEBUG
 // ("free", "line", "arrow", "circle"): request.json and the help bar
 Color DesignerSketchColor(int color);
 const char *DesignerSketchColorName(int color);

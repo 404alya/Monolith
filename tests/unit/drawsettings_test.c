@@ -248,6 +248,8 @@ int main(int argc, char **argv)
     // Every tool's script name reads back
     bool tools = true;
     for (int t = 0; t < TOOL_COUNT; t++) {
+        tools = tools && DrawToolName((DrawTool)t) && DrawToolScriptName((DrawTool)t);    // no row missing
+        if (!tools) break;
         char line[64];
         snprintf(line, sizeof(line), "tool = %s", DrawToolScriptName((DrawTool)t));
         DrawState one;

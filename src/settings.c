@@ -2,6 +2,7 @@
 // The scene part is the runtime's MS_Quality (runtime/monolith_scene.c applies it); this file
 // only describes, steps, reads and writes the values.
 #include "settings.h"
+#include <assert.h>
 #include <stddef.h>
 #include <ctype.h>
 #include <errno.h>
@@ -163,8 +164,10 @@ static const Row ROWS[] = {
 _Static_assert(sizeof(MS_AoMode) == sizeof(int) && sizeof(R3D_UpscaleMode) == sizeof(int) &&
                sizeof(R3D_AntiAliasingMode) == sizeof(int) && sizeof(MS_ShadowMode) == sizeof(int), "enum size");
 
-static const char *const GROUP_NAMES[GFX_GROUP_COUNT] = {
+// One name per GfxGroup, in enum order (unsized: a group added without a name fails the assert)
+static const char *const GROUP_NAMES[] = {
     "Display", "Shadows", "Ambient occlusion", "Fog", "Post", "Performance", "Editor" };
+_Static_assert(sizeof(GROUP_NAMES) / sizeof(GROUP_NAMES[0]) == GFX_GROUP_COUNT, "every GfxGroup needs its name");
 
 // The panel's rows. The view-only build (MONOLITH_EDITING 0, common.h) can't edit, so its panel
 // leaves out the Editor rows at the end; the file still reads and writes their keys (ROW_COUNT)
@@ -176,7 +179,12 @@ GfxRowKind GfxRowKindOf(int r) { return RowOk(r) ? ROWS[r].kind : GFX_ROW_VALUE;
 const char *GfxRowLabel(int r) { return RowOk(r) ? ROWS[r].label : ""; }
 const char *GfxRowKey(int r) { return RowOk(r) ? ROWS[r].key : ""; }
 const char *GfxRowHint(int r) { return RowOk(r) ? ROWS[r].hint : ""; }
-const char *GfxGroupName(GfxGroup g) { return (g >= 0 && g < GFX_GROUP_COUNT) ? GROUP_NAMES[g] : ""; }
+// A group outside the enum is the caller's bug: the assert, NULL under NDEBUG
+const char *GfxGroupName(GfxGroup g)
+{
+    assert((int)g >= 0 && g < GFX_GROUP_COUNT);
+    return ((int)g >= 0 && g < GFX_GROUP_COUNT) ? GROUP_NAMES[g] : NULL;
+}
 bool GfxRowNeedsRestart(int r) { return RowOk(r) && ROWS[r].restart; }
 bool GfxRowIsHeavy(int r) { return RowOk(r) && (ROWS[r].heavy || ROWS[r].kind == GFX_ROW_PRESET); }
 
@@ -203,8 +211,8 @@ void GfxRowFormat(const GfxSettings *s, int r, char *out, int outSize)
     const Row *row = &ROWS[r];
     if (row->kind == GFX_ROW_PRESET) {
         MS_QualityLevel p = GfxPreset(s);
-        if (p == MS_QUALITY_CUSTOM) snprintf(out, outSize, "custom (from %s)", MS_QualityName(s->base));
-        else snprintf(out, outSize, "%s", MS_QualityName(p));
+        if (p == MS_QUALITY_CUSTOM) snprintf(out, outSize, "custom (from %s)", MsgNameOr(MS_QualityName(s->base)));
+        else snprintf(out, outSize, "%s", MsgNameOr(MS_QualityName(p)));
         return;
     }
     float v = GetNum(s, row);
@@ -461,16 +469,19 @@ bool GfxUnsavedPath(const char *mapPath, char *out, int outSize)
 
 bool GfxSave(const GfxSettings *s, const char *path)
 {
+    // A level outside the enum (a bug: MS_QualityName is NULL) writes nothing, so the old file stays
+    MS_QualityLevel p = GfxPreset(s);
+    const char *presetName = MS_QualityName(p), *baseName = MS_QualityName(s->base);
+    if (!presetName || !baseName) return false;
     const char *dir = GetDirectoryPath(path);
     if (dir && dir[0] && !DirectoryExists(dir)) MakeDirectory(dir);
     FILE *f = fopen(path, "w");
     if (!f) return false;
-    MS_QualityLevel p = GfxPreset(s);
     fprintf(f, "# monolith graphics settings: written by the editor (F2 opens the settings panel).\n"
                "# preset low|medium|high|ultra sets every scene setting; keys after it override single\n"
                "# ones (custom = only the keys). Command-line flags override these for one run.\n");
-    fprintf(f, "preset = %s\n", MS_QualityName(p));
-    if (p == MS_QUALITY_CUSTOM) fprintf(f, "base = %s\n", MS_QualityName(s->base));
+    fprintf(f, "preset = %s\n", presetName);
+    if (p == MS_QUALITY_CUSTOM) fprintf(f, "base = %s\n", baseName);
     for (int r = 0; r < ROW_COUNT; r++) {
         const Row *row = &ROWS[r];
         if (row->kind == GFX_ROW_PRESET) continue;

@@ -1297,6 +1297,15 @@ static const UnitTest UNIT_TESTS[] = {
         .args = (const char *[]){"{out}", NULL},
     },
     {
+        // the runtime's enum-to-name functions (tests/unit/enum_names_test.c): a distinct name for every
+        // level and the name -> level round trip; the runtime as a game has it (no MONOLITH_EDITOR)
+        .name = "enum_names",
+        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", NULL},
+        .includes = (const char *[]){"runtime", NULL},
+        .r3d = true,
+        .game = true,
+    },
+    {
         // the editor's message text (src/msg.c, tests/unit/msg_test.c): static vs heap texts, replace,
         // append, long strings, out of memory. Plain C + libc: needs no ./build.sh first.
         .name = "msg",
