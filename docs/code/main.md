@@ -26,7 +26,7 @@ The editor edits and reaches the AI only on Linux (+ i3 / sway). Built for any o
 **Refused:**
 
 - keys: M (the edit mode and everything in it: the transform modal, the rotate gizmo, I, CTRL+D, DELETE, CTRL+I), B, ENTER, C, V / SHIFT+V, CTRL+S, CTRL+Z / CTRL+Y, F9, K / SHIFT+K / CTRL+K / CTRL+SHIFT+K, R, and DELETE / SHIFT+DELETE / CTRL+I in the id panel. The HUD says "view-only build: editing and requests need the Linux editor" (`MSG_VIEW_ONLY`, `src/msg.h`).
-- flags: `--apply-edits`, `--edit-script`, `--paint-script`, `--new-map`, `--submit`, `--submit-wait`, `--close-submitted`, `--type`, `--classify`, `--edit-mode`, `--edit-id`, `--edit-modal`, `--edit-save`, `--model-picker`, `--model-picker-key`, `--draw-mode`, `--draw-panel`, `--draw-state`, `--cursor`, `--region`, `--volume`, `--sketch`, `--work-plane`, `--bake-surface` (and its `--bake-*` options), `--export` and `--compile` print that message and exit 1 before anything is written.
+- flags: `--apply-edits`, `--edit-script`, `--paint-script`, `--new-map`, `--submit`, `--submit-wait`, `--close-submitted`, `--type`, `--classify`, `--edit-mode`, `--edit-id`, `--edit-modal`, `--edit-save`, `--model-picker`, `--model-picker-key`, `--draw-mode`, `--draw-panel`, `--draw-state`, `--cursor`, `--region`, `--volume`, `--sketch`, `--work-plane`, `--bake-surface` (and its `--bake-*` options), `--export` (and `--export-only`, `--export-overwrite`) and `--compile` print that message and exit 1 before anything is written.
 
 The launcher (`launcher.c`) is not in that build.
 
@@ -309,7 +309,9 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--tri-report <file>` | the map's triangles as the runtime draws them (hidden faces left out), per viewpoint what the detail distance leaves out, then per group, material, map line and draw range (format: `src/trireport.c`); loads in a hidden window |
 | `--inspect-model <file>` | print what a model file contains and exit, without a window (see below) |
 | `--new-map <name\|path>` | create a map package and exit without opening a window (see below) |
-| `--export <dir>` | write the map as a self-contained folder and exit without opening a window (see below) |
+| `--export <dir>` | write the map as a self-contained folder and exit without opening a window (see below); repeatable |
+| `--export-only <parts>` | only these parts (`map`, `runtime`, `viewer`, `r3d`, `licences`, comma list) of the `--export` before it |
+| `--export-overwrite` | the `--export` before it may write into a non-empty folder, replacing only its own paths |
 | `--bake-surface <material> <out-prefix>` | bake a material of the map into a tile and exit (see below) |
 | `--compile <out>` | compile the map's text (`--map` or the default) into the compiled map `<out>` (`<name>.mapb`, [compiled-map.md](../compiled-map.md)), the file games load, and exit without a window. Checks the package like `--dump-boxes`; the same text always gives the same bytes. Paths in it are package-relative: write it into the package folder |
 
@@ -321,7 +323,7 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 
 **`--new-map <name|path>`.** Creates the map package `maps/<name>/`: `<name>.map` with a ground slab, the default material and the default environment written out, a `MAP.md` template, empty `shaders/`, `models/`, `textures/` and `ASSETS.md`. A path (anything with a `/`) creates the package in that folder instead (its parent must exist; the name is its last component), e.g. a scratch draft. It refuses to overwrite an existing folder.
 
-**`--export <dir>`.** Writes the map (`--map` or the default) as a self-contained folder that builds and runs on its own: the package with every file it references, the scene runtime without its editor parts, `viewer.c`, `build.sh`, the bundled R3D (+ raylib, assimp), licences and a `README.md` (`export.c`). It refuses a non-empty `<dir>` and writes nothing when a referenced file is missing. It needs the repo (not a copied build folder).
+**`--export <dir>`.** Writes the map (`--map` or the default) as a self-contained folder that builds and runs on its own: the package with every file it references, the scene runtime without its editor parts, `viewer.c`, `build.sh`, the bundled R3D (+ raylib, assimp), licences and a `README.md` (`export.c`). It refuses a non-empty `<dir>` and writes nothing when a referenced file is missing. It needs the repo (not a copied build folder). Each `--export` is an `ExportTarget` in a heap array (`mainHeap.exports`, `MS_PUSH`), a full export unless `--export-only <parts>` follows it (`ExportParseParts`; an unknown name, a second `--export-only` or `--export-overwrite` for the same `--export`, or either before any `--export`, exits 1). `--map` is one for the command. When no export has the `map` or `viewer` part (`ExportNeedsMap`), `main()` reads no map at all and calls `ExportScene(NULL, …)` right after the settings; otherwise the export runs after the map is parsed (`peek`). All exports are one all-or-nothing step ([code/export.md](export.md#nothing-partial)); `--export-overwrite` replaces only the paths an export writes and moves the old ones to `<dir>.replaced-<stamp>/`.
 
 **`--bake-surface <material> <out-prefix>`.** Bakes a material of the map (`--map` or the default) into a tile and exits (hidden window; `src/bake.c`): one square quad of it rendered with an orthographic camera through R3D's albedo and ORM outputs into `<out-prefix>.png` (RGBA: `ALBEDO`, `ROUGHNESS` in A). Options:
 

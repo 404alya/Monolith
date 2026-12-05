@@ -542,6 +542,8 @@ static struct {
     Vector2 *pickAt;            // --pick-at x y
     double *benchTimes;         // [view * benchFrames + frame]
     int *benchShadowUpdates;    // per view
+    ExportTarget *exports;      // --export <dir> [--export-only <parts>] [--export-overwrite], in order
+    int exportCount, exportCap;
 } mainHeap;
 
 static void FreeMainHeap(void)
@@ -558,6 +560,7 @@ static void FreeMainHeap(void)
     free(mainHeap.sketchPoints);
     free(mainHeap.pickAt);
     free(mainHeap.benchTimes);
+    free(mainHeap.exports);
     free(mainHeap.benchShadowUpdates);
     memset(&mainHeap, 0, sizeof(mainHeap));
 }
@@ -754,7 +757,7 @@ static int Run(int argc, char **argv)
     const char *idPanelFilter = NULL;
     static Inspector inspector;         // render inspector (F3 / SHIFT+F3 / F4; --inspect, --output-mode, ...)
     const char *newMapName = NULL;
-    const char *exportDir = NULL;               // --export
+    int exportOnlyAt = -1, exportOverwriteAt = -1;  // the --export that got the last --export-only / --export-overwrite
     const char *compilePath = NULL;             // --compile
     float fogCacheVoxel = -1.0f;    // --fog-cache
     int fogCacheSub = 2;
@@ -909,7 +912,35 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--shadow-always") == 0) shadowMode = MS_SHADOW_ALWAYS;
         else if (strcmp(a, "--shadow-camera") == 0) { if (shadowMode != (int)MS_SHADOW_ALWAYS) shadowMode = MS_SHADOW_CAMERA; }
         else if (strcmp(a, "--new-map") == 0) { NEED(1); newMapName = argv[++i]; }
-        else if (strcmp(a, "--export") == 0) { NEED(1); exportDir = argv[++i]; }
+        else if (strcmp(a, "--export") == 0) {
+            // Repeatable: each --export is one export of the command, a full one unless --export-only follows
+            NEED(1);
+            ExportTarget *t = MS_PUSH(mainHeap.exports, mainHeap.exportCount, mainHeap.exportCap);
+            if (!t) { fprintf(stderr, "monolith: out of memory\n"); return 1; }
+            *t = (ExportTarget){ .dir = argv[++i], .parts = EXPORT_PART_ALL };
+        }
+        else if (strcmp(a, "--export-only") == 0 || strcmp(a, "--export-overwrite") == 0) {
+            // Options of the --export before them (they apply to that one only)
+            bool only = strcmp(a, "--export-only") == 0;
+            int *at = only ? &exportOnlyAt : &exportOverwriteAt;
+            if (mainHeap.exportCount == 0) {
+                fprintf(stderr, "monolith: %s goes after the --export <dir> it applies to\n", a);
+                return 1;
+            }
+            ExportTarget *t = &mainHeap.exports[mainHeap.exportCount - 1];
+            if (*at == mainHeap.exportCount - 1) {
+                fprintf(stderr, "monolith: %s is given twice for --export %s\n", a, t->dir);
+                return 1;
+            }
+            *at = mainHeap.exportCount - 1;
+            if (only) {
+                NEED(1);
+                if (ExportParseParts(argv[++i], &t->parts) != 0) {
+                    fprintf(stderr, "monolith: --export-only: %s\n", MS_LastError());
+                    return 1;
+                }
+            } else t->overwrite = true;
+        }
         else if (strcmp(a, "--compile") == 0) { NEED(1); compilePath = argv[++i]; }
         else if (strcmp(a, "--fog-cache") == 0) {
             // Clamped: 0.25 m is already 228 MB over the default region; 0 or less turns it off
@@ -1169,7 +1200,7 @@ static int Run(int argc, char **argv)
             "--close-submitted", "--type", "--classify", "--edit-mode", "--edit-id", "--edit-modal",
             "--edit-save", "--model-picker", "--model-picker-key", "--draw-mode", "--draw-panel", "--draw-state", "--cursor", "--region",
             "--volume", "--sketch", "--work-plane", "--bake-surface", "--bake-face", "--bake-size", "--bake-texels", "--bake-levels", "--export",
-            "--compile",
+            "--export-only", "--export-overwrite", "--compile",
         };
         for (int i = 1; i < argc; i++)
             for (size_t k = 0; k < sizeof(REFUSED) / sizeof(REFUSED[0]); k++)
@@ -1219,7 +1250,7 @@ static int Run(int argc, char **argv)
     // may not (a mistyped or forgotten flag would put the editor on the developer's screen).
     // (--edit-script is no mode of its own: it runs before --shot or a --dump-* flag, see below)
     bool windowless = shotPath || (bench && headless) || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
-                      exportDir || compilePath || classifyText || bake.material || triReportPath;
+                      mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath;
     bool editDump = editScriptPath && (dumpPath || dumpScenePath || dumpEntitiesPath);
     if (editScriptPath && !shotPath && !editDump) {
         fprintf(stderr, "monolith: --edit-script runs before --shot or --dump-boxes / --dump-scene(-diff) / --dump-entities: give one of them\n");
@@ -1275,7 +1306,7 @@ static int Run(int argc, char **argv)
     // don't depend on what the developer last chose. --no-settings: no file at all. Then
     // --quality, then the single flags: they apply to this run and are never saved.
     // Last --settings-set: a change "as if made in the panel" (applies, and is saved).
-    bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || exportDir ||
+    bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
                      compilePath || classifyText || bake.material || triReportPath;
     const char *settingsFile = noSettings ? NULL : settingsPath ? settingsPath : automated ? NULL : GfxDefaultPath();
     GfxSettings gfx = GfxDefaults();
@@ -1340,6 +1371,16 @@ static int Run(int argc, char **argv)
         if (ok) printf("monolith: compiled %s into %s\n", mapPath, compilePath);
         else fprintf(stderr, "monolith: cannot compile the map\n%s\n", MS_LastError());
         return ok ? 0 : 1;
+    }
+    // --export with only parts that need no map (runtime, r3d, licences): no map is read at all
+    if (mainHeap.exportCount) {
+        bool exportNeedsMap = false;
+        for (int k = 0; k < mainHeap.exportCount; k++) exportNeedsMap |= ExportNeedsMap(mainHeap.exports[k].parts);
+        if (!exportNeedsMap) {
+            if (mapPath != defaultMap) printf("monolith: export: no export has the map or viewer part: %s is not read\n", mapPath);
+            // (ExportScene prints its own result line)
+            return ExportScene(NULL, mainHeap.exports, mainHeap.exportCount, true) == 0 ? 0 : 1;
+        }
     }
     // (shadow size: an init hint, so a load option; the range is applied by MS_ApplyQuality)
     MS_LoadOptions loadOpt = { .noGpu = true, .shadowSizeOverride = gfx.q.shadowSize };
@@ -1419,9 +1460,9 @@ static int Run(int argc, char **argv)
             MS_Unload(peek);
             return 0;
         }
-        if (exportDir) {
+        if (mainHeap.exportCount) {
             // (ExportScene prints its own result line, as this did)
-            unsigned char r = ExportScene(peek, exportDir, true);
+            unsigned char r = ExportScene(peek, mainHeap.exports, mainHeap.exportCount, true);
             MS_Unload(peek);
             return r == 0 ? 0 : 1;      // 0: exported
         }
@@ -2032,7 +2073,7 @@ static int Run(int argc, char **argv)
             // (ExportScene logs its result line; not shown as a map error: those stay until the
             // next successful reload)
             unsigned char r = 1;
-            if (dir) r = ExportScene(scene, dir, false);
+            if (dir) r = ExportScene(scene, &(ExportTarget){ .dir = dir, .parts = EXPORT_PART_ALL }, 1, false);
             else {
                 MS_SetError("export: out of memory; nothing written");
                 TraceLog(LOG_WARNING, "monolith: %s", MS_LastError());

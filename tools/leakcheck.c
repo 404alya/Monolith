@@ -393,6 +393,14 @@ static void RunIn(const char *name, int want, const char *in, Nob_Cmd *cmd)
         RunIn((name), (want), (in), &run_);      \
     } while (0)
 
+// A refused run must write nothing: fails the check when `path` exists after run `name`.
+static void ExpectNothingWritten(const char *name, const char *path)
+{
+    if (!nob_file_exists(path)) return;
+    ToolErr("%s: %s was written by a run that should have written nothing", name, path);
+    gFailed = true;
+}
+
 // #endregion
 
 // #region Clean-up and usage
@@ -1141,6 +1149,50 @@ int main(int argc, char **argv)
     WriteText(nob_temp_sprintf("%s/models.map", CM), "# changed\n", true);
     RUN("compiled-stale", 0, M, "--dump-entities", T("stale.txt"), "--map", cmMapb);
     RUN("export-stale", 1, M, "--export", T("export-stale"), "--map", cmMapb);
+    RUN("export-stale-map", 1, M, "--export", T("export-stale-map"), "--export-only", "map", "--map", cmMapb);
+    ExpectNothingWritten("export-stale-map", T("export-stale-map"));
+
+    // Parts of an export (docs/export.md "Exporting only a part"): the runtime without a map, the map package, both,
+    // two exports in one command, an overwrite (an older runtime, a map package with an extra file and a file of
+    // the "game" next to them), an overwrite that fails after the first export's old files were moved aside (the
+    // second folder read-only: they are put back), and the refusals (exit 1, nothing written)
+    RUN("export-runtime", 0, M, "--export", T("export-runtime"), "--export-only", "runtime");
+    RUN("export-map", 0, M, "--export", T("export-map"), "--export-only", "map", "--map", "tests/models");
+    RUN("export-runtime-map", 0, M, "--export", T("export-runtime-map"), "--export-only", "runtime,map", "--map",
+        "tests/models");
+    RUN("export-two", 0, M, "--map", "tests/models", "--export", T("export-two/src"), "--export-only", "runtime",
+        "--export", T("export-two/assets"), "--export-only", "map");
+    const char *ow = strdup(T("export-overwrite"));
+    MkdirP(nob_temp_sprintf("%s/models", ow));
+    WriteText(nob_temp_sprintf("%s/monolith_scene.h", ow), "// an older runtime\n", false);
+    WriteText(nob_temp_sprintf("%s/models/extra.txt", ow), "no longer used\n", false);
+    WriteText(nob_temp_sprintf("%s/main.c", ow), "// the game's own file\n", false);
+    RUN("export-overwrite", 0, M, "--export", ow, "--export-only", "runtime,map", "--export-overwrite", "--map",
+        "tests/models");
+    const char *owRo = strdup(T("export-overwrite-ro"));
+    MkdirP(owRo);
+    WriteText(nob_temp_sprintf("%s/monolith_scene.h", owRo), "// an older runtime\n", false);
+    chmod(owRo, 0555);
+    RUN("export-overwrite-restore", 1, M, "--map", "tests/models", "--export", ow, "--export-only", "runtime,map",
+        "--export-overwrite", "--export", owRo, "--export-only", "runtime", "--export-overwrite");
+    chmod(owRo, 0755);
+    ExpectNothingWritten("export-overwrite-restore", nob_temp_sprintf("%s/monolith_scene.c", owRo));
+    ExpectNothingWritten("export-overwrite-restore", nob_temp_sprintf("%s.partial", owRo));
+    ExpectNothingWritten("export-overwrite-restore", nob_temp_sprintf("%s.partial", ow));
+    MkdirP(T("export-nonempty"));
+    WriteText(T("export-nonempty/main.c"), "// the game's own file\n", false);
+    RUN("export-nonempty", 1, M, "--export", T("export-nonempty"), "--export-only", "runtime");
+    ExpectNothingWritten("export-nonempty", T("export-nonempty/monolith_scene.c"));
+    RUN("export-unknown-part", 1, M, "--export", T("export-unknown"), "--export-only", "runtime,maps");
+    ExpectNothingWritten("export-unknown-part", T("export-unknown"));
+    RUN("export-only-first", 1, M, "--export-only", "runtime", "--export", T("export-only-first"));
+    ExpectNothingWritten("export-only-first", T("export-only-first"));
+    RUN("export-overlap", 1, M, "--map", "tests/models", "--export", T("export-overlap"), "--export",
+        T("export-overlap/assets"), "--export-only", "map");
+    ExpectNothingWritten("export-overlap", T("export-overlap"));
+    RUN("export-second-fails", 1, M, "--map", "tests/models", "--export", T("export-second-ok"), "--export-only",
+        "runtime", "--export", T("export-nonempty"), "--export-only", "map");
+    ExpectNothingWritten("export-second-fails", T("export-second-ok"));
     RUN("inspect-model", 0, M, "--inspect-model", "tests/models/models/tree_oak.glb");
     RUN("inspect-missing", 1, M, "--inspect-model", T("missing.glb"));
     // --new-map by name (a package in maps/, trashed at the end) and by path (in tmp/)

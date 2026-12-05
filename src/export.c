@@ -1,11 +1,17 @@
 // Export: one map as a self-contained folder that builds and runs on its own (--export, the
 // editor key F9): the package with its compiled map, the scene runtime, R3D, nob.c / build.sh,
-// viewer.c, README.md and licences.
+// viewer.c, README.md and licences; or only some parts of it (map, runtime, viewer, r3d, licences),
+// to several folders in one command, optionally over what a folder already holds (overwrite).
 //
 // The runtime is copied with every `#ifdef MONOLITH_EDITOR` block dropped (StripEditor); nothing
-// partial: every source is checked first, the folder is written as <dir>.partial, compiled and
-// loaded again, then renamed.
+// partial, for the whole command: every source of every export is checked first, each is written as
+// <dir>.partial (a map compiled and loaded again), and only then moved into place; an overwrite
+// moves the old paths to <dir>.replaced-<stamp>/ and puts them back if anything fails.
 // Reference: docs/code/export.md
+
+#ifndef _WIN32
+#   define _XOPEN_SOURCE 700           // lstat
+#endif
 
 #include "export.h"
 #include "dirscan.h"
@@ -43,12 +49,19 @@ typedef struct {
     char *data;             // generated content (from == NULL)
     size_t size;
     bool exec;              // build.sh
+    unsigned char part;     // the part it belongs to (PART_*: the file and byte counts per part)
 } PlanItem;
+
+// The parts as indices (bit i of an ExportPart set is PART i); README.md is a part of its own, written
+// only by the full export
+enum { PART_MAP, PART_RUNTIME, PART_VIEWER, PART_R3D, PART_LICENCES, PART_README, PART_INDEX_COUNT };
+_Static_assert((int)PART_README == (int)EXPORT_PART_COUNT, "one index per ExportPart bit, then README.md");
 
 typedef struct {
     PlanItem *items;
     int count, cap;
     int errors;
+    unsigned char part;     // the part the files added now belong to (PART_*)
 } Plan;
 
 static void FreePlan(Plan *P)
@@ -93,6 +106,7 @@ static void AddCopy(Plan *P, const char *from, const char *to, const char *pkgPa
     it->from = f;
     it->to = t;
     it->pkgPath = r;
+    it->part = P->part;
 }
 
 // Adds a generated file (takes ownership of data)
@@ -105,6 +119,7 @@ static void AddData(Plan *P, const char *to, char *data, bool exec)
     it->data = data;
     it->size = strlen(data);
     it->exec = exec;
+    it->part = P->part;
 }
 
 // A file of the map package: <root><rel> -> <name>/<dstRel>
@@ -139,6 +154,7 @@ static void AddWritten(Plan *P, const char *to)
     PlanItem *it = t ? MS_PUSH(P->items, P->count, P->cap) : NULL;
     if (!it) { free(t); fprintf(stderr, "monolith: export: out of memory\n"); P->errors++; return; }
     it->to = t;
+    it->part = P->part;
 }
 
 static bool IsPkgCopied(const Plan *P, const char *rel)
@@ -903,7 +919,7 @@ static bool RemoveWritten(const char *root, const Plan *P)
 // #endregion
 
 // ======================================================================================
-// #region Export
+// #region Folders, the note, a compiled map's source
 // ======================================================================================
 
 static bool DirIsEmptyOrMissing(const char *dir)
@@ -933,8 +949,6 @@ void ExportShutdown(void)
 {
     MsgFree(&note);
 }
-
-static unsigned char Export(const MS_Scene *s, const char *outDirIn);
 
 // A map-text file of a compiled map against what it was compiled from (MS_MapFile: size, FNV-1a 64):
 // 0 the same, 1 changed, 2 not there
@@ -967,256 +981,485 @@ static const char *SourceFileFor(const MS_Scene *s, MS_SourceState state, const 
     return fallback;
 }
 
-// 0: exported (note); 1: nothing written (err). Prints its own result line (see export.h)
-unsigned char ExportScene(const MS_Scene *s, const char *outDir, bool console)
+// #endregion
+
+// ======================================================================================
+// #region Parts, jobs: one export of a command, from its plan to its place
+// ======================================================================================
+
+// The names of the parts, in ExportPart bit order (--export-only)
+static const char *const PART_NAMES[] = { "map", "runtime", "viewer", "r3d", "licences" };
+_Static_assert(sizeof(PART_NAMES) / sizeof(PART_NAMES[0]) == EXPORT_PART_COUNT, "one name per ExportPart bit");
+
+bool ExportNeedsMap(unsigned parts)
 {
-    unsigned char r = Export(s, outDir);
-    const char *text = r == 0 ? MsgText(&note) : MS_LastError();
-    if (console) fprintf(r == 0 ? stdout : stderr, "monolith: %s\n", text);
-    else TraceLog(r == 0 ? LOG_INFO : LOG_WARNING, "monolith: %s", text);
-    return r;
+    return (parts & (EXPORT_PART_MAP | EXPORT_PART_VIEWER)) != 0;
 }
 
-// ExportScene without the result line: 0 exported (note), 1 nothing written (err: the whole
-// "export: ..." sentence)
-static unsigned char Export(const MS_Scene *s, const char *outDirIn)
+// 0: read; 1: unknown or empty name (MS_LastError: the sentence with the valid names)
+unsigned char ExportParseParts(const char *list, unsigned *parts)
 {
-    // A compiled map: the export ships its text and compiles that, so the text must be current
-    const char *source;
-    MS_SourceState state = MS_CompiledSource(s, &source);
-    if (state != MS_SOURCE_TEXT) {
-        if (state != MS_SOURCE_CURRENT) {
-            const char *file = SourceFileFor(s, state, source);
-            if (state == MS_SOURCE_STALE)
-                MS_SetError("export: %s was compiled from an older %s: export the .map (or compile it again); nothing written",
-                            s->path, file);
-            else
-                MS_SetError("export: %s is a compiled map and its source %s is not next to it: the export needs the map's text; "
-                            "nothing written", s->path, file);
+    unsigned bits = 0;
+    for (const char *p = list;;) {
+        const char *comma = strchr(p, ',');
+        size_t n = comma ? (size_t)(comma - p) : strlen(p);
+        int found = -1;
+        for (int i = 0; i < EXPORT_PART_COUNT && found < 0; i++)
+            if (strlen(PART_NAMES[i]) == n && strncmp(p, PART_NAMES[i], n) == 0) found = i;
+        if (found < 0 && n == 8 && strncmp(p, "licenses", 8) == 0) found = PART_LICENCES;   // (the folder's spelling)
+        if (found < 0) {
+            MS_SetError("unknown export part '%.*s' (the parts: map, runtime, viewer, r3d, licences; several as a comma "
+                        "list, e.g. runtime,map)", (int)n, p);
             return 1;
         }
-        MS_Scene *text = MS_Load(source, &(MS_LoadOptions){ .noGpu = true });
-        if (!text) {
-            MS_SetError("export: %s; nothing written", MS_LastError());
-            return 1;
+        bits |= 1u << found;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    *parts = bits;
+    return 0;
+}
+
+// One export of the command while ExportScene runs: its folders, its plan, what it wrote and moved
+typedef struct {
+    const ExportTarget *t;
+    char *outDir;           // t->dir without trailing separators
+    char *abs;              // outDir absolute, '/'-separated, without "." / ".." (the overlap check)
+    char *staging;          // <outDir>.partial (+ "-<n>" for the n-th export of the command into that folder)
+    char *replaced;         // <outDir>.replaced-<stamp> (+ "-<n>"): where an overwrite moves the old paths
+    Plan P;
+    char name[MS_PATH_MAX]; // the package's name ("" without a map)
+    int pkgFiles;           // files of the map part, the compiled map included
+    int r3dFiles;           // R3D source files (the prebuilt libraries are counted apart)
+    bool prebuilt[2];       // prebuilt libraries added: Linux, Windows
+    bool ownFolder;         // the map is its package folder's own map (unused files are listed)
+    int files[PART_INDEX_COUNT];
+    long long bytes[PART_INDEX_COUNT];
+
+    // Overwrite: the paths it replaces, relative to outDir (a top-level path, or each file under a
+    // folder a game shares with others: LICENSES/, cmake/), and per path what was done (bit 1: the old
+    // one moved to `replaced`, bit 2: the new one moved into place); the folders made while moving
+    char **units;
+    int unitCount, unitCap;
+    unsigned char *state;
+    char **made;
+    int madeCount, madeCap;
+
+    bool staged;            // <staging> holds this export's files
+    bool placed;            // without overwrite: <staging> renamed to outDir
+    bool hadEmptyDir;       // without overwrite: outDir existed (empty) and was removed for that rename
+    bool anyMoved;          // an old path went to <replaced>
+} Job;
+
+static void FreeJob(Job *J)
+{
+    free(J->outDir);
+    free(J->abs);
+    free(J->staging);
+    free(J->replaced);
+    FreePlan(&J->P);
+    for (int i = 0; i < J->unitCount; i++) free(J->units[i]);
+    free(J->units);
+    free(J->state);
+    for (int i = 0; i < J->madeCount; i++) free(J->made[i]);
+    free(J->made);
+}
+
+// `path` as an absolute, '/'-separated path without "." and ".." components or doubled separators
+// (lexical: symlinks are not followed); heap, NULL when out of memory
+static char *AbsPath(const char *path)
+{
+    bool absolute = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
+    char *joined = absolute ? MS_StrDup(path) : MonoStrf("%s/%s", GetWorkingDirectory(), path);
+    char *out = joined ? malloc(strlen(joined) + 2) : NULL;
+    if (!out) { free(joined); return NULL; }
+    for (char *c = joined; *c; c++) if (*c == '\\') *c = '/';
+    size_t o = 0;
+    const char *p = joined;
+    if (p[0] && p[1] == ':') { out[o++] = p[0]; out[o++] = p[1]; p += 2; }     // a drive letter stays
+    size_t rootLen = o;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = strchr(p, '/');
+        if (!e) e = p + strlen(p);
+        size_t n = (size_t)(e - p);
+        if (n == 2 && p[0] == '.' && p[1] == '.') {         // back to the parent's end
+            while (o > rootLen && out[o - 1] != '/') o--;
+            if (o > rootLen) o--;
+        } else if (!(n == 1 && p[0] == '.')) {
+            out[o++] = '/';
+            memcpy(out + o, p, n);
+            o += n;
         }
-        unsigned char r = Export(text, outDirIn);
-        MS_Unload(text);            // (leaves the last error as it is)
-        return r;
+        p = e;
     }
+    if (o == rootLen) out[o++] = '/';
+    out[o] = 0;
+    free(joined);
+    return out;
+}
 
-    char outDir[MS_PATH_MAX];
-    snprintf(outDir, sizeof(outDir), "%s", outDirIn);
-    size_t ol = strlen(outDir);
-    while (ol > 1 && (outDir[ol - 1] == '/' || outDir[ol - 1] == '\\')) outDir[--ol] = 0;
-    if (!ol) { MS_SetError("export: empty folder name"); return 1; }
-    if (!DirIsEmptyOrMissing(outDir)) {
-        if (DirectoryExists(outDir)) MS_SetError("export: %s exists and is not empty (nothing written)", outDir);
-        else MS_SetError("export: %s is a file, not a folder (nothing written)", outDir);
-        return 1;
-    }
-    char staging[MS_PATH_MAX + 16];
-    snprintf(staging, sizeof(staging), "%s.partial", outDir);
-    if (FileExists(staging) || DirectoryExists(staging)) {
-        MS_SetError("export: %s is left from an earlier export: move it away first (nothing written)", staging);
-        return 1;
-    }
+// Two absolute paths (AbsPath) are the same, or one is inside the other
+static bool PathsMeet(const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > lb) { const char *t = a; a = b; b = t; size_t tl = la; la = lb; lb = tl; }
+    return strncmp(a, b, la) == 0 && (b[la] == 0 || b[la] == '/' || (la > 0 && a[la - 1] == '/'));
+}
 
-    // Sources: the repo's runtime and templates, the R3D tree monolith was built with
-    char rt[MS_PATH_MAX], r3d[MS_PATH_MAX];
-    snprintf(rt, sizeof(rt), "%s", PROJECT_PATH);
-    if (R3D_SOURCE_PATH[0]) snprintf(r3d, sizeof(r3d), "%s", R3D_SOURCE_PATH);
-    else snprintf(r3d, sizeof(r3d), "%ssubmodules/r3d/", PROJECT_PATH);
-    if (!rt[0] || !FileExistsf("%sruntime/monolith_scene.c", rt) || !FileExistsf("%sCMakeLists.txt", r3d)) {
-        MS_SetError("export: needs the monolith repo (runtime/, cmake/ and the R3D source %s): run it from "
-                    "the repo's build (nothing written)", r3d[0] ? r3d : "submodules/r3d/");
-        return 1;
-    }
+// Something (a file, a folder, a link, even a dangling one) is at `path`
+static bool PathExists(const char *path)
+{
+    struct stat st;
+#ifdef _WIN32
+    return stat(path, &st) == 0;
+#else
+    return lstat(path, &st) == 0;
+#endif
+}
 
-    // Package name = the map file's name, so <dir>/<name>/<name>.map loads by folder
-    char name[MS_PATH_MAX];
-    snprintf(name, sizeof(name), "%s", GetFileNameWithoutExt(s->path));
+static int MakeDir(const char *path)
+{
+#ifdef _WIN32
+    return _mkdir(path);
+#else
+    return mkdir(path, 0755);
+#endif
+}
+
+// Makes the missing folders above `path`, one level at a time, and records each in J->made (so a
+// rollback removes exactly those). False (errno set) when one can't be made.
+static bool MakeParents(Job *J, const char *path)
+{
+    char *p = MS_StrDup(path);
+    if (!p) { errno = ENOMEM; return false; }
+    bool ok = true;
+    for (char *c = p + 1; *c && ok; c++) {
+        if (*c != '/' && *c != '\\') continue;
+        char sep = *c;
+        *c = 0;
+        if (!(c > p && c[-1] == ':') && !PathExists(p)) {
+            char *copy = MS_StrDup(p);
+            char **slot = copy ? MS_PUSH(J->made, J->madeCount, J->madeCap) : NULL;
+            if (!slot) { free(copy); errno = ENOMEM; ok = false; }
+            else if (MakeDir(p) != 0) { free(copy); J->madeCount--; ok = false; }
+            else *slot = copy;
+        }
+        *c = sep;
+    }
+    free(p);
+    return ok;
+}
+
+// The paths an overwrite replaces (Job.units), from the plan: the map package, r3d/ and prebuilt/
+// as whole folders (so nothing old stays inside them), every other file on its own (LICENSES/ and
+// cmake/ may hold a game's own files)
+static bool PlanUnits(Job *J)
+{
+    for (int i = 0; i < J->P.count; i++) {
+        const char *to = J->P.items[i].to;
+        const char *slash = strchr(to, '/');
+        size_t n = strlen(to);
+        if (slash) {
+            size_t top = (size_t)(slash - to);
+            bool whole = (J->name[0] && strlen(J->name) == top && strncmp(to, J->name, top) == 0) ||
+                         (top == 3 && strncmp(to, "r3d", 3) == 0) || (top == 8 && strncmp(to, "prebuilt", 8) == 0);
+            if (whole) n = top;
+        }
+        bool seen = false;
+        for (int k = 0; k < J->unitCount && !seen; k++) seen = strlen(J->units[k]) == n && strncmp(J->units[k], to, n) == 0;
+        if (seen) continue;
+        char *unit = MS_StrNDup(to, n);
+        char **slot = unit ? MS_PUSH(J->units, J->unitCount, J->unitCap) : NULL;
+        if (!slot) { free(unit); return false; }
+        *slot = unit;
+    }
+    J->state = calloc((size_t)J->unitCount + 1, 1);
+    return J->state != NULL;
+}
+
+// The package name: the map file's name, so <dir>/<name>/<name>.map loads by folder
+static void PackageName(const MS_Scene *s, char *name, size_t size)
+{
+    snprintf(name, size, "%s", GetFileNameWithoutExt(s->path));
     for (char *c = name; *c; c++) if (!(isalnum((unsigned char)*c) || *c == '-' || *c == '_')) *c = '_';
-    const char *root = s->root;
-    size_t rootLen = strlen(root);
+}
 
-    // --- Plan: the map package (the map file renamed to <name>.map, every referenced file + model parts).
-    // The dependencies include the files the map imports (docs/map-format.md 2.10): they are copied at
-    // their package paths as source, like the .map, and compiled into the one <name>.mapb below
-    Plan P = { 0 };
-    char mapRel[MS_PATH_MAX + 8];
-    snprintf(mapRel, sizeof(mapRel), "%s.map", name);
-    AddPkg(&P, "", name, s->path, mapRel);
-    for (int i = 1; i < MS_DependencyCount(s); i++) {
-        const char *dep = MS_Dependency(s, i);
-        if (strncmp(dep, root, rootLen) != 0) {
-            fprintf(stderr, "monolith: export: %s is outside the package %s\n", dep, root);
-            P.errors++;
-            continue;
-        }
-        const char *rel = dep + rootLen;
-        AddPkg(&P, root, name, rel, NULL);
-        if (IsModelFile(rel)) AddModelParts(&P, root, name, rel);
+// The folder checks of one export, before anything is planned: 0 fine; 1 refused (MS_LastError: the
+// whole "export: ..." sentence). jobs[0 .. index) are checked already (an export into the same folder
+// as an earlier one gets its own .partial / .replaced names).
+static unsigned char CheckJobFolder(Job *jobs, int index, const char *stamp)
+{
+    Job *J = &jobs[index];
+    J->outDir = MS_StrDup(J->t->dir);
+    if (!J->outDir) { MS_SetError("export: out of memory; nothing written"); return 1; }
+    size_t ol = strlen(J->outDir);
+    while (ol > 1 && (J->outDir[ol - 1] == '/' || J->outDir[ol - 1] == '\\')) J->outDir[--ol] = 0;
+    if (!ol) { MS_SetError("export: empty folder name"); return 1; }
+    if (ol >= MS_PATH_MAX) { MS_SetError("export: the folder name %s is too long; nothing written", J->outDir); return 1; }
+    if (!J->t->overwrite && !DirIsEmptyOrMissing(J->outDir)) {
+        if (DirectoryExists(J->outDir))
+            MS_SetError("export: %s exists and is not empty (nothing written; --export-overwrite writes into it, replacing "
+                        "only the paths the export writes)", J->outDir);
+        else MS_SetError("export: %s is a file, not a folder (nothing written)", J->outDir);
+        return 1;
     }
-    // Provenance and licence files next to what was copied: the <file>.asset.md sidecar of
-    // every copied file (models and textures have them), and licence texts in the same folders
-    // (e.g. models/kenney-License.txt), so the export carries the records ASSETS.md cites
-    for (int k = 0, n = P.count; k < n; k++) {
-        const char *rel = P.items[k].pkgPath;
-        char side[MS_PATH_MAX + 16];
-        snprintf(side, sizeof(side), "%s.asset.md", rel);
-        if (FileExistsf("%s%s", root, side)) AddPkg(&P, root, name, side, NULL);
+    if (J->t->overwrite && FileExists(J->outDir) && !DirectoryExists(J->outDir)) {
+        MS_SetError("export: %s is a file, not a folder (nothing written)", J->outDir);
+        return 1;
     }
-    for (int k = 0, n = P.count; k < n; k++) {
-        char dirRel[MS_PATH_MAX];
-        snprintf(dirRel, sizeof(dirRel), "%s", P.items[k].pkgPath);
-        char *slash = strrchr(dirRel, '/');
-        if (!slash) continue;               // package root: only MAP.md / ASSETS.md, below
-        *slash = 0;
-        char *dirPath = MonoStrf("%s%s", root, dirRel);
-        if (!dirPath) { fprintf(stderr, "monolith: export: out of memory\n"); P.errors++; continue; }
-        FilePathList files = LoadDirectoryFiles(dirPath);
-        free(dirPath);
-        for (unsigned int i = 0; i < files.count; i++) {
-            const char *base = GetFileName(files.paths[i]);
-            char lower[256];
-            int j = 0;
-            for (; base[j] && j < (int)sizeof(lower) - 1; j++) lower[j] = (char)tolower((unsigned char)base[j]);
-            lower[j] = 0;
-            if (IsPathFile(files.paths[i]) && (strstr(lower, "license") || strstr(lower, "licence") || strstr(lower, "copying"))) {
-                char *rel = MonoStrf("%s/%s", dirRel, base);
-                if (rel) AddPkg(&P, root, name, rel, NULL);
-                else { fprintf(stderr, "monolith: export: out of memory\n"); P.errors++; }
-                free(rel);
-            }
-        }
-        UnloadDirectoryFiles(files);
+    J->abs = AbsPath(J->outDir);
+    if (!J->abs) { MS_SetError("export: out of memory; nothing written"); return 1; }
+    int same = 0;           // earlier exports of the command into the same folder
+    for (int k = 0; k < index; k++) same += strcmp(jobs[k].abs, J->abs) == 0;
+    char suffix[16] = "";
+    if (same) snprintf(suffix, sizeof(suffix), "-%d", same + 1);
+    J->staging = MonoStrf("%s.partial%s", J->outDir, suffix);
+    J->replaced = MonoStrf("%s.replaced-%s%s", J->outDir, stamp, suffix);
+    if (!J->staging || !J->replaced) { MS_SetError("export: out of memory; nothing written"); return 1; }
+    if (PathExists(J->staging)) {
+        MS_SetError("export: %s is left from an earlier export: move it away first (nothing written)", J->staging);
+        return 1;
     }
-    // Docs of the package (each one that exists next to the map)
-    bool ownFolder = strcmp(GetFileNameWithoutExt(s->path), GetFileName(GetDirectoryPath(s->path))) == 0;
-    static const char *const DOCS[] = { "MAP.md", "ASSETS.md" };
-    for (int i = 0; i < 2; i++)
-        if (FileExistsf("%s%s", root, DOCS[i])) AddPkg(&P, root, name, DOCS[i], NULL);
-    int pkgFiles = P.count + 1;         // (+ the compiled map, made after writing the package)
+    if (J->t->overwrite && PathExists(J->replaced)) {
+        MS_SetError("export: %s already exists: move it away first (nothing written)", J->replaced);
+        return 1;
+    }
+    return 0;
+}
 
-    // --- Plan: the runtime without its editor parts; viewer.c, build.sh (the launcher) and nob.c (the build
-    // program) from the templates, and nob.h, which nob.c is written on
+// Plans every file of one export (J->P), by its parts. True when every source is there; false with
+// the whole "export: ...; nothing written" sentence in MS_LastError(). s: NULL when no part needs the
+// map; rt / r3d: the repo and the R3D tree ("" when no part reads them).
+static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
+{
+    unsigned parts = J->t->parts;
+    Plan *P = &J->P;
     bool failed = false;        // the first reason not to write anything is in MS_LastError()
-    static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c" };
-    for (int i = 0; i < 2 && !failed; i++) {
-        char *textPath = MonoStrf("%sruntime/%s", rt, RT[i]);
-        char *text = textPath ? LoadFileText(textPath) : NULL;
-        free(textPath);
-        char *clean = text ? StripEditor(text, RT[i]) : NULL;     // (NULL: it says why)
-        if (!text) MS_SetError("cannot read %sruntime/%s", rt, RT[i]);
-        failed = !clean;
-        if (text) UnloadFileText(text);
-        if (clean) AddData(&P, RT[i], clean, false);
-    }
-    char *viewerPath = MonoStrf("%sruntime/export/viewer.c", rt), *buildPath = MonoStrf("%sruntime/export/build.sh", rt);
-    char *nobPath = MonoStrf("%sruntime/export/nob.c", rt), *nobHPath = MonoStrf("%ssrc/vendor/nob/nob.h", rt);
-    char *viewer = viewerPath ? LoadTemplate(viewerPath, name) : NULL;
-    char *build = buildPath ? LoadTemplate(buildPath, name) : NULL;
-    char *nob = nobPath ? LoadTemplate(nobPath, name) : NULL;
-    char *nobLicence = nobHPath ? NobLicence(nobHPath) : NULL;
-    free(viewerPath);
-    free(buildPath);
-    free(nobPath);
-    free(nobHPath);
-    if (!failed && (!viewer || !build || !nob)) {
-        MS_SetError("cannot read %sruntime/export/viewer.c / build.sh / nob.c", rt);
-        failed = true;
-    }
-    if (!failed && !nobLicence) {
-        MS_SetError("cannot read the licence at the end of %ssrc/vendor/nob/nob.h", rt);
-        failed = true;
-    }
-    AddData(&P, "viewer.c", viewer, false);
-    AddData(&P, "build.sh", build, true);
-    AddData(&P, "nob.c", nob, false);
-    AddCopyf(&P, "nob.h", "%ssrc/vendor/nob/nob.h", rt);
-    AddCopyf(&P, "cmake/mingw-w64-x86_64.cmake", "%scmake/mingw-w64-x86_64.cmake", rt);
 
-    // --- Plan: R3D and its dependencies, their licences
-    R3DScan rs = { .P = &P };
-    DirScanStats st;
-    if (!DirScan(r3d, true, R3DFile, &rs, &st) || st.stopped || st.linksSkipped) {
-        if (!failed) MS_SetError("cannot list the R3D tree %s completely (symlinked folders or too many entries)", r3d);
-        failed = true;
+    // --- The map package (the map file renamed to <name>.map, every referenced file + model parts).
+    // The dependencies include the files the map imports (docs/map-format.md 2.10): they are copied at
+    // their package paths as source, like the .map, and compiled into the one <name>.mapb when written
+    if (s) PackageName(s, J->name, sizeof(J->name));
+    const char *name = J->name;
+    const char *root = s ? s->root : "";
+    if (parts & EXPORT_PART_MAP) {
+        P->part = PART_MAP;
+        size_t rootLen = strlen(root);
+        char mapRel[MS_PATH_MAX + 8];
+        snprintf(mapRel, sizeof(mapRel), "%s.map", name);
+        AddPkg(P, "", name, s->path, mapRel);
+        for (int i = 1; i < MS_DependencyCount(s); i++) {
+            const char *dep = MS_Dependency(s, i);
+            if (strncmp(dep, root, rootLen) != 0) {
+                fprintf(stderr, "monolith: export: %s is outside the package %s\n", dep, root);
+                P->errors++;
+                continue;
+            }
+            const char *rel = dep + rootLen;
+            AddPkg(P, root, name, rel, NULL);
+            if (IsModelFile(rel)) AddModelParts(P, root, name, rel);
+        }
+        // Provenance and licence files next to what was copied: the <file>.asset.md sidecar of
+        // every copied file (models and textures have them), and licence texts in the same folders
+        // (e.g. models/kenney-License.txt), so the export carries the records ASSETS.md cites
+        for (int k = 0, n = P->count; k < n; k++) {
+            const char *rel = P->items[k].pkgPath;
+            char side[MS_PATH_MAX + 16];
+            snprintf(side, sizeof(side), "%s.asset.md", rel);
+            if (FileExistsf("%s%s", root, side)) AddPkg(P, root, name, side, NULL);
+        }
+        for (int k = 0, n = P->count; k < n; k++) {
+            char dirRel[MS_PATH_MAX];
+            snprintf(dirRel, sizeof(dirRel), "%s", P->items[k].pkgPath);
+            char *slash = strrchr(dirRel, '/');
+            if (!slash) continue;               // package root: only MAP.md / ASSETS.md, below
+            *slash = 0;
+            char *dirPath = MonoStrf("%s%s", root, dirRel);
+            if (!dirPath) { fprintf(stderr, "monolith: export: out of memory\n"); P->errors++; continue; }
+            FilePathList files = LoadDirectoryFiles(dirPath);
+            free(dirPath);
+            for (unsigned int i = 0; i < files.count; i++) {
+                const char *base = GetFileName(files.paths[i]);
+                char lower[256];
+                int j = 0;
+                for (; base[j] && j < (int)sizeof(lower) - 1; j++) lower[j] = (char)tolower((unsigned char)base[j]);
+                lower[j] = 0;
+                if (IsPathFile(files.paths[i]) && (strstr(lower, "license") || strstr(lower, "licence") || strstr(lower, "copying"))) {
+                    char *rel = MonoStrf("%s/%s", dirRel, base);
+                    if (rel) AddPkg(P, root, name, rel, NULL);
+                    else { fprintf(stderr, "monolith: export: out of memory\n"); P->errors++; }
+                    free(rel);
+                }
+            }
+            UnloadDirectoryFiles(files);
+        }
+        // Docs of the package (each one that exists next to the map)
+        J->ownFolder = strcmp(GetFileNameWithoutExt(s->path), GetFileName(GetDirectoryPath(s->path))) == 0;
+        static const char *const DOCS[] = { "MAP.md", "ASSETS.md" };
+        for (int i = 0; i < 2; i++)
+            if (FileExistsf("%s%s", root, DOCS[i])) AddPkg(P, root, name, DOCS[i], NULL);
+        J->pkgFiles = P->count + 1;         // (+ the compiled map, made after writing the package)
     }
-    static const char *const LIC[][2] = {
-        { "LICENSE", "LICENSES/r3d.txt" }, { "external/raylib/LICENSE", "LICENSES/raylib.txt" },
-        { "external/assimp/LICENSE", "LICENSES/assimp.txt" }, { "external/uthash/LICENSE", "LICENSES/uthash.txt" },
-    };
-    for (int i = 0; i < 4; i++) AddCopyf(&P, LIC[i][1], "%s%s", r3d, LIC[i][0]);
-    AddCopyf(&P, "LICENSES/monolith.txt", "%sLICENSE", rt);    // the runtime, viewer.c, build.sh, nob.c
-    AddData(&P, "LICENSES/nob.txt", nobLicence, false);
+
+    // --- The runtime without its editor parts
+    if (parts & EXPORT_PART_RUNTIME) {
+        P->part = PART_RUNTIME;
+        static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c" };
+        for (int i = 0; i < 2 && !failed; i++) {
+            char *textPath = MonoStrf("%sruntime/%s", rt, RT[i]);
+            char *text = textPath ? LoadFileText(textPath) : NULL;
+            free(textPath);
+            char *clean = text ? StripEditor(text, RT[i]) : NULL;     // (NULL: it says why)
+            if (!text) MS_SetError("cannot read %sruntime/%s", rt, RT[i]);
+            failed = !clean;
+            if (text) UnloadFileText(text);
+            if (clean) AddData(P, RT[i], clean, false);
+        }
+    }
+
+    // --- viewer.c, build.sh (the launcher) and nob.c (the build program) from the templates, nob.h, which
+    // nob.c is written on, and the MinGW toolchain file
+    if (parts & EXPORT_PART_VIEWER) {
+        P->part = PART_VIEWER;
+        char *viewerPath = MonoStrf("%sruntime/export/viewer.c", rt), *buildPath = MonoStrf("%sruntime/export/build.sh", rt);
+        char *nobPath = MonoStrf("%sruntime/export/nob.c", rt);
+        char *viewer = viewerPath ? LoadTemplate(viewerPath, name) : NULL;
+        char *build = buildPath ? LoadTemplate(buildPath, name) : NULL;
+        char *nob = nobPath ? LoadTemplate(nobPath, name) : NULL;
+        free(viewerPath);
+        free(buildPath);
+        free(nobPath);
+        if (!failed && (!viewer || !build || !nob)) {
+            MS_SetError("cannot read %sruntime/export/viewer.c / build.sh / nob.c", rt);
+            failed = true;
+        }
+        AddData(P, "viewer.c", viewer, false);
+        AddData(P, "build.sh", build, true);
+        AddData(P, "nob.c", nob, false);
+        AddCopyf(P, "nob.h", "%ssrc/vendor/nob/nob.h", rt);
+        AddCopyf(P, "cmake/mingw-w64-x86_64.cmake", "%scmake/mingw-w64-x86_64.cmake", rt);
+    }
+
+    // --- R3D and its dependencies (the tree, then the prebuilt libraries below: they need its newest times)
+    R3DScan rs = { .P = P };
+    if (parts & EXPORT_PART_R3D) {
+        P->part = PART_R3D;
+        DirScanStats st;
+        if (!DirScan(r3d, true, R3DFile, &rs, &st) || st.stopped || st.linksSkipped) {
+            if (!failed) MS_SetError("cannot list the R3D tree %s completely (symlinked folders or too many entries)", r3d);
+            failed = true;
+        }
+        J->r3dFiles = rs.files;
+    }
+
+    // --- The licences of everything an export can carry
+    if (parts & EXPORT_PART_LICENCES) {
+        P->part = PART_LICENCES;
+        char *nobHPath = MonoStrf("%ssrc/vendor/nob/nob.h", rt);
+        char *nobLicence = nobHPath ? NobLicence(nobHPath) : NULL;
+        free(nobHPath);
+        if (!failed && !nobLicence) {
+            MS_SetError("cannot read the licence at the end of %ssrc/vendor/nob/nob.h", rt);
+            failed = true;
+        }
+        static const char *const LIC[][2] = {
+            { "LICENSE", "LICENSES/r3d.txt" }, { "external/raylib/LICENSE", "LICENSES/raylib.txt" },
+            { "external/assimp/LICENSE", "LICENSES/assimp.txt" }, { "external/uthash/LICENSE", "LICENSES/uthash.txt" },
+        };
+        for (int i = 0; i < 4; i++) AddCopyf(P, LIC[i][1], "%s%s", r3d, LIC[i][0]);
+        AddCopyf(P, "LICENSES/monolith.txt", "%sLICENSE", rt);    // the runtime, viewer.c, build.sh, nob.c
+        AddData(P, "LICENSES/nob.txt", nobLicence, false);
+    }
+
     // Prebuilt R3D, raylib and assimp for each target monolith has built
-    static const char *const TARGETS[][3] = { { "build-linux", "linux", "Linux" }, { "build-mingw", "win", "Windows" } };
-    bool prebuilt[2];
-    for (int t = 0; t < 2; t++) {
-        MonoMsg skipped = { 0 };
-        prebuilt[t] = AddPrebuilt(&P, r3d, &rs, TARGETS[t][0], TARGETS[t][1], &skipped);
-        if (!prebuilt[t]) printf("monolith: export: no prebuilt %s libraries: %s; the package builds them from source\n",
-                                 TARGETS[t][2], MsgText(&skipped));
-        MsgFree(&skipped);
+    if (parts & EXPORT_PART_R3D) {
+        P->part = PART_R3D;
+        static const char *const TARGETS[][3] = { { "build-linux", "linux", "Linux" }, { "build-mingw", "win", "Windows" } };
+        for (int t = 0; t < 2; t++) {
+            MonoMsg skipped = { 0 };
+            J->prebuilt[t] = AddPrebuilt(P, r3d, &rs, TARGETS[t][0], TARGETS[t][1], &skipped);
+            if (!J->prebuilt[t]) printf("monolith: export: no prebuilt %s libraries: %s; the package builds them from source\n",
+                                        TARGETS[t][2], MsgText(&skipped));
+            MsgFree(&skipped);
+        }
     }
 
-    char assets[MS_PATH_MAX + 16];
-    snprintf(assets, sizeof(assets), "%sASSETS.md", root);
-    AddData(&P, "README.md", MakeReadme(s, name, assets, pkgFiles, prebuilt), false);
+    // README.md: only the full export (it describes the whole folder)
+    if (parts == EXPORT_PART_ALL) {
+        P->part = PART_README;
+        char assets[MS_PATH_MAX + 16];
+        snprintf(assets, sizeof(assets), "%sASSETS.md", root);
+        AddData(P, "README.md", MakeReadme(s, name, assets, J->pkgFiles, J->prebuilt), false);
+    }
 
     // --- Every source must exist before anything is written
     int missing = 0;
-    for (int i = 0; i < P.count; i++) {
-        if (!P.items[i].from || FileExists(P.items[i].from)) continue;
-        fprintf(stderr, "monolith: export: missing: %s%s\n", P.items[i].from, P.items[i].pkgPath ? " (referenced by the map)" : "");
+    for (int i = 0; i < P->count; i++) {
+        if (!P->items[i].from || FileExists(P->items[i].from)) continue;
+        fprintf(stderr, "monolith: export: missing: %s%s\n", P->items[i].from, P->items[i].pkgPath ? " (referenced by the map)" : "");
         if (!missing && !failed) {
-            MS_SetError("%s is missing", P.items[i].from);
+            MS_SetError("%s is missing", P->items[i].from);
             failed = true;
         }
         missing++;
     }
-    if (failed || P.errors) {
+    if (failed || P->errors) {
         if (missing > 1) MS_AppendError(" (and %d more, see the log)", missing - 1);
         MS_SetError("export: %s%s; nothing written", failed ? MS_LastError() : "errors while collecting the files (see the log)",
-                    failed && P.errors ? " (more errors in the log)" : "");
-        FreePlan(&P);
-        return 1;
+                    failed && P->errors ? " (more errors in the log)" : "");
+        return false;
     }
+    if (J->t->overwrite && !PlanUnits(J)) {
+        MS_SetError("export: out of memory; nothing written");
+        return false;
+    }
+    return true;
+}
 
-    // --- Write <dir>.partial, check that the package loads, rename it to <dir>
+// Writes <staging>: every file of the plan, then for the map part the compiled map, compiled from the
+// copied text, loaded again and compared with the scene. True when written and checked; false with the
+// whole "export: ...; nothing written" sentence in MS_LastError() (what was written stays for
+// RemoveWritten).
+static bool WriteJob(Job *J, const MS_Scene *s)
+{
+    Plan *P = &J->P;
     bool ok = true;
-    long long bytesPkg = 0, bytesR3d = 0, bytesOther = 0;
-    for (int i = 0; i < P.count && ok; i++) {
-        const PlanItem *it = &P.items[i];
-        char *to = MonoStrf("%s/%s", staging, it->to);
+    J->staged = true;
+    for (int i = 0; i < P->count && ok; i++) {
+        const PlanItem *it = &P->items[i];
+        char *to = MonoStrf("%s/%s", J->staging, it->to);
         ok = to && (it->from ? CopyFileTo(it->from, to) : WriteFileBytes(to, it->data, it->size, it->exec));
 #ifndef _WIN32
         if (ok && it->from && it->exec) chmod(to, 0755);
 #endif
         long long b = ok ? (it->from ? FileBytes(it->from) : (long long)it->size) : 0;
-        if (it->pkgPath) bytesPkg += b;
-        else if (strncmp(it->to, "r3d/", 4) == 0 || strncmp(it->to, "prebuilt/", 9) == 0) bytesR3d += b;
-        else bytesOther += b;
+        J->bytes[it->part] += b;
+        J->files[it->part]++;
         free(to);
     }
+    if (!ok) return MS_SetError("export: writing %s failed (see the log); nothing written", J->staging);
+    if (!(J->t->parts & EXPORT_PART_MAP)) return true;
+
     // The compiled map, from the copied text: what the exported program loads
-    bool written = ok;
-    char *mapText = ok ? MonoStrf("%s/%s/%s.map", staging, name, name) : NULL;
-    char *compiledTo = ok ? MonoStrf("%s/%s.mapb", name, name) : NULL;
-    char *compiled = compiledTo ? MonoStrf("%s/%s", staging, compiledTo) : NULL;
-    if (ok && (!mapText || !compiledTo || !compiled)) {
+    const char *name = J->name;
+    char *mapText = MonoStrf("%s/%s/%s.map", J->staging, name, name);
+    char *compiledTo = MonoStrf("%s/%s.mapb", name, name);
+    char *compiled = compiledTo ? MonoStrf("%s/%s", J->staging, compiledTo) : NULL;
+    if (!mapText || !compiledTo || !compiled) {
         ok = false;
         MS_SetError("export: out of memory; nothing written");
     }
     if (ok) {
-        AddWritten(&P, compiledTo);
+        P->part = PART_MAP;
+        AddWritten(P, compiledTo);
+        J->files[PART_MAP]++;
         if (!MS_Compile(mapText, compiled)) {
             ok = false;
             MS_SetError("export: the map does not compile: %s; nothing written", MS_LastError());
         }
-        bytesPkg += FileBytes(compiled);
+        J->bytes[PART_MAP] += FileBytes(compiled);
     }
     if (ok) {
         MS_Scene *check = MS_Load(compiled, &(MS_LoadOptions){ .noGpu = true });
@@ -1230,44 +1473,312 @@ static unsigned char Export(const MS_Scene *s, const char *outDirIn)
             }
             MS_Unload(check);
         }
-    } else if (!written) MS_SetError("export: writing %s failed (see the log); nothing written", staging);
+    }
     free(mapText);
     free(compiledTo);
     free(compiled);
-    if (ok && DirectoryExists(outDir) && RemoveDir(outDir) != 0) {      // (empty: checked above)
-        ok = false;
-        MS_SetError("export: cannot replace the empty folder %s: %s; nothing written", outDir, strerror(errno));
-    }
-    if (ok && rename(staging, outDir) != 0) {
-        ok = false;
-        MS_SetError("export: cannot rename %s to %s: %s; nothing written", staging, outDir, strerror(errno));
-    }
-    if (!ok) {
-        if (!RemoveWritten(staging, &P)) MS_AppendError(" (%s could not be removed completely)", staging);
-        FreePlan(&P);
-        return 1;
-    }
+    return ok;
+}
 
+// Moves a written export into place. Without overwrite: <staging> is renamed to outDir (an empty
+// outDir is removed first). With overwrite: per unit, the old path (if any) goes to <replaced>, then
+// the new one into outDir. True when done; false with the reason (no "nothing written" yet: the
+// caller knows whether the rollback worked) in MS_LastError(); what was done is recorded for UnplaceJob.
+static bool PlaceJob(Job *J)
+{
+    if (!J->t->overwrite) {
+        if (DirectoryExists(J->outDir)) {       // (empty: checked before)
+            if (RemoveDir(J->outDir) != 0) return MS_SetError("export: cannot replace the empty folder %s: %s", J->outDir, strerror(errno));
+            J->hadEmptyDir = true;
+        }
+        if (rename(J->staging, J->outDir) != 0)
+            return MS_SetError("export: cannot rename %s to %s: %s", J->staging, J->outDir, strerror(errno));
+        J->placed = true;
+        return true;
+    }
+    bool ok = true;
+    for (int k = 0; k < J->unitCount && ok; k++) {
+        char *dst = MonoStrf("%s/%s", J->outDir, J->units[k]), *src = MonoStrf("%s/%s", J->staging, J->units[k]);
+        char *old = MonoStrf("%s/%s", J->replaced, J->units[k]);
+        if (!dst || !src || !old) ok = MS_SetError("export: out of memory");
+        if (ok && PathExists(dst)) {
+            if (!MakeParents(J, old) || rename(dst, old) != 0)
+                ok = MS_SetError("export: cannot move %s to %s: %s", dst, old, strerror(errno));
+            else { J->state[k] |= 1; J->anyMoved = true; }
+        }
+        if (ok) {
+            if (!MakeParents(J, dst) || rename(src, dst) != 0)
+                ok = MS_SetError("export: cannot move %s to %s: %s", src, dst, strerror(errno));
+            else J->state[k] |= 2;
+        }
+        free(dst);
+        free(src);
+        free(old);
+    }
+    return ok;
+}
+
+// Undoes PlaceJob: the new paths back into <staging>, the old ones back where they were, the folders
+// it made removed. True when everything is back; false with each path that is not appended to
+// MS_LastError().
+static bool UnplaceJob(Job *J)
+{
+    bool ok = true;
+    if (!J->t->overwrite) {
+        if (J->placed) {
+            if (rename(J->outDir, J->staging) != 0) {
+                ok = false;
+                MS_AppendError(" (%s could not be moved back to %s: %s)", J->outDir, J->staging, strerror(errno));
+            } else J->placed = false;
+        }
+        if (J->hadEmptyDir && !J->placed && !PathExists(J->outDir)) MakeDir(J->outDir);
+        return ok;
+    }
+    for (int k = J->unitCount - 1; k >= 0; k--) {
+        if (!J->state[k]) continue;
+        char *dst = MonoStrf("%s/%s", J->outDir, J->units[k]), *src = MonoStrf("%s/%s", J->staging, J->units[k]);
+        char *old = MonoStrf("%s/%s", J->replaced, J->units[k]);
+        bool back = dst && src && old;
+        if (back && (J->state[k] & 2) && rename(dst, src) != 0) {
+            back = false;
+            MS_AppendError(" (the new %s could not be moved back: %s; the old one is in %s)", dst, strerror(errno), old);
+        }
+        if (back && (J->state[k] & 1) && rename(old, dst) != 0) {
+            back = false;
+            MS_AppendError(" (the old %s could not be put back: %s; it is in %s)", dst, strerror(errno), old);
+        }
+        if (!dst || !src || !old) MS_AppendError(" (out of memory putting back %s)", J->units[k]);
+        if (back) J->state[k] = 0;
+        else ok = false;
+        free(dst);
+        free(src);
+        free(old);
+    }
+    // The folders made while moving, deepest (latest) first; a folder still holding something stays
+    for (int i = J->madeCount - 1; i >= 0; i--) RemoveDir(J->made[i]);
+    return ok;
+}
+
+// The file and size report of a part, "runtime: 2 files, 0.4 MB" (heap; NULL when out of memory)
+static char *PartsSummary(const Job *J)
+{
+    static const char *const LABEL[PART_INDEX_COUNT] = { "map", "runtime", "viewer", "r3d", "licences", "README" };
+    char *out = MS_StrDup("");
+    for (int i = 0; i < PART_INDEX_COUNT && out; i++) {
+        if (!J->files[i]) continue;
+        char *more = MonoStrf("%s%s%s: %d file%s, %.1f MB", out, out[0] ? "; " : "", LABEL[i], J->files[i],
+                              J->files[i] == 1 ? "" : "s", J->bytes[i] / 1e6);
+        free(out);
+        out = more;
+    }
+    return out;
+}
+
+// After the export is in place: the unused files of the package, the size report line, and the
+// export's own sentence into `note` (the full export's as before)
+static void ReportJob(Job *J, const MS_Scene *s)
+{
     // Files of the source package nothing refers to (only for a real package folder)
-    if (ownFolder && DirectoryExists(root)) {
-        UnusedScan u = { .P = &P, .mapPath = s->path };
+    if ((J->t->parts & EXPORT_PART_MAP) && J->ownFolder && DirectoryExists(s->root)) {
+        UnusedScan u = { .P = &J->P, .mapPath = s->path };
         DirScanStats ust;
-        DirScan(root, true, UnusedFile, &u, &ust);    // (dirscan.c: no symlinked folders, no path limit)
-        if (u.skipped) printf("monolith: export: %d file(s) of %s are not used by the map\n", u.skipped, root);
-        if (ust.linksSkipped) printf("monolith: export: %d symlinked folder(s) in %s not listed\n", ust.linksSkipped, root);
-        if (ust.stopped) printf("monolith: export: listing of %s stopped after %d entries or %d folder levels\n", root,
+        DirScan(s->root, true, UnusedFile, &u, &ust);    // (dirscan.c: no symlinked folders, no path limit)
+        if (u.skipped) printf("monolith: export: %d file(s) of %s are not used by the map\n", u.skipped, s->root);
+        if (ust.linksSkipped) printf("monolith: export: %d symlinked folder(s) in %s not listed\n", ust.linksSkipped, s->root);
+        if (ust.stopped) printf("monolith: export: listing of %s stopped after %d entries or %d folder levels\n", s->root,
                                 DIRSCAN_MAX_ENTRIES, DIRSCAN_MAX_DEPTH);
     }
-    int libFiles = 4 * (prebuilt[0] + prebuilt[1]);
-    printf("monolith: export: %s: map package %d files (%.1f MB), R3D + raylib + assimp %d source files + %d prebuilt "
-           "libraries (%.1f MB), runtime, viewer, build, README and licences %d files (%.1f MB)\n", outDir, pkgFiles,
-           bytesPkg / 1e6, rs.files, libFiles, bytesR3d / 1e6, P.count - pkgFiles - rs.files - libFiles, bytesOther / 1e6);
+    long long total = 0;
+    for (int i = 0; i < PART_INDEX_COUNT; i++) total += J->bytes[i];
+    char *replacedNote = J->anyMoved ? MonoStrf("; the replaced files are in %s: trash it when they are not needed", J->replaced) : MS_StrDup("");
+    if (J->t->parts == EXPORT_PART_ALL) {
+        int libFiles = 4 * (J->prebuilt[0] + J->prebuilt[1]);
+        long long bytesOther = J->bytes[PART_RUNTIME] + J->bytes[PART_VIEWER] + J->bytes[PART_LICENCES] + J->bytes[PART_README];
+        printf("monolith: export: %s: map package %d files (%.1f MB), R3D + raylib + assimp %d source files + %d prebuilt "
+               "libraries (%.1f MB), runtime, viewer, build, README and licences %d files (%.1f MB)\n", J->outDir, J->pkgFiles,
+               J->bytes[PART_MAP] / 1e6, J->r3dFiles, libFiles, J->bytes[PART_R3D] / 1e6, J->P.count - J->pkgFiles - J->r3dFiles - libFiles,
+               bytesOther / 1e6);
+        MsgSetf(&note, "exported %s (%d files, %.0f MB; prebuilt libraries: %s%s): build it with ./build.sh in that folder",
+                J->outDir, J->P.count, total / 1e6,
+                J->prebuilt[0] && J->prebuilt[1] ? "Linux, Windows" : J->prebuilt[0] ? "Linux only" : J->prebuilt[1] ? "Windows only" : "none",
+                replacedNote ? replacedNote : "");
+    } else {
+        char *parts = PartsSummary(J);
+        MsgSetf(&note, "exported %s (%s%s)", J->outDir, parts ? parts : "", replacedNote ? replacedNote : "");
+        free(parts);
+    }
+    free(replacedNote);
+}
 
-    MsgSetf(&note, "exported %s (%d files, %.0f MB; prebuilt libraries: %s): build it with ./build.sh in that folder",
-            outDir, P.count, (bytesPkg + bytesR3d + bytesOther) / 1e6,
-            prebuilt[0] && prebuilt[1] ? "Linux, Windows" : prebuilt[0] ? "Linux only" : prebuilt[1] ? "Windows only" : "none");
-    FreePlan(&P);
-    return 0;
+// #endregion
+
+// ======================================================================================
+// #region Export
+// ======================================================================================
+
+// The command's exports, all or nothing: 0 exported (note); 1 nothing written; 2 some old files could
+// not be put back (MS_LastError: the whole "export: ..." sentence). Prints the result lines of each
+// export when there are several; the caller prints the command's.
+static unsigned char Export(const MS_Scene *s, const ExportTarget *targets, int count)
+{
+    if (count < 1) { MS_SetError("export: nothing to export"); return 1; }
+    bool needsMap = false, needsRepo = false;
+    for (int i = 0; i < count; i++) {
+        if (!targets[i].parts || (targets[i].parts & ~(unsigned)EXPORT_PART_ALL)) {
+            MS_SetError("export: %s: no valid parts; nothing written", targets[i].dir);
+            return 1;
+        }
+        needsMap |= ExportNeedsMap(targets[i].parts);
+        needsRepo |= (targets[i].parts & ~(unsigned)EXPORT_PART_MAP) != 0;
+    }
+    if (needsMap && !s) { MS_SetError("export: the map and viewer parts need a map; nothing written"); return 1; }
+    if (!needsMap) s = NULL;
+
+    // A compiled map: the export ships its text and compiles that, so the text must be current
+    if (s) {
+        const char *source;
+        MS_SourceState state = MS_CompiledSource(s, &source);
+        if (state != MS_SOURCE_TEXT) {
+            if (state != MS_SOURCE_CURRENT) {
+                const char *file = SourceFileFor(s, state, source);
+                if (state == MS_SOURCE_STALE)
+                    MS_SetError("export: %s was compiled from an older %s: export the .map (or compile it again); nothing written",
+                                s->path, file);
+                else
+                    MS_SetError("export: %s is a compiled map and its source %s is not next to it: the export needs the map's text; "
+                                "nothing written", s->path, file);
+                return 1;
+            }
+            MS_Scene *text = MS_Load(source, &(MS_LoadOptions){ .noGpu = true });
+            if (!text) {
+                MS_SetError("export: %s; nothing written", MS_LastError());
+                return 1;
+            }
+            unsigned char r = Export(text, targets, count);
+            MS_Unload(text);            // (leaves the last error as it is)
+            return r;
+        }
+    }
+
+    Job *jobs = calloc((size_t)count, sizeof(*jobs));
+    if (!jobs) { MS_SetError("export: out of memory; nothing written"); return 1; }
+    for (int i = 0; i < count; i++) jobs[i].t = &targets[i];
+    unsigned char r = 1;
+    int staged = 0, placed = 0;
+    char rt[MS_PATH_MAX] = "", r3d[MS_PATH_MAX] = "";      // the repo and the R3D tree (when a part reads them)
+
+    // --- Every folder, then every source (the repo, the R3D tree), then every plan, then the overlaps
+    char stamp[32] = "0000-00-00_000000";
+    time_t now = time(NULL);
+    struct tm *tm = localtime(&now);
+    if (tm) strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H%M%S", tm);
+    for (int i = 0; i < count; i++) if (CheckJobFolder(jobs, i, stamp) != 0) goto done;
+
+    // Sources: the repo's runtime and templates, the R3D tree monolith was built with
+    if (needsRepo) {
+        snprintf(rt, sizeof(rt), "%s", PROJECT_PATH);
+        if (R3D_SOURCE_PATH[0]) snprintf(r3d, sizeof(r3d), "%s", R3D_SOURCE_PATH);
+        else snprintf(r3d, sizeof(r3d), "%ssubmodules/r3d/", PROJECT_PATH);
+        if (!rt[0] || !FileExistsf("%sruntime/monolith_scene.c", rt) || !FileExistsf("%sCMakeLists.txt", r3d)) {
+            MS_SetError("export: needs the monolith repo (runtime/, cmake/ and the R3D source %s): run it from "
+                        "the repo's build (nothing written)", r3d[0] ? r3d : "submodules/r3d/");
+            goto done;
+        }
+    }
+    for (int i = 0; i < count; i++) if (!PlanJob(&jobs[i], s, rt, r3d)) goto done;
+
+    // Two exports must not write the same path: each one's paths (its folder, or with overwrite the
+    // paths it replaces) and its .partial / .replaced folders, against the other's
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            const Job *A = &jobs[i], *B = &jobs[j];
+            int na = A->t->overwrite ? A->unitCount + 2 : 2, nb = B->t->overwrite ? B->unitCount + 2 : 2;
+            for (int a = 0; a < na; a++) {
+                for (int b = 0; b < nb; b++) {
+                    const Job *X[2] = { A, B };
+                    int idx[2] = { a, b };
+                    char *path[2];
+                    for (int k = 0; k < 2; k++) {
+                        const Job *J = X[k];
+                        int at = idx[k];
+                        const char *rel = at == 0 ? J->staging : at == 1 ? (J->t->overwrite ? J->replaced : J->outDir) : NULL;
+                        char *joined = rel ? MS_StrDup(rel) : MonoStrf("%s/%s", J->outDir, J->units[at - 2]);
+                        path[k] = joined ? AbsPath(joined) : NULL;
+                        free(joined);
+                    }
+                    bool meet = path[0] && path[1] && PathsMeet(path[0], path[1]);
+                    if (!path[0] || !path[1]) MS_SetError("export: out of memory; nothing written");
+                    else if (meet)
+                        MS_SetError("export: --export %s and --export %s would both write %s (give each path to one export: "
+                                    "one --export with --export-only a,b, or --export-overwrite on both for different parts "
+                                    "of one folder); nothing written", A->outDir, B->outDir,
+                                    strlen(path[0]) >= strlen(path[1]) ? path[0] : path[1]);
+                    bool stop = !path[0] || !path[1] || meet;
+                    free(path[0]);
+                    free(path[1]);
+                    if (stop) goto done;
+                }
+            }
+        }
+    }
+
+    // --- Write every <dir>.partial (a map part compiled and loaded again there)
+    for (; staged < count; staged++) if (!WriteJob(&jobs[staged], s)) { staged++; goto done; }
+
+    // --- Move them into place, in order; a failure puts back everything moved so far
+    for (; placed < count; placed++) {
+        if (!PlaceJob(&jobs[placed])) {
+            bool back = true;
+            for (int i = placed; i >= 0; i--) back &= UnplaceJob(&jobs[i]);
+            r = back ? 1 : 2;
+            if (back) MS_AppendError("; nothing written%s", count > 1 || jobs[placed].t->overwrite ? " (every old file is back in place)" : "");
+            else MS_SetError("%s; the export failed and the paths above could not be put back", MS_LastError());
+            placed = 0;
+            goto done;
+        }
+    }
+    r = 0;
+
+done:
+    // Remove what was written and not placed (after a failure: every .partial; after success: an
+    // overwrite's .partial, now only empty folders)
+    for (int i = 0; i < staged; i++) {
+        if (jobs[i].placed) continue;
+        if (jobs[i].staged && !RemoveWritten(jobs[i].staging, &jobs[i].P)) {
+            if (r != 0) MS_AppendError(" (%s could not be removed completely)", jobs[i].staging);
+            else printf("monolith: export: %s could not be removed completely\n", jobs[i].staging);
+        }
+    }
+    if (r == 0) {
+        for (int i = 0; i < count; i++) {
+            ReportJob(&jobs[i], s);
+            if (count > 1) printf("monolith: %s\n", MsgText(&note));
+        }
+        if (count > 1) {
+            char *list = MS_StrDup("");
+            for (int i = 0; i < count && list; i++) {
+                char *more = MonoStrf("%s%s%s", list, i ? ", " : "", jobs[i].outDir);
+                free(list);
+                list = more;
+            }
+            MsgSetf(&note, "exported %d folders: %s", count, list ? list : "(out of memory)");
+            free(list);
+        }
+    }
+    for (int i = 0; i < count; i++) FreeJob(&jobs[i]);
+    free(jobs);
+    return r;
+}
+
+// 0: exported (note); 1: nothing written (err); 2: old files not all put back (err). Prints its own
+// result line (see export.h)
+unsigned char ExportScene(const MS_Scene *s, const ExportTarget *targets, int count, bool console)
+{
+    unsigned char r = Export(s, targets, count);
+    const char *text = r == 0 ? MsgText(&note) : MS_LastError();
+    if (console) fprintf(r == 0 ? stdout : stderr, "monolith: %s\n", text);
+    else TraceLog(r == 0 ? LOG_INFO : LOG_WARNING, "monolith: %s", text);
+    return r;
 }
 
 // Heap path (free it); NULL when out of memory. root is path scratch (repo root or exe dir)

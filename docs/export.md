@@ -4,7 +4,7 @@ How to use a monolith map in your own raylib + R3D program. Code: `src/export.c`
 
 The exported code is what ships in a game, so it is held to the same rules as the editor: plain C11 on raylib + R3D; the runtime without its `#ifdef MONOLITH_EDITOR` blocks (`./build.sh test export_strip` checks that no parser is left); no fixed-size buffers for content; failure as a return value with the reason in `MS_LastError()`, no message buffers; zero compiler warnings (`-Wall -Wextra`); zero leaks (`build/tools/leakcheck` runs the examples, built with the runtime as an export has it); per-frame paths that don't allocate; and caches and quality presets whose cost is measured (`.claude/skills/benchmarking/measurements.md`; an export's own frame time: `build/tools/bench-export-ab`). It builds for Linux and Windows x86_64 (MinGW-w64). Windows builds are compile-checked, not run by any test; other platforms are untested. The editor that writes the export is Linux + i3 only ([architecture.md](architecture.md) §2).
 
-`monolith --export <dir> [--map <path>]`, or **F9** in the editor (the open map, into `export/<map>-<stamp>/`), writes one map as a self-contained folder: someone extracts it on a clean machine, runs `./build.sh` (Linux) or `./build.sh --win` (MinGW-w64), and gets a viewer that draws the map exactly as monolith does, with the map's viewpoints. Layout:
+`monolith --export <dir> [--map <path>]` (only some parts of it: [Exporting only a part](#exporting-only-a-part)), or **F9** in the editor (the open map, into `export/<map>-<stamp>/`), writes one map as a self-contained folder: someone extracts it on a clean machine, runs `./build.sh` (Linux) or `./build.sh --win` (MinGW-w64), and gets a viewer that draws the map exactly as monolith does, with the map's viewpoints. Layout:
 
 | Path | What |
 |---|---|
@@ -20,6 +20,33 @@ Nothing partial: every source is checked first (a referenced file that is missin
 An exported package is self-contained: it ships its own runtime together with the compiled map that runtime reads, so it keeps working as it is when monolith's map format changes later, and it is never migrated. Only the editor reads the `.map` text, and only in the current format: an older map can't be exported until it is migrated (`/migrate-map <package>` in Claude Code, [map-format.md](map-format.md) §1.3). To bring an export up to date, migrate the map in the repo and export it again; don't copy a new runtime or a new `.mapb` into an old export (a runtime reads only compiled maps of its own version and map format, [compiled-map.md](compiled-map.md)).
 
 Build needs on the target machine (not bundled): with the prebuilt libraries a C compiler, the C++ runtime and on Linux libGL / X11; from source also cmake ≥ 3.22, python3 (R3D's shader embedding), a C++ compiler and on Linux the X11 / GL development headers (listed in the README); `--win` the MinGW-w64 cross-compilers.
+
+## Exporting only a part
+
+The full folder is right for a first hand-off. To update a game that already has its own build, its R3D or its runtime, export only the part it needs, straight into the folder it belongs in:
+
+```sh
+monolith --export game/src --export-only runtime                         # monolith_scene.h, monolith_scene.c
+monolith --map maps/<name> --export game/assets --export-only map        # game/assets/<name>/ (.mapb, .map, assets)
+monolith --map maps/<name> --export game/src --export-only runtime --export-overwrite \
+                           --export game/assets --export-only map --export-overwrite
+```
+
+| Part | Writes into `<dir>` |
+|---|---|
+| `map` | `<name>/`, exactly as the full export has it: the compiled `<name>.mapb` (compiled and loaded again), `<name>.map` and its imported parts, `MAP.md`, `ASSETS.md`, every referenced file, sidecars, licence files, model parts, paint atlases and `.paintuv` files |
+| `runtime` | `monolith_scene.h`, `monolith_scene.c` without their editor parts. Needs no map: `--map` is not read |
+| `viewer` | `viewer.c`, `build.sh`, `nob.c`, `nob.h`, `cmake/` (the viewer and its build, written for the map's name) |
+| `r3d` | `r3d/` and `prebuilt/` (the patched R3D and its prebuilt libraries) |
+| `licences` | `LICENSES/`: monolith (MIT: the runtime, viewer and build), R3D, raylib, assimp, uthash, nob.h |
+
+`--export-only` takes a comma list (`runtime,map`) and applies to the `--export` before it; an `--export` without it is a full export, and naming all five parts is the full export too (only it has a `README.md`). Every file of a part is byte for byte what the full export writes.
+
+**Several exports in one command.** `--export` can be given several times, each with its own `--export-only` and `--export-overwrite`; `--map` is one for the whole command. The command is all or nothing: every export is checked and written as its `<dir>.partial` first (each map part compiled and loaded again there), and only when all of them succeeded are they moved into place. Two exports that would write the same path (the same folder with overlapping parts, or one folder inside another) are refused before anything is written.
+
+**Overwrite.** Without `--export-overwrite` a folder that isn't empty is refused. With it, the export writes into the folder and replaces only the paths it writes; the game's other files are never touched. The map package, `r3d/` and `prebuilt/` are replaced as whole folders (a file the map no longer uses doesn't stay behind); every other file on its own (`LICENSES/` and `cmake/` may hold a game's own files). The old paths are moved, not deleted, to `<dir>.replaced-<YYYY-MM-DD_HHMMSS>/` next to the folder, at the same relative paths; the result line names it, so you can trash it once the new files work. If anything fails while moving, every old path is put back and the new ones are removed.
+
+**Keep the runtime and the map from the same monolith.** A runtime reads only compiled maps of its own compiled-map version and map format (`MS_FORMAT_VERSION`, [compiled-map.md](compiled-map.md)): when you update one, export the other from the same monolith too, or check that neither version changed. A `.mapb` from another monolith is refused when loaded, with a message to compile it again. The runtime needs the R3D it was exported with to look the same: build it with `-DMS_PATCHED_R3D` only against the patched R3D (the `r3d` part, or a full export's `r3d/`); against upstream R3D, without it (see the README of a full export, "Patched vs. upstream R3D").
 
 ## Using the scene in your own program
 

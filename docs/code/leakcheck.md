@@ -73,7 +73,8 @@ Every run uses a hidden window (`--shot`, `--dump-*`, ...) or none: nothing appe
 
 **Export and compiled maps**
 
-- `--export`, `--compile` and compiled maps: dumps, a shot with a reload, a damaged file, a stale one and its refused export.
+- `--export`, `--compile` and compiled maps: dumps, a shot with a reload, a damaged file, a stale one and its refused export (full and map-only).
+- Part exports ([export.md](../export.md#exporting-only-a-part)): `export-runtime` (no `--map`), `export-map` (`tests/models`), `export-runtime-map`, `export-two` (runtime and map to two folders in one command), `export-overwrite` (an older runtime, a package with an extra file, a file of the game), `export-overwrite-restore` (the second folder read-only: exit 1, the first export's old files put back), and the refusals with exit 1, each checked to write nothing (`ExpectNothingWritten`): a non-empty folder, an unknown part, `--export-only` before any `--export`, two overlapping exports, a second export that fails.
 - `--inspect-model`, `--new-map`.
 - Every example's `--shot` (the game-style ones load compiled maps).
 

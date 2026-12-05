@@ -4,8 +4,10 @@ Exports one map as a self-contained folder that builds and runs on its own. For 
 
 Two ways in, both writing the same folder:
 
-- `--export <dir> [--map <path>]` (no window);
-- the editor key **F9**: the open map, into `export/<map>-<stamp>/`.
+- `--export <dir> [--map <path>]` (no window), repeatable, each with its own `--export-only <parts>` and `--export-overwrite` ([Parts](#parts), [Several exports, overwrite](#several-exports-overwrite));
+- the editor key **F9**: the open map, into `export/<map>-<stamp>/` (always one full export).
+
+The interface (`export.h`): `ExportScene(scene, targets, count, console)` takes the scene (NULL when no target needs it, `ExportNeedsMap`) and a list of `ExportTarget { dir, parts, overwrite }`; `parts` are `ExportPart` bits (`EXPORT_PART_MAP | EXPORT_PART_RUNTIME | …`, `EXPORT_PART_ALL` for the full export), parsed from a comma list by `ExportParseParts`. It returns 0 (exported, `ExportNote()`), 1 (nothing written; every old file where it was) or 2 (a move into place failed and some old path could not be put back; `MS_LastError()` names where each one is).
 
 ## What it writes
 
@@ -22,6 +24,21 @@ Two ways in, both writing the same folder:
 | `<dir>/prebuilt/<linux\|win>/lib/` | `libr3d.a`, `libraylib.a`, `libassimp.a`, `libzlibstatic.a` as monolith's `build.sh` made them from that tree (`AddPrebuilt`: only current static Release builds; a target without them builds from source). |
 | `<dir>/cmake/mingw-w64-x86_64.cmake` | The toolchain file `build.sh --win` uses. |
 | `<dir>/LICENSES/` | The licence texts of monolith (MIT), R3D, raylib, assimp, uthash and nob.h (`nob.txt`: the licence block at the end of nob.h, `NobLicence`). |
+
+## Parts
+
+Every plan item carries its part (`PlanItem.part`, set from `Plan.part` while that part is planned), so a part export writes exactly the full export's files of those parts, byte for byte, and the counts and sizes are kept per part.
+
+| Part (`--export-only`) | Bit | Paths | Needs |
+|---|---|---|---|
+| `map` | `EXPORT_PART_MAP` | `<name>/` (package, compiled map; the unused files are listed) | the scene; compiled and loaded again in `.partial` |
+| `runtime` | `EXPORT_PART_RUNTIME` | `monolith_scene.h`, `monolith_scene.c` | the repo; no map (`main.c` loads none) |
+| `viewer` | `EXPORT_PART_VIEWER` | `viewer.c`, `build.sh`, `nob.c`, `nob.h`, `cmake/mingw-w64-x86_64.cmake` | the repo, the scene (the templates get the map's name) |
+| `r3d` | `EXPORT_PART_R3D` | `r3d/`, `prebuilt/<linux\|win>/lib/` | the R3D tree |
+| `licences` (or `licenses`) | `EXPORT_PART_LICENCES` | `LICENSES/` (all six texts) | the repo, the R3D tree |
+| (README) | only `EXPORT_PART_ALL` | `README.md` | the scene |
+
+A map-only export needs no repo (the "needs the monolith repo" check runs only for the other parts). The full export's log line and note are the old ones; a part export's note is `exported <dir> (map: 9 files, 0.0 MB; runtime: 2 files, 0.4 MB)` (`PartsSummary`), and a command of several exports prints each export's sentence and then `exported <n> folders: <dir>, …`.
 
 ## The runtime without its editor parts
 
@@ -42,13 +59,26 @@ The loader only accepts package-relative paths (no absolute paths, no `..`), so 
 
 ## Nothing partial
 
-1. Every source is checked before anything is written: a referenced file that is missing fails the export with the list of missing files.
-2. The folder is written as `<dir>.partial`.
-3. Its map is compiled there (`MS_Compile`).
-4. The compiled map is loaded again (no GPU).
-5. The folder is renamed to `<dir>`.
+For the whole command (`Export`, one `Job` per target):
 
-If writing, compiling or the check fails, the files written into `<dir>.partial` are removed again.
+1. Every folder is checked (`CheckJobFolder`): without overwrite it must be empty or missing; `.partial` (and with overwrite `.replaced-<stamp>`) must not exist. A second export into the same folder gets `.partial-2` / `.replaced-<stamp>-2`.
+2. Every source of every export is checked before anything is written (`PlanJob`): a referenced file that is missing fails the command with the list of missing files.
+3. Two exports must not write the same path: each one's paths (without overwrite its folder; with overwrite the paths it replaces) and its `.partial` / `.replaced` folders are compared as absolute paths (lexically, `AbsPath`); equal paths, or one inside the other, refuse the command.
+4. Each export is written as its `.partial` (`WriteJob`); a map part's map is compiled there (`MS_Compile`) and the compiled map loaded again (no GPU) and compared.
+5. Only when every `.partial` is written are they moved into place, in order (`PlaceJob`): without overwrite the `.partial` is renamed to `<dir>` (an empty `<dir>` removed first); with overwrite, per replaced path (`Job.units`): the old path, if there is one, is renamed into `<dir>.replaced-<stamp>/` at the same relative path, then the new one from `.partial` into `<dir>`. Missing folders on the way are made and recorded (`MakeParents`).
+6. If a move fails, `UnplaceJob` undoes every export moved so far, last first: the new paths back into their `.partial`, the old ones back where they were, the folders it made removed (only if empty). Nothing is ever deleted outside `.partial`: the old files are only renamed.
+7. Every `.partial` that is left is removed (`RemoveWritten`: only the paths of the plan, then its folders); after an overwrite that leaves only empty folders.
+
+If writing, compiling, the check or a move fails, nothing of the command stays: every `.partial` is removed again and every old file is back in place (or, exit 2, the message names each one that is not).
+
+### Overwrite: what is replaced
+
+| Written path | Replaced as |
+|---|---|
+| `<name>/`, `r3d/`, `prebuilt/` | the whole folder (nothing old stays inside) |
+| every other file (`monolith_scene.h/.c`, `viewer.c`, `build.sh`, `nob.c`, `nob.h`, `README.md`, `LICENSES/<file>`, `cmake/<file>`) | that file alone: a game's own files in `LICENSES/` or `cmake/` stay |
+
+The `.replaced-<stamp>/` folder is made only when something was there to move, and the note names it. The program never deletes it.
 
 A compiled map exports from its source text, which must be next to it and unchanged since it was compiled: every map-text file it lists (`MS_MapFileCount` / `MS_MapFileAt`: main file and parts) must be there with the size and FNV-1a 64 it was compiled from. The refusal names the file: the first one that changed (stale), else the first one that is gone (missing), so a changed or moved part is named, not the main file.
 

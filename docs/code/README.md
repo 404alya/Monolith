@@ -20,7 +20,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [classifier.md](classifier.md) | `src/classifier.c`: the AI classifier that picks a request's model |
 | [input.md](input.md) | `src/input.c`: the keyboard / mouse shim and input scripts |
 | [ui.md](ui.md) | `src/ui.c`: fonts, the atlas, shapes and text layout of the editor UI |
-| [export.md](export.md) | `src/export.c`: what `--export` writes, the runtime without its editor parts |
+| [export.md](export.md) | `src/export.c`: what `--export` writes, its parts (`--export-only`), several exports and overwrite, the runtime without its editor parts |
 | [bake.md](bake.md) | `src/bake.c`: `--bake-surface`, baking a surface shader into a tile |
 | [dumpscene.md](dumpscene.md) | `src/dumpscene.c`: `--dump-scene`, `--dump-entities`, `--dump-scene-diff` |
 
