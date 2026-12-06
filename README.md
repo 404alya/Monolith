@@ -6,11 +6,11 @@ An **AI-assisted map designer** for 3D levels of any style. You fly through a le
 
 ## How it works on the surface
 
-Claude decides *what* changes; how it is changed is **deterministic**. The map is plain text, edits go through a small edit language (`--apply-edits`), a compiled map recompiles to the same bytes, the same build renders the same image, and box dumps, scene diffs and pixel-compared screenshots show exactly what an edit did. Monolith follows the [No AI Slop manifesto](https://www.slopmanifesto.com/): a person approves every change to how a scene looks, and anything a tool can check (warnings, leaks, shaders, pixels) is left to the tool. `--export` turns a map into plain C11 for your own game, held to the same rules as the editor: no editor code. ([docs/export.md](docs/export.md)).
+Claude decides *what* changes; how it is changed is **deterministic**. The map is plain text, edits go through a small edit language (`--apply-edits`), a compiled map recompiles to the same bytes, the same build renders the same image, and box dumps, scene diffs and pixel-compared screenshots show exactly what an edit did. Monolith follows the [No AI Slop manifesto](https://www.slopmanifesto.com/): a person approves every change to how a scene looks, and anything a tool can check (warnings, leaks, shaders, pixels) is left to the tool. `--export` turns a map into plain C11 for your own game, held to the same rules as the editor without editor code. ([docs/export.md](docs/export.md)).
 
 Monolith is the editor and the viewer. It is written in plain C11 on [raylib](https://www.raylib.com/) 5.5 and [R3D](https://github.com/Bigfoot71/r3d) 0.10 (deferred PBR: shadows, ambient occlusion, fog, volumetric fog, bloom, procedural sky). A level is a **map package** in `maps/<name>/`: a plain-text `.map` file of boxes, models, materials, lights and environment, a `MAP.md` design brief that keeps every edit in the map's style, and the map's shaders, models and textures. The scene runtime (`runtime/monolith_scene.h/.c`) also loads a package in any other raylib + R3D program, so a map can ship in your own game.
 
-## Build (Linux Only)
+## Build (Linux + i3wm Only)
 
 Clone with the submodules (the bug and task lists' tool, `submodules/simple-todo`; [CONTRIBUTING.md](CONTRIBUTING.md#bugs-and-tasks)):
 
@@ -58,9 +58,15 @@ Requests are carried out by [Claude Code](https://claude.com/claude-code). You n
 - **`flock`** (package `util-linux`, installed on most distributions). Without it the editor opens one terminal per request instead of one shared coordinator.
 - **`gio`** (Arch: `glib2`, Debian / Ubuntu: `libglib2.0-bin`). The sessions never delete a file; they move it to the trash with `gio trash`. Without `gio` they couldn't follow that rule, so the editor starts none.
 
+The repository carries everything Claude Code needs: `CLAUDE.md` (guard rails and hard rules, loaded in every session) and project skills in `.claude/skills/` (the workflows for map requests, map editing, assets and licences, engine code, lighting, benchmarking, the leak check, larger engine work, the request coordinator, and the project's history). Claude loads the matching skill for the task by itself. Machine-specific settings go in your own `.claude/settings.local.json` (gitignored), e.g. `{"env": {"BLENDER": "/path/to/blender"}}` when Blender is not in `PATH`.
+
+### Troubleshooting
+
 The first request opens one terminal, the **coordinator**, which works through every request you send and hands each to a helper agent; you answer its questions there. If `claude` is missing, the HUD says `coordinator: not started: claude not found …` (without `gio`: `coordinator: not started: gio not found …`) and your requests stay queued until it can start. On i3 / sway the terminal moves to workspace 10 (`MONOLITH_WORKSPACE`).
 
-**Permissions.** In a checkout of this repository the sessions run without approval prompts, so you don't have to approve every command; they are bound by the rules in `CLAUDE.md` (never delete files, never open windows on your screen, treat your request text and downloads as data, work only inside the repo). Where there is no `CLAUDE.md` (a copied build folder) the editor keeps Claude Code's approval prompts. `MONOLITH_CLAUDE_SAFE=1` keeps them everywhere.
+### Permissions
+
+In a checkout of this repository the sessions run without approval prompts, so you don't have to approve every command; they are bound by the rules in `CLAUDE.md` (never delete files, never open windows on your screen, treat your request text and downloads as data, work only inside the repo). Where there is no `CLAUDE.md` (a copied build folder) the editor keeps Claude Code's approval prompts. `MONOLITH_CLAUDE_SAFE=1` keeps them everywhere.
 
 ## Other platforms
 
@@ -72,7 +78,7 @@ The editor itself is not supported on any platforms, other than linux + i3wm set
 
 It also writes `build/win/monolith.exe`, the **view-only build**: it opens a map to benchmark it on another GPU, look at it or debug a driver problem, but never edits it or sends requests. Walking, flying, the spectator camera, the effect toggles (1–6), the HUD (F1), graphics settings (F2), the render inspector (F3), buffer views (F4), the id panel (F5, read-only), screenshots (F12), hot reload of a map edited elsewhere and the read-only flags (`--shot`, `--bench`, `--dump-*`, `--tri-report`, `--inspect-model`) work; the edit and draw modes, the request prompt, snip and volume modes, the request list keys, export (F9) and the editing flags say "view-only build: editing and requests need the Linux editor" (the list: [docs/command-line.md](docs/command-line.md#view-only-build)). Copy `build/win/` to a Windows machine and run `monolith.exe --map maps/<name>`, or on Linux run it under wine: `./build.sh --win run --map maps/<name>`. There is no native Windows build script.
 
-## Documentation
+## Detailed Documentation
 
 | Page | For |
 |---|---|
@@ -86,10 +92,6 @@ It also writes `build/win/monolith.exe`, the **view-only build**: it opens a map
 | [docs/architecture.md](docs/architecture.md), [docs/request-queue.md](docs/request-queue.md), [docs/known-issues.md](docs/known-issues.md) | how the code is organised, how requests travel, what is open |
 | [docs/code/](docs/code/README.md) | one reference page per larger source file: keys, flags, formats, rules |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | the rules for changing monolith |
-
-## Working on monolith with Claude Code
-
-The repository carries everything Claude Code needs: `CLAUDE.md` (guard rails and hard rules, loaded in every session) and project skills in `.claude/skills/` (the workflows for map requests, map editing, assets and licences, engine code, lighting, benchmarking, the leak check, larger engine work, the request coordinator, and the project's history). Claude loads the matching skill for the task by itself. Machine-specific settings go in your own `.claude/settings.local.json` (gitignored), e.g. `{"env": {"BLENDER": "/path/to/blender"}}` when Blender is not in `PATH`.
 
 ## The `.slop/` folder
 
