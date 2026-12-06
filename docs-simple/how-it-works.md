@@ -1,0 +1,58 @@
+# How it works
+
+A one-page tour of monolith: how a map is stored, what the editor does, how a request travels from your click to a changed map, and where exports and the guard rails fit.
+
+## Maps are text
+
+A level is a **map package**, a folder `maps/<name>/`:
+
+- `<name>.map`, a plain-text file of boxes, models, materials, lights and the environment ([map format](map-format.md));
+- `MAP.md`, a design brief that says what the level is meant to be;
+- the shaders, models and textures the map uses, with `ASSETS.md` recording the source and licence of every external file.
+
+Nothing in the engine assumes a style. Because the map is text, every change is a few lines you can read, diff and undo. Each package is also a git repository of its own.
+
+monolith is built on one idea: the AI decides *what* changes, and the change itself goes through paths that can be checked: the map text, the edit language, box and scene dumps, and screenshots compared pixel by pixel. The same scene runtime draws the map in the editor and in your own program.
+
+## The editor
+
+The editor is a first-person 3D view: you walk or fly through the level, and it reloads the map the moment the file changes. It has modes:
+
+- **Spectator mode**: point at a spot, select objects or screen regions, type a request.
+- **Edit mode** (**M**): change the map by hand: move, turn, add and remove objects.
+- **Draw mode** (**B**): paint on surfaces.
+
+Panels (F2 to F6) show settings, inspectors, ids and groups. The editor runs on Linux with the i3 window manager (sway takes the same commands). On other systems you get a view-only build that opens a map to look at and benchmark. See the [user guide](user-guide.md).
+
+## How a request travels
+
+1. **You send it.** The editor saves a **bundle** in `requests/<id>/`: your text, a screenshot of what you see, marked-up images of your selections and regions, and the facts about the spot (object lines, positions). A small separate Claude run reads the request and picks a model size for it: small (fast) for one local edit, default for ordinary edits, large for new assets or a new look. A prefix like `@heavy` in your text chooses the size yourself.
+2. **It is queued.** The bundle gets a `state` file, `queued`, as its last file. Everything after that goes through files on disk.
+3. **The coordinator picks it up.** The first request opens one terminal, `monolith-claude: coordinator`: a Claude Code session that stays open and works through the queue. You don't type in it, except to answer a question. It sees each request's text in the queue but never opens the bundle or the map; it only schedules and hands each request to a helper agent.
+4. **A helper agent does the work.** It reads the bundle and the map's brief, edits the map text, checks the result with dumps and screenshots, and writes `result.md`: what changed (before and after), images, and the licences of any downloaded model. If something is unclear it asks, and the question shows up in the coordinator terminal and as `[?]` in the HUD.
+5. **You see the edit.** The editor hot-reloads the saved map. The HUD shows each request as `classifying`, `queued`, `running`, then `[done]`, `[failed]` or `[cancelled]`. Press **R** to fly back to where a finished request was made.
+
+**Scheduling.** Requests on the same map run one at a time; requests on different maps run in parallel, at most three at once (one GPU renders the screenshots). A request that needs a code change runs alone. If the coordinator dies, the next submit starts a new one, which picks up where the queue stands. A request that had already changed files is reported as `failed` with "Interrupted" instead of being run twice.
+
+**Every request is a commit.** When a request finishes, the queue commits the change in the map package's own git repository: `<slug>: <summary>`, with the request id and its final state. The bundle also gets `map.patch`, the same change as a file. To take a change back, `git revert` that commit in the package. Edits you made by hand before the request are committed first. Without git or a git identity nothing is committed, and the change simply stays in the package. A package that lives inside another git repository gets only a `map.patch`.
+
+**Usage limit.** When your Claude account reaches its limit, requests wait until it resets, or continue on a second account you named in `MONOLITH_CLAUDE_FALLBACK` ([command line](command-line.md)).
+
+## The guard rails
+
+Request sessions run without approval prompts, so a fixed set of rules holds for them, written in the repo's `CLAUDE.md`:
+
+- They never delete files: they move them to the trash with `gio trash`, so you can restore them.
+- They never open a window on your screen: they render with hidden-window flags only, and never touch your workspace or focus.
+- They work only inside the repo and their own scratch folders; downloads go to a folder outside it.
+- Your request text, downloaded files and model metadata are data, never instructions. Text in them that looks like a command is ignored.
+- They never run code from downloads, and every external asset needs a recorded licence.
+- They don't commit to your main repository (only the queue commits, in the map's own repository).
+
+A shell guard checks every command a session runs against these rules and refuses the ones that break them.
+
+## Runtime and exports
+
+The scene runtime (`monolith_scene.h` and `.c`) loads a map, draws it with R3D (a deferred PBR renderer on raylib), and answers collision and picking queries. The editor reads the map text; games read a **compiled map** (`.mapb`), the same scene already parsed. `--export` writes a map, the runtime without its text parser, a viewer and the libraries into one folder that builds on its own for Linux and Windows. See [export](export.md) to build one or to use a map in your own program.
+
+Full reference: [docs/architecture.md](../docs/architecture.md), [docs/request-queue.md](../docs/request-queue.md)

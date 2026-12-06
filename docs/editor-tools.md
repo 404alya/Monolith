@@ -1,5 +1,7 @@
 # Editor tools: world points, 3D snips, sketches, groups as units, shapes
 
+Short version for people: [docs-simple/editor-tools.md](../docs-simple/editor-tools.md).
+
 The design note of the round of 2026-11-27 (as [request-queue.md](request-queue.md) is for the queue): the interfaces several parts of the code share, written before the code. Five features:
 
 1. **World points in empty space**: volume corners, barrier clicks and shape placement can land in the air, on a *work plane* (§1).

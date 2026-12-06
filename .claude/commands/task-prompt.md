@@ -22,4 +22,4 @@ A task prompt for a new round only needs what is new; the `large-engine-work` sk
 
 **Plain words, no jargon:** headings and steps say what happens ("Migrate the repo's maps with the skill"), not a slang name for it ("Dogfood", "smoke test", "wire up", "happy path"). Use the project's own terms (map package, bundle, `--shot`) and say the rest literally.
 
-When a round is finished, move what it taught into the matching skill (and `docs/` where people need it) and its reasons into the `project-history` skill; don't keep the task prompt as an instruction file.
+When a round is finished, move what it taught into the matching skill (and the full page in `docs/`, plus its short page in `docs-simple/` when something a user sees changed) and its reasons into the `project-history` skill; don't keep the task prompt as an instruction file.

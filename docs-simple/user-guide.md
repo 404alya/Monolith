@@ -1,0 +1,99 @@
+# User guide
+
+How to move through a map, point at things, send requests and follow them, use the panels, and tune the graphics. First time here? Start with [getting started](getting-started.md). Terms: [glossary](glossary.md).
+
+## Getting around
+
+Keys depend on the mode: **R**, **G**, **S**, **1**–**6** and others mean one thing in walk and spectator mode, another in [edit mode](editor-tools.md) and [draw mode](painting.md). The Esc keybindings panel shows each mode's keys.
+
+The editor starts in **walk mode** at the map's spawn point. The HUD shows state (mode, effects, selection, unsaved edits), not keys: press **Esc** with nothing to close and click **See keybindings** for every key, one section per mode (type to search, ←/→ change section).
+
+| Key | Action |
+|---|---|
+| **WASD** + mouse | walk and look; **Shift** runs, **Space** jumps |
+| **F** | fly with no collision: Space up, Ctrl down, Shift ×4 |
+| **Tab** | spectator mode and back |
+| **1**–**6** | toggle volumetric fog, distance fog, SSAO, SSIL, bloom, sun (relative to what the map sets) |
+| **F1** / **F2** | hide the HUD / graphics settings |
+| **F3**, **Shift+F3**, **F4** | render inspector (below) |
+| **F5** / **F6** | id panel / groups panel (below) |
+| **F9** | export the open map to `export/<map>-<stamp>/` ([export](export.md)) |
+| **F12** | screenshot into `screenshots/` |
+
+In **spectator mode** you fly freely: WASD + mouse, **E** / **Q** (or Space) up and down, the wheel sets the speed (1–400 m/s), Shift ×4, Alt ×0.25. **←** / **→** fly to the previous / next viewpoint of the map. **P** prints and copies the view as `--pos … --look …`, handy for a `viewpoint` line. **G** moves the walking player to the camera. **O** shows or hides barriers (invisible walls).
+
+The map reloads whenever one of its files changes, whether you or Claude edited it. The HUD says `map reloaded (N boxes)`, or shows the parse error in red; the previous version stays loaded until the file is valid again.
+
+## Pointing at things and sending a request
+
+All of this happens in spectator mode.
+
+| Input | Action |
+|---|---|
+| Crosshair | outlines the object under it; the HUD shows its group, material, map line, id and distance |
+| Click / **Shift**+click | select the object / add or remove it |
+| **Ctrl**+click | select the object's whole group |
+| Right click | clear the selection |
+| **C** | snip mode: the view freezes; drag a rectangle over the screen (Shift+drag adds one); **D** switches to the pen |
+| **V** / **Shift+V** | volume mode: mark boxes in the world / a volume from the selection |
+| **M** | edit mode: change the map by hand |
+| **B** | draw mode: paint on surfaces |
+| **Ctrl+Z** / **Ctrl+Shift+Z** | undo / redo a manual edit |
+| **Ctrl+S** | save manual edits to the map file |
+| **Enter** | open the prompt box |
+
+Snips, the pen, volumes and the 3D snip are described in [editor tools](editor-tools.md#pointing-in-more-ways-snips-sketches-volumes).
+
+Press **Enter**, type what you want ("plant three more pines along the path", "hang a neon sign over each of these stalls") and press **Enter** to send. **Shift+Enter** starts a new line, **Esc** cancels. "This" and "here" mean what the crosshair points at, "these" the selection, a rectangle "this area", a volume "this space" (V1, V2, ...). Start with `@fast`, `@default` or `@heavy` to choose the Claude model tier; otherwise a small classifier picks it (`MONOLITH_CLASSIFIER=off` turns it off).
+
+A request needs the map file to show what you see. With unsaved manual edits, **Enter** sends nothing and says so; **Ctrl+S** in the prompt box saves and sends.
+
+## What happens next
+
+The editor saves the request, with screenshots and what it knows about the spot, into `requests/<id>/` and queues it. The first request opens the **coordinator**, a Claude Code terminal that takes requests one by one (several at once on different maps) and hands each to a helper agent. When the edit is saved, the running editor reloads it.
+
+The HUD numbers your requests: `classifying`, `queued`, `running`, `[?]` (a question waits for you in the coordinator's terminal; answer there), then `[done]`, `[failed]` or `[cancelled]` for 20 seconds. The list survives an editor restart.
+
+| Key | Action |
+|---|---|
+| **R** | fly back to where the last finished request was made |
+| **K** / **Shift+K** | take the latest / all finished requests off the list |
+| **Ctrl+K**, then a number | finished: off the list; queued: cancel; running: press the number again within 3 s to cancel |
+| **Ctrl+Shift+K** | close the coordinator's terminal |
+
+In the coordinator's terminal you can also type `status`, `pause` / `resume`, `cancel <name>` or `stop`. Each finished request leaves a `result.md` in its folder. A request that changed C code says "restart needed".
+
+**Every request is a commit** in the map package's own git repository, `<slug>: <summary>`; your hand edits before it are committed first. Read one with `git -C maps/<name> log -p -1`; take it back with `git -C maps/<name> revert <commit>`. If Claude's usage limit is reached, a second account can take over (`MONOLITH_CLAUDE_FALLBACK`, [command line](command-line.md)). How it works inside: [how it works](how-it-works.md).
+
+## Render inspector (F3, Shift+F3, F4)
+
+Off by default; shows what the renderer draws. **F3** cycles outlines: by material, by shader, by draw kind, off. **Shift+F3** opens a panel of every material and shader with its draws and triangles: type to filter, **Space** hides or shows the selected one, **I** shows it alone. **F4** cycles buffer views (albedo, normal, SSAO, bloom, ...); **Shift+F4** goes back.
+
+## Id panel (F5) and groups panel (F6)
+
+**F5** lists every map line with an `id n` prefix: type to filter, **Enter** flies to the line's objects and selects them, **Delete** removes the id only, **Shift+Delete** removes the objects. **Ctrl+I** gives the selected line an id.
+
+**F6** lists every group by name, sorted by area (the text before `": "`). **Enter** selects the group and flies to it; **Ctrl+R** renames, **Delete** twice deletes, **Ctrl+D** duplicates, **Ctrl+N** makes a group from the selection, **Ctrl+G** puts the selection into the highlighted group. These are manual edits like any other (undo, **Ctrl+S**). More in [editor tools](editor-tools.md#groups-as-units).
+
+## Graphics settings (F2)
+
+Use the arrow keys or the mouse; values that differ from the preset are pink. **Esc** or **F2** closes and saves to `~/.config/monolith/settings.ini`. **The map is the source of the look:** every setting is relative to it, **ultra** shows the map exactly, and an effect the map turns off stays off.
+
+| Preset | What it trades |
+|---|---|
+| ultra | nothing |
+| high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting |
+| medium | high + half the fog steps, 4096 shadow map |
+| low | no AO, no bloom, no SSR, half the fog steps, 2048 shadow map |
+
+**Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) and **Barrier overlay**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
+
+## The view-only build
+
+On any system but Linux (`build/win/monolith.exe`, built with `./build.sh --win`) monolith only opens a map to benchmark, look at and debug it: walking, flying, viewpoints, 1–6, F1–F6 (read-only), F12, selecting and hot reload work. Editing, painting, requests and export say "view-only build: editing and requests need the Linux editor".
+
+## Making maps
+
+A map is a folder in `maps/` ([map format](map-format.md)). Create one with `./build/linux/monolith --new-map <name>` or `/new-map <name> <description>` in Claude Code, then open it with `--map maps/<name>`; describe it in your first request and Claude builds to the brief. You can also edit the `.map` file in any editor; it reloads on save. A map from an older monolith won't load: run `/migrate-map <package>` in Claude Code. To use a map in your own program: F9 or `--export` ([export](export.md)).
+
+Full reference: [docs/user-guide.md](../docs/user-guide.md)

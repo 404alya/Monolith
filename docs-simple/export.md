@@ -1,0 +1,92 @@
+# Export and your own program
+
+How to turn a map into a self-contained folder that builds on its own, how to update only part of a game's files, what a compiled map is, and how to load a map in your own raylib + R3D program.
+
+## Exporting a map
+
+Press **F9** in the editor (the open map goes to `export/<map>-<stamp>/`), or run it without a window:
+
+```sh
+./build/linux/monolith --map maps/<name> --export /path/to/out
+```
+
+Before your first export, run `./build.sh` (and `./build.sh --win` for Windows) in the repo, so the prebuilt libraries the export ships are current; a target whose libraries are missing or stale is left out. The export checks every file the map uses first. A missing file stops it and nothing is written. The folder is only put in place when it is complete. The export needs the repo, so a copied build folder can't export. The editor that writes it runs on Linux only; the view-only build refuses F9. An older map must be migrated first (`/migrate-map <package>` in Claude Code).
+
+| In the folder | What |
+|---|---|
+| `<name>/` | the map package: `<name>.mapb` (the compiled map the program loads), `<name>.map` (its source, never read by the program), `MAP.md`, `ASSETS.md`, every texture, model and shader it uses, with their licence files |
+| `monolith_scene.h`, `monolith_scene.c` | the scene runtime, without the map text parser: it reads only compiled maps |
+| `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen |
+| `build.sh`, `nob.c`, `nob.h`, `cmake/` | the one-step build |
+| `r3d/`, `prebuilt/` | the patched R3D the map was made with, and its libraries already built |
+| `LICENSES/`, `README.md` | licence texts, and a README with the build steps |
+
+## Building the export
+
+Copy the folder to the machine that will build it (or stay on this one), go into it and build:
+
+```sh
+cd export/<map>-<stamp>     # or the folder you gave --export
+./build.sh                  # Linux   -> build/linux/viewer
+./build.sh --win            # Windows -> build/win/viewer.exe, cross-compiled with MinGW-w64
+                            #   (Arch: mingw-w64-gcc, Debian / Ubuntu: gcc-mingw-w64)
+./build/linux/viewer        # run it
+```
+
+The result is a viewer that draws the map as monolith does; the map package is copied next to the program, so `build/linux/` (or `build/win/`) can be moved anywhere as it is. With the prebuilt libraries you need only a C compiler, the C++ runtime and (on Linux) libGL and X11, and the link takes seconds. If the prebuilt libraries don't link on your system, `build.sh` builds R3D from source; that needs cmake 3.22 or newer, python3, a C++ compiler and the X11 and GL development headers. Windows builds are only compile-checked, not run by tests.
+
+An export keeps working when monolith changes later. To update it, export the map again; don't copy a new runtime or `.mapb` into an old export.
+
+## Exporting only a part
+
+To update a game that already has its own build, write only what it needs, straight into its folders:
+
+```sh
+monolith --export game/src --export-only runtime
+monolith --map maps/<name> --export game/assets --export-only map
+```
+
+| Part | Writes |
+|---|---|
+| `map` | `<name>/`: the compiled map, source, assets |
+| `runtime` | `monolith_scene.h`, `monolith_scene.c` (needs no map) |
+| `viewer` | `viewer.c` and its build files |
+| `r3d` | `r3d/` and `prebuilt/` |
+| `licences` | `LICENSES/` |
+
+`--export-only` takes a comma list (`runtime,map`). `--export` can be given several times in one command (each with its own `--export-only`); the command is all or nothing. A folder that isn't empty is refused unless you add `--export-overwrite`: then only the paths the export writes are replaced, and the old ones are moved (not deleted) to `<dir>.replaced-<date>_<time>/` next to it, so you can trash that folder once the new files work.
+
+Keep the runtime and the map from the same monolith: a runtime reads only compiled maps of its own version. Build against the patched R3D with `-DMS_PATCHED_R3D`; against upstream R3D, without it (the export's README explains).
+
+## Compiled maps
+
+The editor works on the map text (`<name>.map`). Programs that only play a map load a **compiled map** instead: `<name>.mapb`, a binary file with the scene already parsed. A game build of the runtime has no text parser and can't read a `.map`.
+
+```sh
+./build/linux/monolith --map maps/<name> --compile maps/<name>/<name>.mapb
+```
+
+The export compiles for you. Compile again whenever the map text changes, and whenever monolith's compiled-map version changes: a `.mapb` from another monolith is refused with a message to compile it again. A failed compile leaves no half file. In the editor a compiled map loads for viewing, but edits and requests need the text. Keep the `.mapb` next to its package (paths inside are package-relative); packages made with `--new-map` already ignore it in git.
+
+## Using a map in your own program
+
+The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors). Copy `monolith_scene.h/.c` and the package folder into your project and call, in this order:
+
+1. `InitWindow`, `R3D_Init`, then `MS_InitRenderer`.
+2. `MS_Load(path, NULL)` with the package folder (it opens the `.mapb`).
+3. `MS_ApplyEnvironment(scene)`, optionally `MS_ApplyQuality`, then `MS_ApplyRenderResolution(scene, w, h)`.
+4. Every frame: `MS_Draw`, or `MS_PushLights` and `MS_DrawGeometry` inside your own `R3D_Begin` and `R3D_End`.
+5. At exit: `MS_Unload` before `R3D_Close`, then `MS_ClearError`.
+
+A failed `MS_Load` returns NULL and `MS_LastError()` says why (`file: message`). Other calls you will use:
+
+| Call | For |
+|---|---|
+| `MS_Collides(scene, box)` | does a box hit a collider? (walls, floors) |
+| `MS_Raycast(scene, origin, dir, maxDist)` | what a ray hits |
+| `MS_FindEntity`, `MS_FindMovable`, `MS_FindGroupById` | find an object by the id the map gives it |
+| `MS_SetMovablePose`, `MS_SetGroupPose` | turn a door or gate about its hinge, every frame |
+
+Use a single-sampled window (no `FLAG_MSAA_4X_HINT`): R3D smooths the image itself, and a 4x multisampled window shows black on some drivers. The header `runtime/monolith_scene.h` documents every call. Doors and other movable objects: [movable objects](movable-objects.md).
+
+Full reference: [docs/export.md](../docs/export.md), [docs/compiled-map.md](../docs/compiled-map.md)

@@ -1,5 +1,7 @@
 # Glossary
 
+Short version for people: [docs-simple/glossary.md](../docs-simple/glossary.md).
+
 Terms used across these pages, in alphabetical order.
 
 **AO volume, baked AO** (`--ao baked`): ambient occlusion computed once per map load into a 3D texture around the boxes, instead of per frame (SSAO / SSIL). Cheaper and stable when the camera turns; a quality trade-off used by the high and medium presets.

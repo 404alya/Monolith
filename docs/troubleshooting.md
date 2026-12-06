@@ -1,5 +1,7 @@
 # Troubleshooting
 
+Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubleshooting.md).
+
 ## Building
 
 **The first `./build.sh` fails in R3D, raylib or assimp.** The full log is in `submodules/r3d/build-linux/monolith-build.log` (Windows: `build-mingw/`). Usually a missing package: see the install lines in the [README](../README.md). After installing it, run `./build.sh` again; to force a fresh configure, move `submodules/r3d/build-linux` out of the way.

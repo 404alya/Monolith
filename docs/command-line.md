@@ -1,5 +1,7 @@
 # Command line
 
+Short version for people: [docs-simple/command-line.md](../docs-simple/command-line.md).
+
 Every flag and environment variable of `monolith` (Linux: `./build/linux/monolith`; the view-only Windows build `build\win\monolith.exe` takes the ones it doesn't refuse, [below](#view-only-build); the debug, LeakSanitizer and profiling builds of `./build.sh debug|lsan|profile` in `build/linux-<mode>/` take the same flags). The complete reference, kept beside the code, is [code/main.md](code/main.md) (the keys, every flag and the environment variables of `src/main.c`); where this page and the code differ, the code decides. Timings quoted below were measured on an RTX 4050 Laptop GPU: a rough guide only, your machine's will differ. Keys and mouse: [user-guide.md](user-guide.md). "Patch N" means a local change to R3D ([glossary.md](glossary.md)).
 
 The build itself: `./build.sh [run [args] | debug | lsan | profile]`, `./build.sh --win [run [args]]`, `./build.sh --tools [name…]` (the programs in `tools/`: `build/tools/<name>` and `build/run-sh.o`, only what is missing or older than its source; the plain build doesn't build them), `./build.sh examples [--win | test | lsan]` and `./build.sh test [name…] [-- args]` (the unit tests); every mode is described at the top of `nob.c` ([architecture.md](architecture.md) §8 for the tools).

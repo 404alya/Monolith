@@ -1,5 +1,7 @@
 # User guide
 
+Short version for people: [docs-simple/user-guide.md](../docs-simple/user-guide.md).
+
 How to walk through a map, point at things, send requests to Claude Code and follow them, tune the graphics, and make new maps. Building monolith: [README](../README.md). Every flag and environment variable: [command-line.md](command-line.md). Unfamiliar terms: [glossary.md](glossary.md); problems: [troubleshooting.md](troubleshooting.md).
 
 ## Getting around

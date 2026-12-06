@@ -1,5 +1,7 @@
 # Model library: a local catalog searched by meaning
 
+Short version for people: [docs-simple/model-library.md](../docs-simple/model-library.md).
+
 Status: design note for the round of 2026-11-20, approved by the developer on the same day. Implementation notes are added as the phases are merged.
 
 A request that needs a model used to search Poly Haven, Kenney or Poly Pizza on the web, pick a result and download it. Now the search runs against **`library/library.db`**, a SQLite catalog that ships with the repo. It has one row per model from Poly Haven, Kenney, Polyfork and Poly Pizza, holding the model's links, licence, file hash, measured facts and our own descriptions, plus three embedding vectors and a keyword index. **No model file is stored in the repo**: Poly Haven and Polyfork and Poly Pizza files stay at their sources, and Kenney zips stay in a local cache on the developer's machine (§2). A model is downloaded only when a map uses it, by `tools/fetch_asset.py`, which checks the file against the hash in the catalog row.

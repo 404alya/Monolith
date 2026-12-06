@@ -1,5 +1,7 @@
 # Pivots and movable objects
 
+Short version for people: [docs-simple/movable-objects.md](../docs-simple/movable-objects.md).
+
 The design note of the round of 2026-12-05: where a map says the point an object or a group turns about (its **pivot**), how a game turns it there at run time (**movable units**), and **group ids**, so game code names a group by a number that survives a rename. The example throughout is a door whose pivot is its hinge edge, which the game swings open.
 
 Why it is in the map: the hinge is a design decision, so it belongs in the text (deterministic, checkable in dumps, moved by the editor's edits with the object), not in hand-written offsets in the game. Doors, gates, lids, drawbridges and platforms are where levels meet game code.

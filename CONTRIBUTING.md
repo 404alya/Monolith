@@ -1,6 +1,6 @@
 # Contributing
 
-The rules for changing monolith, whether you write the change yourself or with Claude Code. Claude follows the same rules from `CLAUDE.md` and the skills in `.claude/skills/`; this page states them for people. How the code is organised: [docs/architecture.md](docs/architecture.md).
+The rules for changing monolith, whether you write the change yourself or with Claude Code. Claude follows the same rules from `CLAUDE.md` and the skills in `.claude/skills/`; this page states them for people. The documentation comes in two sets: the short pages for people in [docs-simple/](docs-simple/README.md), and the complete reference in `docs/` and `docs/code/`, which Claude Code reads and which holds every detail. How the code is organised: [docs/architecture.md](docs/architecture.md).
 
 ## A code change is done when
 
@@ -8,7 +8,7 @@ The rules for changing monolith, whether you write the change yourself or with C
 2. **The leak check passes:** `build/tools/leakcheck` ends with `leakcheck: OK: zero leaks of ours` (about 5 minutes, hidden windows only). After larger changes also `build/tools/leakcheck --asan`.
 3. **Every map looks the same**, unless changing the look is the point of the change: identical box lists (`--dump-boxes`) and pixel-identical `--shot` images of each map's viewpoints, before vs. after. A change that alters the look is presented as a trade-off (behind a setting, with before / after images) and needs the maintainer's approval.
 4. **The tests that cover it pass:** `build/tools/test-coordinator` for the launcher and request queue; `--reload-test`, `--shot` and the dump flags for the loader and renderer ([command-line.md](docs/command-line.md)).
-5. **The docs say what the code does:** `docs/code/main.md` (controls and flags) and the `docs/code/` page of each source file you changed, the pages in `docs/`, and the skill in `.claude/skills/` whose workflow changed.
+5. **The docs say what the code does:** `docs/code/main.md` (controls and flags) and the `docs/code/` page of each source file you changed, the pages in `docs/`, the short page in `docs-simple/` whenever something a user sees changes (a key, a flag, a map statement, a workflow), and the skill in `.claude/skills/` whose workflow changed.
 
 Map-only changes (a `.map` file, `MAP.md`, a package's shaders, models, textures) need none of the builds or the leak check: the editor reloads the package while it runs.
 
@@ -69,4 +69,9 @@ Code navigation (go to definition, find references, symbol search, call hierarch
 
 ## Docs
 
-`README.md` and `docs/` are written for people: describe what the software does and how to use it, without instructions to an AI assistant or session history. Workflows and lessons for Claude Code go into a skill in `.claude/skills/`; measurements into `.claude/skills/benchmarking/measurements.md`, labelled with the machine.
+There are two sets of documentation, and both describe what the software does and how to use it, without instructions to an AI assistant:
+
+- **`docs-simple/`, the short pages for people:** what a feature is, how to use it, the keys and flags you need, short examples. No history, dates, implementation notes or source-file names. Update the page whenever something a user sees changes (a key, a flag, a map statement, a workflow); each page ends with a link to its full page.
+- **`docs/` and `docs/code/`, the complete reference:** every detail, the design behind it and its implementation notes; Claude Code reads these. Keep their paths: program output, map packages and code comments name them. Each `docs/` page with a short version links to it under its title.
+
+`README.md` sends readers to `docs-simple/` first. Workflows and lessons for Claude Code go into a skill in `.claude/skills/`; measurements into `.claude/skills/benchmarking/measurements.md`, labelled with the machine.

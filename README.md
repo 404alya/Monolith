@@ -4,9 +4,11 @@ An **AI-assisted map designer** for 3D levels of any style. You fly through a le
 
 [![Monolith demo](https://assets.notfound404.dev/2026-11-14%2015-31-33-clean-intro-thumbnail.png)](https://assets.notfound404.dev/2026-11-14%2015-31-33-clean-intro.mp4)
 
+New to monolith? Start with the [short documentation](docs-simple/README.md): getting started, the editor, the map format and export, one short page each.
+
 ## How it works on the surface
 
-Claude decides *what* changes; how it is changed is **deterministic**. The map is plain text, edits go through a small edit language. Monolith follows the [No AI Slop manifesto](https://www.slopmanifesto.com/): a person can decide every change to how a scene looks, and anything a tool can check (warnings, leaks, shaders, pixels) is left to the tool. `--export` turns a map into plain C11 for your own game, held to the same rules as the editor without editor code. ([docs/export.md](docs/export.md)).
+Claude decides *what* changes; how it is changed is **deterministic**. The map is plain text, edits go through a small edit language. Monolith follows the [No AI Slop manifesto](https://www.slopmanifesto.com/): a person can decide every change to how a scene looks, and anything a tool can check (warnings, leaks, shaders, pixels) is left to the tool. `--export` turns a map into plain C11 for your own game, held to the same rules as the editor without editor code ([export](docs-simple/export.md)).
 
 Monolith is the editor and the viewer. It is written in plain C11 on [raylib](https://www.raylib.com/) 5.5 and [R3D](https://github.com/Bigfoot71/r3d) 0.10 (deferred PBR: shadows, ambient occlusion, fog, volumetric fog, bloom, procedural sky). A level is a **map package** in `maps/<name>/`: a plain-text `.map` file of boxes, models, materials, lights and environment, a `MAP.md` design brief that keeps every edit in the map's style, and the map's shaders, models and textures. The scene runtime (`runtime/monolith_scene.h/.c`) also loads a package in any other raylib + R3D program, so a map can ship in your own game.
 
@@ -47,7 +49,7 @@ The output folder is self-contained: copy or zip it as it is. You need an OpenGL
 
 In Claude Code in this repository, `/new-map my_level a foggy pine forest at dusk` does the second step and also writes the map's brief and sets its sky, sun, fog and ground colour from the description.
 
-Without `--map` monolith opens its default map, `maps/monolith`, which is kept outside this repository: on a fresh clone it says `cannot load the map`, so always pass `--map`. Press **TAB** for spectator mode, aim, and press **Enter** to type a request. The [user guide](docs/user-guide.md) explains the keys, the request list and what to expect.
+Without `--map` monolith opens its default map, `maps/monolith`, which is kept outside this repository: on a fresh clone it says `cannot load the map`, so always pass `--map`. Press **TAB** for spectator mode, aim, and press **Enter** to type a request. The [user guide](docs-simple/user-guide.md) explains the keys, the request list and what to expect.
 
 ## Setting up requests
 
@@ -76,24 +78,30 @@ The editor itself is not supported on any platforms, other than linux + i3wm set
 
 ### Windows
 
- The Windows build is for the exported code: `./build.sh --win` cross-compiles on Linux with MinGW-w64 (Arch: `mingw-w64-gcc`; Debian / Ubuntu: `gcc-mingw-w64`) and builds the static Windows libraries that every `--export` ships in `prebuilt/win/lib/`, and it compile-checks the runtime for Windows. An export then builds for Windows with its own `./build.sh --win` ([docs/export.md](docs/export.md)), the examples with `./build.sh examples --win` ([examples/README.md](examples/README.md)).
+ The Windows build is for the exported code: `./build.sh --win` cross-compiles on Linux with MinGW-w64 (Arch: `mingw-w64-gcc`; Debian / Ubuntu: `gcc-mingw-w64`) and builds the static Windows libraries that every `--export` ships in `prebuilt/win/lib/`, and it compile-checks the runtime for Windows. An export then builds for Windows with its own `./build.sh --win` ([export](docs-simple/export.md)), the examples with `./build.sh examples --win` ([examples/README.md](examples/README.md)).
 
 It also writes `build/win/monolith.exe`, the **view-only build**: it opens a map to benchmark it on another GPU, look at it or debug a driver problem, but never edits it or sends requests. Walking, flying, the spectator camera, the effect toggles (1–6), the HUD (F1), graphics settings (F2), the render inspector (F3), buffer views (F4), the id panel (F5, read-only), screenshots (F12), hot reload of a map edited elsewhere and the read-only flags (`--shot`, `--bench`, `--dump-*`, `--tri-report`, `--inspect-model`) work; the edit and draw modes, the request prompt, snip and volume modes, the request list keys, export (F9) and the editing flags say "view-only build: editing and requests need the Linux editor" (the list: [docs/command-line.md](docs/command-line.md#view-only-build)). Copy `build/win/` to a Windows machine and run `monolith.exe --map maps/<name>`, or on Linux run it under wine: `./build.sh --win run --map maps/<name>`. There is no native Windows build script.
 
 ## Detailed Documentation
 
+The short pages for people, in [docs-simple/](docs-simple/README.md):
+
 | Page | For |
 |---|---|
-| [docs/user-guide.md](docs/user-guide.md) | using the editor: moving, selecting, requests, settings, making maps |
-| [docs/map-format.md](docs/map-format.md) | writing or reading a `.map` file and its design brief |
-| [docs/command-line.md](docs/command-line.md) | every flag and environment variable |
-| [docs/export.md](docs/export.md) | using a map in your own raylib + R3D program; [examples/README.md](examples/README.md) |
-| [docs/compiled-map.md](docs/compiled-map.md) | the compiled form games load (`<name>.mapb`, `--compile`) |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | when something doesn't start, render or answer |
-| [docs/glossary.md](docs/glossary.md) | the terms used in these pages |
-| [docs/architecture.md](docs/architecture.md), [docs/request-queue.md](docs/request-queue.md), [docs/known-issues.md](docs/known-issues.md) | how the code is organised, how requests travel, what is open |
-| [docs/code/](docs/code/README.md) | one reference page per larger source file: keys, flags, formats, rules |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | the rules for changing monolith |
+| [getting-started.md](docs-simple/getting-started.md) | install, build, open a map, send your first request |
+| [user-guide.md](docs-simple/user-guide.md) | moving around, selecting, requests and following them, panels, settings |
+| [editor-tools.md](docs-simple/editor-tools.md) | changing the map by hand (edit mode), snips, sketches, volumes, barriers |
+| [painting.md](docs-simple/painting.md) | painting on boxes and models (draw mode) |
+| [map-format.md](docs-simple/map-format.md) | writing or reading a `.map` file and its design brief |
+| [movable-objects.md](docs-simple/movable-objects.md) | doors and other parts that your game turns: pivots, groups, `movable` |
+| [model-library.md](docs-simple/model-library.md) | finding and adding a model; licences |
+| [export.md](docs-simple/export.md) | using a map in your own raylib + R3D program; compiled maps; [examples/README.md](examples/README.md) |
+| [command-line.md](docs-simple/command-line.md) | the common flags and settings |
+| [troubleshooting.md](docs-simple/troubleshooting.md) | when something doesn't build, start, render or answer |
+| [how-it-works.md](docs-simple/how-it-works.md) | the parts: map text, editor, requests, coordinator, runtime |
+| [glossary.md](docs-simple/glossary.md) | the terms used in these pages |
+
+The rules for changing monolith: [CONTRIBUTING.md](CONTRIBUTING.md). The complete reference is `docs/*.md` and [docs/code/](docs/code/README.md) (one page per larger source file): every key, flag and format, with the design and implementation notes behind them. Claude Code reads these; each short page links to its full page.
 
 ## The `.slop/` folder
 

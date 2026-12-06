@@ -1,5 +1,7 @@
 # Request queue and coordinator
 
+Short version for people: [docs-simple/how-it-works.md](../docs-simple/how-it-works.md).
+
 Every request goes through a queue on disk, worked through by one long-lived Claude Code session, the **coordinator**, which hands each request to a subagent. `MONOLITH_LAUNCH=per-request` switches to one terminal and session per request instead. The coordinator's own instructions are `.claude/skills/coordinator/SKILL.md`.
 
 ## 1. Parts

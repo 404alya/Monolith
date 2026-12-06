@@ -1,5 +1,7 @@
 # Known issues
 
+Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubleshooting.md).
+
 Open questions that need a decision, and what automated checks can't cover. Limitations by design are in [architecture.md](architecture.md) §6, GPU memory costs in §7.
 
 ## Open decisions

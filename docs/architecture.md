@@ -1,5 +1,7 @@
 # Architecture
 
+Short version for people: [docs-simple/how-it-works.md](../docs-simple/how-it-works.md).
+
 How monolith is built, for anyone reading or changing the code: the technology, the folder layout, the modules, the scene runtime, the request queue, and the known limitations. Keys and flags: [user-guide.md](user-guide.md), [command-line.md](command-line.md); the map format: [map-format.md](map-format.md). "R3D pitfall N" refers to section N of `.claude/skills/lighting-fog-shadows/r3d-pitfalls.md`, a list of R3D behaviours found by debugging (fog, shadows, caches, ambient light). It is kept with the Claude Code skills but is plain reading. The frame-time measurements behind the caches and presets are in `.claude/skills/benchmarking/measurements.md`, each labelled with the machine it was measured on.
 
 ## 1. What this is

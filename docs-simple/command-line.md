@@ -1,0 +1,45 @@
+# Command line
+
+The flags and environment variables you are likely to use. Run the editor as `./build/linux/monolith [flags]`; without `--map` it opens `maps/monolith`, which is not in the repo, so pass a map.
+
+## Flags by task
+
+| Task | Flag | What it does |
+|---|---|---|
+| Open | `--map <path>` | a package folder, a `.map` or a compiled `.mapb` (hot-reloaded) |
+| | `--view <n>` | start in spectator mode at viewpoint *n* (1-based) |
+| | `--pos x y z`, `--look yaw pitch` | start position (feet) and angles |
+| | `--quality low\|medium\|high\|ultra` | graphics preset for this run |
+| Create | `--new-map <name>` | make `maps/<name>/` (ground, default material, two viewpoints, `MAP.md`, own git repository) |
+| Check, no window | `--shot <file>` | render a picture in a hidden window (`--shot-size w h` sets the size) |
+| | `--dump-boxes <file>` | every box, and a full check of the map (exit 1 with `file:line: message` on an error) |
+| | `--dump-scene <file>`, `--dump-entities <file>` | models, lights, materials; every object with its id |
+| | `--inspect-model <file>` | bounds, meshes, materials of a model file |
+| Edit, no window | `--apply-edits <script>` | run an edit script on the `--map` file (it rewrites the map) |
+| Export, compile | `--export <dir>` | write a self-contained folder ([export](export.md)); with `--export-only <parts>` and `--export-overwrite` |
+| | `--compile <out.mapb>` | compile the `--map` text into a compiled map |
+| Benchmark | `--bench --headless` | frame times per viewpoint (`--bench-frames <n>`, `--note "…"`); run one at a time on a quiet machine |
+
+Flags that never open a visible window are `--shot`, the `--dump-*` flags, `--tri-report`, `--apply-edits`, `--inspect-model`, `--new-map`, `--export`, `--compile`, `--classify`, `--bake-surface`, and `--bench` with `--headless`. Anything else opens the editor. In a shell started by Claude Code (or another agent) the editor refuses to open a window unless you set `MONOLITH_ALLOW_WINDOW=1`.
+
+The view-only build (Windows) refuses the flags that edit a map or reach the AI (`--apply-edits`, `--new-map`, `--submit`, and similar); each prints a message and exits 1.
+
+## Environment variables
+
+Set these before starting the editor.
+
+| Variable | Meaning |
+|---|---|
+| `MONOLITH_TERMINAL` | terminal for the coordinator, e.g. `"kitty --single-instance"`; else `TERMINAL`, else the first of alacritty, kitty, foot, wezterm, xterm found |
+| `MONOLITH_CLAUDE` | path of the `claude` program (else `PATH`, then `~/.local/bin/claude`) |
+| `MONOLITH_CLAUDE_FALLBACK` | a second Claude account for when the first hits its usage limit, e.g. `CLAUDE_CONFIG_DIR=~/.claude-personal` (several accounts separated by `;`) |
+| `MONOLITH_LAUNCH` | `coordinator` (default) or `per-request` (one terminal per request) |
+| `MONOLITH_MODEL` | one model for every request (no automatic choice) |
+| `MONOLITH_WORKSPACE` | i3 / sway workspace for the terminal (default `10`; empty stays where it is) |
+| `MONOLITH_CLOSE_ON_EXIT` | `0` keeps the coordinator terminal open when you quit |
+
+## Settings file
+
+Graphics settings (F2) are saved in `~/.config/monolith/settings.ini` (under `$XDG_CONFIG_HOME` if set), one `key = value` per line. `--settings <file>` uses another file, and `--no-settings` reads and saves none: use it when the editor looks wrong or runs slowly after changing settings. `--settings-set key=value` changes and saves one setting. Shots, dumps and exports ignore the default file.
+
+Full reference: [docs/command-line.md](../docs/command-line.md), [docs/code/main.md](../docs/code/main.md)

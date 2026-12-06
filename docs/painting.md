@@ -1,5 +1,7 @@
 # Painting
 
+Short version for people: [docs-simple/painting.md](../docs-simple/painting.md).
+
 Draw mode (**B**) lets the developer paint on any box or model in the editor without a request and
 without leaving it. This is the design the development rounds work from, written in the same
 way as `docs/live-editing.md` (the working copy, live edits, undo, panels and verification flags that

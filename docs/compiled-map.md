@@ -1,5 +1,7 @@
 # Compiled maps
 
+Short version for people: [docs-simple/export.md](../docs-simple/export.md).
+
 A map's source is its text file, `<name>.map` ([map-format.md](map-format.md)), with the files it imports, if any (§2.10 there). The editor, hot reload, requests and manual edits all work on that text. Programs that only play a map (an export, the game-style examples) load a **compiled map** instead: `<name>.mapb`, a binary file with the scene already parsed. monolith writes it (`monolith --compile <out> --map <path>`, and `--export` does it for you). The scene runtime of a game build has no text parser at all: it reads fixed-size records into the scene's arrays, checks them, and continues with the same load steps as a text load (models, colliders, entities, GPU upload), so the scene renders the same pixels.
 
 Code: `runtime/monolith_scene.c`, region "Compiled maps" (records, `ReadCompiled`, `WriteCompiled`) and `MS_Compile`; `--compile` in `src/main.c`. Tests: `./build.sh test compiled`, `./build.sh test export_strip`. Sizes for scale: the default map's 2.0 MB of text compiles to 2.7 MB (52,244 boxes once its `repeat` lines are expanded, 291 lights), `pine_forest`'s 133 kB to 108 kB.
