@@ -48,6 +48,8 @@ Terms used across these pages, in alphabetical order.
 
 **Movable object, movable line, movable unit:** objects game code moves and turns at run time about their pivot (`MS_SetMovablePose`, `MS_SetGroupPose`): each copy of a line marked `movable`, and any group once a game turns it. They stay out of the merged box meshes and the static caches and cast their shadows dynamically ([movable-objects.md](movable-objects.md)).
 
+**Note:** a `note "text" x y z` line: text for whoever edits the map at a point in the world, drawn only by the editor (**U** shows or hides them; **Shift+U** in edit mode adds or retexts one). No object and never part of a game: the compiled map and an export's program hold no notes ([map-format.md](map-format.md) §2.11, [user-guide.md](user-guide.md#notes-u-shiftu)).
+
 **Paint atlas:** the image a material's paint lives in (`textures/paint/<material>.png`; a model part's own material: `textures/paint/<file>_s<N>.png`): each painted box face or model part has a rectangle there, named by a `paint` line of the map; drawn over the material by its paint stage ([painting.md](painting.md)).
 
 **Patch N:** a numbered local change to R3D. Each is described, with the reason and the diff, in `submodules/r3d/patches.md`; features marked "patch N" don't work with an unpatched R3D.

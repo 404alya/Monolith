@@ -361,11 +361,34 @@ The rules:
 - **A file is read once per map.** Importing it a second time, or a cycle (a file that imports itself, directly or through other parts), is an error. Parts may import other parts (nesting, at most 256 files deep).
 - **Materials are one list for the whole map,** in the order of the text with every import pasted in: a material is defined before a `use` names it, and a `material` line in any file defines that material or adds keys to it.
 - **Each part starts fresh:** no `use` (the `"default"` material) and no `group`. After the import line, the importing file's `use` and `group` are what they were before it, so moving an import line never restyles the lines around it.
-- **`env`, `fogzone`, `spawn` and `viewpoint` belong in the main file.** In a part they are an error that says so. Everything else (boxes, barriers, shapes, models, lights, groups, materials, `use`, `paint`, `repeat`, `id`) may go in any file.
+- **`env`, `fogzone`, `spawn` and `viewpoint` belong in the main file.** In a part they are an error that says so. Everything else (boxes, barriers, shapes, models, lights, groups, materials, `use`, `paint`, `note`, `repeat`, `id`) may go in any file.
 - **`id n` values are unique across the whole map,** not per file; a duplicate names both lines (`file:line`).
 - **Errors name the file that holds the line:** `maps/x/parts/lake.map:41: unknown material "wter"`.
 
 Splitting a map changes nothing it shows: the same lines in one file and split over parts give the same boxes, models, lights and image. Every tool knows which file a line is in: the editor writes each edit into the file that holds the line (only the files it changes are written), dumps print `line parts/lake.map:41` for a line in a part (`line 41` in the main file, as before), and request bundles list every map-text file with its own hash. The compiled form stays **one `<name>.mapb` for the whole map**, every part flattened into it, so a game loads one file as before; it counts as out of date when any of the files it was compiled from has changed (§1.4, `docs/compiled-map.md`).
 
 **Splitting a map by hand:** move a run of lines (usually one or more whole `group`s) into a new file under `parts/`, give it the main file's `monolith N` line, and put `import "parts/<name>.map"` where the lines were. Repeat the `use` line that was active at the cut at the top of the part (a part starts with `"default"`), and a `group` line if the cut fell inside a group. Keep `env`, `spawn` and `viewpoint` lines in the main file. Then check that `--dump-boxes` is unchanged.
+
+### 2.11 Notes: text for whoever edits the map
+
+A `note` line puts a text at a point in the world that only the editor shows: what a spot is for, what is still missing, a rule for one corner of the map. It is for whoever edits the map (people and Claude reading the `.map`), never part of the game.
+
+```
+note "door to the cellar goes here" 12 1.5 -4
+note "stairs up from the west still missing" 7 2.4 -3 size 20 color 255 200 80
+id 40 note "keep this wall at 3 m: the sniper line depends on it" -5.5 3.3 -5
+```
+
+| Part | Meaning |
+|---|---|
+| `"text"` | One line of text in double quotes, not empty. Like every string in the format it has no escapes, so it can't hold `"`; `#` inside it is text, UTF-8 is fine (the editor's font draws Latin letters; other characters show as `?`). |
+| `x y z` | The point the note marks (metres, world space). |
+| `size px` | Optional: the label's text size in pixels, 8..96; the editor draws the nearest of its text sizes (14, 16, 18, 20, 24 px). Default 16. |
+| `color R G B` | Optional: the colour of the note's mark (0..255 each). Default amber. |
+
+- **`id n` works as on every line** (the same number space as line and group ids: a note's id can't be another line's). `repeat` is refused: one line is one note.
+- **Notes may go in any map-text file** (also imported parts, §2.10). Inside a group they belong to it for display only: they are no objects, so group moves don't move them.
+- **Notes are not part of the scene:** no object, entity, collider or bounds; `--dump-boxes` and `--dump-entities` don't list them, and the look of the map never depends on them. A map reads, looks and compiles the same with and without its notes.
+- **They never reach a game:** the compiled map (`--compile`, `--export`) doesn't store them ([compiled-map.md](compiled-map.md) §1), and a game's runtime has no code for them. Only the `.map` text keeps them (an export copies it unchanged, notes included, as the source to edit again).
+- **In the editor** they show as labels in spectator and edit mode (**U** shows or hides them, the setting **Notes overlay**), hidden behind walls and beyond 60 m; edit mode selects, moves, retexts, duplicates and removes them, and the edit script has `note-add` / `note-text` and `select note` ([user-guide.md](user-guide.md#notes-u-shiftu), [code/mapedit.md](code/mapedit.md#notes)). `--dump-scene` lists them as `note` lines.
 

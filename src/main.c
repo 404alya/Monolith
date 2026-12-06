@@ -837,6 +837,7 @@ static int Run(int argc, char **argv)
     Vector3 eye = { 0 };
     bool pickFlag = false, shotHud = false;
     bool showBarriersFlag = false;          // --show-barriers: the barrier overlay in a --shot
+    bool showNotesFlag = false;             // --show-notes: the notes overlay in a --shot
     bool editModeFlag = false;          // --edit-mode
     const char *editIdText = NULL;      // --edit-id
     const char *editModalSpec = NULL;   // --edit-modal
@@ -1116,6 +1117,7 @@ static int Run(int argc, char **argv)
         }
         else if (strcmp(a, "--shot-hud") == 0) shotHud = true;
         else if (strcmp(a, "--show-barriers") == 0) showBarriersFlag = true;
+        else if (strcmp(a, "--show-notes") == 0) showNotesFlag = true;
         else if (strcmp(a, "--edit-mode") == 0) editModeFlag = true;
         else if (strcmp(a, "--edit-id") == 0) { NEED(1); editIdText = argv[++i]; }
         else if (strcmp(a, "--edit-modal") == 0) { NEED(1); editModalSpec = argv[++i]; }
@@ -1637,6 +1639,8 @@ static int Run(int argc, char **argv)
             static EditMode pe;
             static DrawMode pd;
             static Designer pdes;
+            pdes.noteSelected = -1;
+            pdes.promptNote = PROMPT_NOTE_NONE;
             DrawModeInit(&pd, &pe);
             DesignerSync(&pdes);
             // (`pick screen`: the scene in the main loop's environment, which isn't applied yet)
@@ -1729,6 +1733,8 @@ static int Run(int argc, char **argv)
 
     // Designer: selection and prompt box (spectator mode)
     static Designer designer;
+    designer.noteSelected = -1;
+    designer.promptNote = PROMPT_NOTE_NONE;
     // (a scripted run shows and hides the cursor as the window does: input.c emulates it)
     bool scripted = InputScripted();
     designer.interactive = !hidden || scripted;
@@ -2129,6 +2135,15 @@ static int Run(int argc, char **argv)
             if (settingsSaveFile && !GfxSave(&gfxSaved, settingsSaveFile))
                 TraceLog(LOG_WARNING, "monolith: settings could not be saved to %s", settingsSaveFile);
         }
+        // U (spectator and edit mode): the notes overlay on / off, kept in the settings file (notes_overlay)
+        if (spec.active && !typing && !drawMode.active && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT) && IsKeyPressed(KEY_U)) {
+            gfx.notesOverlay = gfxSaved.notesOverlay = !gfx.notesOverlay;
+            MsgSetStatic(&mapMessage, gfx.notesOverlay ? "notes shown (U hides them)" : "notes hidden (U shows them)");
+            mapMessageError = false;
+            mapMessageTime = 3.0f;
+            if (settingsSaveFile && !GfxSave(&gfxSaved, settingsSaveFile))
+                TraceLog(LOG_WARNING, "monolith: settings could not be saved to %s", settingsSaveFile);
+        }
         if (!typing && IsKeyPressed(KEY_F12)) {
             char shot[1100];
             if (SaveScreenshot(shot, sizeof(shot))) {
@@ -2355,6 +2370,11 @@ static int Run(int argc, char **argv)
                 } else if (!idPanel && !modal && !gizmoClick) {
                     action = DesignerUpdate(&designer, dt);
                     typing = DesignerCapturesInput(&designer);
+                    // (ENTER in the box opened for a note's text: the edit mode writes it)
+                    if (action == DESIGNER_NOTE_TEXT && MONOLITH_EDITING && EditModeNoteText(&edit, &designer) == EDITMODE_RELOADED) {
+                        ApplyEnvironment(&effects);
+                        mapMessageError = false;
+                    }
                     if (designer.snipping || (designer.volumeMode && !designer.barrierPlace)) edit.active = false;   // C and V leave the edit mode
                 }
                 // Manual edits rewrite and reload the map: then the environment applies again,
@@ -2414,7 +2434,7 @@ static int Run(int argc, char **argv)
             // hash describe the loaded scene, its session reads the file): with unsaved edits
             // ENTER only says so, and CTRL+S in the box saves and sends
             int unsaved = EditModeUnsaved(&edit);
-            bool saveAndSend = designer.promptOpen && unsaved > 0 && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) &&
+            bool saveAndSend = designer.promptOpen && designer.promptNote == PROMPT_NOTE_NONE && unsaved > 0 && (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) &&
                                IsKeyPressed(KEY_S);
             if (action == DESIGNER_SUBMIT && unsaved > 0)
                 DesignerSubmitDone(&designer, false, TextFormat("%d unsaved edit%s: CTRL+S saves and sends, ESC back", unsaved,
@@ -2432,6 +2452,10 @@ static int Run(int argc, char **argv)
         // --shot only with --show-barriers. While it is on the pick sees barriers (designer.c PickShown)
         bool barriersShown = shotPath ? showBarriersFlag : spec.active && gfx.barrierOverlay && (!bench || emulateWindow);
         DesignerShowBarriers(&designer, barriersShown);
+        // The notes overlay (U, the setting notes_overlay): spectator and edit mode, never walking; a
+        // --shot only with --show-notes
+        bool notesShown = shotPath ? showNotesFlag : spec.active && gfx.notesOverlay && (!bench || emulateWindow);
+        DesignerShowNotes(&designer, notesShown, camera);
         if (cursorPick) DesignerPickCursor(&designer, camera, GetScreenWidth(), GetScreenHeight(), GetMousePosition());
         else if (spec.active || shotPath) DesignerPickCamera(&designer, camera);
         InspectorApply(&inspector);     // buffer view and draw filter (nothing while it is off)
@@ -2515,6 +2539,12 @@ static int Run(int argc, char **argv)
             if (barriersShown && (shotPath || (drawUi && hud))) {
                 if (shotTarget.id) BeginTextureMode(shotTarget);
                 DesignerDrawBarriers(&designer, camera);
+                if (shotTarget.id) EndTextureMode();
+            }
+            // The notes overlay: 2D labels over the scene and the barriers, under the other overlays
+            if (notesShown && (shotPath || (drawUi && hud))) {
+                if (shotTarget.id) BeginTextureMode(shotTarget);
+                DesignerDrawNotes(&designer, camera, GetScreenWidth(), GetScreenHeight());
                 if (shotTarget.id) EndTextureMode();
             }
             bool uiToTarget = (drawUi && shotPath) || emulateWindow;

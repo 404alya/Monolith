@@ -66,6 +66,19 @@ typedef enum {
                             // group the next free id when it has none
     EDIT_GROUP_ID,          // group groupName's id on its first statement (id > 0: that one, 0: the next
                             // free one, -1: removed from every statement), every other statement's removed
+    // Notes (`note` lines: editor-only text, no objects; docs/code/mapedit.md "Notes"). The note is
+    // MS_Scene.notes[note]; noteWas is its text when the op was made, so a rebase finds the same note
+    // (the index, else the first note with that text). The selection is ignored; MapEditor.noteFile /
+    // noteLine say where the note is after the edit
+    EDIT_NOTE_ADD,          // a new line `note "<noteText>" pos[0] pos[1] pos[2] [size noteSize] [color noteColor]`:
+                            // after anchor's line, else after note's line (note >= 0), else at the end of
+                            // the main map file
+    EDIT_NOTE_TEXT,         // the note's text becomes noteText (only its quoted token changes)
+    EDIT_NOTE_MOVE,         // the note's point moves by delta[] (only the numbers that change)
+    EDIT_NOTE_DUPLICATE,    // a copy of the note's line, shifted by delta[], right after it (without its id)
+    EDIT_NOTE_REMOVE,       // the note's line is deleted
+    EDIT_NOTE_ID,           // the note's line gets `id N` (id > 0: that one, 0: the next free one); refused
+                            // when it has one
 } EditOpKind;
 
 // Faces of a paint entry (bits of EditOp.paint.faces): +x -x +y -y +z -z
@@ -112,6 +125,12 @@ typedef struct {
     int id;                 // EDIT_ID: the id the selected objects' line gets (1..2147483647, unique in
                             // the file; one line only); 0 = each line without an id gets the next free one;
                             // EDIT_GROUP_ID: the group's (0: the next free one, -1: removed)
+    int note;               // EDIT_NOTE_*: MS_Scene.notes index (EDIT_NOTE_ADD: -1 = none)
+    const char *noteText;   // EDIT_NOTE_ADD, EDIT_NOTE_TEXT: one line, never empty, no '"'
+    const char *noteWas;    // EDIT_NOTE_* but ADD (ADD: with note >= 0): the note's text when the op was made
+    int noteSize;           // EDIT_NOTE_ADD: `size` (0: not written)
+    int noteColor[3];       // EDIT_NOTE_ADD: `color R G B` when noteHasColor
+    bool noteHasColor;
     const char *matName;    // EDIT_MATERIAL_SET: the material
     const char *matKeys;    // its keys as written, e.g. "paint_filter nearest" ("-key" removes one)
     struct {                // EDIT_PAINT_ADD / SET / REMOVE
@@ -161,6 +180,7 @@ typedef struct {
     char *matName, *matKeys;    // EDIT_MATERIAL_SET: op.matName / matKeys point here
     char *paintMaterial, *paintAtlas;   // EDIT_PAINT_*: op.paint.material / atlas point here
     char *groupName, *groupNew;         // EDIT_GROUP_*: op.groupName / groupNew point here
+    char *noteText, *noteWas;           // EDIT_NOTE_*: op.noteText / noteWas point here
     PaintStep *paint;       // NULL for text edits; strokes (no hunks), or a first stroke (hunks + paint)
     // More paint ops amended onto this step (MapEditAmendPaint: a stroke that went on onto a new face,
     // the panel's face groups): its hunks are the text of all of them, a rebase applies op then these
@@ -227,6 +247,8 @@ typedef struct {
     MapEditPaintHooks paintHooks;   // the draw mode's (docs/painting.md 10.2)
     int droppedSteps;       // steps the paint history cap took from the bottom of the undo stack
     int droppedUnsaved;     // ... of them the file doesn't have (they count as unsaved until a save)
+    int noteFile, noteLine; // after an EDIT_NOTE_* edit: the map-text file (MS_MapFileAt) and line of its
+                            // note (the selection to show), line 0: none (removed; any other call)
     MonoMsg note;           // what the last call did when it did not fail (MapEditNote); failures
                             // are in MS_LastError() (docs/architecture.md "Errors and reports")
 } MapEditor;
@@ -234,6 +256,9 @@ typedef struct {
 // The text of the last outcome that was no failure ("saved 3 edits to ...", the step's text); ""
 // before the first. Valid until the next MapEdit* call.
 const char *MapEditNote(const MapEditor *E);
+// The note (MS_Scene.notes index) on line `line` of map-text file `file`, -1 if none (after an
+// EDIT_NOTE_* edit: MapEditNoteAt(E->noteFile, E->noteLine) is the note to select)
+int MapEditNoteAt(int file, int line);
 
 // Applies op to the objects in sel[] (the selection; EDIT_ADD ignores it): the patch is made
 // against the loaded map text and the edit goes onto the undo stack (the redo stack is dropped).

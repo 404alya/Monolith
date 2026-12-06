@@ -56,6 +56,7 @@ Meaning (status marks only):
 | `UI_WARN` | `#ff8c1a` | needs a restart, request failed | orange "not used for years" |
 | `UI_ASK` | `#fff67e` | a question waits | category border |
 | `UI_ERROR` | `#ff4d6d` | an error (broken map, refused edit) | none: the site has no red |
+| `UI_NOTE` | `#ffc45c` | a map note's mark and bar (a `note` line without `color`; with one, its own colour) | none |
 | `UI_MODE_EDIT` | `#8975ff` | the edit mode's bar in the HUD | category border |
 | `UI_MODE_DRAW` | `#1184ff` | the draw mode's bar in the HUD | category border |
 

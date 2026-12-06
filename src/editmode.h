@@ -26,6 +26,14 @@ typedef struct {
     int idLine, idFile, idHas, idNext; // the line and its map-text file, its id (0 = implicit), the next free id
     char *idGroup;          // a whole group's panel: its name (heap; NULL: a line's), idHas its id (0: none)
     TransformModal modal;   // G / ALT+R / S and the rotate gizmo (transform.c)
+    // A selected note (Designer.noteSelected; docs/user-guide.md "Notes"): G's grab (the note follows the
+    // cursor on the plane through its point facing the camera; X / Y / Z lock an axis) and SHIFT+U's new
+    // note, waiting for its text in the prompt box (where it goes, and the object it follows)
+    bool noteGrab;
+    Vector3 noteGrabStart, noteGrabFrom;    // the note's point, and where the cursor's ray met the plane
+    int noteGrabAxis;                       // 0..2 locked to that axis, -1 free
+    Vector3 notePending;
+    MS_ObjRef notePendingAnchor;
 } EditMode;
 
 typedef enum {
@@ -120,5 +128,9 @@ EditModeResult EditModeAddModel(EditMode *m, Designer *d, const char *modelPath)
 // beside it. After the hit object's line (its group), else at the end of the main map file. One live
 // edit (undoable, EDIT_SHAPE_ADD); the selection becomes the new shape (docs/editor-tools.md 2.8)
 EditModeResult EditModeAddShape(EditMode *m, Designer *d, int kind);
+// After DESIGNER_NOTE_TEXT: the prompt box's text becomes a new note (SHIFT+U without a selected note:
+// at the point it was pressed at) or the note's new text; one live edit (EDIT_NOTE_ADD / EDIT_NOTE_TEXT),
+// the note selected. The box closes when it was written, else it stays with the reason shown
+EditModeResult EditModeNoteText(EditMode *m, Designer *d);
 
 #endif

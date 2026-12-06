@@ -251,6 +251,21 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
         if (pv) ObjectPivot(f, s, diff, s->shapeEntities[i]);
         fprintf(f, "\n");
     }
+    // The `note` lines (editor-only text; a compiled map has none, a map without notes dumps as
+    // before): text, point, the keys it writes, id, source, group
+    for (int i = 0; i < s->noteCount; i++) {
+        const MS_Note *n = &s->notes[i];
+        fprintf(f, "note");
+        Index(f, diff, i);
+        fprintf(f, " \"%s\" point", n->text);
+        Hex3(f, n->point);
+        if (n->size) fprintf(f, " size %d", n->size);
+        if (n->color.a) fprintf(f, " color %d %d %d", n->color.r, n->color.g, n->color.b);
+        if (n->id) fprintf(f, " id %d", n->id);
+        Line(f, s, diff, n->file, n->line);
+        GroupRef(f, s, diff, n->group);
+        fprintf(f, "\n");
+    }
     // The groups (one record per name) and the movable units, only with pivot data
     for (int g = 0; pv && g < s->groupRecordCount; g++) {
         const MS_Group *G = &s->groupRecords[g];

@@ -22,6 +22,7 @@ Built with `-DMONOLITH_EDITOR` (the monolith editor, its tools and the examples)
 - the compiler, which writes the compiled form,
 - hot reload,
 - the map's source lines,
+- the map's `note` lines (`MS_Scene.notes`: editor-only text, never compiled),
 - the package and environment writers.
 
 These are the sections marked "editor" in the source. `--export` writes the module without them.
@@ -332,6 +333,14 @@ env <key> <value...>
 |---|---|
 | `spawn x y z yawDeg [pitchDeg]` | The player start, feet position (default 0 0 0, yaw 0). |
 | `viewpoint "Name" ex ey ez tx ty tz` | A camera viewpoint (eye, target), in order 1..n. Without any, one viewpoint is made from the spawn. |
+
+### Notes (editor only)
+
+| Statement | Meaning |
+|---|---|
+| `[id n] note "text" x y z [size px] [color R G B]` | Text for whoever edits the map at a world point ([map-format.md](../map-format.md) §2.11). One line, not empty, no `"`; `size` 8..96 (px), `color` 0..255 each; `repeat` refused; `id` in the one number space of line and group ids (a duplicate is reported against the line, the group or the note that has it). Allowed in imported files. |
+
+Parsed into `MS_Scene.notes` / `noteCount` (`MS_Note`: text, point, `size` and `color` as written or 0, id, group index, file and line), which exist only with `MONOLITH_EDITOR`. A note is no statement (no `MS_Ref.prim`, no statement key), no object and no entity, and is in no look hash: a live edit that changes only notes uploads nothing. `WriteCompiled` writes nothing for notes and the compiled layout has no record for them (`CM_VERSION` unchanged), so a compiled load has none and the game build has no code for them (`./build.sh test export_strip` checks it).
 
 ### Paths, limits, entities and errors
 

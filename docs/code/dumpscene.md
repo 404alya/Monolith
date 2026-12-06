@@ -25,6 +25,7 @@ sun direction <3 hex> energy <hex> range <hex> shadow <on|off>
 fogzone <i> <6 hex: min, max> fade <hex> [fog.density <hex>] [fog.color r g b a] [fog.start <hex>] [fog.end <hex>] [fog.skyAffect <hex>]
 barrier <i> <6 hex: min, max> line <[path:]l> group <g> [rot <3 hex> center <3 hex> size <3 hex>]
 shape <i> <kind> center <3 hex> size <3 hex> [rot <3 hex>] bounds <6 hex: min, max> line <[path:]l> group <g> material <m>
+note <i> "<text>" point <3 hex> [size <px>] [color r g b] [id <n>] line <[path:]l> group <g>
 grouprec <g> "<name>" id <n|-> pivot <form> [<axes>] <3 hex> bounds <6 hex> entities <n>
 movable <m> group <g|-> pivot <3 hex> bounds <6 hex> entities <n> line <[path:]l> copy <c>
 ```
@@ -39,6 +40,7 @@ movable <m> group <g|-> pivot <3 hex> bounds <6 hex> entities <n> line <[path:]l
 | `collider` | Model colliders only; boxes ≤ i < `shapeColliderFirst` (shapes and barriers follow them). |
 | `barrier` | A `barrier` line's copy: its world AABB (its collider), then for a turned one its rotation and shape as for a box. A map without barriers has neither these lines nor `barriers` in `counts`, so its dump is as before. `--dump-boxes` never lists barriers. |
 | `shape` | A `shape` line's copy (after the barriers): its kind, its box's centre and size (a plane's height 0), for a turned one its rotation as written, its world AABB (= its collider: a plane's reaches 0.01 m below it), source, group and material. A map without shapes has neither these lines nor `shapes` in `counts`. `--dump-boxes` never lists shapes. |
+| `note` | A `note` line (editor-only text, [map-format.md](../map-format.md) §2.11): its text, point, the `size` / `color` / `id` it writes, line and group (the diff form: no index or line, the group by name). Only a text load has them (a compiled map stores no notes); a map without notes dumps as before. Notes are no entities: `--dump-entities` and `--dump-boxes` never list them. |
 
 ## --dump-entities
 

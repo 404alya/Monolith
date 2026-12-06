@@ -234,6 +234,9 @@ int main(int argc, char **argv)
     Forbid("number parsing", "strto(d|f|l|ld|ul|ull|ll)|ato(f|i|l)|sscanf", true);
     Forbid("\".map\" file lookup", "\"\\.map\"", false);
     Forbid("MONOLITH_EDITOR", "MONOLITH_EDITOR", false);
+    // `note` lines are editor-only text: no record, list, parser or keyword of them in a game's runtime
+    Forbid("note record or list", "MS_Note|noteCount|notes", true);
+    Forbid("note statement", "\"note\"|ParseNote|NoteIdFind", false);
 
     // Step 4: the verdict, and the export this run made goes to the trash.
     printf(gFail == 0 ? "export_strip_test: OK (%s)\n" : "export_strip_test: FAILED (%s)\n", dir);

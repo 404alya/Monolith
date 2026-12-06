@@ -16,7 +16,7 @@ A task prompt for a new round only needs what is new; the `large-engine-work` sk
 1. **Goal**: what the developer wants, as numbered outcomes, and why.
 2. **Scope**: what may change (files, R3D, a map's look: normally not) and what must not.
 3. **Phases** with their own "verify" step, in dependency order; the interfaces the phases share.
-4. **Agents** (if wanted): the suggested split and which streams must be sequential.
+4. **Agents** (if wanted): the suggested split and which streams must be sequential. The session that runs the prompt starts with the `time-estimator` subagent (the `time-estimation` skill); the prompt needn't ask for an estimate, only name the plan precisely enough to estimate (phases, how often each check runs).
 5. **Done**: the deliverables and the evidence that proves each (shots, dumps, benches, leak check).
 6. **The developer's calls**: which choices to make with a default and report, and which to ask about.
 

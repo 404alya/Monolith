@@ -267,7 +267,7 @@ int main(int argc, char **argv)
                 "map format 4 is newer than this monolith (3): update monolith");
     ExpectExact("format-3-at", "monolith 3\nrepeat 2 0 0 1 at 0 0 5 box 0 0 0 1 1 1\n", 2,
                 "unknown keyword 'at' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                "material, use, env, fogzone, paint, import, spawn, viewpoint, id or repeat)");
+                "material, use, env, fogzone, paint, import, spawn, viewpoint, note, id or repeat)");
     ExpectFile("comments-only", "# nothing\n\n   # but comments\n", "map is empty (no boxes, models or shapes)");
 
     // Imports (docs/map-format.md 2.10): each file once (a second import names where it was first
@@ -425,6 +425,38 @@ int main(int argc, char **argv)
              "duplicate id 40 (also on line parts/door.map:2, group \"door\")");
     WritePart("parts/empty.map", "monolith 3\n# nothing\n");
     ExpectFile("import-empty", "monolith 3\nimport \"parts/empty.map\"\n", "map is empty (no boxes, models or shapes)");
+
+    // `note` lines (editor-only text): the text, the position, the optional keys, the id's number space
+    const char *noteSyntax = "note \"text\" x y z [size px] [color R G B]";
+    char want[256];
+    snprintf(want, sizeof(want), "note takes its text in double quotes: %s", noteSyntax);
+    ExpectExact("note-no-text", "monolith 3\nbox 0 0 0 1 1 1\nnote 1 2 3\n", 3, want);
+    ExpectExact("note-bare", "monolith 3\nbox 0 0 0 1 1 1\nnote\n", 3, want);
+    ExpectExact("note-empty", "monolith 3\nbox 0 0 0 1 1 1\nnote \"\" 1 2 3\n", 3, "empty note text");
+    snprintf(want, sizeof(want), "note takes a position after its text: %s", noteSyntax);
+    ExpectExact("note-no-position", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2\n", 3, want);
+    ExpectExact("note-bad-number", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 two 3\n", 3, "bad number 'two'");
+    snprintf(want, sizeof(want), "unexpected '4' after the note's position: %s", noteSyntax);
+    ExpectExact("note-too-many", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 4\n", 3, want);
+    ExpectExact("note-two-texts", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 \"b\"\n", 3,
+                "unexpected string \"b\" (a note has one text)");
+    ExpectExact("note-size-range", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 size 200\n", 3,
+                "integer out of range: 200 (allowed 8..96)");
+    ExpectExact("note-color-short", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 color 1 2\n", 3,
+                "color takes 3 numbers: color R G B (0..255)");
+    snprintf(want, sizeof(want), "a note takes no repeat (one line is one note): %s", noteSyntax);
+    ExpectExact("note-repeat", "monolith 3\nbox 0 0 0 1 1 1\nrepeat 2 1 0 0 note \"a\" 1 2 3\n", 3, want);
+    ExpectExact("note-id-line", "monolith 3\nid 40 box 0 0 0 1 1 1\nid 40 note \"a\" 1 2 3\n", 3, "duplicate id 40 (also on line 2)");
+    ExpectExact("line-id-note", "monolith 3\nid 40 note \"a\" 1 2 3\nid 40 box 0 0 0 1 1 1\n", 3,
+                "duplicate id 40 (also on line 2, a note)");
+    ExpectExact("group-id-note", "monolith 3\nid 40 note \"a\" 1 2 3\nid 40 group \"g\"\nbox 0 0 0 1 1 1\n", 3,
+                "duplicate id 40 (also on line 2, a note)");
+    ExpectExact("note-id-note", "monolith 3\nbox 0 0 0 1 1 1\nid 40 note \"a\" 1 2 3\nid 40 note \"b\" 1 2 3\n", 4,
+                "duplicate id 40 (also on line 3, a note)");
+    ExpectFile("notes-only", "monolith 3\nnote \"a\" 1 2 3\n", "map is empty (no boxes, models or shapes)");
+    WritePart("parts/note.map", "monolith 3\nid 40 note \"in a part\" 0 1 0\n");
+    ExpectIn("import-note-id", "monolith 3\nimport \"parts/note.map\"\nid 40 box 0 0 0 1 1 1\n", "import-note-id.map", 3,
+             "duplicate id 40 (also on line parts/note.map:2, a note)");
 
     LiveEditCases();
 

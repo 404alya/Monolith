@@ -99,6 +99,15 @@ glTF/GLB is preferred. `origin bottom` stands the model on y by its lowest point
 
 **Barriers and shapes** take the same prefixes, `rot` and `id` as boxes. Barriers show as a red overlay in spectator mode (**O**).
 
+**Notes** are text for whoever edits the map, at a point in the world. Only the editor shows them (**U** hides or shows them); they are never part of the game: the compiled map and an exported program have none.
+
+```
+note "door to the cellar goes here" 12 1.5 -4
+note "stairs up from the west still missing" 7 2.4 -3 size 20 color 255 200 80
+```
+
+One line of text in double quotes (no `"` inside), then the point. `size` is the label's text size in pixels, `color` its mark's colour; `id n` works as on other lines, `repeat` doesn't. Notes may go in imported files too.
+
 **Imports.** A big map can be split over files:
 
 ```

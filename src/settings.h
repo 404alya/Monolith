@@ -17,6 +17,7 @@ typedef struct {
     // Editor (not graphics, but the same file and panel; never part of MS_Quality or the runtime)
     int editSave;               // 0 manual (CTRL+S writes the map), 1 auto (every edit is written at once)
     bool barrierOverlay;        // spectator mode shows the barriers (O; default on); never in walk mode
+    bool notesOverlay;          // spectator and edit mode show the map's notes (U; default on); never in walk mode
 } GfxSettings;
 
 // Ultra (= the map exactly), no vsync, uncapped, frame reuse on, single-sampled window:

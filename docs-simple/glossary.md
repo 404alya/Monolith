@@ -36,6 +36,8 @@ A `.map` file can read other `.map` files (parts) in place of an `import "parts/
 A folder `maps/<name>/` holding the `.map` file, `MAP.md`, `ASSETS.md` and the map's shaders, models and textures, with relative paths so it can be copied or exported whole. See [map format](map-format.md).
 ### Movable
 A line marked `movable`, or a group, that game code moves and turns at run time about its pivot. See [movable objects](movable-objects.md).
+### Note
+A `note "text" x y z` line: text for whoever edits the map, shown at that point only in the editor (**U**), never in the game. See [map format](map-format.md).
 ### Paint atlas
 One PNG per material (`textures/paint/<material>.png`) that holds what you painted; each painted face or model part has its own rectangle of texels (texture pixels) in it. See [painting](painting.md).
 ### Pivot

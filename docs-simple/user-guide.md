@@ -20,7 +20,7 @@ The editor starts in **walk mode** at the map's spawn point. The HUD shows state
 | **F9** | export the open map to `export/<map>-<stamp>/` ([export](export.md)) |
 | **F12** | screenshot into `screenshots/` |
 
-In **spectator mode** you fly freely: WASD + mouse, **E** / **Q** (or Space) up and down, the wheel sets the speed (1–400 m/s), Shift ×4, Alt ×0.25. **←** / **→** fly to the previous / next viewpoint of the map. **P** prints and copies the view as `--pos … --look …`, handy for a `viewpoint` line. **G** moves the walking player to the camera. **O** shows or hides barriers (invisible walls).
+In **spectator mode** you fly freely: WASD + mouse, **E** / **Q** (or Space) up and down, the wheel sets the speed (1–400 m/s), Shift ×4, Alt ×0.25. **←** / **→** fly to the previous / next viewpoint of the map. **P** prints and copies the view as `--pos … --look …`, handy for a `viewpoint` line. **G** moves the walking player to the camera. **O** shows or hides barriers (invisible walls). **U** shows or hides the map's notes (editor-only text; see below).
 
 The map reloads whenever one of its files changes, whether you or Claude edited it. The HUD says `map reloaded (N boxes)`, or shows the parse error in red; the previous version stays loaded until the file is valid again.
 
@@ -38,9 +38,12 @@ All of this happens in spectator mode.
 | **V** / **Shift+V** | volume mode: mark boxes in the world / a volume from the selection |
 | **M** | edit mode: change the map by hand |
 | **B** | draw mode: paint on surfaces |
+| **U** / **Shift+U** | show or hide notes / in edit mode: a new note at the cursor, or the selected note's text |
 | **Ctrl+Z** / **Ctrl+Shift+Z** | undo / redo a manual edit |
 | **Ctrl+S** | save manual edits to the map file |
 | **Enter** | open the prompt box |
+
+**Notes** are text for whoever edits the map, at a point in the world (`note "…" x y z` lines: [map format](map-format.md)). They are never part of the game. In edit mode click a note to select it: **G** or the arrows move it, **Shift+U** changes its text, **Delete** removes it, **Ctrl+D** duplicates it, **Ctrl+I** gives it an id. With no note selected, **Shift+U** adds one at the cursor: type its text and press **Enter**.
 
 Snips, the pen, volumes and the 3D snip are described in [editor tools](editor-tools.md#pointing-in-more-ways-snips-sketches-volumes).
 
@@ -86,7 +89,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 | medium | high + half the fog steps, 4096 shadow map |
 | low | no AO, no bloom, no SSR, half the fog steps, 2048 shadow map |
 
-**Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) and **Barrier overlay**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
+**Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay** and **Notes overlay**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
 ## The view-only build
 

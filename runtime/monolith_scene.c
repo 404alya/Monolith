@@ -474,6 +474,8 @@ typedef struct {
 #ifdef MONOLITH_EDITOR
     char **deps;                        // files it depends on; [0] = the map file
     int depCount, depCap;
+    MS_Note *notes;                     // `note` lines (editor only: no compiled record)
+    int noteCount, noteCap;
 #endif
 
     // GPU (when uploaded)
@@ -4950,6 +4952,14 @@ static bool ParseModel(Parser *P, Token *args, int n, const Placement *pl)
 
 // --- Statement keys (MS_EntityId.stmt): `id n`, else derived from the statement's tokens
 
+// The note line with this id (MS_Note.id), -1 for none. Notes are few: a plain search
+static int NoteIdFind(const SceneData *d, int id)
+{
+    for (int i = 0; i < d->noteCount; i++)
+        if (d->notes[i].id == id) return i;
+    return -1;
+}
+
 // Registers the statement P->cur.prim: its explicit id (unique in the map), or an implicit key
 // from its text. Identical statements (and the rare hash collision) take the next free key,
 // in map order, so the n-th copy of a line keeps its key while the lines before it stay.
@@ -4974,6 +4984,8 @@ static bool AddStatement(Parser *P, const Placement *pl, const Token *tok, int n
         if (g >= 0)
             return FailF(P, "duplicate id %d (also on line %s%s%d, group \"%s\")", pl->id,
                          LINE_AT(d, d->groupStmts[g].file, d->groupStmts[g].line), d->groups[g]);
+        int o = NoteIdFind(d, pl->id);      // (and notes' ids)
+        if (o >= 0) return FailF(P, "duplicate id %d (also on line %s%s%d, a note)", pl->id, LINE_AT(d, d->notes[o].file, d->notes[o].line));
     } else {
         unsigned long long h = FNV_OFFSET;
         for (int i = 0; i < n; i++) {
@@ -5122,6 +5134,8 @@ static bool ParseGroup(Parser *P, const Placement *pl, Token *tok, int n)
         if (g >= 0 && strcmp(d->groups[g], name) != 0)
             return FailF(P, "duplicate id %d (also on line %s%s%d, group \"%s\")", id,
                          LINE_AT(d, d->groupStmts[g].file, d->groupStmts[g].line), d->groups[g]);
+        int o = NoteIdFind(d, id);
+        if (o >= 0) return FailF(P, "duplicate id %d (also on line %s%s%d, a note)", id, LINE_AT(d, d->notes[o].file, d->notes[o].line));
     }
     // The name's other statements: the same id and pivot where both write one
     for (int g = 0; (id || pv.form) && g < d->groupCount; g++) {
@@ -5303,6 +5317,68 @@ static bool ParseImport(Parser *P, Token *tok, int n)
     return true;
 }
 
+#define NOTE_SYNTAX "note \"text\" x y z [size px] [color R G B]"
+
+// `[id n] note "text" x y z [size px] [color R G B]` (docs/map-format.md 2.11): text for whoever
+// edits the map, at a world point. Stored for the editor only: it makes no object, entity or
+// statement key, so a map reads the same with and without its notes (and compiles to the same bytes)
+static bool ParseNote(Parser *P, const Placement *pl, Token *tok, int n)
+{
+    SceneData *d = P->d;
+    if (pl->reps > 0) return Fail(P, "a note takes no repeat (one line is one note): " NOTE_SYNTAX, NULL);
+    if (n < 2 || !tok[1].quoted) return Fail(P, "note takes its text in double quotes: " NOTE_SYNTAX, NULL);
+    if (!tok[1].s[0]) return Fail(P, "empty note text", NULL);
+    if (n < 5) return Fail(P, "note takes a position after its text: " NOTE_SYNTAX, NULL);
+    MS_Note note = { .id = pl->hasId ? pl->id : 0, .group = P->cur.group, .file = P->cur.file, .line = P->line };
+    float v[3];
+    for (int i = 0; i < 3; i++)
+        if (!NumPos(P, tok[2 + i], &v[i])) return false;
+    note.point = (Vector3){ v[0], v[1], v[2] };
+
+    // The optional keys, each at most once
+    for (int t = 5; t < n;) {
+        if (tok[t].quoted) return Fail(P, "unexpected string \"%s\" (a note has one text)", tok[t].s);
+        if (strcmp(tok[t].s, "size") == 0) {
+            if (note.size) return Fail(P, "only one 'size' per note", NULL);
+            if (t + 1 >= n) return Fail(P, "size takes the label's text size in px: size 8..96", NULL);
+            if (!NumI(P, tok[t + 1], 8, 96, &note.size)) return false;
+            t += 2;
+        } else if (strcmp(tok[t].s, "color") == 0) {
+            if (note.color.a) return Fail(P, "only one 'color' per note", NULL);
+            if (t + 3 >= n) return Fail(P, "color takes 3 numbers: color R G B (0..255)", NULL);
+            int rgb[3];
+            for (int a = 0; a < 3; a++)
+                if (!NumI(P, tok[t + 1 + a], 0, 255, &rgb[a])) return false;
+            note.color = (Color){ (unsigned char)rgb[0], (unsigned char)rgb[1], (unsigned char)rgb[2], 255 };
+            t += 4;
+        } else return Fail(P, "unexpected '%s' after the note's position: " NOTE_SYNTAX, tok[t].s);
+    }
+
+    // The id: in the one number space of line and group ids (another note's too)
+    if (note.id) {
+        int *slot = d->stmtSetCap ? StmtSlot(d, (unsigned int)note.id) : NULL;
+        if (slot && *slot) {
+            int other = *slot - 1;
+            return FailF(P, "duplicate id %d (also on line %s%s%d)", note.id, LINE_AT(d, d->stmtFiles[other], d->stmtLines[other]));
+        }
+        int g = GroupIdFind(d, note.id);
+        if (g >= 0)
+            return FailF(P, "duplicate id %d (also on line %s%s%d, group \"%s\")", note.id,
+                         LINE_AT(d, d->groupStmts[g].file, d->groupStmts[g].line), d->groups[g]);
+        int o = NoteIdFind(d, note.id);
+        if (o >= 0)
+            return FailF(P, "duplicate id %d (also on line %s%s%d, a note)", note.id, LINE_AT(d, d->notes[o].file, d->notes[o].line));
+    }
+
+    char *text;
+    if (!Dup(P, tok[1].s, &text)) return false;
+    note.text = text;
+    MS_Note *slot = MS_PUSH(d->notes, d->noteCount, d->noteCap);
+    if (!slot) { free(text); return Fail(P, "out of memory", NULL); }
+    *slot = note;
+    return true;
+}
+
 // One statement (already tokenized, at least one token)
 static bool ParseStatement(Parser *P, Token *tok, int n)
 {
@@ -5382,6 +5458,7 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
     const char *prim = tok[t].quoted ? "" : tok[t].s;
     if (strcmp(prim, "import") == 0) return Fail(P, "import takes no id or repeat prefix: import \"parts/name.map\"", NULL);
     if (strcmp(prim, "group") == 0) return ParseGroup(P, &pl, &tok[t], n - t);
+    if (strcmp(prim, "note") == 0) return ParseNote(P, &pl, &tok[t], n - t);     // (no statement: no object)
     P->cur.prim = P->prim++;
     if (!AddStatement(P, &pl, tok, n)) return false;     // (its key from the whole line, pivot included)
     P->cur.copy = P->cur.part = 0;
@@ -5406,7 +5483,7 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
             while (i < COUNT(PRIMS) && strcmp(prim, PRIMS[i].name) != 0) i++;
             if (i == COUNT(PRIMS))
                 return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                               "material, use, env, fogzone, paint, import, spawn, viewpoint, id or repeat)", prim);
+                               "material, use, env, fogzone, paint, import, spawn, viewpoint, note, id or repeat)", prim);
             ok = ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, &pl);
         }
     }
@@ -11235,6 +11312,8 @@ static void FreeData(SceneData *d)
 #ifdef MONOLITH_EDITOR
     for (int i = 0; i < d->depCount; i++) free(d->deps[i]);
     free(d->deps);
+    for (int i = 0; i < d->noteCount; i++) free((char *)d->notes[i].text);
+    free(d->notes);
     free(d->brief);
     free(d->matLookHash);
     free(d->matShapeHash);
@@ -11254,6 +11333,8 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->brief = d->brief;
     s->hash = d->hash;
     s->mtime = d->mtime;
+    s->notes = d->notes;
+    s->noteCount = d->noteCount;
 #endif
     s->boxes = d->boxes;
     s->boxRefs = d->boxRefs;

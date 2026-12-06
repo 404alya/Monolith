@@ -43,6 +43,7 @@ static const KeyRow ROWS[] = {
     { 1, "P", "print and copy the view as --pos / --look" },
     { 1, "G", "move the player here" },
     { 1, "O", "show / hide the barriers (invisible walls; never in walk mode)" },
+    { 1, "U", "show / hide the map's notes (editor-only text; never in walk mode)" },
     { 1, "R", "fly back to where the last finished request was made", EDITING },
     { 1, "TAB", "back to walking" },
 
@@ -91,6 +92,8 @@ static const KeyRow ROWS[] = {
     { 4, "I", "the model picker: add a shape or a model at the cursor" },
     { 4, "H", "a barrier (invisible wall): LMB corner, LMB opposite corner, mouse / wheel height, LMB / ENTER" },
     { 4, "CTRL+I", "give the selection's line an id (a whole group: the group)" },
+    { 4, "LMB on a note", "select the note (G / arrows move, DELETE, CTRL+D, CTRL+I work on its line)" },
+    { 4, "SHIFT+U", "a note: the selected note's text, else a new note at the cursor (type, ENTER)" },
     { 4, "CTRL+S", "save the edits to the map file" },
     { 4, "CTRL+Z / CTRL+SHIFT+Z", "undo / redo (also CTRL+Y)" },
     { 4, "CTRL+SHIFT+DELETE", "clear the red list of edits that could not be applied again" },

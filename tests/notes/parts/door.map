@@ -1,0 +1,7 @@
+monolith 3
+# An imported part: a box and the notes that go with it (imports may hold notes)
+group "door"
+use "stone"
+box 12 0 -2 12.5 2.5 2
+id 41 note "door to the cellar goes here" 12.25 2.8 0 size 16
+note "imported note without an id" 13 1 3

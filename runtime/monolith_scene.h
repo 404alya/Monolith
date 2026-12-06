@@ -261,6 +261,21 @@ typedef struct {
     Vector3 eye, target;
 } MS_Viewpoint;
 
+#ifdef MONOLITH_EDITOR
+// A `note` line (docs/map-format.md 2.13): text for whoever edits the map, at a world point. Only an
+// editor build reads them: a compiled map doesn't store them and the game build has no parser.
+// Notes are no objects and no entities (no collider, bounds, raycast or entity id)
+typedef struct {
+    const char *text;           // as written: one line, UTF-8, never empty, no '"'
+    Vector3 point;              // world space, as written
+    int size;                   // `size` (label text size in px), 0 = not written (the editor's default)
+    Color color;                // `color R G B` (alpha 255), alpha 0 = not written (the editor's default)
+    int id;                     // the line's `id`, 0 = none
+    int group;                  // the enclosing group (MS_Scene.groups index), -1 = none
+    int file, line;             // its map-text file (MS_MapFileAt index) and line
+} MS_Note;
+#endif
+
 // A `fogzone` line: while the camera is inside `box`, the distance fog takes the zone's values;
 // over `fade` metres outside it they blend back to the map's (smoothstep of the camera's distance
 // to the box). Zones apply in map order, each blending from the result of the ones before it.
@@ -301,6 +316,8 @@ typedef struct {
     unsigned long long hash;        // the map text's hash: FNV-1a 64 of the map file's bytes; with
                                     // imports the combined hash of every map-text file (MS_MapFile)
     long mtime;                     // of the main map file
+    const MS_Note *notes;           // the `note` lines in map order (none from a compiled map)
+    int noteCount;
 #endif
 
     const BoundingBox *boxes;       // axis-aligned boxes (a turned box: its world AABB)

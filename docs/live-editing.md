@@ -833,6 +833,9 @@ box and a model with the line before and after.
   `SceneData.lookHash` (`HashLook`). A different hash, a different material count or a compiled
   load means a full upload from memory (`UploadGpu`, `stats->full`); model files are then loaded
   anew too (`UploadGpu` frees everything on failure, so it must not own borrowed files).
+  `note` lines (editor-only text, [map-format.md](map-format.md) §2.11) are in no look hash and
+  make no object: an edit that changes only notes keeps every GPU resource and dirties nothing
+  (the new `SceneData`'s note list is simply published).
 - **Borrow, then take.** Everything the new load keeps from the old one (model files and their
   pick data, the materials' GPU state with the shader aliases, the texture list, the shader file
   list as a copy with `rel` pointed at the new materials' strings, sky, ambient map, the `unit`

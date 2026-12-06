@@ -246,6 +246,18 @@ typedef struct {
     bool barrierPlace, barrierPending;
     BoundingBox barrierBox;
 
+    // Notes (`note` lines, editor-only text; docs/user-guide.md "Notes"). showNotes: the overlay is
+    // on (DesignerShowNotes): it draws them and edit mode's clicks can pick them. noteSelected: the
+    // selected note (MS_Scene.notes index), -1 = none; a note is no object, so it is never in the
+    // object selection: the two exclude each other
+    bool showNotes;
+    int noteSelected;
+    Camera3D noteCam;       // the camera of the last DesignerShowNotes (what a click on a label is checked against)
+    bool notePreview;       // the edit mode's note grab: the selected note is drawn at notePreviewPoint
+    Vector3 notePreviewPoint;
+    int promptNote;         // the prompt box types a note's text: PROMPT_NOTE_NEW (a new note) or the note's
+                            // index (its text); PROMPT_NOTE_NONE: a request (ENTER sends it)
+
     // Prompt box
     bool promptOpen;
     char *prompt;           // heap, NUL-terminated once anything was typed (NULL = empty)
@@ -266,7 +278,12 @@ enum { VOLUME_STEP_FIRST = 0, VOLUME_STEP_SECOND, VOLUME_STEP_HEIGHT };
 typedef enum {
     DESIGNER_NONE = 0,
     DESIGNER_SUBMIT,        // Enter in the prompt box: main() renders the images and calls LauncherSubmit
+    DESIGNER_NOTE_TEXT,     // Enter in the prompt box opened for a note's text (promptNote): the edit mode
+                            // writes it (EditModeNoteText), then DesignerNoteTextDone
 } DesignerAction;
+
+#define PROMPT_NOTE_NONE    (-2)
+#define PROMPT_NOTE_NEW     (-1)
 
 // Casts a ray against scene->boxes (slab test) and models (MS_RaycastModel); obj.kind
 // MS_OBJ_NONE when nothing is hit. Same result as MS_Raycast. Boxes that contain the ray
@@ -390,6 +407,18 @@ bool DesignerTakeBarrier(Designer *d, BoundingBox *box);
 // Every barrier as a translucent fill with wire edges in the overlay's colour (inside an R3D frame's
 // target, depth-tested against it like the selection outlines)
 void DesignerDrawBarriers(const Designer *d, Camera3D cam);
+// The notes overlay on / off, and this frame's camera (a click on a label is checked against it)
+void DesignerShowNotes(Designer *d, bool on, Camera3D cam);
+// The note whose mark or label is under pixel px of a w x h frame (the camera of DesignerShowNotes; the
+// topmost: the last drawn), -1 for none or while the overlay is off
+int DesignerNoteAt(const Designer *d, Vector2 px, int w, int h);
+// The prompt box for a note's text: note = PROMPT_NOTE_NEW (empty) or a note's index (its text)
+void DesignerOpenNoteText(Designer *d, int note);
+// After DESIGNER_NOTE_TEXT: ok closes the box, else it stays open with the text (the reason is shown)
+void DesignerNoteTextDone(Designer *d, bool ok);
+// Every note in view as a mark at its point and a label beside it (2D, over the scene and the
+// other overlays); hidden behind what the pick sees, behind the camera and beyond NOTE_FAR
+void DesignerDrawNotes(const Designer *d, Camera3D cam, int w, int h);
 // 3D drawing over the scene, depth-tested against it with the overlay's bias (the draw mode's
 // brush cursor uses the same as the selection outlines); End restores what 2D drawing expects
 void DesignerBeginOverlay3D(Camera3D cam);

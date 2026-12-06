@@ -79,6 +79,7 @@ The launcher (`launcher.c`) is not in that build.
 | P | print + copy current view as `--pos`/`--look` arguments (`--pos` = feet) |
 | G | move the player here |
 | O | the barrier overlay on / off (the map's invisible walls as red boxes; saved as `barrier_overlay`; never in walk mode) |
+| U | the notes overlay on / off (the map's `note` lines as labels; saved as `notes_overlay`; never in walk mode; Shift+U is the edit mode's note key) |
 
 ## Map designer
 
@@ -132,6 +133,8 @@ SHIFT+V makes a volume from the selection's bounds (or the crosshair object's). 
 ### Barriers (O, H)
 
 The barrier overlay (`DesignerDrawBarriers`, drawn after the scene and before every other overlay): in spectator mode while `gfx.barrierOverlay` is on (O toggles it and saves the settings file at once; default on), never in walk mode, in a `--shot` only with `--show-barriers` (then `DrawScene` keeps its depth for it). While it is on the designer's pick (`PickShown`) takes the nearest barrier in front of the visible hit (`MS_RaycastBarriers`), so barriers are pointed at, selected and edited like boxes; when it is off the pick passes through them as `MS_Raycast` does. H in edit mode starts the volume mode's three clicks with a barrier as the target (`designer.barrierPlace`: the edit mode stays on, the draft is drawn in the overlay's colour, RMB / ESC cancel back to the edit mode); the finished box waits in `designer.barrierBox` and the edit mode's next update writes it (`EDIT_BARRIER_ADD`, one undo step) and selects the new barrier.
+
+The notes overlay (`DesignerDrawNotes`, 2D, drawn after the barrier overlay and before every other overlay): in spectator and edit mode while `gfx.notesOverlay` is on (U toggles it and saves the settings file at once; default on), never in walk mode, in a `--shot` only with `--show-notes`. Each note of `scene->notes` is a mark at its point and a label (`UiText` at the nearest UI text size to its `size`) on a backdrop with a 2 px bar in its colour (`UI_NOTE` without one); a note behind the camera, beyond 60 m (`NOTE_FAR`) or behind what `DesignerPick` sees from the camera is not drawn. `DesignerShowNotes` hands the designer the frame's camera; in edit mode an LMB press on a mark or label (`DesignerNoteAt`, the topmost) selects that note (`designer.noteSelected`, never together with objects). The edit mode's note keys (`editmode.c` `NoteKeys`, G's grab `NoteGrabUpdate`, Shift+U `NoteTextKey`) write `EDIT_NOTE_*` edits; Shift+U opens the prompt box for a note's text (`designer.promptNote`), whose Enter returns `DESIGNER_NOTE_TEXT` and main calls `EditModeNoteText`.
 
 ### Edit mode (M)
 
@@ -241,6 +244,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--shot <file>` | render 30 frames offscreen (1600x900) in a hidden window (never mapped, so the window manager doesn't show it), save the image to `<file>` and exit. No hot reload or request polling during shots |
 | `--shot-size <w> <h>` | size of the `--shot` image (default 1600 900); request bundles pass their window size so the reproduction matches `view.png` exactly |
 | `--show-barriers` | with `--shot`: the barrier overlay in the shot (and barriers pickable); without it no shot shows barriers |
+| `--show-notes` | with `--shot`: the notes overlay in the shot (and notes clickable in edit mode); without it no shot shows notes |
 
 ### Graphics settings
 

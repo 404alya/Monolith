@@ -44,6 +44,7 @@
 #define UI_WARN     CLITERAL(Color){ 255, 140, 26, 255 }    // failed request, needs a restart (#ff8c1a)
 #define UI_ASK      CLITERAL(Color){ 255, 246, 126, 255 }   // a question waits (#fff67e)
 #define UI_ERROR    CLITERAL(Color){ 255, 77, 109, 255 }    // an error (the site has no red)
+#define UI_NOTE     CLITERAL(Color){ 255, 196, 92, 255 }    // a map note's mark (no `color` on its line; #ffc45c)
 // Modes (the HUD's mode name: its left bar)
 #define UI_MODE_EDIT CLITERAL(Color){ 137, 117, 255, 255 }  // #8975ff
 #define UI_MODE_DRAW CLITERAL(Color){ 17, 132, 255, 255 }   // #1184ff

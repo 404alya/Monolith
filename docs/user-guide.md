@@ -25,7 +25,7 @@ The HUD at the top shows what is going on (the mode, the effects, the selection,
 | F12 | save a screenshot in `screenshots/` (named by date and time) |
 | Esc | close the prompt box, leave snip or volume mode or close the panel (it does not quit: close the window). With nothing to close it shows a **See keybindings** button: Enter or a click opens the keybindings panel, every key of the editor in one section per mode (←/→ or a click on a tab changes the section, typing searches all of them, Esc closes) |
 
-In **spectator mode** you fly freely: WASD + mouse, E / Q (or Space) up and down, the mouse wheel sets the base speed (1–400 m/s), Shift ×4 and Alt ×0.25. ← / → fly to the previous / next viewpoint of the map. **P** prints the current view as `--pos … --look …` (the feet position) and copies it, handy for a `viewpoint` line or a command line. **G** moves the walking player to the camera. **O** shows or hides the map's barriers (invisible walls; *Barriers* below).
+In **spectator mode** you fly freely: WASD + mouse, E / Q (or Space) up and down, the mouse wheel sets the base speed (1–400 m/s), Shift ×4 and Alt ×0.25. ← / → fly to the previous / next viewpoint of the map. **P** prints the current view as `--pos … --look …` (the feet position) and copies it, handy for a `viewpoint` line or a command line. **G** moves the walking player to the camera. **O** shows or hides the map's barriers (invisible walls; *Barriers* below). **U** shows or hides the map's notes (*Notes* below).
 
 The map reloads by itself whenever one of its files changes, whether you edited it or Claude did. The bottom-left HUD line says `map reloaded (N boxes)`, or shows the parse error in red; the previous version stays loaded until the file is valid again.
 
@@ -118,6 +118,7 @@ Small changes don't need Claude: select objects as usual (click, Shift+click, Ct
 | Ctrl+D | duplicate: the copies go one footprint to the right and become the selection. On **whole groups** each group is copied as a new group `"<name> 2"` (the next free number) |
 | I | the **model picker**: add a shape (cube, sphere, cylinder, cone, capsule, plane) or one of the package's models at the point under the cursor (see *Adding a model* and *Adding a shape* below) |
 | H | place a **barrier** (an invisible wall) with three clicks, as a volume (see *Barriers* below) |
+| Shift+U | a **note** (editor-only text, see *Notes* below): with a note selected, change its text; else a new note at the point under the cursor |
 | Ctrl+I | give the selection's line an id (on a **whole group**: the group's id, the same panel). With objects of one line selected, a small panel opens: type the number (it starts with the line's id, or the next free one), Enter sets it, Esc cancels, an empty field takes the next free id; the number must be unused in the map. With objects of several lines selected, each line without an id gets the next free one at once. Only the `id n` in front of the line changes (a `repeat` line keeps all its copies: the id names the line, its objects are `n:0`, `n:1`, …) |
 | M or Esc | leave edit mode (V and C leave it too); the arrows fly to viewpoints again. With unsaved edits the first press only reminds you |
 | Ctrl+S | save the edits to the map file (also outside edit mode, in spectator mode) |
@@ -143,6 +144,23 @@ Editing one copy of a `repeat` row (a single pillar of a row of eight) splits th
 A barrier is an invisible wall: it stops the player like a box but is never drawn, casts no shadow and changes nothing in the look of the map, in the editor, in exports and in games ([map-format.md](map-format.md) §2.1 *Barriers*). Use one where the player must not go but nothing should be seen: a map edge, a ledge nobody should walk off, a gap between two buildings. In spectator mode the barriers show as **red translucent boxes with red edges**, fainter where something hides them; **O** hides or shows them (the **Barrier overlay** setting, F2 group *Editor*, remembers it; on to start). Walk mode never shows them, so walking shows the map as a player sees it. While they are shown, a barrier in front of what you point at is pointed at instead: click it to select it, and in edit mode G / S / Alt+R / R, the arrows, Delete and Ctrl+D work on it as on a box (a barrier line is edited like a `box` line); when they are hidden clicks go through them.
 
 To **place one by hand**, press **H** in edit mode and click as for a volume: a first corner on a surface (or on the work plane: in the air, or anywhere with Alt; *Volumes* above), the opposite corner of the footprint, then the height with the mouse or the wheel (the **N** snap grid applies, Ctrl places points exactly, a right click or Esc cancels). The third click or Enter writes one line `id N barrier x0 y0 z0 x1 y1 z1` into the map as one edit (Ctrl+Z takes it back, Ctrl+S or auto save writes it) and selects the new barrier, so G / S / Alt+R / the arrows / Delete / Ctrl+D work on it at once. With something selected the line goes right after the first selected object's line (in its file and group); with nothing selected it goes to the end of the main map file, under a `# barriers` comment in a `group "barriers"` (made the first time). In volume mode **H** turns the active volume into a barrier the same way (the volume stays). To ask Claude instead, say so in a request ("stop the player walking off this ledge"): it writes the same one line.
+
+### Notes (U, Shift+U)
+
+A note is text for whoever edits the map, at a point in the world: what a spot is for, what is still missing, a rule for one corner ([map-format.md](map-format.md) §2.11). Only the editor shows it; it is never part of the game (a compiled map, an export's program and a game have no notes). In spectator and edit mode each note shows as a small square at its point with a label beside it, in the note's colour (amber unless its line gives `color`); a note behind a wall or farther than 60 m is hidden. **U** hides or shows them (the **Notes overlay** setting, F2 group *Editor*, remembers it; on to start). Walk mode never shows them.
+
+In edit mode a click on a note's square or label selects it (alone: a note is no object, so it never shares the selection with objects). Then:
+
+| On a selected note | Action |
+|---|---|
+| G | move it with the mouse (on the plane through it that faces you; X / Y / Z lock that axis, Ctrl snaps to the **N** grid); click or Enter applies, right click or Esc cancels |
+| arrows, PgUp / PgDn | move it one snap step, as for objects |
+| Shift+U | change its text: the prompt box opens with it; Enter writes it, Esc cancels |
+| Delete | remove its line |
+| Ctrl+D | duplicate it one snap step to the right (the copy has no id) |
+| Ctrl+I | give its line the next free id |
+
+With no note selected, **Shift+U** opens the prompt box for a **new note** at the point under the cursor (0.1 m out of the surface; Alt or nothing under the cursor: the work plane): type one line (no `"`) and press Enter. It goes right after the line of the object under the cursor (in its file and group), else at the end of the main map file. Every note edit is one undo step and changes only the note's line, like any other edit. The edit script has the same: `select note <i>`, `note-add`, `note-text`, and `move` / `duplicate` / `remove` / `id` on a selected note ([code/mapedit.md](code/mapedit.md#notes)).
 
 ### Painting (B)
 
@@ -278,7 +296,7 @@ These are manual edits like any other: live, undoable with Ctrl+Z, counted as un
 
 ## Graphics settings (F2)
 
-The panel has a preset selector, rows for display, shadows, ambient occlusion, fog, post-processing and performance, the editor's **Save edits** row (manual / auto, see *Editing by hand*) and **Barrier overlay** row (on / off, the **O** key; see *Barriers*), neither a graphics setting nor part of a preset, and a live frame time readout. Use the arrow keys or the mouse; values that differ from the preset are pink, with a pink bar beside them. Heavy changes (shadow map size, AO mode, fog cache, preset) take a frame to apply; a new shadow map size reloads the map (about a second, your selection is kept). Esc or F2 closes and saves.
+The panel has a preset selector, rows for display, shadows, ambient occlusion, fog, post-processing and performance, the editor's **Save edits** row (manual / auto, see *Editing by hand*) **Barrier overlay** row (on / off, the **O** key; see *Barriers*) and **Notes overlay** row (on / off, the **U** key; see *Notes*), none of them a graphics setting or part of a preset, and a live frame time readout. Use the arrow keys or the mouse; values that differ from the preset are pink, with a pink bar beside them. Heavy changes (shadow map size, AO mode, fog cache, preset) take a frame to apply; a new shadow map size reloads the map (about a second, your selection is kept). Esc or F2 closes and saves.
 
 **The map is the source of the look.** Every setting is relative to the map: **ultra** shows exactly what the map describes, and an effect the map turns off stays off. The one exception is **Detail distance** (display rows, x1 in every preset): small objects far from the camera, whose boxes would cover a pixel or two, are not drawn (their shadows stay). x2 keeps them twice as far, x0.5 drops them earlier, off draws everything. A map can keep a material always drawn, or give it its own distance (`draw_distance`, [map-format.md](map-format.md)).
 

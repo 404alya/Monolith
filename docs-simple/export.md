@@ -14,7 +14,7 @@ Before your first export, run `./build.sh` (and `./build.sh --win` for Windows) 
 
 | In the folder | What |
 |---|---|
-| `<name>/` | the map package: `<name>.mapb` (the compiled map the program loads), `<name>.map` (its source, never read by the program), `MAP.md`, `ASSETS.md`, every texture, model and shader it uses, with their licence files |
+| `<name>/` | the map package: `<name>.mapb` (the compiled map the program loads), `<name>.map` (its source, never read by the program; its `note` lines stay in it, but never reach the `.mapb` or the program), `MAP.md`, `ASSETS.md`, every texture, model and shader it uses, with their licence files |
 | `monolith_scene.h`, `monolith_scene.c` | the scene runtime, without the map text parser: it reads only compiled maps |
 | `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen |
 | `build.sh`, `nob.c`, `nob.h`, `cmake/` | the one-step build |

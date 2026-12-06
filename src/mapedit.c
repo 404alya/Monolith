@@ -116,7 +116,7 @@ static void FormatNum(double v, int decimals, char *out, int outSize)
 
 typedef struct { int s, e; bool quoted; } LTok;    // [s, e) of the line; quoted: with the quotes
 
-enum { ST_BOX, ST_LIGHT, ST_MODEL };
+enum { ST_BOX, ST_LIGHT, ST_MODEL, ST_NOTE };     // ST_NOTE: a `note` line (no object: its point is posTok[0..2])
 #define POS_MAX 16          // positional numbers of a statement: waffle 5, light 3 + clip 6
 
 typedef struct {
@@ -342,6 +342,14 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
     }
     st->kw = t;
     if (t >= st->n || !TokCopy(st, t, st->prim, sizeof(st->prim))) { *why = "not an object line"; return false; }
+    if (TokIs(st, t, "note")) {         // `note "text" x y z [size px] [color R G B]`: no pivot, no repeat
+        st->kind = ST_NOTE;
+        if (st->reps > 0 || t + 4 >= st->n || !st->tok[t + 1].quoted) { *why = "unexpected note line layout"; return false; }
+        for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = t + 2 + a; st->posAxis[st->posCount++] = a; }
+        for (int k = 0; k < st->posCount; k++)
+            if (!TokNum(st, st->posTok[k], NULL, NULL)) { *why = "unexpected note line layout"; return false; }
+        return true;
+    }
     if (!TokIs(st, t, "light") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
     if (TokIs(st, t, "light")) {
         st->kind = ST_LIGHT;
@@ -1541,6 +1549,7 @@ typedef struct {
                             // new entity ids once the edited text is loaded (EDIT_ID_REMOVE: the
                             // implicit keys come from the runtime)
     char *what;             // what the patch does, for the HUD (heap; NULL: out of memory)
+    int noteFile, noteLine; // EDIT_NOTE_*: where the note is after the edit (line 0: none)
 } Patch;
 
 // Sets P->what (printf, sized to fit). The arguments may quote P->what: it is freed after the
@@ -3266,6 +3275,202 @@ static bool ShapeAdd(Ctx *C, Patch *P)
     return true;
 }
 
+// --- notes (EDIT_NOTE_*; docs/code/mapedit.md "Notes") ---------------------------------------------
+//
+// A note is a line, not an object: the ops find it by MS_Scene.notes index (checked against its text,
+// so a rebase onto a changed file finds the same note) and change only what they must: the quoted
+// text, the numbers that move, one line added or deleted, an `id N ` prefix.
+
+// A note text the parser takes back: one line, not empty, no '"' (the format's strings have no escapes)
+static bool NoteTextOk(Ctx *C, const char *t)
+{
+    if (!t || !t[0]) return Refuse(C, "a note needs a text");
+    for (const unsigned char *p = (const unsigned char *)t; *p; p++) {
+        if (*p == '"') return Refuse(C, "a note's text can't hold '\"' (map strings have no escapes)");
+        if (*p < 32 && *p != '\t') return Refuse(C, "a note's text is one line");
+    }
+    return true;
+}
+
+// The op's note: notes[op->note] if its text is still op->noteWas, else the first note with that
+// text (a rebase onto a file that changed above it); -1 with a refusal when there is none
+static int NoteOfOp(Ctx *C)
+{
+    const EditOp *op = C->op;
+    int i = op->note;
+    if (op->noteWas && (i < 0 || i >= scene->noteCount || strcmp(scene->notes[i].text, op->noteWas) != 0)) {
+        i = -1;
+        for (int k = 0; k < scene->noteCount && i < 0; k++)
+            if (strcmp(scene->notes[k].text, op->noteWas) == 0) i = k;
+    }
+    if (i < 0 || i >= scene->noteCount) { Refuse(C, "the note is gone"); return -1; }
+    return i;
+}
+
+// The line of note i, analysed into *st: its file and line span (NULL with a refusal)
+static const LineSpan *NoteLine(Ctx *C, Patch *P, int i, Stmt *st, PFile **F)
+{
+    const MS_Note *n = &scene->notes[i];
+    *F = PatchFile(P, n->file);
+    if (!*F || n->line < 1 || n->line > (*F)->lineCount) {
+        Refuse(C, "line %s%s%d is not in the file", LINE_AT(n->file, n->line));
+        return NULL;
+    }
+    const LineSpan *ls = &(*F)->lines[n->line - 1];
+    const char *why = NULL;
+    if (!Analyze(st, (*F)->text + ls->start, ls->contentEnd - ls->start, &why) || st->kind != ST_NOTE) {
+        Refuse(C, "line %s%s%d: %s", LINE_AT(n->file, n->line), why ? why : "not a note line");
+        return NULL;
+    }
+    return ls;
+}
+
+// st's text from byte `from` to `to` (offsets in the line) with tokens tok[0..count) (ascending,
+// inside the range) replaced by val[]
+static void SpliceLine(StrBuf *b, const Stmt *st, int from, int to, const int *tok, const char *const *val, int count)
+{
+    int at = from;
+    for (int k = 0; k < count; k++) {
+        SbAdd(b, st->text + at, st->tok[tok[k]].s - at);
+        SbStr(b, val[k]);
+        at = st->tok[tok[k]].e;
+    }
+    SbAdd(b, st->text + at, to - at);
+}
+
+// The note's x y z shifted by d[]: the tokens that change and their new text (*count of them)
+static bool NoteShift(Ctx *C, const Stmt *st, const double d[3], int tok[3], char val[3][NUMBER_MAX], int *count)
+{
+    *count = 0;
+    for (int a = 0; a < 3; a++) {
+        if (!isfinite(d[a])) return Refuse(C, "move out of range");
+        if (d[a] == 0.0) continue;
+        double v;
+        TokNum(st, st->posTok[a], &v, NULL);
+        v += d[a];
+        if (fabs(v) > 1e6) return Refuse(C, "note position out of range");
+        int dec = TokDecimals(st, st->posTok[a]);
+        FormatNum(v, dec > 4 ? dec : 4, val[*count], NUMBER_MAX);
+        tok[(*count)++] = st->posTok[a];
+    }
+    return true;
+}
+
+static bool NoteOp(Ctx *C, Patch *P, Stmt *st)
+{
+    const EditOp *op = C->op;
+    if (op->kind == EDIT_NOTE_ADD) {
+        if (!NoteTextOk(C, op->noteText)) return false;
+        char v[3][NUMBER_MAX];
+        for (int a = 0; a < 3; a++) {
+            if (!isfinite(op->pos[a]) || fabs(op->pos[a]) > 1e6) return Refuse(C, "note position out of range");
+            FormatNum(op->pos[a], 4, v[a], sizeof(v[a]));
+        }
+        if (op->noteSize && (op->noteSize < 8 || op->noteSize > 96)) return Refuse(C, "a note's size is 8..96 px");
+        for (int a = 0; op->noteHasColor && a < 3; a++)
+            if (op->noteColor[a] < 0 || op->noteColor[a] > 255) return Refuse(C, "a note's colour is 0..255 per channel");
+        // Where: after the anchor object's line, else after the note's, else at the end of the main file
+        int file = 0, after = 0;
+        if (op->anchor.kind != MS_OBJ_NONE) {
+            const MS_Ref *r = MS_ObjectRef(scene, op->anchor);
+            if (!r) return Refuse(C, "the object to put it after is gone");
+            file = r->file;
+            after = r->line;
+        } else if (op->note >= 0) {
+            int i = NoteOfOp(C);
+            if (i < 0) return false;
+            file = scene->notes[i].file;
+            after = scene->notes[i].line;
+        }
+        PFile *F = PatchFile(P, file);
+        if (!F || F->lineCount < 1) return Refuse(C, "the map file is empty");
+        if (after == 0) {
+            after = F->lineCount;
+            while (after > 1 && F->lines[after - 1].contentEnd == F->lines[after - 1].start) after--;   // (trailing empty lines)
+        }
+        if (after < 1 || after > F->lineCount) return Refuse(C, "line %s%s%d is not in the file", LINE_AT(file, after));
+        const LineSpan *ls = &F->lines[after - 1];
+        LineOut *o = OutFor(F, after);
+        if (!o) return Refuse(C, "out of memory");
+        SbAdd(&o->text, F->text + ls->start, ls->contentEnd - ls->start);
+        SbFmt(&o->text, "\nnote \"");
+        SbStr(&o->text, op->noteText);
+        SbFmt(&o->text, "\" %s %s %s", v[0], v[1], v[2]);
+        if (op->noteSize) SbFmt(&o->text, " size %d", op->noteSize);
+        if (op->noteHasColor) SbFmt(&o->text, " color %d %d %d", op->noteColor[0], op->noteColor[1], op->noteColor[2]);
+        if (o->text.oom) return Refuse(C, "out of memory");
+        P->noteFile = file;
+        P->noteLine = after + 1;
+        PatchWhat(P, "added a note after line %s%s%d", LINE_AT(file, after));
+        return true;
+    }
+
+    int i = NoteOfOp(C);
+    PFile *F;
+    const LineSpan *ls = i >= 0 ? NoteLine(C, P, i, st, &F) : NULL;
+    if (!ls) return false;
+    const MS_Note *n = &scene->notes[i];
+    int len = ls->contentEnd - ls->start;
+    P->noteFile = n->file;
+    P->noteLine = n->line;
+    if (op->kind == EDIT_NOTE_REMOVE) {
+        LineOut *o = OutFor(F, n->line);
+        if (!o) return Refuse(C, "out of memory");
+        o->deleted = true;
+        P->noteLine = 0;
+        PatchWhat(P, "removed the note on line %s%s%d", LINE_AT(n->file, n->line));
+        return true;
+    }
+    LineOut *o = OutFor(F, n->line);
+    if (!o) return Refuse(C, "out of memory");
+    if (op->kind == EDIT_NOTE_TEXT) {
+        if (!NoteTextOk(C, op->noteText)) return false;
+        if (strcmp(op->noteText, n->text) == 0) return Refuse(C, "the note already says that");
+        StrBuf q = { 0 };
+        SbStr(&q, "\"");
+        SbStr(&q, op->noteText);
+        SbStr(&q, "\"");
+        int tok = st->kw + 1;
+        const char *val = q.s;
+        if (!q.oom) SpliceLine(&o->text, st, 0, len, &tok, &val, 1);
+        bool oom = q.oom;
+        free(q.s);
+        if (oom) return Refuse(C, "out of memory");
+        PatchWhat(P, "new text for the note on line %s%s%d", LINE_AT(n->file, n->line));
+    } else if (op->kind == EDIT_NOTE_MOVE) {
+        int tok[3], count;
+        char val[3][NUMBER_MAX];
+        const char *vp[3] = { val[0], val[1], val[2] };
+        if (!NoteShift(C, st, op->delta, tok, val, &count)) return false;
+        if (count == 0) return Refuse(C, "the note doesn't move");
+        SpliceLine(&o->text, st, 0, len, tok, vp, count);
+        PatchWhat(P, "moved the note on line %s%s%d by %g %g %g m", LINE_AT(n->file, n->line), op->delta[0], op->delta[1], op->delta[2]);
+    } else if (op->kind == EDIT_NOTE_DUPLICATE) {
+        int tok[3], count;
+        char val[3][NUMBER_MAX];
+        const char *vp[3] = { val[0], val[1], val[2] };
+        if (!NoteShift(C, st, op->delta, tok, val, &count)) return false;
+        SbAdd(&o->text, st->text, len);
+        SbStr(&o->text, "\n");
+        // (the copy from its keyword on: without the id and the comment)
+        SpliceLine(&o->text, st, st->tok[st->kw].s, st->tok[st->n - 1].e, tok, vp, count);
+        P->noteLine = n->line + 1;
+        PatchWhat(P, "duplicated the note on line %s%s%d", LINE_AT(n->file, n->line));
+    } else if (op->kind == EDIT_NOTE_ID) {
+        if (st->idTok >= 0) return Refuse(C, "the note already has id %d", st->id);
+        int id = op->id > 0 ? op->id : C->nextId++;
+        int other = 0;
+        if (op->id > 0 && IdLine(P, op->id, &other)) return Refuse(C, "id %d is already used", op->id);
+        int at = st->tok[0].s;      // (after the line's indentation)
+        SbAdd(&o->text, st->text, at);
+        SbFmt(&o->text, "id %d ", id);
+        SbAdd(&o->text, st->text + at, len - at);
+        PatchWhat(P, "gave the note on line %s%s%d id %d", LINE_AT(n->file, n->line), id);
+    } else return Refuse(C, "unknown note edit");
+    if (o->text.oom) return Refuse(C, "out of memory");
+    return true;
+}
+
 // --- Groups as units (docs/editor-tools.md 3; docs/code/mapedit.md "Groups") ---------------------
 //
 // A group is its name: every `group "<name>"` statement with that name, in any file, is one group.
@@ -4119,6 +4324,10 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
     }
     if (op->kind == EDIT_BARRIER_ADD) {
         ok = BarrierAdd(C, P);
+        goto done;
+    }
+    if (op->kind >= EDIT_NOTE_ADD && op->kind <= EDIT_NOTE_ID) {
+        ok = NoteOp(C, P, &st);
         goto done;
     }
     if (op->kind == EDIT_SHAPE_ADD) {
@@ -4999,6 +5208,8 @@ static void FreeStep(MapEditor *E, EditStep *s)
     free(s->paintAtlas);
     free(s->groupName);
     free(s->groupNew);
+    free(s->noteText);
+    free(s->noteWas);
     free(s->what);
     for (int i = 0; i < s->moreCount; i++) {
         free(s->more[i].material);
@@ -5035,6 +5246,13 @@ void MapEditFree(MapEditor *E)
     free(E->files);
     MsgFree(&E->note);
     memset(E, 0, sizeof(*E));
+}
+
+int MapEditNoteAt(int file, int line)
+{
+    for (int i = 0; line > 0 && i < scene->noteCount; i++)
+        if (scene->notes[i].file == file && scene->notes[i].line == line) return i;
+    return -1;
 }
 
 const char *MapEditNote(const MapEditor *E)
@@ -5103,6 +5321,17 @@ static bool KeepOp(EditStep *step, const EditOp *op)
     step->op.matName = step->op.matKeys = NULL;
     step->op.paint.material = step->op.paint.atlas = NULL;
     step->op.groupName = step->op.groupNew = NULL;
+    step->op.noteText = step->op.noteWas = NULL;
+    if (op->kind >= EDIT_NOTE_ADD && op->kind <= EDIT_NOTE_ID) {
+        step->noteText = op->noteText ? MS_StrDup(op->noteText) : NULL;
+        step->noteWas = op->noteWas ? MS_StrDup(op->noteWas) : NULL;
+        if ((op->noteText && !step->noteText) || (op->noteWas && !step->noteWas)) return false;
+        step->op.noteText = step->noteText;
+        step->op.noteWas = step->noteWas;
+        int e = op->kind == EDIT_NOTE_ADD && op->anchor.kind != MS_OBJ_NONE ? MS_ObjectEntity(scene, op->anchor) : -1;
+        if (e >= 0) step->anchorId = scene->entityIds[e];
+        else step->op.anchor = (MS_ObjRef){ MS_OBJ_NONE, -1 };
+    }
     if (IsGroupOp(op)) {
         step->groupName = op->groupName ? MS_StrDup(op->groupName) : NULL;
         step->groupNew = op->groupNew ? MS_StrDup(op->groupNew) : NULL;
@@ -5167,6 +5396,7 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
 {
     *outSel = NULL;
     *outSelCount = 0;
+    E->noteLine = 0;
     if (MS_CompiledSource(scene, NULL) != MS_SOURCE_TEXT) {
         MS_SetError("%s is a compiled map: edits change the map's text (load its .map)", scene->path);
         return 1;
@@ -5239,6 +5469,8 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
     E->knownHash = scene->hash;
     *outSel = CopyIds(P.sel, P.selCount);
     *outSelCount = *outSel ? P.selCount : 0;
+    E->noteFile = P.noteFile;
+    E->noteLine = P.noteLine;
     MsgSetf(&E->note, "%s", E->undo[E->undoCount - 1].what);
     res = live && E->autoSave && !painted ? AutoSave(E) : 0;     // (2: the save failed, the note says why)
 done:
@@ -5437,6 +5669,7 @@ unsigned char MapEditApply(MapEditor *E, const MS_ObjRef *sel, int selCount, con
 // Returns MapEditUndo's values (0 done, 1 not done: MS_LastError(), 2 done but the auto save failed)
 static unsigned char Replay(MapEditor *E, bool undo, MS_EntityId **outSel, int *outSelCount)
 {
+    E->noteLine = 0;
     *outSel = NULL;
     *outSelCount = 0;
     EditStep *from = undo ? E->undo : E->redo;
@@ -5771,6 +6004,8 @@ unsigned char MapEditRebase(MapEditor *E, MS_EntityId **outSel, int *outSelCount
         op.paint.atlas = st->paintAtlas;
         op.groupName = st->groupName;
         op.groupNew = st->groupNew;
+        op.noteText = st->noteText;
+        op.noteWas = st->noteWas;
         if (!bad && op.kind == EDIT_ADD) {
             MS_EntityId id = MapId(map, mapCount, st->anchorId);
             int e = id.stmt ? MS_FindEntity(scene, id) : -1;
@@ -5779,7 +6014,7 @@ unsigned char MapEditRebase(MapEditor *E, MS_EntityId **outSel, int *outSelCount
                 why = MonoStrf("what it stood on (entity %08x:%d) is gone", st->anchorId.stmt, st->anchorId.index);
             } else op.anchor = scene->entityObjects[e];
         }
-        if (!bad && (op.kind == EDIT_BARRIER_ADD || op.kind == EDIT_SHAPE_ADD) && st->anchorId.stmt) {
+        if (!bad && (op.kind == EDIT_BARRIER_ADD || op.kind == EDIT_SHAPE_ADD || op.kind == EDIT_NOTE_ADD) && st->anchorId.stmt) {
             // (after the object it was put after; without one: the main file's `# barriers` block, or
             // for a shape the main file's end)
             MS_EntityId id = MapId(map, mapCount, st->anchorId);
@@ -6136,6 +6371,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
     int lineNo = 0;
     bool previewing = false;
     MS_Transform *previewFrom = NULL;
+    int noteSel = -1;           // `select note ...`: the selected note (MS_Scene.notes index; then sel is empty)
     char *save = text;
     while (save && *save && status == 0) {
         char *line = save, *nl = strchr(save, '\n');
@@ -6155,8 +6391,20 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                          (strcmp(w[1], "turn") == 0 || strcmp(w[1], "scale") == 0 || strcmp(w[1], "rotation") == 0);
         if (previewOp) memmove(w, w + 1, sizeof(char *) * (size_t)--n);
         if (n < 0) MsgSetStatic(&msg, "unterminated string");
-        else if (strcmp(w[0], "select") == 0 || strcmp(w[0], "also") == 0) {
+        else if (strcmp(w[0], "select") == 0 && n >= 3 && strcmp(w[1], "note") == 0) {
+            // select note <i> | select note line [<file>:]<n>: a note (no object: the object selection empties)
+            long a = -1;
+            int file = 0;
+            sel.n = 0;
+            noteSel = -1;
+            if (n == 3 && ScriptInt(w[2], &a)) noteSel = a < scene->noteCount ? (int)a : -1;
+            else if (n == 4 && strcmp(w[2], "line") == 0 && ScriptLine(w[3], &file, &a) && file >= 0) noteSel = MapEditNoteAt(file, (int)a);
+            ok = noteSel >= 0;
+            if (ok) MsgSetf(&msg, "note %d selected (line %s%s%d)", noteSel, LINE_AT(scene->notes[noteSel].file, scene->notes[noteSel].line));
+            else MsgSetStatic(&msg, "select note <i> | select note line [<file>:]<n> (no such note)");
+        } else if (strcmp(w[0], "select") == 0 || strcmp(w[0], "also") == 0) {
             if (strcmp(w[0], "select") == 0) sel.n = 0;
+            noteSel = -1;
             long a = 0, b = -1;
             int file = 0;
             bool noFile = false;        // (a line of a file the map doesn't have: its own message)
@@ -6195,6 +6443,47 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             if (!ok && !noFile)
                 MsgSetStatic(&msg, "select line [<file>:]<n> [copy <c>] | group \"<name>\" | id <n> [index <i>] | entity <hex> <index> | none");
             else if (ok) MsgSetf(&msg, "%d object%s selected", sel.n, sel.n == 1 ? "" : "s");
+        } else if (strcmp(w[0], "note-add") == 0) {
+            // note-add "<text>" <x> <y> <z> [size <px>] [color <r> <g> <b>]: after the selected note's line,
+            // else the first selected object's, else at the end of the main file
+            op.kind = EDIT_NOTE_ADD;
+            op.noteText = n >= 5 ? w[1] : "";
+            isEdit = n >= 5 && ScriptNum(w[2], &op.pos[0]) && ScriptNum(w[3], &op.pos[1]) && ScriptNum(w[4], &op.pos[2]);
+            int k = 5;
+            long v;
+            while (isEdit && k < n) {
+                if (strcmp(w[k], "size") == 0 && k + 1 < n && ScriptInt(w[k + 1], &v) && v <= 1000) { op.noteSize = (int)v; k += 2; }
+                else if (strcmp(w[k], "color") == 0 && k + 3 < n) {
+                    op.noteHasColor = true;
+                    for (int a = 0; a < 3; a++) {
+                        isEdit = isEdit && ScriptInt(w[k + 1 + a], &v) && v <= 255;
+                        op.noteColor[a] = (int)v;
+                    }
+                    k += 4;
+                } else isEdit = false;
+            }
+            op.note = noteSel;
+            op.noteWas = noteSel >= 0 ? scene->notes[noteSel].text : NULL;
+            op.anchor = noteSel < 0 && sel.n > 0 ? sel.v[0] : (MS_ObjRef){ MS_OBJ_NONE, -1 };
+            if (!isEdit) MsgSetStatic(&msg, "note-add \"<text>\" <x> <y> <z> [size <px>] [color <r> <g> <b>]");
+        } else if (strcmp(w[0], "note-text") == 0) {
+            op.kind = EDIT_NOTE_TEXT;
+            op.noteText = n == 2 ? w[1] : "";
+            isEdit = n == 2 && noteSel >= 0;
+            if (!isEdit) MsgSetStatic(&msg, "note-text \"<text>\" (on the selected note: select note ...)");
+        } else if (noteSel >= 0 && (strcmp(w[0], "move") == 0 || strcmp(w[0], "duplicate") == 0)) {
+            op.kind = w[0][0] == 'm' ? EDIT_NOTE_MOVE : EDIT_NOTE_DUPLICATE;
+            isEdit = n == 4 && ScriptNum(w[1], &op.delta[0]) && ScriptNum(w[2], &op.delta[1]) && ScriptNum(w[3], &op.delta[2]);
+            if (!isEdit) MsgSetf(&msg, "%s <dx> <dy> <dz>", w[0]);
+        } else if (noteSel >= 0 && strcmp(w[0], "remove") == 0 && n == 1) {
+            op.kind = EDIT_NOTE_REMOVE;
+            isEdit = true;
+        } else if (noteSel >= 0 && strcmp(w[0], "id") == 0) {
+            long v = 0;
+            op.kind = EDIT_NOTE_ID;
+            isEdit = n == 1 || (n == 2 && ScriptInt(w[1], &v) && v >= 1 && v <= 2147483647);
+            op.id = (int)v;
+            if (!isEdit) MsgSetStatic(&msg, "id [<n>] (1..2147483647; without n: the next free id)");
         } else if (strcmp(w[0], "move") == 0 || strcmp(w[0], "duplicate") == 0) {
             op.kind = w[0][0] == 'm' ? EDIT_MOVE : EDIT_DUPLICATE;
             isEdit = n == 4 && ScriptNum(w[1], &op.delta[0]) && ScriptNum(w[2], &op.delta[1]) && ScriptNum(w[3], &op.delta[2]);
@@ -6406,9 +6695,13 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             ok = (w[0][0] == 'u' ? MapEditUndo : MapEditRedo)(E, &ids, &count) != 1;     // (2: done, the auto save failed)
             MsgSetf(&msg, "%s", ok ? MapEditNote(E) : MS_LastError());
             if (ok) SelectIds(&sel, ids, count);
+            if (ok) noteSel = -1;
             free(ids);
             wentLive = ok && live;
         } else if (strcmp(w[0], "print") == 0 && n == 1) {
+            if (noteSel >= 0)
+                printf("edits:   note %d line %s%s%d \"%s\"\n", noteSel, LINE_AT(scene->notes[noteSel].file, scene->notes[noteSel].line),
+                       scene->notes[noteSel].text);
             for (int i = 0; i < sel.n; i++) {
                 int e = MS_ObjectEntity(scene, sel.v[i]);
                 const MS_Source *s = &scene->entitySources[e];
@@ -6466,7 +6759,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                  ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom);
             MsgSetf(&msg, ok ? "preview: %d object%s shifted" : "preview move <dx> <dy> <dz> (needs a selection; refused?)",
                     sel.n, sel.n == 1 ? "" : "s");
-        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id undo redo print%s)", w[0],
+        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id undo redo print%s)", w[0],
                        live ? " save disk preview" : "");
 
         if (isEdit && previewOp) {
@@ -6477,9 +6770,18 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
         } else if (isEdit) {
             MS_EntityId *ids;
             int count;
+            bool noteOp = op.kind >= EDIT_NOTE_ADD && op.kind <= EDIT_NOTE_ID;
+            if (noteOp && op.kind != EDIT_NOTE_ADD) {
+                op.note = noteSel;
+                op.noteWas = scene->notes[noteSel].text;
+            }
             ok = MapEditApply(E, sel.v, sel.n, &op, &ids, &count) != 1;     // (2: applied, the auto save failed)
             MsgSetf(&msg, "%s", ok ? MapEditNote(E) : MS_LastError());
             if (ok) SelectIds(&sel, ids, count);
+            if (ok && noteOp) {
+                sel.n = 0;
+                noteSel = MapEditNoteAt(E->noteFile, E->noteLine);
+            }
             free(ids);
             wentLive = ok && live;
             previewing = false;     // (an edit ends a running preview)

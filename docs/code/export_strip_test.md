@@ -11,7 +11,8 @@ Each rule is a search of the two files for names or text; any hit fails the test
 - no compiler,
 - no number parsing (`strtod` / `strtof` / `strtol` / `sscanf` …),
 - no `.map` file lookup,
-- no `MONOLITH_EDITOR` left.
+- no `MONOLITH_EDITOR` left,
+- no `note` record, list or statement (`MS_Note`, `notes`, `noteCount`, the `"note"` keyword, `ParseNote`): notes are editor-only text ([map-format.md](../map-format.md) §2.11).
 
 Patterns are POSIX extended regular expressions (`<regex.h>`), as `grep -E` reads them. A rule marked "whole word" is `grep -w`: a match counts only when it is not part of a longer word (the characters next to it are not letters, digits or `_`). That is done by wrapping the pattern in a boundary check, which finds the same lines `grep -w` does (it tries every match, not only the first).
 

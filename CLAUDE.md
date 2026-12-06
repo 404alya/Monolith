@@ -28,6 +28,7 @@ The workflows are project skills in `.claude/skills/<name>/SKILL.md`. They load 
 | `delegated-perf-work` | a performance investigation or optimisation handed to subagents (models, phases, briefs, checks) |
 | `leak-check` | `build/tools/leakcheck`, after every code change |
 | `large-engine-work` | engine work across modules or with several agents; `/task-prompt` drafts a task prompt |
+| `time-estimation` | when a task prompt or any multi-step task starts: run the `time-estimator` subagent, show its estimate; record the real times at the end |
 | `project-history` | why something is built the way it is, before changing a rule or design; old bundles or notes naming files that no longer exist |
 | `coordinator` | only if your start prompt says you are the request coordinator (Read its file; it can't be loaded with the Skill tool) |
 

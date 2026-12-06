@@ -21,6 +21,7 @@ GfxSettings GfxDefaults(void)
     s.frameReuse = true;
     s.editSave = 0;
     s.barrierOverlay = true;
+    s.notesOverlay = true;
     return s;
 }
 
@@ -157,6 +158,8 @@ static const Row ROWS[] = {
       V_ENUM, OFF(editSave), .names = NAMES("manual", "auto") },
     { GFX_GROUP_EDITOR, 0, "Barrier overlay", "barrier_overlay", "spectator mode shows the invisible barriers (O toggles it)",
       V_BOOL, OFF(barrierOverlay) },
+    { GFX_GROUP_EDITOR, 0, "Notes overlay", "notes_overlay", "spectator and edit mode show the map's notes (U toggles it)",
+      V_BOOL, OFF(notesOverlay) },
 };
 #define ROW_COUNT ((int)(sizeof(ROWS) / sizeof(ROWS[0])))
 

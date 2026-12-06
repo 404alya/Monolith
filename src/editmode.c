@@ -811,7 +811,7 @@ static EditModeResult ModalStart(EditMode *m, Designer *d, TransformKind kind)
     return EDITMODE_NONE;
 }
 
-bool EditModeModalRunning(const EditMode *m) { return TransformRunning(&m->modal); }
+bool EditModeModalRunning(const EditMode *m) { return TransformRunning(&m->modal) || m->noteGrab; }
 
 // LMB on a gizmo part: the drag (the modal with that source)
 static EditModeResult GizmoStart(EditMode *m, Designer *d, Camera3D cam, GizmoPart part)
@@ -992,6 +992,10 @@ void EditModeSync(EditMode *m, Designer *d, bool newScene)
         TransformEnd(&m->modal, d);
         SayStatic(m, true, "the map was reloaded: the transform was cancelled");
     }
+    if (m->noteGrab) {
+        m->noteGrab = d->notePreview = false;
+        SayStatic(m, true, "the map was reloaded: the note move was cancelled");
+    }
     if (!MapEditHasWork(E) || (!newScene && scene->loadVersion == E->loadVersion)) return;
     if (newScene && MapEditSceneOnDisk(E)) {
         // The renderer restarted and loaded the same files: the working copy goes live again
@@ -1028,12 +1032,180 @@ void EditModeSync(EditMode *m, Designer *d, bool newScene)
     for (int i = 0; i < E->failedCount; i++) TraceLog(LOG_WARNING, "monolith:   %s", E->failed[i].what);
 }
 
+// --- Notes (docs/user-guide.md "Notes"): a selected note is a line, never an object ---------------
+
+// A note edit (EDIT_NOTE_*): applied like any edit, then the note it left is selected
+static EditModeResult NoteApply(EditMode *m, Designer *d, int key, EditOp *op)
+{
+    if (!Confirmed(m, key)) return EDITMODE_NONE;
+    EnsureWork(m);
+    int note = d->noteSelected;
+    if (op->kind != EDIT_NOTE_ADD) {
+        if (note < 0 || note >= scene->noteCount) { SayStatic(m, true, "no note selected"); return EDITMODE_NONE; }
+        op->note = note;
+        op->noteWas = scene->notes[note].text;
+    }
+    MS_EntityId *ids;
+    int count;
+    unsigned char r = MapEditApply(&m->ed, NULL, 0, op, &ids, &count);
+    EditModeResult res = Done(m, d, r, ids, count);
+    if (r != 1) d->noteSelected = MapEditNoteAt(m->ed.noteFile, m->ed.noteLine);
+    return res;
+}
+
+// Arrows / PGUP / PGDN: one snap step along dir, onto the grid (CTRL: exactly one step), as MoveStep
+static EditModeResult NoteMoveStep(EditMode *m, Designer *d, int key, Vector3 dir)
+{
+    int a = AxisOf(dir);
+    double sign = dir.x + dir.y + dir.z, s = DesignerSnap(d);
+    double from = ((const float *)&scene->notes[d->noteSelected].point)[a], target = from + sign * s;
+    if (!Ctrl()) {
+        target = round(target / s) * s;
+        if ((target - from) * sign < 1e-6) target += sign * s;
+    }
+    EditOp op = { .kind = EDIT_NOTE_MOVE };
+    op.delta[a] = round((target - from) * 1e6) / 1e6;
+    return NoteApply(m, d, key, &op);
+}
+
+// Where the cursor's ray meets the plane through p facing the camera (false: parallel)
+static bool CursorOnPlane(Camera3D cam, Vector3 p, Vector3 *out)
+{
+    Ray ray = GetScreenToWorldRayEx(GetMousePosition(), cam, GetScreenWidth(), GetScreenHeight());
+    Vector3 n = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    float den = Vector3DotProduct(ray.direction, n);
+    if (fabsf(den) < 1e-6f) return false;
+    float t = Vector3DotProduct(Vector3Subtract(p, ray.position), n) / den;
+    if (t <= 0.0f) return false;
+    *out = Vector3Add(ray.position, Vector3Scale(ray.direction, t));
+    return true;
+}
+
+// G on a note: it follows the cursor (X / Y / Z lock that axis, CTRL snaps to the N grid); LMB / ENTER
+// apply (one EDIT_NOTE_MOVE), RMB / ESC cancel
+static EditModeResult NoteGrabUpdate(EditMode *m, Designer *d, Camera3D cam)
+{
+    if (d->noteSelected < 0 || d->noteSelected >= scene->noteCount) {
+        m->noteGrab = d->notePreview = false;
+        return EDITMODE_NONE;
+    }
+    if (IsKeyPressed(KEY_ESCAPE) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+        m->noteGrab = d->notePreview = false;
+        SayStatic(m, false, "note move cancelled");
+        return EDITMODE_NONE;
+    }
+    static const int AXES[3] = { KEY_X, KEY_Y, KEY_Z };
+    for (int a = 0; a < 3; a++)
+        if (IsKeyPressed(AXES[a])) m->noteGrabAxis = m->noteGrabAxis == a ? -1 : a;
+    Vector3 now, delta = { 0 };
+    if (CursorOnPlane(cam, m->noteGrabStart, &now)) delta = Vector3Subtract(now, m->noteGrabFrom);
+    float *dv = (float *)&delta;
+    for (int a = 0; a < 3; a++) {
+        if (m->noteGrabAxis >= 0 && a != m->noteGrabAxis) dv[a] = 0.0f;
+        double s = DesignerSnap(d);
+        dv[a] = Ctrl() ? (float)(round(dv[a] / s) * s) : (float)(round(dv[a] * 1e4) / 1e4);
+    }
+    d->notePreview = true;
+    d->notePreviewPoint = Vector3Add(m->noteGrabStart, delta);
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {
+        m->noteGrab = d->notePreview = false;
+        EditOp op = { .kind = EDIT_NOTE_MOVE, .delta = { dv[0], dv[1], dv[2] } };
+        if (op.delta[0] == 0.0 && op.delta[1] == 0.0 && op.delta[2] == 0.0) {
+            SayStatic(m, false, "the note didn't move");
+            return EDITMODE_NONE;
+        }
+        return NoteApply(m, d, KEY_ENTER, &op);
+    }
+    return EDITMODE_NONE;
+}
+
+// SHIFT+U: the selected note's text, or a new note at the cursor's point (its surface, 0.1 m out of it,
+// else the work plane), in the prompt box; ENTER there writes it (EditModeNoteText)
+static EditModeResult NoteTextKey(EditMode *m, Designer *d)
+{
+    if (d->noteSelected >= 0) {
+        DesignerOpenNoteText(d, d->noteSelected);
+        return EDITMODE_NONE;
+    }
+    Vector3 p, n;
+    WorldPointKind at = DesignerPickWorldPoint(d, Alt() ? WORLD_POINT_PLANE : WORLD_POINT_SURFACE, &p, &n);
+    if (at == WORLD_POINT_NONE) {
+        SayStatic(m, true, "neither a surface nor the work plane under the cursor (raise the plane in volume mode: PGUP)");
+        return EDITMODE_NONE;
+    }
+    if (at == WORLD_POINT_ON_SURFACE) p = Vector3Add(p, Vector3Scale(n, 0.1f));
+    m->notePending = p;
+    MS_ObjKind hk = d->hit.obj.kind;
+    bool anchored = at == WORLD_POINT_ON_SURFACE && (hk == MS_OBJ_BOX || hk == MS_OBJ_MODEL || hk == MS_OBJ_SHAPE);
+    m->notePendingAnchor = anchored ? d->hit.obj : (MS_ObjRef){ MS_OBJ_NONE, -1 };
+    DesignerOpenNoteText(d, PROMPT_NOTE_NEW);
+    return EDITMODE_NONE;
+}
+
+EditModeResult EditModeNoteText(EditMode *m, Designer *d)
+{
+    char *text = MS_StrNDup(d->prompt ? d->prompt : "", (size_t)d->promptLen);
+    if (!text) { SayStatic(m, true, "out of memory"); return EDITMODE_NONE; }
+    EditOp op;
+    if (d->promptNote == PROMPT_NOTE_NEW) {
+        op = (EditOp){ .kind = EDIT_NOTE_ADD, .note = -1, .noteText = text, .anchor = m->notePendingAnchor,
+                       .pos = { round(m->notePending.x * 1e4) / 1e4, round(m->notePending.y * 1e4) / 1e4,
+                                round(m->notePending.z * 1e4) / 1e4 } };
+        d->noteSelected = -1;
+    } else {
+        op = (EditOp){ .kind = EDIT_NOTE_TEXT, .noteText = text };
+        d->noteSelected = d->promptNote;
+    }
+    EditModeResult r = NoteApply(m, d, KEY_ENTER, &op);
+    free(text);
+    DesignerNoteTextDone(d, r == EDITMODE_RELOADED);
+    if (r != EDITMODE_RELOADED) DesignerMessagef(d, true, "%s", MsgText(&m->message));
+    return r;
+}
+
+// The keys on a selected note: move (arrows, G), DELETE, CTRL+D, CTRL+I, SHIFT+U; the other object keys say
+// that a note only moves. *handled: false lets the caller go on (keys that aren't about the selection)
+static EditModeResult NoteKeys(EditMode *m, Designer *d, Camera3D cam, bool *handled)
+{
+    bool ctrl = Ctrl(), shift = Shift(), flying = IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
+    *handled = true;
+    Vector3 fwd, right;
+    ViewAxes(d, &fwd, &right);
+    static const int KEYS[6] = { KEY_UP, KEY_DOWN, KEY_RIGHT, KEY_LEFT, KEY_PAGE_UP, KEY_PAGE_DOWN };
+    const Vector3 dirs[6] = { fwd, Vector3Negate(fwd), right, Vector3Negate(right), { 0, 1, 0 }, { 0, -1, 0 } };
+    for (int k = 0; k < 6; k++)
+        if (KeyRepeat(KEYS[k])) return NoteMoveStep(m, d, KEYS[k], dirs[k]);
+    if (!flying && !ctrl && !Alt() && IsKeyPressed(KEY_G)) {
+        m->noteGrabStart = scene->notes[d->noteSelected].point;
+        if (!CursorOnPlane(cam, m->noteGrabStart, &m->noteGrabFrom)) m->noteGrabFrom = m->noteGrabStart;
+        m->noteGrab = true;
+        m->noteGrabAxis = -1;
+        SayStatic(m, false, "move the note: mouse, X / Y / Z lock an axis, CTRL snaps; LMB / ENTER apply, RMB / ESC cancel");
+        return EDITMODE_NONE;
+    }
+    if (IsKeyPressed(KEY_DELETE) && !(ctrl && shift)) return NoteApply(m, d, KEY_DELETE, &(EditOp){ .kind = EDIT_NOTE_REMOVE });
+    if (ctrl && IsKeyPressed(KEY_D)) {
+        EditOp op = { .kind = EDIT_NOTE_DUPLICATE };
+        op.delta[AxisOf(right)] = round(DesignerSnap(d) * (right.x + right.z) * 1e6) / 1e6;
+        return NoteApply(m, d, KEY_D, &op);
+    }
+    if (ctrl && IsKeyPressed(KEY_I)) return NoteApply(m, d, KEY_I, &(EditOp){ .kind = EDIT_NOTE_ID });
+    if (shift && !ctrl && IsKeyPressed(KEY_U)) return NoteTextKey(m, d);
+    if (!flying && !ctrl && (IsKeyPressed(KEY_R) || IsKeyPressed(KEY_S) || IsKeyPressed(KEY_J) || IsKeyPressed(KEY_T))) {
+        SayStatic(m, true, "a note only moves (G, arrows); SHIFT+U changes its text");
+        return EDITMODE_NONE;
+    }
+    *handled = false;
+    return EDITMODE_NONE;
+}
+
 EditModeResult EditModeUpdate(EditMode *m, Designer *d, Camera3D cam, float dt)
 {
     if (m->messageTime > 0.0f) m->messageTime -= dt;
     if (m->warnTime > 0.0f) m->warnTime -= dt;
     if (m->leaveWarnTime > 0.0f) m->leaveWarnTime -= dt;
     if (TransformRunning(&m->modal)) return ModalUpdate(m, d, cam);     // (it takes every key)
+    if (m->noteGrab) return NoteGrabUpdate(m, d, cam);                  // (so does a note's grab)
     if (m->active && ((d->volumeMode && !d->barrierPlace) || d->snipping)) m->active = false;    // V / C took over
     if (!m->active && m->idOpen) CloseIdPanel(m);
     if (m->idOpen) return IdPanel(m, d);
@@ -1087,6 +1259,12 @@ EditModeResult EditModeUpdate(EditMode *m, Designer *d, Camera3D cam, float dt)
         if (shift) Sayf(m, false, "angle snap %g deg (CTRL in a rotate)", DesignerCycleAngleSnap(d));
         else Sayf(m, false, "snap %g m", DesignerCycleSnap(d));
     }
+
+    if (d->noteSelected >= 0 && d->noteSelected < scene->noteCount) {
+        bool handled;
+        EditModeResult r = NoteKeys(m, d, cam, &handled);
+        if (handled) return r;
+    } else if (shift && !ctrl && IsKeyPressed(KEY_U)) return NoteTextKey(m, d);
 
     Vector3 fwd, right;
     ViewAxes(d, &fwd, &right);

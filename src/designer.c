@@ -881,6 +881,8 @@ static void SelectionRemoveAt(Designer *d, int at)
 
 void DesignerClearSelection(Designer *d)
 {
+    d->noteSelected = -1;
+    d->notePreview = false;
     for (int i = 0; i < d->selectedCount; i++) {
         SetSelPos(d, d->selected[i], 0);
         free(d->keys[i].groupName);
@@ -985,6 +987,7 @@ void DesignerSync(Designer *d)
     d->version = scene->version;
     d->hit.obj = (MS_ObjRef){ MS_OBJ_NONE, -1 };    // re-picked on the next DesignerUpdate
     d->pickValid = false;
+    if (d->noteSelected >= scene->noteCount) d->noteSelected = -1;      // (gone with the reload)
     if (first || d->selectedCount == 0) { DesignerClearSelection(d); return; }
 
     // The old indices mean nothing now: take the keys out and start over
@@ -1245,6 +1248,8 @@ void DesignerOpenPrompt(Designer *d, const char *text)
 static void ClosePrompt(Designer *d, bool clear)
 {
     d->promptOpen = false;
+    if (d->promptNote != PROMPT_NOTE_NONE) clear = true;     // (a note's text is never kept as a request draft)
+    d->promptNote = PROMPT_NOTE_NONE;
     if (clear) {
         if (d->prompt) d->prompt[0] = 0;
         d->promptLen = d->cursor = d->scroll = 0;
@@ -1253,6 +1258,18 @@ static void ClosePrompt(Designer *d, bool clear)
     d->freezeFrames = 2;
     // Opened from snip mode: back to it (camera still frozen, cursor still free)
     if (d->interactive && !d->snipping) DisableCursor();
+}
+
+void DesignerOpenNoteText(Designer *d, int note)
+{
+    const char *text = note >= 0 && note < scene->noteCount ? scene->notes[note].text : "";
+    DesignerOpenPrompt(d, text);
+    d->promptNote = note >= 0 && note < scene->noteCount ? note : PROMPT_NOTE_NEW;
+}
+
+void DesignerNoteTextDone(Designer *d, bool ok)
+{
+    if (ok) ClosePrompt(d, true);
 }
 
 // Success: the box closes and the text and the regions are gone (snip mode ends).
@@ -1277,13 +1294,16 @@ static DesignerAction PromptInput(Designer *d)
         ClosePrompt(d, true);
         return DESIGNER_NONE;
     }
-    // Plain Enter only on the press, never on key repeat, so a held Enter can't submit
-    if (shift && (KeyRepeat(KEY_ENTER) || KeyRepeat(KEY_KP_ENTER))) {
+    // Plain Enter only on the press, never on key repeat, so a held Enter can't submit (a note's text
+    // is one line: no Shift+Enter there)
+    bool note = d->promptNote != PROMPT_NOTE_NONE;
+    if (shift && !note && (KeyRepeat(KEY_ENTER) || KeyRepeat(KEY_KP_ENTER))) {
         PromptInsert(d, "\n", 1);
         d->wantX = -1.0f;
     } else if (!shift && (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER))) {
-        if (PromptBlank(d)) DesignerMessageStatic(d, true, "type a request first (Esc closes the box)");
-        else return DESIGNER_SUBMIT;
+        if (PromptBlank(d)) DesignerMessageStatic(d, true, note ? "type the note's text first (Esc closes the box)"
+                                                                : "type a request first (Esc closes the box)");
+        else return note ? DESIGNER_NOTE_TEXT : DESIGNER_SUBMIT;
     }
 
     // Typed text (Ctrl+letter produces no characters on GLFW, so Ctrl+V doesn't type a 'v')
@@ -2215,8 +2235,21 @@ DesignerAction DesignerUpdate(Designer *d, float dt)
     bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
     if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT) && !d->editMode) DesignerClearSelection(d);
+    // Edit mode: a click on a shown note's mark or label selects the note (alone: it is no object)
+    int note = d->editMode && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) ? DesignerNoteAt(d, GetMousePosition(), GetScreenWidth(), GetScreenHeight()) : -1;
+    if (note >= 0) {
+        DesignerClearSelection(d);
+        d->noteSelected = note;
+        const MS_Note *n = &scene->notes[note];
+        const MS_MapFile *F = n->file > 0 ? MS_MapFileAt(scene, n->file) : NULL;
+        DesignerMessagef(d, false, "note, line %s%s%d%s (G / arrows move, SHIFT+U text, DEL removes)", F ? F->path : "", F ? ":" : "",
+                         n->line, n->id ? TextFormat(", id %d", n->id) : "");
+        return DESIGNER_NONE;
+    }
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !ObjIsNone(d->hit.obj)) {
         MS_ObjRef box = d->hit.obj;
+        d->noteSelected = -1;       // (objects and a note are never selected together)
+        d->notePreview = false;
         if (ctrl) {
             // Ctrl: the whole group (Ctrl+Shift adds it to the selection)
             if (!shift) DesignerClearSelection(d);
@@ -2499,6 +2532,97 @@ static void EndOverlay3D(void)
     EndMode3D();
 }
 
+// #region Notes (`note` lines: editor-only text at a world point; docs/user-guide.md "Notes")
+
+#define NOTE_FAR        60.0f   // m: notes farther from the camera are not drawn
+#define NOTE_MARK       7       // px: the square mark at a note's point
+#define NOTE_GAP        6       // px: mark to label
+#define NOTE_PAD        6       // px: label padding (left after the bar, right)
+#define NOTE_BAR        2       // px: the status bar at the label's left edge
+
+void DesignerShowNotes(Designer *d, bool on, Camera3D cam)
+{
+    d->showNotes = on;
+    d->noteCam = cam;
+}
+
+// A note's label text size: its `size` rounded to the nearest of the UI's text sizes (the font
+// atlas holds only those), UI_S without one
+static int NoteTextSize(const MS_Note *n)
+{
+    static const int SIZES[] = { UI_XS, UI_S, UI_M, UI_L, UI_XL };
+    if (!n->size) return UI_S;
+    int best = SIZES[0];
+    for (int i = 1; i < (int)(sizeof(SIZES) / sizeof(SIZES[0])); i++)
+        if (abs(SIZES[i] - n->size) < abs(best - n->size)) best = SIZES[i];
+    return best;
+}
+
+// Where note n shows on a w x h screen: its point (*at) and its label (*label); false when it isn't
+// drawn: behind or at the camera, farther than NOTE_FAR, off the screen, or behind what the pick sees
+// from the camera (one ray to the point: a note inside a box is hidden)
+static bool NoteOnScreen(const MS_Note *n, Camera3D cam, int w, int h, Vector2 *at, Rectangle *label)
+{
+    Vector3 to = Vector3Subtract(n->point, cam.position);
+    float dist = Vector3Length(to);
+    if (dist > NOTE_FAR || dist < 0.01f) return false;
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    if (Vector3DotProduct(to, fwd) < 0.05f) return false;
+    Vector2 p = GetWorldToScreenEx(n->point, cam, w, h);
+    int size = NoteTextSize(n);
+    float lh = (float)UiLineHeight(size) + 4.0f;
+    Rectangle r = { roundf(p.x) + NOTE_MARK / 2 + NOTE_GAP, roundf(p.y - lh / 2.0f),
+                    (float)(NOTE_BAR + 2 * NOTE_PAD + UiMeasure(n->text, size)), lh };
+    if (p.x + NOTE_MARK < 0.0f || p.y + lh < 0.0f || p.y - lh > (float)h || r.x - NOTE_MARK - NOTE_GAP > (float)w) return false;
+    DesignerHit hit = DesignerPick(cam.position, Vector3Scale(to, 1.0f / dist));
+    if (!ObjIsNone(hit.obj) && hit.dist < dist - 0.02f) return false;
+    *at = (Vector2){ roundf(p.x), roundf(p.y) };
+    *label = r;
+    return true;
+}
+
+void DesignerDrawNotes(const Designer *d, Camera3D cam, int w, int h)
+{
+    if (!d->showNotes) return;
+    for (int i = 0; i < scene->noteCount; i++) {
+        const MS_Note *n = &scene->notes[i];
+        Vector2 at;
+        Rectangle r;
+        if (!NoteOnScreen(n, cam, w, h, &at, &r)) continue;
+        bool selected = i == d->noteSelected;
+        if (selected && d->notePreview) {       // (the grab: drawn where it goes)
+            MS_Note moved = *n;
+            moved.point = d->notePreviewPoint;
+            if (!NoteOnScreen(&moved, cam, w, h, &at, &r)) continue;
+        }
+        Color mark = n->color.a ? n->color : UI_NOTE;
+        int size = NoteTextSize(n);
+        // The mark: a square in the note's colour on a dark rim, at the point
+        DrawRectangle((int)at.x - NOTE_MARK / 2 - 1, (int)at.y - NOTE_MARK / 2 - 1, NOTE_MARK + 2, NOTE_MARK + 2, UI_PANEL);
+        DrawRectangle((int)at.x - NOTE_MARK / 2, (int)at.y - NOTE_MARK / 2, NOTE_MARK, NOTE_MARK, mark);
+        // The label: backdrop, the bar in the note's colour, the text (the selected note: white rim)
+        DrawRectangleRec(r, UI_PANEL);
+        if (selected) DrawRectangleLinesEx((Rectangle){ r.x - 1, r.y - 1, r.width + 2, r.height + 2 }, 1.0f, UI_HOT);
+        DrawRectangle((int)r.x, (int)r.y + 3, NOTE_BAR, (int)r.height - 6, mark);
+        UiText(n->text, (int)r.x + NOTE_BAR + NOTE_PAD, (int)r.y + 2, size, selected ? UI_HOT : UI_TEXT);
+    }
+}
+
+int DesignerNoteAt(const Designer *d, Vector2 px, int w, int h)
+{
+    if (!d->showNotes) return -1;
+    for (int i = scene->noteCount - 1; i >= 0; i--) {
+        Vector2 at;
+        Rectangle r;
+        if (!NoteOnScreen(&scene->notes[i], d->noteCam, w, h, &at, &r)) continue;
+        Rectangle mark = { at.x - NOTE_MARK / 2 - 2, at.y - NOTE_MARK / 2 - 2, NOTE_MARK + 4, NOTE_MARK + 4 };
+        if (CheckCollisionPointRec(px, r) || CheckCollisionPointRec(px, mark)) return i;
+    }
+    return -1;
+}
+
+// #endregion
+
 void DesignerBeginOverlay3D(Camera3D cam) { BeginOverlay3D(cam); }
 
 void DesignerDrawBarriers(const Designer *d, Camera3D cam)
@@ -2758,7 +2882,13 @@ int DesignerDrawHud(const Designer *d, int x, int y)
     Color main = UI_TEXT, dim = UI_DIM;
     int y0 = y;
 
-    if (d->selectedCount == 0) {
+    if (d->selectedCount == 0 && d->noteSelected >= 0 && d->noteSelected < scene->noteCount) {
+        // (a note: its line only; its text is on its label)
+        const MS_Note *n = &scene->notes[d->noteSelected];
+        const MS_MapFile *F = n->file > 0 ? MS_MapFileAt(scene, n->file) : NULL;
+        HudText(TextFormat("selected: a note, line %.200s%s%d%s", F ? F->path : "", F ? ":" : "", n->line,
+                           n->id ? TextFormat(", id %d", n->id) : ""), x, y, main);
+    } else if (d->selectedCount == 0) {
         HudText("selected: none", x, y, dim);
     } else {
         // Distinct group names, in selection order
@@ -3098,11 +3228,17 @@ void DesignerDrawPrompt(Designer *d, int w, int h)
         if (d->sketchCount > 0)
             snprintf(regions + rn, sizeof(regions) - rn, " + %d sketch%s", d->sketchCount, d->sketchCount == 1 ? "" : "es");
         int hy = ty + (PROMPT_HEADER_H - 8 - UiLineHeight(UI_S)) / 2;
-        UiTextBold("Request for Claude", tx, hy, UI_S, UI_INK);
-        UiHints(TextFormat("(%d selected%s%s)|{Enter} send|{Shift+Enter} new line|{Ctrl+V} paste|{Esc} %s",
-                           d->selectedCount, !ObjIsNone(d->hit.obj) ? " + crosshair point" : "", regions,
-                           d->snipping ? "back to snip" : "cancel"),
-                tx + UiMeasureBold("Request for Claude", UI_S) + 12, hy, UI_S, UI_DIM);
+        const char *title = d->promptNote == PROMPT_NOTE_NONE ? "Request for Claude"
+                          : d->promptNote == PROMPT_NOTE_NEW ? "New note (editor only)" : "Note text (editor only)";
+        UiTextBold(title, tx, hy, UI_S, UI_INK);
+        if (d->promptNote != PROMPT_NOTE_NONE)
+            UiHints("one line, no \"|{Enter} write it into the map|{Ctrl+V} paste|{Esc} cancel", tx + UiMeasureBold(title, UI_S) + 12, hy,
+                    UI_S, UI_DIM);
+        else
+            UiHints(TextFormat("(%d selected%s%s)|{Enter} send|{Shift+Enter} new line|{Ctrl+V} paste|{Esc} %s",
+                               d->selectedCount, !ObjIsNone(d->hit.obj) ? " + crosshair point" : "", regions,
+                               d->snipping ? "back to snip" : "cancel"),
+                    tx + UiMeasureBold(title, UI_S) + 12, hy, UI_S, UI_DIM);
         const char *counter = TextFormat("%d bytes", d->promptLen);
         Color counterColor = d->promptLen >= PROMPT_LIMIT - 1 ? UI_ERROR : UI_DIM;
         UiText(counter, (int)(box.x + box.width) - PROMPT_PAD - UiMeasure(counter, UI_S), hy, UI_S, counterColor);
