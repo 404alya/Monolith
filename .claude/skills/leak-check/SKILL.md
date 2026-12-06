@@ -5,7 +5,7 @@ description: Run and read monolith's leak check (build/tools/leakcheck, LeakSani
 
 # Leak check
 
-**The rule** (`CLAUDE.md`): after any change to code (C, shaders, build), `build/tools/leakcheck` must end with `leakcheck: OK: zero leaks of ours` before the change counts as done. Map-only edits (including a package's own shaders) skip it; check a changed shader with `glslangValidator` instead (`.claude/skills/lighting-fog-shadows/r3d-pitfalls.md` §4). After larger changes also run `build/tools/leakcheck --asan`.
+**The rule** (`CLAUDE.md`): after any change to code (C, shaders, build), `build/tools/leakcheck` must end with `leakcheck: OK: zero leaks of ours` before the change counts as done. **Run the full leak check once, when everything is done** (the developer, 2026-12-05): not after each step, merge or fix of a larger task, and not by every agent of a multi-agent round; the lead runs it once on the final tree (a leak found then is fixed and the check run again). Map-only edits (including a package's own shaders) skip it; check a changed shader with `glslangValidator` instead (`.claude/skills/lighting-fog-shadows/r3d-pitfalls.md` §4). After larger changes also run `build/tools/leakcheck --asan`.
 
 ```bash
 ./build.sh lsan                 # -O1 -g + LeakSanitizer -> build/linux-lsan/; examples: ./build.sh examples lsan
