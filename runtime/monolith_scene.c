@@ -293,8 +293,35 @@ typedef struct {
     R3D_Mesh *farMeshes;        // castShadow: model.meshes casting shadows only (beyond the draw distance)
     R3D_InstanceBuffer inst;
     bool instLoaded;            // inst exists (a failed BuildModelGroups may stop before it)
+    bool painted;               // inst carries the paint keys (R3D_INSTANCE_CUSTOM)
     int count;
 } ModelGroup;
+
+// A pivot as the map writes it (`pivot …` on an object line or a `group` statement; monolith's
+// docs/movable-objects.md 1), before it is resolved to a world point: its form (MS_PivotForm; 0 =
+// none written), the signs of a relative form (-1 / 0 / +1 per axis), and the point of `pivot x y z`
+// (on a line: with the copy's `repeat` shift, as the parser computes a position; else 0 0 0)
+typedef struct {
+    unsigned char form;
+    signed char sign[3];
+    Vector3 point;
+} PivotSpec;
+
+// A copy of an object line that writes `pivot` or `movable` (d->pivotDefs, sorted by statement,
+// then copy: the order the parser makes them in)
+typedef struct {
+    int prim, copy;
+    PivotSpec pivot;
+    bool movable;
+} PivotDef;
+
+// A `group` statement's own keys (parallel to groups[]): its `id n` (0 = none), its `pivot`, and the
+// line and file it is on
+typedef struct {
+    int id;
+    int line, file;
+    PivotSpec pivot;
+} GroupStmt;
 
 // One map-text file of the map: [0] the main map file, then each file it imports (directly or not)
 // in the order they were first reached. Every line a message names is a line of one of them
@@ -341,6 +368,12 @@ typedef struct {
     int turnedWrittenCap;               // compiled maps, which rebuild the record from it bit for bit
     char **groups;
     int groupCount, groupCap;
+    GroupStmt *groupStmts;              // parallel to groups[]: each statement's id, pivot and line
+    int groupStmtCap;
+    int *groupIdSet, groupIdSetCap;     // group ids in use: statement index + 1 (open addressing, a power of
+                                        //   two, at most half full; the first statement with the id)
+    PivotDef *pivotDefs;                // the copies of lines with `pivot` / `movable` (sorted: statement, copy)
+    int pivotDefCount, pivotDefCap;
     MS_Material *materials;
     MatDef *matDefs;                    // parallel to materials[]
     int materialCount, materialCap, matDefCap;
@@ -423,6 +456,20 @@ typedef struct {
     int *objEntities;                   // boxes, then models, then lights, then barriers, then shapes
     int *entityHash;
     int entityHashCap;
+    // Pivots, groups and movable units (BuildPivots, after BuildEntities): per entity its pivot and its
+    // unit (-1 none); the group records (one per name), each statement's record, their entities; the
+    // units (those of `movable` lines' copies first, then groups' as they are made) and their entities
+    MS_Pivot *entityPivots;
+    int *entityMovables;
+    MS_Group *groupRecs;
+    int groupRecCount;
+    int *groupRecOf;
+    int *groupEntityList;
+    MS_Movable *movables;
+    int movableCount, movableCap;
+    int *movableEntityList;
+    int movableEntityCount, movableEntityCap;
+    bool pivotData;                     // the map writes a pivot, `movable`, a group id or a group pivot
 
 #ifdef MONOLITH_EDITOR
     char **deps;                        // files it depends on; [0] = the map file
@@ -458,9 +505,22 @@ typedef struct {
     int shapeGroupCount;
     DrawRange *shapeRanges;             // one cluster each (group = shapeGroups[] index)
     int shapeRangeCount, shapeRangeCap;
-#ifdef MONOLITH_EDITOR
+    // Where each object sits in the static draws (the draw index): what takes an object out of them
+    // (the movable units, the editor's preview and live edits) needs it. Filled at upload when the map
+    // has movable units (editor builds: always), else when the first group is made movable (DrawIndex).
+    // NULL: not built (or out of memory)
     int *shapeRangeOf, *shapeSlotOf;    // per shape piece (SHAPE_PIECES_MAX per shape): its range, its slot
                                         //   in its group's buffer (-1: the shape has no such piece)
+    unsigned char *hidden;              // per box: its hidden faces (UploadBoxes), NULL = none merged
+    int *boxOrder;                      // the boxes in draw order (material, cell; UploadBoxes)
+    int boxOrderCount;
+    int *boxRangeOf;                    // per box: its range in boxRanges[], -1 = none
+    int *modelSlotOf, *modelRangeOf;    // per model instance: its slot in its group's buffer, its range
+    // Movable units (region "Movable units"): their rest records, draws and state (NULL: the map has
+    // none yet), and per box whether it is drawn by them instead of the static draws (NULL: none is)
+    struct Units *units;
+    unsigned char *boxOut;
+#ifdef MONOLITH_EDITOR
     const char *shaderDefines, *shaderDefinesFile;  // MS_LoadOptions (not owned)
     // Live edits (MS_EditSetText): what the next edit compares with and keeps
     unsigned long long lookHash;        // the statements that are no objects (materials, env, format)
@@ -473,11 +533,6 @@ typedef struct {
     unsigned long long paintHash;       // the `paint` statements (no look hash has them)
     MS_PaintEntry *paintPub;            // MS_PaintEntryAt's view of paints[] (filled by PaintResolve)
     struct MS_Private *live;            // MS_EditSetText: the scene whose provided textures it may use
-    unsigned char *hidden;              // per box: its hidden faces (UploadBoxes), NULL = none merged
-    int *boxOrder;                      // the boxes in draw order (material, cell; UploadBoxes)
-    int boxOrderCount;
-    int *boxRangeOf;                    // per box: its range in boxRanges[], -1 = none
-    int *modelSlotOf, *modelRangeOf;    // per model instance: its slot in its group's buffer, its range
 #endif
 } SceneData;
 
@@ -507,6 +562,34 @@ typedef struct {
     unsigned int version;
 } SunShadowCache;
 
+// Boxes drawn outside the static draws (the movable units' boxes; the editor's transform preview):
+// instanced cubes (position, rotation, scale) from buf, sorted by material, one draw range per material.
+// turnMeshes (the preview): the turned boxes of a merged material are drawn as one mesh per range
+// instead (as their merged range will draw them after the edit; their cubes get a zero scale). The
+// units draw every box as a cube, so a pose writes the buffer and builds nothing.
+struct BoxDraw {
+    R3D_InstanceBuffer buf;
+    int *box, count;                    // box of each slot
+    int *drawMat, *drawFirst, *drawCount, drawRanges;
+    BoundingBox *drawBounds;
+    bool turnMeshes;
+    R3D_Mesh *turnMesh;                 // turnMeshes: per draw range its turned boxes as one mesh, and
+    BoundingBox *turnBounds;            //   their bounds; R3D's cube data
+    R3D_MeshData cube;
+};
+
+// What taking boxes out of the static draws changed (DrawOutTake), so it can be put back
+// (DrawOutUndo: the preview's End) or kept (DrawOutKeep: a movable unit)
+struct DrawOut {
+    unsigned char *hiddenOrig;          // d->hidden before (NULL: none)
+    int *ranges, rangeCount;            // merged ranges built again without the boxes
+    R3D_Mesh *meshOrig;                 //   and their meshes before
+    int *instMat, *instSlot, instCount; // the boxes of instanced materials: material, slot in its buffer
+    Vector3 *instScaleOrig;             //   and its scale before
+    long long trisDrawn;                // d->boxTrisDrawn, d->boxMeshCount before
+    int meshCount;
+};
+
 #ifdef MONOLITH_EDITOR
 // An image provided for a package path (MS_PaintAtlasProvide): what an upload from memory uses
 // instead of the file (RGBA8, owned)
@@ -524,8 +607,8 @@ typedef struct ProvidedUnwrap {
 } ProvidedUnwrap;
 
 // A transform preview (MS_EditPreviewBegin .. End): the objects, what they were at Begin, and how
-// the selected boxes are drawn meanwhile (out of their merged meshes and instanced buffers, as
-// instanced cubes from buf)
+// the selected boxes are drawn meanwhile (out of their merged meshes and instanced buffers: `out`, as
+// instanced cubes: `draw`)
 struct EditPreview {
     MS_ObjRef *objs;
     int count;
@@ -542,21 +625,9 @@ struct EditPreview {
     MS_Transform *entityOrig;
     BoundingBox *reach;                 // per object: everything it covered since Begin
     unsigned char *boxSel;              // per box: selected
-    unsigned char *hiddenOrig;          // d->hidden at Begin (NULL: none)
-    int *ranges, rangeCount;            // merged ranges drawn without the selected boxes
-    R3D_Mesh *meshOrig;                 //   and their meshes at Begin
-    int *instMat, *instSlot, instCount; // selected boxes of instanced materials: material, slot
-    Vector3 *instScaleOrig;
     BoundingBox *modelRangeOrig;        // model range bounds at Begin (grown while models move)
-    R3D_InstanceBuffer buf;             // the selected boxes as cubes, by material
-    int *bufBox, bufCount;              //   box of each slot
-    R3D_Mesh *turnMesh;                 // per draw range of a merged material: its boxes that have a
-    BoundingBox *turnBounds;            //   rotation as one mesh (as their merged range will draw
-    R3D_MeshData cube;                  //   them; their cubes get a zero scale), R3D's cube data
-    int *drawMat, *drawFirst, *drawCount, drawRanges;
-    BoundingBox *drawBounds;
-    long long trisDrawn;                // d->boxTrisDrawn, d->boxMeshCount at Begin
-    int meshCount;
+    struct DrawOut out;                 // what Begin took out of the static draws (End puts it back)
+    struct BoxDraw draw;                // the selected boxes as cubes, by material
 };
 #endif
 
@@ -632,6 +703,12 @@ struct MS_Private {
     bool shapeMeshLoaded;                       //   with shapes; kept until MS_Unload)
     bool sunShadowLoaded;
     R3D_ShadowMap sunShadow[SUN_TILE_COUNT];    // one per cached tile ([0] for the camera-fitted map)
+    // The sun's overlay map (movable units, R3D patch 35): the current tile's static depth plus the units,
+    // loaded when a unit first reaches the sun's map (never for a map without units); overlayTile: the
+    // tile it was last drawn over (-1: none, SUN_TILE_COUNT: the camera-fitted map)
+    R3D_ShadowMap sunOverlay;
+    bool sunOverlayLoaded;
+    int sunOverlayTile;
     SunShadowTiles tiles;
     SunShadowCache camCache;
     unsigned int fogCacheVersion;               // scene version the fog volume was baked for, 0 = none
@@ -648,7 +725,18 @@ struct MS_Private {
     Color fogBaseColor, fogWrittenColor;
     int firstFrames;                            // frames timed since the last load (first two)
     double firstFrameMs[2];
+    MS_CacheStats stats;                        // MS_GetCacheStats (since the last load)
 };
+
+// The movable units (region "Movable units"), used by the load and the caches before it
+#ifdef MS_PATCHED_R3D
+static void UnitsRestContent(const SceneData *d, BoundingBox *r);
+#endif
+static bool UnitsRecords(SceneData *d, int first);
+static bool UnitsGpu(SceneData *d, int first);
+static void UnitsFreeGpu(SceneData *d);
+static void UnitsFreeOverlays(SceneData *d);
+static void UnitsFree(SceneData *d);
 
 // #endregion
 
@@ -1500,6 +1588,98 @@ static bool GrowStmtSet(SceneData *d)
     d->stmtSetCap = cap;
     for (int s = 0; s < d->stmtCount; s++) *StmtSlot(d, d->stmtKeys[s]) = s + 1;
     return true;
+}
+
+// Group ids (`id n group "<name>"`): the ids in use, each by the first group statement that has it.
+// Line ids and group ids share one number space (docs/movable-objects.md 1.3): the parser and the
+// compiled-map reader check each against the other. The slot holding `id`, or the empty one where it
+// would go.
+static int *GroupIdSlot(const SceneData *d, int id)
+{
+    unsigned int i = KeySlot((unsigned int)id, d->groupIdSetCap);
+    while (d->groupIdSet[i] && d->groupStmts[d->groupIdSet[i] - 1].id != id)
+        i = (i + 1) & (unsigned int)(d->groupIdSetCap - 1);
+    return &d->groupIdSet[i];
+}
+
+// The first group statement with this id, -1 for none
+static int GroupIdFind(const SceneData *d, int id)
+{
+    if (id <= 0 || d->groupIdSetCap == 0) return -1;
+    int s = *GroupIdSlot(d, id);
+    return s - 1;
+}
+
+// Adds group statement g's id (nonzero) to the set unless an earlier statement has it; the set grows
+// at half full (counting every statement, an upper bound). False when out of memory.
+static bool GroupIdAdd(SceneData *d, int g)
+{
+    if (2 * (g + 1) > d->groupIdSetCap) {
+        int cap = d->groupIdSetCap ? d->groupIdSetCap * 2 : 64;
+        while (2 * (g + 1) > cap) cap *= 2;
+        int *set = calloc((size_t)cap, sizeof(int));
+        if (!set) return false;
+        free(d->groupIdSet);
+        d->groupIdSet = set;
+        d->groupIdSetCap = cap;
+        for (int s = 0; s < g; s++) {
+            int *slot = d->groupStmts[s].id ? GroupIdSlot(d, d->groupStmts[s].id) : NULL;
+            if (slot && !*slot) *slot = s + 1;
+        }
+    }
+    int *slot = GroupIdSlot(d, d->groupStmts[g].id);
+    if (!*slot) *slot = g + 1;
+    return true;
+}
+
+// The names of MS_PivotForm, in its order (the words the map writes: `pivot center`, …)
+static const char *const PIVOT_FORM_NAMES[] = { "default", "point", "center", "face", "edge", "corner" };
+_Static_assert(sizeof(PIVOT_FORM_NAMES) / sizeof(PIVOT_FORM_NAMES[0]) == MS_PIVOT_FORM_COUNT, "a name per pivot form");
+
+const char *MS_PivotFormName(MS_PivotForm form)
+{
+    assert((int)form >= 0 && form < MS_PIVOT_FORM_COUNT);
+    if ((int)form < 0 || form >= MS_PIVOT_FORM_COUNT) return NULL;
+    return PIVOT_FORM_NAMES[form];
+}
+
+// Two written pivots the same (form, signs, point bits)
+static bool PivotSpecEqual(const PivotSpec *a, const PivotSpec *b)
+{
+    return a->form == b->form && memcmp(a->sign, b->sign, sizeof(a->sign)) == 0 &&
+           memcmp(&a->point, &b->point, sizeof(Vector3)) == 0;
+}
+
+// A pivot the parser could have made: a known form; a relative one with as many nonzero signs as it
+// names axes (center 0, face 1, edge 2, corner 3), each -1, 0 or +1, and the point 0 0 0; `pivot x y z`
+// with a finite point and no signs; none written (form 0): all zero
+static bool PivotSpecValid(const PivotSpec *p)
+{
+    if (p->form >= MS_PIVOT_FORM_COUNT) return false;
+    int axes = 0;
+    for (int a = 0; a < 3; a++) {
+        if (p->sign[a] < -1 || p->sign[a] > 1) return false;
+        axes += p->sign[a] != 0;
+    }
+    bool zeroPoint = p->point.x == 0.0f && p->point.y == 0.0f && p->point.z == 0.0f;
+    switch (p->form) {
+        case MS_PIVOT_POINT: return axes == 0 && isfinite(p->point.x) && isfinite(p->point.y) && isfinite(p->point.z);
+        case MS_PIVOT_DEFAULT: case MS_PIVOT_CENTER: return axes == 0 && zeroPoint;
+        case MS_PIVOT_FACE: return axes == 1 && zeroPoint;
+        case MS_PIVOT_EDGE: return axes == 2 && zeroPoint;
+        default: return axes == 3 && zeroPoint;      // MS_PIVOT_CORNER
+    }
+}
+
+// The point a relative pivot names on an oriented box: its centre plus, along each of its axes, the
+// sign times half its size
+static Vector3 PivotOnBox(Vector3 center, const Vector3 axis[3], Vector3 size, const signed char sign[3])
+{
+    Vector3 p = center;
+    const float half[3] = { size.x * 0.5f, size.y * 0.5f, size.z * 0.5f };
+    for (int a = 0; a < 3; a++)
+        if (sign[a]) p = Vector3Add(p, Vector3Scale(axis[a], (float)sign[a] * half[a]));
+    return p;
 }
 
 // #endregion
@@ -4790,6 +4970,10 @@ static bool AddStatement(Parser *P, const Placement *pl, const Token *tok, int n
             if (file == P->cur.file) return FailF(P, "duplicate id %d (also on line %d)", pl->id, d->stmtLines[other]);
             return FailF(P, "duplicate id %d (also at %s:%d)", pl->id, d->srcs[file].path, d->stmtLines[other]);
         }
+        int g = GroupIdFind(d, pl->id);     // (group ids share the number space: docs/movable-objects.md 1.3)
+        if (g >= 0)
+            return FailF(P, "duplicate id %d (also on line %s%s%d, group \"%s\")", pl->id,
+                         LINE_AT(d, d->groupStmts[g].file, d->groupStmts[g].line), d->groups[g]);
     } else {
         unsigned long long h = FNV_OFFSET;
         for (int i = 0; i < n; i++) {
@@ -4804,6 +4988,163 @@ static bool AddStatement(Parser *P, const Placement *pl, const Token *tok, int n
     d->stmtLines[d->stmtCount] = P->line;
     d->stmtFiles[d->stmtCount] = P->cur.file;
     *slot = ++d->stmtCount;
+    return true;
+}
+
+// --- Pivots and `movable` (docs/movable-objects.md 1)
+
+// The axis word of a relative pivot: "+x" "-x" "+y" "-y" "+z" "-z" -> *axis 0..2, *sign -1 / +1
+static bool PivotAxis(Token t, int *axis, int *sign)
+{
+    if (t.quoted || (t.s[0] != '+' && t.s[0] != '-') || t.s[1] < 'x' || t.s[1] > 'z' || t.s[2] != '\0') return false;
+    *axis = t.s[1] - 'x';
+    *sign = t.s[0] == '+' ? 1 : -1;
+    return true;
+}
+
+// The words after `pivot` (v[0..nv-1], the rest of the line): `x y z`, `center`, `face ±a`, `edge ±a ±b`
+// or `corner ±x ±y ±z` (each axis once, any order). *used: the tokens they take.
+static bool ParsePivotWords(Parser *P, Token *v, int nv, PivotSpec *out, int *used)
+{
+    static const char *USAGE = "pivot takes a point or a point of the object's box: pivot x y z | center | "
+                               "face <+-axis> | edge <+-axis> <+-axis> | corner <+-x> <+-y> <+-z>";
+    *out = (PivotSpec){ 0 };
+    if (nv < 1) return Fail(P, "%s", USAGE);
+    if (IsNumber(v[0])) {
+        float f[3];
+        if (nv < 3 || !IsNumber(v[1]) || !IsNumber(v[2]) || (nv > 3 && IsNumber(v[3])))
+            return Fail(P, "pivot takes 3 numbers: pivot x y z", NULL);
+        for (int i = 0; i < 3; i++)
+            if (!NumF(P, v[i], &f[i])) return false;
+        out->form = MS_PIVOT_POINT;
+        out->point = (Vector3){ f[0], f[1], f[2] };
+        *used = 3;
+        return true;
+    }
+    static const char *const WORDS[] = { "center", "face", "edge", "corner" };
+    int w;
+    if (!Keyword(P, v[0], WORDS, 4, "pivot", &w)) return false;
+    int axes = w;        // center 0, face 1, edge 2, corner 3
+    out->form = (unsigned char)(MS_PIVOT_CENTER + w);
+    for (int k = 0; k < axes; k++) {
+        int a, s;
+        if (k + 1 >= nv || !PivotAxis(v[k + 1], &a, &s)) {
+            static const char *const NEED[] = { "", "pivot face takes one axis: pivot face -x",
+                                                "pivot edge takes two different axes: pivot edge -x -z",
+                                                "pivot corner takes the three axes: pivot corner -x +y -z" };
+            return Fail(P, "%s", NEED[axes]);
+        }
+        if (out->sign[a]) return FailF(P, "pivot %s names the %c axis twice", WORDS[w], 'x' + a);
+        out->sign[a] = (signed char)s;
+    }
+    *used = 1 + axes;
+    return true;
+}
+
+// Takes the `pivot …` key and the `movable` flag out of an object line's tokens tok[from..*n) (the
+// line's other keys and numbers stay, in order, for the primitive's own parser): *pv the pivot (form 0
+// when none), *movable the flag
+static bool TakePivotKeys(Parser *P, Token *tok, int *n, int from, PivotSpec *pv, bool *movable)
+{
+    *pv = (PivotSpec){ 0 };
+    *movable = false;
+    int o = from;
+    for (int i = from; i < *n; ) {
+        if (!tok[i].quoted && strcmp(tok[i].s, "pivot") == 0) {
+            if (pv->form) return Fail(P, "only one pivot per line", NULL);
+            int used;
+            if (!ParsePivotWords(P, &tok[i + 1], *n - i - 1, pv, &used)) return false;
+            i += 1 + used;
+        } else if (!tok[i].quoted && strcmp(tok[i].s, "movable") == 0) {
+            if (*movable) return Fail(P, "movable is written twice", NULL);
+            *movable = true;
+            i++;
+        } else tok[o++] = tok[i++];
+    }
+    *n = o;
+    return true;
+}
+
+// One PivotDef per copy of the statement just parsed (P->cur.prim) that writes `pivot` or `movable`,
+// copies numbered as BeginCopy numbers them; `pivot x y z` shifted by `repeat` like a position
+static bool AddPivotDefs(Parser *P, const Placement *pl, const PivotSpec *pv, bool movable)
+{
+    SceneData *d = P->d;
+    bool shifted = pl->reps > 0;
+    int cnt[MS_REPEATS_MAX] = { 1, 1, 1 };
+    for (int r = 0; r < pl->reps; r++) cnt[r] = pl->repN[r];
+    for (int i0 = 0; i0 < cnt[0]; i0++)
+    for (int i1 = 0; i1 < cnt[1]; i1++)
+    for (int i2 = 0; i2 < cnt[2]; i2++) {
+        int idx[MS_REPEATS_MAX] = { i0, i1, i2 };
+        float off[3];
+        CopyOffset(pl, idx, off);
+        PivotDef def = { .prim = P->cur.prim, .copy = (i0 * cnt[1] + i1) * cnt[2] + i2, .pivot = *pv, .movable = movable };
+        if (pv->form == MS_PIVOT_POINT && shifted) {
+            // (i * d) + value, in float: as a position (ParsePrimitive)
+            def.pivot.point = (Vector3){ off[0] + pv->point.x, off[1] + pv->point.y, off[2] + pv->point.z };
+            if (!isfinite(def.pivot.point.x) || !isfinite(def.pivot.point.y) || !isfinite(def.pivot.point.z))
+                return Fail(P, "pivot out of range", NULL);
+        }
+        PivotDef *slot = MS_PUSH(d->pivotDefs, d->pivotDefCount, d->pivotDefCap);
+        if (!slot) return Fail(P, "out of memory", NULL);
+        *slot = def;
+    }
+    return true;
+}
+
+// `[id n] group "name" [pivot …]`: a new group statement (every statement of one name is one group).
+// The id and the pivot may be written on any one of the name's statements; another statement repeating
+// the same is fine, a different one is an error naming both lines. A group id shares the line ids'
+// number space: a line with the id, or a group of another name, is the duplicate-id error.
+static bool ParseGroup(Parser *P, const Placement *pl, Token *tok, int n)
+{
+    SceneData *d = P->d;
+    if (pl->reps > 0) return Fail(P, "a group takes no repeat: [id n] group \"name\" [pivot ...]", NULL);
+    PivotSpec pv;
+    bool movable;
+    if (!TakePivotKeys(P, tok, &n, 2, &pv, &movable)) return false;
+    if (movable) return Fail(P, "movable is for object lines (every group can be turned as it is)", NULL);
+    if (n != 2) return Fail(P, "group takes one name in double quotes: group \"name\" [pivot ...]", NULL);
+    if (!tok[1].quoted) return Fail(P, "group name must be in double quotes: group \"%s\"", tok[1].s);
+    const char *name;
+    if (!Name(P, tok, n, "group", &name)) return false;
+    int id = pl->hasId ? pl->id : 0;
+
+    // The id: no line has it, and no group of another name
+    if (id) {
+        int *slot = d->stmtSetCap ? StmtSlot(d, (unsigned int)id) : NULL;
+        if (slot && *slot) {
+            int other = *slot - 1;
+            return FailF(P, "duplicate id %d (also on line %s%s%d)", id, LINE_AT(d, d->stmtFiles[other], d->stmtLines[other]));
+        }
+        int g = GroupIdFind(d, id);
+        if (g >= 0 && strcmp(d->groups[g], name) != 0)
+            return FailF(P, "duplicate id %d (also on line %s%s%d, group \"%s\")", id,
+                         LINE_AT(d, d->groupStmts[g].file, d->groupStmts[g].line), d->groups[g]);
+    }
+    // The name's other statements: the same id and pivot where both write one
+    for (int g = 0; (id || pv.form) && g < d->groupCount; g++) {
+        const GroupStmt *o = &d->groupStmts[g];
+        if (strcmp(d->groups[g], name) != 0) continue;
+        if (id && o->id && o->id != id)
+            return FailF(P, "group \"%s\" has two ids: %d here and %d on line %s%s%d (write it on one of its group lines)",
+                         name, id, o->id, LINE_AT(d, o->file, o->line));
+        if (pv.form && o->pivot.form && !PivotSpecEqual(&pv, &o->pivot))
+            return FailF(P, "group \"%s\" has two pivots: here and on line %s%s%d (write it on one of its group lines)",
+                         name, LINE_AT(d, o->file, o->line));
+    }
+
+    char *copy;
+    if (!Dup(P, name, &copy)) return false;
+    char **slot = MS_RESERVE(d->groupStmts, d->groupStmtCap, d->groupCount + 1) ? MS_PUSH(d->groups, d->groupCount, d->groupCap)
+                                                                              : NULL;
+    if (!slot) { free(copy); return Fail(P, "out of memory", NULL); }
+    *slot = copy;
+    d->groupStmts[d->groupCount - 1] = (GroupStmt){ .id = id, .line = P->line, .file = P->cur.file, .pivot = pv };
+    if (id && !GroupIdAdd(d, d->groupCount - 1)) return Fail(P, "out of memory", NULL);
+    if (id || pv.form) d->pivotData = true;
+    P->cur.group = d->groupCount - 1;
     return true;
 }
 
@@ -4990,20 +5331,6 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
         (strcmp(kw, "env") == 0 || strcmp(kw, "fogzone") == 0 || strcmp(kw, "spawn") == 0 || strcmp(kw, "viewpoint") == 0))
         return FailF(P, "%s lines belong in the main map file (%s)", kw, d->srcs[0].path);
 
-    if (strcmp(kw, "group") == 0) {
-        const char *name;
-        if (n != 2) return Fail(P, "group takes one name in double quotes: group \"name\"", NULL);
-        if (!tok[1].quoted) return Fail(P, "group name must be in double quotes: group \"%s\"", tok[1].s);
-        if (!Name(P, tok, n, "group", &name)) return false;
-        char *copy;
-        if (!Dup(P, name, &copy)) return false;
-        char **slot = MS_PUSH(d->groups, d->groupCount, d->groupCap);
-        if (!slot) { free(copy); return Fail(P, "out of memory", NULL); }
-        *slot = copy;
-        P->cur.group = d->groupCount - 1;
-        return true;
-    }
-
     if (strcmp(kw, "material") == 0) return ParseMaterial(P, tok, n);
     if (strcmp(kw, "use") == 0) {
         const char *name;
@@ -5054,23 +5381,40 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
     if (!ParsePlacement(P, tok, n, &t, &pl)) return false;
     const char *prim = tok[t].quoted ? "" : tok[t].s;
     if (strcmp(prim, "import") == 0) return Fail(P, "import takes no id or repeat prefix: import \"parts/name.map\"", NULL);
+    if (strcmp(prim, "group") == 0) return ParseGroup(P, &pl, &tok[t], n - t);
     P->cur.prim = P->prim++;
-    if (!AddStatement(P, &pl, tok, n)) return false;
+    if (!AddStatement(P, &pl, tok, n)) return false;     // (its key from the whole line, pivot included)
     P->cur.copy = P->cur.part = 0;
+
+    // `pivot …` and `movable` (docs/movable-objects.md 1), taken out before the primitive's own keys
+    PivotSpec pv;
+    bool movable;
+    if (!TakePivotKeys(P, tok, &n, t + 1, &pv, &movable)) return false;
+    bool ok;
     if (strcmp(prim, "light") == 0) {
+        if (pv.form || movable) return Fail(P, "a light turns with its group: it takes no pivot or movable", NULL);
         if (!NoStrings(P, tok, t + 1, n)) return false;
         return ParseLight(P, &tok[t + 1], n - t - 1, &pl);
     }
-    if (strcmp(prim, "model") == 0) {
-        return ParseModel(P, &tok[t + 1], n - t - 1, &pl);
+    if (strcmp(prim, "model") == 0) ok = ParseModel(P, &tok[t + 1], n - t - 1, &pl);
+    else {
+        if (!NoStrings(P, tok, 0, n)) return false;
+        if (strcmp(prim, "barrier") == 0) ok = ParseBarrier(P, &tok[t + 1], n - t - 1, &pl);
+        else if (strcmp(prim, "shape") == 0) ok = ParseShape(P, &tok[t + 1], n - t - 1, &pl);
+        else {
+            int i = 0;
+            while (i < COUNT(PRIMS) && strcmp(prim, PRIMS[i].name) != 0) i++;
+            if (i == COUNT(PRIMS))
+                return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
+                               "material, use, env, fogzone, paint, import, spawn, viewpoint, id or repeat)", prim);
+            ok = ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, &pl);
+        }
     }
-    if (!NoStrings(P, tok, 0, n)) return false;
-    if (strcmp(prim, "barrier") == 0) return ParseBarrier(P, &tok[t + 1], n - t - 1, &pl);
-    if (strcmp(prim, "shape") == 0) return ParseShape(P, &tok[t + 1], n - t - 1, &pl);
-    for (int i = 0; i < COUNT(PRIMS); i++)
-        if (strcmp(prim, PRIMS[i].name) == 0) return ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, &pl);
-    return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                   "material, use, env, fogzone, paint, import, spawn, viewpoint, id or repeat)", prim);
+    if (ok && (pv.form || movable)) {
+        d->pivotData = true;
+        ok = AddPivotDefs(P, &pl, &pv, movable);
+    }
+    return ok;
 }
 
 // The lines of one map-text file (P->cur.file), each statement parsed in turn
@@ -5136,7 +5480,7 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          15         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          16         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
 #define CM_MAX_ENV          4096        // env records (the key tables have ~120 keys)
@@ -5345,12 +5689,33 @@ typedef struct {
     uint64_t size, hash;
 } CmSource;
 
+// A `group` statement's own keys (section "group info", parallel to section "groups"): its id (0 =
+// none), its line and file, its pivot as written (form: MS_PivotForm, 0 = none; sign: a relative form's
+// signs; point: `pivot x y z`, else 0 0 0); pad: 0
+typedef struct {
+    int32_t id, line, file;
+    uint32_t form;
+    int8_t sign[3];
+    uint8_t pad;
+    float point[3];
+} CmGroupInfo;
+
+// A copy of an object line that writes `pivot` or `movable` (section "pivots", sorted by statement,
+// then copy): the pivot as written (form, signs; point: `pivot x y z` with the copy's repeat shift),
+// movable: 0 or 1
+typedef struct {
+    uint32_t stmt, copy, form;
+    int8_t sign[3];
+    uint8_t movable;
+    float point[3];
+} CmPivot;
+
 // The section ids, in file order (an id is also the section's place in the section table)
 enum {
     CM_STRINGS = 1, CM_BOXES, CM_GROUPS, CM_MATERIALS, CM_UNIFORMS, CM_SAMPLERS, CM_LIGHTS, CM_VIEWPOINTS,
     CM_MODEL_FILES, CM_MODELS, CM_COLLIDERS, CM_SLOTS, CM_STATEMENTS, CM_ENV, CM_SPAWN, CM_DEPS,
-    CM_BOX_TURNS, CM_PAINT, CM_SOURCES, CM_FOG_ZONES, CM_BARRIERS, CM_SHAPES,
-    CM_SECTIONS = CM_SHAPES
+    CM_BOX_TURNS, CM_PAINT, CM_SOURCES, CM_FOG_ZONES, CM_BARRIERS, CM_SHAPES, CM_GROUP_INFO, CM_PIVOTS,
+    CM_SECTIONS = CM_PIVOTS
 };
 
 // What the code knows about one section: its name (for messages), its record size and the most
@@ -5385,6 +5750,8 @@ static const CmSectionInfo CM_SECTION[CM_SECTIONS + 1] = {
     [CM_FOG_ZONES]   = { "fog zones", sizeof(CmFogZone), MS_MAX_OBJECTS },
     [CM_BARRIERS]    = { "barriers", sizeof(CmBarrier), MS_MAX_OBJECTS },
     [CM_SHAPES]      = { "shapes", sizeof(CmShape), MS_MAX_OBJECTS },
+    [CM_GROUP_INFO]  = { "group info", sizeof(CmGroupInfo), MS_MAX_OBJECTS },
+    [CM_PIVOTS]      = { "pivots", sizeof(CmPivot), MS_MAX_OBJECTS },
 };
 
 // --- Reader
@@ -5720,6 +6087,49 @@ static bool CmReadGroups(CmReader *R)
         CmRecord(R, CM_GROUPS, i, &name);
         if (!CmName(R, name, "group", &d->groups[i])) return false;
         d->groupCount = (int)i + 1;
+    }
+    return true;
+}
+
+// A stored pivot as the parser makes it (PivotSpecValid), into *out
+static bool CmPivotSpec(uint32_t form, const int8_t sign[3], const float point[3], PivotSpec *out)
+{
+    if (form >= MS_PIVOT_FORM_COUNT) return false;
+    *out = (PivotSpec){ .form = (unsigned char)form, .sign = { sign[0], sign[1], sign[2] },
+                        .point = { point[0], point[1], point[2] } };
+    return PivotSpecValid(out);
+}
+
+// The `group` statements' ids, pivots and lines (one record per group statement), with the parser's
+// checks: a valid pivot, an id in range that no statement (line) has, one id per name and one name per
+// id, one pivot per name (statements of one name may repeat the same)
+static bool CmReadGroupInfo(CmReader *R)
+{
+    SceneData *d = R->d;
+    uint32_t n = R->sec[CM_GROUP_INFO].count;
+    if (n != (uint32_t)d->groupCount) return CmFail(R, "compiled map: %u group info records for %d groups", n, d->groupCount);
+    if (!MS_RESERVE(d->groupStmts, d->groupStmtCap, d->groupCount)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < n; i++) {
+        CmGroupInfo c;
+        CmRecord(R, CM_GROUP_INFO, i, &c);
+        GroupStmt *g = &d->groupStmts[i];
+        *g = (GroupStmt){ .id = c.id, .line = c.line, .file = c.file };
+        if (c.id < 0 || c.line < 0 || c.file < 0 || c.file >= d->srcCount || c.pad != 0 ||
+            !CmPivotSpec(c.form, c.sign, c.point, &g->pivot))
+            return CmFail(R, "compiled map: group %u: bad id, line or pivot", i);
+        if (c.id && d->stmtSetCap && *StmtSlot(d, (unsigned int)c.id))
+            return CmFail(R, "compiled map: group %u: id %d is also a line's", i, c.id);
+        int o = GroupIdFind(d, c.id);
+        if (o >= 0 && strcmp(d->groups[o], d->groups[i]) != 0)
+            return CmFail(R, "compiled map: group %u: id %d is also group %d's", i, c.id, o);
+        for (uint32_t k = 0; (c.id || g->pivot.form) && k < i; k++) {
+            const GroupStmt *s = &d->groupStmts[k];
+            if (strcmp(d->groups[k], d->groups[i]) != 0) continue;
+            if ((c.id && s->id && s->id != c.id) || (g->pivot.form && s->pivot.form && !PivotSpecEqual(&g->pivot, &s->pivot)))
+                return CmFail(R, "compiled map: group %u: another id or pivot than group %u of its name", i, k);
+        }
+        if (c.id && !GroupIdAdd(d, (int)i)) return CmFail(R, "out of memory");
+        if (c.id || g->pivot.form) d->pivotData = true;
     }
     return true;
 }
@@ -6474,6 +6884,36 @@ static bool CmReadDeps(CmReader *R)
     return true;
 }
 
+// The copies of lines that write `pivot` or `movable` (after every object: a statement's objects must
+// be known), with the parser's checks: a statement in range that makes no light, (statement, copy)
+// strictly increasing, a valid pivot, movable 0 or 1, at least one of them
+static bool CmReadPivots(CmReader *R)
+{
+    SceneData *d = R->d;
+    uint32_t n = R->sec[CM_PIVOTS].count;
+    if (!MS_RESERVE(d->pivotDefs, d->pivotDefCap, (int)n)) return CmFail(R, "out of memory");
+    unsigned char *light = n > 0 ? calloc((size_t)(d->stmtCount > 0 ? d->stmtCount : 1), 1) : NULL;
+    if (n > 0 && !light) return CmFail(R, "out of memory");
+    for (int i = 0; light && i < d->lightCount; i++)
+        if (d->lights[i].ref.prim >= 0 && d->lights[i].ref.prim < d->stmtCount) light[d->lights[i].ref.prim] = 1;
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < n; i++) {
+        CmPivot c;
+        CmRecord(R, CM_PIVOTS, i, &c);
+        PivotDef *p = &d->pivotDefs[i];
+        *p = (PivotDef){ .prim = (int)c.stmt, .copy = (int)c.copy, .movable = c.movable == 1 };
+        const PivotDef *prev = i > 0 ? &d->pivotDefs[i - 1] : NULL;
+        if (c.stmt >= (uint32_t)d->stmtCount || c.copy >= MS_MAX_OBJECTS || light[c.stmt] || c.movable > 1 ||
+            !CmPivotSpec(c.form, c.sign, c.point, &p->pivot) || (!c.form && !c.movable) ||
+            (prev && (prev->prim > p->prim || (prev->prim == p->prim && prev->copy >= p->copy))))
+            ok = CmFail(R, "compiled map: pivot %u: bad statement, copy, order or pivot", i);
+        else d->pivotDefCount = (int)i + 1;
+    }
+    if (n > 0) d->pivotData = true;
+    free(light);
+    return ok;
+}
+
 // The parser refuses a map without boxes, models and shapes
 static bool CmCheckNotEmpty(CmReader *R)
 {
@@ -6505,6 +6945,7 @@ static bool ReadCompiled(SceneData *d, const char *bytes, int size)
     return CmReadSources(&R, &h) &&     // every line is in a source file,
            CmReadStatements(&R) &&      // every MS_Ref points at a statement,
            CmReadGroups(&R) &&          // a group (or none)
+           CmReadGroupInfo(&R) &&       // (a group's id against the statements' keys)
            CmReadMaterials(&R) &&       // and a material; slots name materials too
            CmReadBoxes(&R) &&
            CmReadBoxTurns(&R) &&        // a turn rebuilds a box read above
@@ -6518,6 +6959,7 @@ static bool ReadCompiled(SceneData *d, const char *bytes, int size)
            CmReadViewpoints(&R) &&
            CmReadFogZones(&R) &&
            CmReadBarriers(&R) &&        // (after boxes, models and lights: the object cap)
+           CmReadPivots(&R) &&          // (after every object: a light's line takes no pivot)
            CmReadSpawn(&R) &&
            CmReadEnv(&R) &&
            CmReadDeps(&R) &&
@@ -6733,6 +7175,33 @@ static void CmPutGroups(CmWriter *W, const SceneData *d)
     for (int i = 0; i < d->groupCount; i++) {
         uint32_t s = CmStr(W, d->groups[i]);
         CmPut(W, CM_GROUPS, &s);
+    }
+}
+
+// Each group statement's id, line and pivot, by group index
+static void CmPutGroupInfo(CmWriter *W, const SceneData *d)
+{
+    for (int i = 0; i < d->groupCount; i++) {
+        const GroupStmt *g = &d->groupStmts[i];
+        CmGroupInfo c = {
+            .id = g->id, .line = g->line, .file = g->file, .form = g->pivot.form,
+            .sign = { g->pivot.sign[0], g->pivot.sign[1], g->pivot.sign[2] }, .point = CM_XYZ(g->pivot.point)
+        };
+        CmPut(W, CM_GROUP_INFO, &c);
+    }
+}
+
+// The copies of lines with `pivot` / `movable`, in their order (statement, copy)
+static void CmPutPivots(CmWriter *W, const SceneData *d)
+{
+    for (int i = 0; i < d->pivotDefCount; i++) {
+        const PivotDef *p = &d->pivotDefs[i];
+        CmPivot c = {
+            .stmt = (uint32_t)p->prim, .copy = (uint32_t)p->copy, .form = p->pivot.form,
+            .sign = { p->pivot.sign[0], p->pivot.sign[1], p->pivot.sign[2] }, .movable = p->movable ? 1 : 0,
+            .point = CM_XYZ(p->pivot.point)
+        };
+        CmPut(W, CM_PIVOTS, &c);
     }
 }
 
@@ -7034,6 +7503,8 @@ static unsigned char *WriteCompiled(const SceneData *d, int *outSize)
     CmPutEnvironment(&W, &d->env);
     CmPutDeps(&W, d);
     CmPutSources(&W, d);
+    CmPutGroupInfo(&W, d);
+    CmPutPivots(&W, d);
 
     // The file, then the writer's buffers freed
     unsigned char *out = CmAssemble(&W, d, srcNameOff, src->hash, src->size, outSize);
@@ -7062,23 +7533,28 @@ static bool GroundLike(BoundingBox b)
     return w >= 100.0f && h <= 0.05f * w;
 }
 
+// (the objects of movable units count where they rest: the caches' regions don't follow a pose)
 static BoundingBox ContentBounds(const SceneData *d)
 {
     BoundingBox r = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+    const int *moving = d->units ? d->entityMovables : NULL;
     for (int i = 0; i < d->boxCount; i++) {
-        if (GroundLike(d->boxes[i])) continue;
+        if (GroundLike(d->boxes[i]) || (moving && moving[d->objEntities[i]] >= 0)) continue;
         r.min = Vector3Min(r.min, d->boxes[i].min);
         r.max = Vector3Max(r.max, d->boxes[i].max);
     }
     for (int i = 0; i < d->modelCount; i++) {
+        if (moving && moving[d->objEntities[d->boxCount + i]] >= 0) continue;
         r.min = Vector3Min(r.min, d->models[i].bounds.min);
         r.max = Vector3Max(r.max, d->models[i].bounds.max);
     }
     for (int i = 0; i < d->shapeCount; i++) {
-        if (GroundLike(d->shapes[i].box)) continue;
+        int e = d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + i];
+        if (GroundLike(d->shapes[i].box) || (moving && moving[e] >= 0)) continue;
         r.min = Vector3Min(r.min, d->shapes[i].box.min);
         r.max = Vector3Max(r.max, d->shapes[i].box.max);
     }
+    UnitsRestContent(d, &r);
     if (r.min.x > r.max.x) r = d->bounds;   // only ground: use everything
     return r;
 }
@@ -7276,6 +7752,7 @@ static void AoSplatTurned(const MS_TurnedBox *t, const BoundingBox *box, const f
 static void AoSplat(const SceneData *d, int b, const float *rmin, float voxel, const int wlo[3], const int wdim[3],
                     float *dist, float *axis)
 {
+    if (d->boxOut && d->boxOut[b]) return;     // (a movable unit's box: in no static cache)
     const MS_TurnedBox *t = TurnedOf(d, b);
     if (t) AoSplatTurned(t, &d->boxes[b], rmin, voxel, wlo, wdim, dist);
     else AoSplatBox(&d->boxes[b], rmin, voxel, wlo, wdim, dist, axis);
@@ -7753,6 +8230,254 @@ static bool BuildEntities(SceneData *d)
     }
     d->entityCount = n;
     return true;
+}
+
+// --- Pivots, group records and the units of `movable` lines (docs/movable-objects.md 1-3)
+
+// The MS_Ref of entity e's object
+static const MS_Ref *EntityRef(const SceneData *d, int e)
+{
+    MS_ObjRef o = d->entityObjects[e];
+    switch (o.kind) {
+        case MS_OBJ_BOX: return &d->boxRefs[o.index];
+        case MS_OBJ_MODEL: return &d->models[o.index].ref;
+        case MS_OBJ_LIGHT: return &d->lights[o.index].ref;
+        case MS_OBJ_BARRIER: return &d->barriers[o.index].ref;
+        default: return &d->shapes[o.index].ref;
+    }
+}
+
+// Entity e's world AABB (a light: its position) at rest
+static BoundingBox EntityBounds(const SceneData *d, int e)
+{
+    MS_ObjRef o = d->entityObjects[e];
+    switch (o.kind) {
+        case MS_OBJ_BOX: return d->boxes[o.index];
+        case MS_OBJ_MODEL: return d->models[o.index].bounds;
+        case MS_OBJ_LIGHT: return (BoundingBox){ d->lights[o.index].light.position, d->lights[o.index].light.position };
+        case MS_OBJ_BARRIER: return d->barriers[o.index].box;
+        default: return d->shapes[o.index].box;
+    }
+}
+
+// Entity e's own box as an oriented box (centre, axes, size), for a relative pivot: a box as written
+// turned by its rot, a barrier's and a shape's box, a model's file bounds as placed (a file that isn't
+// loaded: a point at its position); and its default pivot (*def: a box's, barrier's, shape's centre, a
+// model's position as written, a light's position)
+static void EntityOwnBox(const SceneData *d, int e, Vector3 *center, Vector3 axis[3], Vector3 *size, Vector3 *def)
+{
+    MS_ObjRef o = d->entityObjects[e];
+    axis[0] = (Vector3){ 1, 0, 0 };
+    axis[1] = (Vector3){ 0, 1, 0 };
+    axis[2] = (Vector3){ 0, 0, 1 };
+    *size = Vector3Zero();
+    const MS_TurnedBox *t = NULL;
+    if (o.kind == MS_OBJ_BOX) {
+        t = TurnedOf(d, o.index);
+        if (!t) {
+            BoundingBox b = d->boxes[o.index];
+            *center = Vector3Scale(Vector3Add(b.min, b.max), 0.5f);
+            *size = Vector3Subtract(b.max, b.min);
+        }
+    } else if (o.kind == MS_OBJ_BARRIER) t = &d->barriers[o.index].shape;
+    else if (o.kind == MS_OBJ_SHAPE) t = &d->shapes[o.index].shape;
+    else if (o.kind == MS_OBJ_MODEL) {
+        const MS_ModelInstance *M = &d->models[o.index];
+        const MS_ModelFile *F = &d->modelFiles[M->file];
+        *center = M->position;
+        if (F->loaded) {
+            const Matrix *m = &M->transform;
+            Vector3 c = Vector3Scale(Vector3Add(F->bounds.min, F->bounds.max), 0.5f);
+            *center = Vector3Transform(c, *m);
+            Matrix r = QuaternionToMatrix(M->rotation);
+            axis[0] = (Vector3){ r.m0, r.m1, r.m2 };
+            axis[1] = (Vector3){ r.m4, r.m5, r.m6 };
+            axis[2] = (Vector3){ r.m8, r.m9, r.m10 };
+            *size = Vector3Multiply(Vector3Subtract(F->bounds.max, F->bounds.min), M->scale);
+        }
+        *def = M->position;
+        return;
+    } else *center = d->lights[o.index].light.position;
+    if (t) {
+        *center = t->center;
+        for (int a = 0; a < 3; a++) axis[a] = t->axis[a];
+        *size = t->size;
+    }
+    *def = *center;
+}
+
+// The PivotDef of copy `copy` of statement `prim`, NULL when the line writes neither pivot nor movable
+// (a binary search: the defs are sorted by statement, then copy)
+static const PivotDef *FindPivotDef(const SceneData *d, int prim, int copy)
+{
+    int lo = 0, hi = d->pivotDefCount - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        const PivotDef *p = &d->pivotDefs[mid];
+        if (p->prim == prim && p->copy == copy) return p;
+        if (p->prim < prim || (p->prim == prim && p->copy < copy)) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return NULL;
+}
+
+#ifdef MONOLITH_EDITOR
+// Whether an object's line copy is `movable` (live edits treat a changed flag as a changed object)
+static bool RefMovable(const SceneData *d, const MS_Ref *r)
+{
+    const PivotDef *p = d->pivotDefCount > 0 ? FindPivotDef(d, r->prim, r->copy) : NULL;
+    return p && p->movable;
+}
+#endif
+
+// A written pivot resolved on a box (centre, axes, size): a world point as it is, a relative one on the box
+static MS_Pivot PivotResolve(const PivotSpec *s, Vector3 center, const Vector3 axis[3], Vector3 size)
+{
+    MS_Pivot p = { .written = true, .form = s->form };
+    memcpy(p.sign, s->sign, sizeof(p.sign));
+    p.point = s->form == MS_PIVOT_POINT ? s->point : PivotOnBox(center, axis, size, s->sign);
+    return p;
+}
+
+// Appends a unit over the entities list[0..count) (list NULL: first .. first + count - 1; group -1: a
+// line's copy): its pivot, its rest bounds (as MS_Group.bounds: lights only when there is nothing
+// else), at rest. -1 when out of memory.
+static int AddMovable(SceneData *d, int group, const int *list, int first, int count, Vector3 pivot)
+{
+    if (!MS_RESERVE(d->movableEntityList, d->movableEntityCap, d->movableEntityCount + count)) return -1;
+    MS_Movable *m = MS_PUSH(d->movables, d->movableCount, d->movableCap);
+    if (!m) return -1;
+    BoundingBox b = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+    BoundingBox lb = b;
+    for (int k = 0; k < count; k++) {
+        int e = list ? list[k] : first + k;
+        d->movableEntityList[d->movableEntityCount + k] = e;
+        BoundingBox eb = EntityBounds(d, e);
+        BoundingBox *t = d->entityObjects[e].kind == MS_OBJ_LIGHT ? &lb : &b;
+        *t = (BoundingBox){ Vector3Min(t->min, eb.min), Vector3Max(t->max, eb.max) };
+    }
+    if (b.min.x > b.max.x) b = lb.min.x <= lb.max.x ? lb : (BoundingBox){ pivot, pivot };
+    *m = (MS_Movable){
+        .group = group, .entityFirst = d->movableEntityCount, .entityCount = count,
+        .pivot = pivot, .restBounds = b, .bounds = b,
+        .rotation = QuaternionIdentity(),
+    };
+    for (int k = 0; k < count; k++) d->entityMovables[d->movableEntityList[d->movableEntityCount + k]] = d->movableCount - 1;
+    d->movableEntityCount += count;
+    return d->movableCount - 1;
+}
+
+// After BuildEntities (a load, a compiled load, a live edit): every entity's pivot (its line copy's:
+// written and resolved, or the default), a unit per copy of a `movable` line, and the group records
+// (one per name: id, pivot, bounds, entities). An object's own box is its copy's: a `stairs` / `waffle`
+// copy (several boxes) uses their world AABB and its centre as the default. False when out of memory.
+static bool BuildPivots(SceneData *d)
+{
+    int n = d->entityCount, m = n > 0 ? n : 1;
+    d->entityPivots = malloc(sizeof(MS_Pivot) * (size_t)m);
+    d->entityMovables = malloc(sizeof(int) * (size_t)m);
+    if (!d->entityPivots || !d->entityMovables) return false;
+    for (int e = 0; e < n; e++) d->entityMovables[e] = -1;
+
+    // Per line copy (its entities are consecutive: map order is statement, copy, part)
+    for (int e = 0; e < n; ) {
+        const MS_Source *s = &d->entitySources[e];
+        int end = e + 1;
+        while (end < n && d->entitySources[end].prim == s->prim && d->entitySources[end].copy == s->copy) end++;
+        Vector3 center, axis[3], size, def;
+        if (end - e == 1) EntityOwnBox(d, e, &center, axis, &size, &def);
+        else {
+            BoundingBox b = EntityBounds(d, e);
+            for (int k = e + 1; k < end; k++) {
+                BoundingBox eb = EntityBounds(d, k);
+                b = (BoundingBox){ Vector3Min(b.min, eb.min), Vector3Max(b.max, eb.max) };
+            }
+            center = def = Vector3Scale(Vector3Add(b.min, b.max), 0.5f);
+            size = Vector3Subtract(b.max, b.min);
+            axis[0] = (Vector3){ 1, 0, 0 };
+            axis[1] = (Vector3){ 0, 1, 0 };
+            axis[2] = (Vector3){ 0, 0, 1 };
+        }
+        const PivotDef *pd = d->pivotDefCount > 0 ? FindPivotDef(d, s->prim, s->copy) : NULL;
+        MS_Pivot pv = { .point = def };
+        if (pd && pd->pivot.form) pv = PivotResolve(&pd->pivot, center, axis, size);
+        for (int k = e; k < end; k++) d->entityPivots[k] = pv;
+        if (pd && pd->movable && AddMovable(d, -1, NULL, e, end - e, pv.point) < 0) return false;
+        e = end;
+    }
+
+    // The group records: one per name, in the order of their first statements (a hash of the names:
+    // index + 1 per slot, open addressing at most half full)
+    int gn = d->groupCount;
+    d->groupRecOf = malloc(sizeof(int) * (size_t)(gn > 0 ? gn : 1));
+    d->groupRecs = calloc((size_t)(gn > 0 ? gn : 1), sizeof(MS_Group));
+    int cap = 16;
+    while (cap < 2 * gn) cap *= 2;
+    int *hash = calloc((size_t)cap, sizeof(int));
+    int *count = calloc((size_t)(gn > 0 ? gn : 1), sizeof(int));
+    bool ok = d->groupRecOf && d->groupRecs && hash && count;
+    d->groupRecCount = 0;
+    for (int g = 0; ok && g < gn; g++) {
+        const char *name = d->groups[g];
+        unsigned int h = (unsigned int)Fnv1a64Update(FNV_OFFSET, name, strlen(name)) & (unsigned int)(cap - 1);
+        while (hash[h] && strcmp(d->groupRecs[hash[h] - 1].name, name) != 0) h = (h + 1) & (unsigned int)(cap - 1);
+        if (!hash[h]) {
+            hash[h] = ++d->groupRecCount;
+            const GroupStmt *st = d->groupStmts ? &d->groupStmts[g] : NULL;
+            d->groupRecs[hash[h] - 1] = (MS_Group){ .name = name, .line = st ? st->line : 0, .file = st ? st->file : 0 };
+        }
+        d->groupRecOf[g] = hash[h] - 1;
+        MS_Group *G = &d->groupRecs[hash[h] - 1];
+        if (d->groupStmts && d->groupStmts[g].id && !G->id) G->id = d->groupStmts[g].id;
+    }
+    free(hash);
+
+    // Their entities, in map order (counted, then placed), and their bounds
+    for (int e = 0; ok && e < n; e++) {
+        int g = EntityRef(d, e)->group;
+        if (g >= 0 && g < gn) count[d->groupRecOf[g]]++;
+    }
+    d->groupEntityList = ok ? malloc(sizeof(int) * (size_t)m) : NULL;
+    ok = ok && d->groupEntityList;
+    for (int r = 0, at = 0; ok && r < d->groupRecCount; r++) {
+        d->groupRecs[r].entityFirst = at;
+        at += count[r];
+        count[r] = d->groupRecs[r].entityFirst;     // (now: where the next entity goes)
+    }
+    for (int e = 0; ok && e < n; e++) {
+        int g = EntityRef(d, e)->group;
+        if (g >= 0 && g < gn) d->groupEntityList[count[d->groupRecOf[g]]++] = e;
+    }
+    for (int r = 0; ok && r < d->groupRecCount; r++) {
+        MS_Group *G = &d->groupRecs[r];
+        G->entityCount = count[r] - G->entityFirst;
+        BoundingBox b = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } }, lb = b;
+        for (int k = 0; k < G->entityCount; k++) {
+            int e = d->groupEntityList[G->entityFirst + k];
+            BoundingBox eb = EntityBounds(d, e);
+            BoundingBox *t = d->entityObjects[e].kind == MS_OBJ_LIGHT ? &lb : &b;
+            *t = (BoundingBox){ Vector3Min(t->min, eb.min), Vector3Max(t->max, eb.max) };
+        }
+        if (b.min.x > b.max.x) b = lb.min.x <= lb.max.x ? lb : (BoundingBox){ 0 };
+        G->bounds = b;
+    }
+    free(count);
+
+    // Their pivots: written on one of their statements (on the bounds, world axes), else the bounds' centre
+    for (int r = 0; ok && r < d->groupRecCount; r++) {
+        MS_Group *G = &d->groupRecs[r];
+        Vector3 center = Vector3Scale(Vector3Add(G->bounds.min, G->bounds.max), 0.5f);
+        G->pivot = (MS_Pivot){ .point = center };
+    }
+    for (int g = 0; ok && d->groupStmts && g < gn; g++) {
+        MS_Group *G = &d->groupRecs[d->groupRecOf[g]];
+        const PivotSpec *s = &d->groupStmts[g].pivot;
+        if (!s->form || G->pivot.written) continue;
+        const Vector3 axis[3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+        G->pivot = PivotResolve(s, Vector3Scale(Vector3Add(G->bounds.min, G->bounds.max), 0.5f), axis,
+                                Vector3Subtract(G->bounds.max, G->bounds.min));
+    }
+    return ok;
 }
 
 // Whether the colliders are an array of their own (boxes copied, then model colliders, shapes and
@@ -8454,11 +9179,9 @@ static void FreeModelGroups(SceneData *d)
     free(d->modelRanges);
     d->modelRanges = NULL;
     d->modelRangeCount = d->modelRangeCap = 0;
-#ifdef MONOLITH_EDITOR
     free(d->modelSlotOf);
     free(d->modelRangeOf);
     d->modelSlotOf = d->modelRangeOf = NULL;
-#endif
 }
 
 // The material of slot s for instance M: material.N, then the instance's override, else -1
@@ -8472,6 +9195,75 @@ static int SlotMaterial(const SceneData *d, const MS_ModelInstance *M, int s)
 
 // One draw group per (file, materials, shadow): instance buffers with position, rotation
 // and scale, and the R3D_Model copy it is drawn with. GPU; after ResolveModels.
+// --- The draw index of models and shapes (SceneData.modelSlotOf ...: KeepDrawIndex, DrawIndexBuild)
+// Whether the upload keeps the draw index: editor builds always (live edits and the preview), game
+// builds when the map has movable units (else it is built when a group is first made movable)
+static inline bool KeepDrawIndex(const SceneData *d)
+{
+#ifdef MONOLITH_EDITOR
+    (void)d;
+    return true;
+#else
+    return d->movableCount > 0;
+#endif
+}
+
+
+// Model instances items[0..) of one group, sorted as its buffer, whose ranges are first .. the last
+// range so far: each instance's slot and range (nothing when the index isn't kept)
+static void ModelIndexFill(SceneData *d, const CellItem *items, int first)
+{
+    if (!d->modelSlotOf || !d->modelRangeOf) return;
+    for (int r = first; r < d->modelRangeCount; r++)
+        for (int k = 0; k < d->modelRanges[r].count; k++) {
+            int i = items[d->modelRanges[r].first + k].index;
+            d->modelSlotOf[i] = d->modelRanges[r].first + k;
+            d->modelRangeOf[i] = r;
+        }
+}
+
+// The shapes' index arrays, every piece -1 (out of memory: none)
+static void ShapeIndexAlloc(SceneData *d)
+{
+    d->shapeRangeOf = malloc(sizeof(int) * SHAPE_PIECES_MAX * (size_t)d->shapeCount);
+    d->shapeSlotOf = malloc(sizeof(int) * SHAPE_PIECES_MAX * (size_t)d->shapeCount);
+    if (!d->shapeRangeOf || !d->shapeSlotOf) {
+        free(d->shapeRangeOf);
+        free(d->shapeSlotOf);
+        d->shapeRangeOf = d->shapeSlotOf = NULL;
+        return;
+    }
+    for (int k = 0; k < SHAPE_PIECES_MAX * d->shapeCount; k++) d->shapeRangeOf[k] = d->shapeSlotOf[k] = -1;
+}
+
+// Shape pieces items[0..) of one group, sorted as its buffer, whose ranges are first .. the last range
+// so far: each piece's slot and range (nothing when the index isn't kept)
+static void ShapeIndexFill(SceneData *d, const CellItem *items, int first)
+{
+    if (!d->shapeRangeOf || !d->shapeSlotOf) return;
+    for (int r = first; r < d->shapeRangeCount; r++)
+        for (int k = 0; k < d->shapeRanges[r].count; k++) {
+            int item = items[d->shapeRanges[r].first + k].index;
+            d->shapeSlotOf[item] = d->shapeRanges[r].first + k;
+            d->shapeRangeOf[item] = r;
+        }
+}
+
+// The model group (BuildModelGroups) instance i is drawn by: the same file, shadow flag and slot materials
+static int ModelGroupOf(const SceneData *d, int i)
+{
+    const MS_ModelInstance *M = &d->models[i];
+    int slots = d->modelFiles[M->file].model.materialCount;
+    for (int g = 0; g < d->modelGroupCount; g++) {
+        const ModelGroup *G = &d->modelGroups[g];
+        if (G->file != M->file || G->castShadow != M->castShadow || !G->slotMat) continue;
+        bool same = true;
+        for (int s = 0; same && s < slots; s++) same = G->slotMat[s] == SlotMaterial(d, M, s);
+        if (same) return g;
+    }
+    return -1;
+}
+
 static bool BuildModelGroups(SceneData *d)
 {
     if (d->modelCount == 0) return true;
@@ -8522,11 +9314,11 @@ static bool BuildModelGroups(SceneData *d)
     }
     for (int i = 0; i < d->modelCount; i++) items[i] = MakeCellItem(groupOf[i], i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
     qsort(items, d->modelCount, sizeof(CellItem), CompareCellItems);
-#ifdef MONOLITH_EDITOR
-    // (the preview moves single instances: where each one sits; out of memory: no preview)
-    d->modelSlotOf = malloc(sizeof(int) * d->modelCount);
-    d->modelRangeOf = malloc(sizeof(int) * d->modelCount);
-#endif
+    // (the draw index: where each instance sits, for the units and the preview; out of memory: none)
+    if (KeepDrawIndex(d)) {
+        d->modelSlotOf = malloc(sizeof(int) * d->modelCount);
+        d->modelRangeOf = malloc(sizeof(int) * d->modelCount);
+    }
 
     bool ok = true;
     for (int g = 0, at = 0; g < d->modelGroupCount && ok; at += d->modelGroups[g++].count) {
@@ -8577,6 +9369,7 @@ static bool BuildModelGroups(SceneData *d)
             for (int k = 0; k < F->model.meshCount; k++) G->farMeshes[k] = ShadowOnlyMesh(G->model.meshes[k]);
         }
         int count = G->count;
+        G->painted = painted;
         G->inst = R3D_LoadInstanceBuffer(count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE |
                                                 (painted ? R3D_INSTANCE_CUSTOM : 0));
         G->instLoaded = true;
@@ -8601,18 +9394,9 @@ static bool BuildModelGroups(SceneData *d)
             scl[k] = M->scale;
         }
         R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
-#ifdef MONOLITH_EDITOR
         int rangesBefore = d->modelRangeCount;
-#endif
         if (ok && !AddRanges(&d->modelRanges, &d->modelRangeCount, &d->modelRangeCap, g, items + at, count)) ok = false;
-#ifdef MONOLITH_EDITOR
-        for (int r = rangesBefore; ok && d->modelSlotOf && d->modelRangeOf && r < d->modelRangeCount; r++)
-            for (int k = 0; k < d->modelRanges[r].count; k++) {
-                int i = items[at + d->modelRanges[r].first + k].index;
-                d->modelSlotOf[i] = d->modelRanges[r].first + k;
-                d->modelRangeOf[i] = r;
-            }
-#endif
+        if (ok) ModelIndexFill(d, items + at, rangesBefore);
     }
     free(items);
     free(groupOf);
@@ -8630,11 +9414,9 @@ static void FreeShapeGroups(SceneData *d)
     free(d->shapeRanges);
     d->shapeRanges = NULL;
     d->shapeRangeCount = d->shapeRangeCap = 0;
-#ifdef MONOLITH_EDITOR
     free(d->shapeRangeOf);
     free(d->shapeSlotOf);
     d->shapeRangeOf = d->shapeSlotOf = NULL;
-#endif
 }
 
 // Piece `item` (shape * SHAPE_PIECES_MAX + piece) into slot k of a group's mapped buffers
@@ -8665,13 +9447,8 @@ static bool BuildShapeGroups(SceneData *d)
     int *groupOf = malloc(sizeof(int) * (size_t)SHAPE_PIECE_COUNT * (size_t)d->materialCount);
     CellItem *items = malloc(sizeof(CellItem) * (size_t)np);
     d->shapeGroups = calloc((size_t)np, sizeof(ShapeGroup));
-#ifdef MONOLITH_EDITOR
-    // (the preview moves single shapes: where each piece sits; out of memory: no preview)
-    d->shapeRangeOf = malloc(sizeof(int) * SHAPE_PIECES_MAX * (size_t)d->shapeCount);
-    d->shapeSlotOf = malloc(sizeof(int) * SHAPE_PIECES_MAX * (size_t)d->shapeCount);
-    for (int k = 0; d->shapeRangeOf && d->shapeSlotOf && k < SHAPE_PIECES_MAX * d->shapeCount; k++)
-        d->shapeRangeOf[k] = d->shapeSlotOf[k] = -1;
-#endif
+    // (the draw index: where each piece sits, for the units and the preview; out of memory: none)
+    if (KeepDrawIndex(d)) ShapeIndexAlloc(d);
     bool ok = groupOf && items && d->shapeGroups;
     for (int k = 0; ok && k < SHAPE_PIECE_COUNT * d->materialCount; k++) groupOf[k] = -1;
 
@@ -8716,16 +9493,7 @@ static bool BuildShapeGroups(SceneData *d)
                                     (scl ? R3D_INSTANCE_SCALE : 0) | (cus ? R3D_INSTANCE_CUSTOM : 0));
         int rangesBefore = d->shapeRangeCount;
         if (ok && !AddRanges(&d->shapeRanges, &d->shapeRangeCount, &d->shapeRangeCap, g, items + at, G->count)) ok = false;
-#ifdef MONOLITH_EDITOR
-        for (int r = rangesBefore; ok && d->shapeRangeOf && d->shapeSlotOf && r < d->shapeRangeCount; r++)
-            for (int k = 0; k < d->shapeRanges[r].count; k++) {
-                int item = items[at + d->shapeRanges[r].first + k].index;
-                d->shapeSlotOf[item] = d->shapeRanges[r].first + k;
-                d->shapeRangeOf[item] = r;
-            }
-#else
-        (void)rangesBefore;
-#endif
+        if (ok) ShapeIndexFill(d, items + at, rangesBefore);
     }
     free(items);
     free(groupOf);
@@ -8839,14 +9607,14 @@ static void FreeGpu(SceneData *d)
     free(d->lightShadowDrawn);
     d->lightShadow = NULL;
     d->lightShadowDrawn = NULL;
-#ifdef MONOLITH_EDITOR
     free(d->hidden);
     free(d->boxOrder);
     free(d->boxRangeOf);
     d->hidden = NULL;
     d->boxOrder = d->boxRangeOf = NULL;
     d->boxOrderCount = 0;
-#endif
+    UnitsFreeGpu(d);
+    UnitsFreeOverlays(d);
     d->gpu = false;
 }
 
@@ -9285,10 +10053,10 @@ static bool LoadBoxInstances(SceneData *d, int m, const CellItem *items, int cou
     return ok;
 }
 
-#ifdef MONOLITH_EDITOR
-// What the next live edit compares with: the hidden faces (taken over from *hidden), the boxes in
-// draw order (items[0..n), sorted) and each box's range. Out of memory: left NULL (the edit then
-// rebuilds every box draw)
+// The boxes' draw index (SceneData.boxOrder ...; what the movable units and the editor's preview and
+// live edits work from): the hidden faces (taken over from *hidden), the boxes in draw order
+// (items[0..n), sorted) and each box's range. Out of memory: left NULL (a live edit then rebuilds every
+// box draw; a group can't be made movable)
 static void KeepBoxIndex(SceneData *d, const CellItem *items, int n, unsigned char **hidden)
 {
     d->hidden = *hidden;
@@ -9311,7 +10079,24 @@ static void KeepBoxIndex(SceneData *d, const CellItem *items, int n, unsigned ch
         for (int k = 0; k < R->count; k++) d->boxRangeOf[items[at + R->first + k].index] = r;
     }
 }
-#endif
+
+
+// The boxes as items to draw (those with a material), sorted by material, then cell (the order of
+// their draws); *anyMerge: one of them has a merged material
+static int BoxCellItems(const SceneData *d, CellItem *items, bool *anyMerge)
+{
+    int n = 0;
+    *anyMerge = false;
+    for (int b = 0; b < d->boxCount; b++) {
+        int m = d->boxRefs[b].material;
+        if (m < 0 || m >= d->materialCount) continue;
+        items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
+        items[n++].turned = TurnedOf(d, b) != NULL;
+        *anyMerge |= d->matDefs[m].merge;
+    }
+    qsort(items, n, sizeof(CellItem), CompareCellItems);
+    return n;
+}
 
 // Boxes -> draws per material and 32 m cell (boxRanges: one cluster each). A material that is
 // `merge` gets, per range, one mesh of its boxes' visible faces (BuildBoxMesh): fewer triangles,
@@ -9326,16 +10111,8 @@ static bool UploadBoxes(SceneData *d)
         return false;
     }
     bool anyMerge = false;
-    int n = 0;
-    for (int b = 0; b < d->boxCount; b++) {
-        int m = d->boxRefs[b].material;
-        if (m < 0 || m >= d->materialCount) continue;
-        items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
-        items[n++].turned = TurnedOf(d, b) != NULL;
-        d->instCount[m]++;
-        anyMerge |= d->matDefs[m].merge;
-    }
-    qsort(items, n, sizeof(CellItem), CompareCellItems);
+    int n = BoxCellItems(d, items, &anyMerge);
+    for (int k = 0; k < n; k++) d->instCount[items[k].group]++;
 
     double t0 = GetTime();
     R3D_MeshData cube = { 0 };
@@ -9379,9 +10156,7 @@ static bool UploadBoxes(SceneData *d)
         }
     }
     R3D_UnloadMeshData(cube);
-#ifdef MONOLITH_EDITOR
-    if (ok) KeepBoxIndex(d, items, n, &hidden);
-#endif
+    if (ok && KeepDrawIndex(d)) KeepBoxIndex(d, items, n, &hidden);
     free(hidden);
     free(items);
     if (!ok) ErrSet("%s: out of memory (box meshes)", d->path);
@@ -10337,6 +11112,11 @@ static bool UploadGpu(SceneData *d)
         FreeGpu(d);
         return false;
     }
+    // The units of `movable` lines leave the static draws (region "Movable units")
+    if (d->units && !UnitsGpu(d, 0)) {
+        FreeGpu(d);
+        return false;
+    }
     return true;
 }
 
@@ -10402,6 +11182,17 @@ static void FreeData(SceneData *d)
     free(d->paintTable);
     for (int i = 0; i < d->groupCount; i++) free(d->groups[i]);
     free(d->groups);
+    free(d->groupStmts);
+    free(d->groupIdSet);
+    free(d->pivotDefs);
+    free(d->entityPivots);
+    free(d->entityMovables);
+    free(d->groupRecs);
+    free(d->groupRecOf);
+    free(d->groupEntityList);
+    free(d->movables);
+    free(d->movableEntityList);
+    UnitsFree(d);
     for (int i = 0; i < d->viewpointCount; i++) free((char *)d->viewpoints[i].name);
     free(d->viewpoints);
     free(d->fogZones);
@@ -10489,6 +11280,10 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->materialCount = d->materialCount;
     s->groups = (const char *const *)d->groups;
     s->groupCount = d->groupCount;
+    s->groupRecords = d->groupRecs;
+    s->groupRecordCount = d->groupRecCount;
+    s->groupRecordOf = d->groupRecOf;
+    s->groupEntityList = d->groupEntityList;
     s->lights = d->lights;
     s->lightCount = d->lightCount;
     const SunDef *sun = &d->env.sun;
@@ -10513,6 +11308,11 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->lightEntities = d->objEntities + d->boxCount + d->modelCount;
     s->barrierEntities = d->objEntities + d->boxCount + d->modelCount + d->lightCount;
     s->shapeEntities = d->objEntities + d->boxCount + d->modelCount + d->lightCount + d->barrierCount;
+    s->entityPivots = d->entityPivots;
+    s->entityMovables = d->entityMovables;
+    s->movables = d->movables;
+    s->movableCount = d->movableCount;
+    s->movableEntityList = d->movableEntityList;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -10562,7 +11362,7 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu)
         ok = BuildColliderBvh(d);
         d->times.bvh = (GetTime() - t0) * 1000.0;
     }
-    if (ok && !BuildEntities(d)) {
+    if (ok && (!BuildEntities(d) || !BuildPivots(d) || !UnitsRecords(d, 0))) {
         ErrSet("%s: out of memory", d->path);
         ok = false;
     }
@@ -10667,6 +11467,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
 #ifdef MONOLITH_EDITOR
     s->loadVersion++;
 #endif
+    p->stats = (MS_CacheStats){ 0 };    // (MS_GetCacheStats counts from the load)
     Publish(s, d);
     FreeData(old);
     if (p->gpu) LogLoadTimes(d, old != NULL, (GetTime() - tLoad) * 1000.0);
@@ -10776,6 +11577,7 @@ void MS_Unload(MS_Scene *s)
 #endif
             if (p->sunShadowLoaded)
                 for (int i = 0; i < SUN_TILE_COUNT; i++) R3D_UnloadShadowMap(p->sunShadow[i]);
+            if (p->sunOverlayLoaded) R3D_UnloadShadowMap(p->sunOverlay);
             R3D_UnloadMesh(p->cube);
             for (int k = 0; p->shapeMeshLoaded && k < SHAPE_PIECE_COUNT; k++) R3D_UnloadMesh(p->shapeMesh[k]);
         }
@@ -11207,6 +12009,1210 @@ void MS_SetInitHints(const MS_Scene *s)
 
 // #endregion
 
+// ======================================================================================
+// #region Movable units (docs/movable-objects.md 3-5): the draws outside the static ones, poses
+// ======================================================================================
+// A unit's objects are not in the static draws: its boxes leave the merged meshes and the instanced
+// buffers (DrawOutTake: the merged ranges they were in are built again without them and their
+// neighbours' hidden faces searched again; an instanced one gets a zero scale in its buffer), its model
+// instances and shape pieces get a zero scale in their groups' buffers, and the units draw them from
+// buffers of their own: the boxes as instanced cubes with their rotation (BoxDraw), models and shapes
+// per static group (UnitDraw), on R3D_LAYER_02, so a shadow map can leave them out (the fog cache's
+// bake does: units are in no static cache). The editor's transform preview takes its selection out of
+// the static draws and draws it through the same functions.
+//
+// A pose writes the objects' records from their rest copies (UnitRest: never accumulated, so a pose
+// back to identity and 0 0 0 gives every record back bit for bit), refits the collider BVH along the
+// paths of the colliders that moved, and marks the unit moved; MS_SetMovablePose then gives the scene a
+// new version for frame reuse with every static cache stamped to it (UnitsStamp: none is drawn again).
+// A pose allocates nothing; the buffers are written once per frame (UnitsWrite, from MS_DrawGeometry).
+//
+// Shadows: the static shadow maps hold only the static casters (R3D_LAYER_01); a map a unit stands in
+// is sampled through an overlay, a copy of the static depth with the units drawn on top (the patched
+// R3D's R3D_PushLightShadowOver), drawn again only when a unit in it moved (MS_PushLights: SunPushUnits,
+// LightPushUnits), so a pose draws no static map again and a unit that stands still costs nothing.
+// Without the patched R3D the maps a moved unit reaches are drawn again in full.
+
+#define UNIT_LAYER  R3D_LAYER_02    // the units' draws (the static ones are on R3D_LAYER_01, R3D's default)
+
+static BoundingBox BoundsUnion(BoundingBox a, BoundingBox b)
+{
+    return (BoundingBox){ Vector3Min(a.min, b.min), Vector3Max(a.max, b.max) };
+}
+
+static inline bool BoxesTouch(BoundingBox a, BoundingBox b)
+{
+    return a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y && a.min.z <= b.max.z &&
+           a.max.z >= b.min.z;
+}
+
+// Does box b reach the light-space square of an orthographic shadow map (its viewProj; depth ignored:
+// casters toward the light are pancaked onto the near plane)?
+static bool BoxHitsMap(BoundingBox b, Matrix viewProj)
+{
+    const float m = 1.01f;      // a little margin for float rounding
+    float x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
+    for (int c = 0; c < 8; c++) {
+        Vector3 q = { (c & 1) ? b.max.x : b.min.x, (c & 2) ? b.max.y : b.min.y, (c & 4) ? b.max.z : b.min.z };
+        Vector3 n = Vector3Transform(q, viewProj);
+        x0 = fminf(x0, n.x); x1 = fmaxf(x1, n.x);
+        y0 = fminf(y0, n.y); y1 = fmaxf(y1, n.y);
+    }
+    return x1 >= -m && x0 <= m && y1 >= -m && y0 <= m;
+}
+
+// Does box b reach the sphere (a point or spot light's range)?
+static bool BoxHitsSphere(BoundingBox b, Vector3 c, float r)
+{
+    float dx = fmaxf(fmaxf(b.min.x - c.x, 0.0f), c.x - b.max.x);
+    float dy = fmaxf(fmaxf(b.min.y - c.y, 0.0f), c.y - b.max.y);
+    float dz = fmaxf(fmaxf(b.min.z - c.z, 0.0f), c.z - b.max.z);
+    return dx * dx + dy * dy + dz * dz <= r * r * 1.0001f + 1e-4f;
+}
+
+// The yaw, pitch and roll (degrees) of rotation q in RotationYpr's convention: R = Ry * Rx * Rz, so
+// R[1][2] = -sin(pitch), R[0][2] / R[2][2] = tan(yaw), R[1][0] / R[1][1] = tan(roll) (column-major:
+// R[row][col] = m[col * 4 + row]); at a pitch of +-90 degrees the roll is 0 and the yaw takes it all
+static Vector3 YprOf(Quaternion q)
+{
+    Matrix m = QuaternionToMatrix(q);
+    float sp = Clamp(-m.m9, -1.0f, 1.0f), yaw, roll;
+    if (fabsf(sp) < 0.999999f) {
+        yaw = atan2f(m.m8, m.m10);
+        roll = atan2f(m.m1, m.m5);
+    } else {
+        yaw = atan2f(-m.m2, m.m0);
+        roll = 0.0f;
+    }
+    return (Vector3){ yaw * RAD2DEG, asinf(sp) * RAD2DEG, roll * RAD2DEG };
+}
+
+// --- Boxes drawn as instanced cubes (struct BoxDraw)
+
+static void BoxDrawFree(struct BoxDraw *b)
+{
+    if (b->buf.capacity > 0) R3D_UnloadInstanceBuffer(b->buf);
+    for (int r = 0; b->turnMesh && r < b->drawRanges; r++) R3D_UnloadMesh(b->turnMesh[r]);
+    R3D_UnloadMeshData(b->cube);
+    free(b->box); free(b->drawMat); free(b->drawFirst); free(b->drawCount); free(b->drawBounds);
+    free(b->turnMesh); free(b->turnBounds);
+    memset(b, 0, sizeof(*b));
+}
+
+static int CompareKeys(const void *pa, const void *pb)
+{
+    long long a = *(const long long *)pa, b = *(const long long *)pb;
+    return (a > b) - (a < b);
+}
+
+// The draw of boxes[0..count) (those with a material): sorted by material, then box, one range per
+// material, the buffer (not written yet: BoxDrawWrite). False when out of memory (b freed).
+static bool BoxDrawBuild(const SceneData *d, struct BoxDraw *b, const int *boxes, int count, bool turnMeshes)
+{
+    memset(b, 0, sizeof(*b));
+    b->turnMeshes = turnMeshes;
+    size_t nc = count > 0 ? (size_t)count : 1;
+    long long *key = malloc(sizeof(long long) * nc);
+    b->box = malloc(sizeof(int) * nc);
+    b->drawMat = malloc(sizeof(int) * nc);
+    b->drawFirst = malloc(sizeof(int) * nc);
+    b->drawCount = malloc(sizeof(int) * nc);
+    b->drawBounds = malloc(sizeof(BoundingBox) * nc);
+    if (turnMeshes) {
+        b->turnMesh = calloc(nc, sizeof(R3D_Mesh));
+        b->turnBounds = calloc(nc, sizeof(BoundingBox));
+    }
+    if (!key || !b->box || !b->drawMat || !b->drawFirst || !b->drawCount || !b->drawBounds ||
+        (turnMeshes && (!b->turnMesh || !b->turnBounds))) {
+        free(key);
+        BoxDrawFree(b);
+        return false;
+    }
+    int n = 0;
+    for (int k = 0; k < count; k++)
+        if (d->boxRefs[boxes[k]].material >= 0) key[n++] = (long long)d->boxRefs[boxes[k]].material << 32 | boxes[k];
+    qsort(key, (size_t)n, sizeof(long long), CompareKeys);
+    for (int k = 0; k < n; k++) {
+        int m = (int)(key[k] >> 32);
+        b->box[b->count++] = (int)(key[k] & 0xFFFFFFFF);
+        if (b->drawRanges == 0 || b->drawMat[b->drawRanges - 1] != m) {
+            b->drawMat[b->drawRanges] = m;
+            b->drawFirst[b->drawRanges] = k;
+            b->drawCount[b->drawRanges++] = 0;
+        }
+        b->drawCount[b->drawRanges - 1]++;
+    }
+    free(key);
+    if (b->count > 0) {
+        // (with rotations: a box may turn; identity draws as without them)
+        b->buf = R3D_LoadInstanceBuffer(b->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE);
+        if (turnMeshes) b->cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+        if (b->buf.capacity < b->count) {
+            BoxDrawFree(b);
+            return false;
+        }
+    }
+    return true;
+}
+
+// The slots from the boxes' records (a box with a rotation: its entity transform; else its AABB) and
+// the ranges' bounds. hide (per box, may be NULL): those get a zero scale. turnMeshes: the turned boxes
+// of a merged material are drawn as one mesh per range, built here (as UploadBoxes builds them), and
+// their cubes get a zero scale
+static void BoxDrawWrite(const SceneData *d, struct BoxDraw *b, const unsigned char *hide)
+{
+    if (b->count == 0) return;
+    Vector3 *pos = R3D_MapInstances(b->buf, R3D_INSTANCE_POSITION, false);
+    Vector3 *scl = R3D_MapInstances(b->buf, R3D_INSTANCE_SCALE, false);
+    Quaternion *rot = R3D_MapInstances(b->buf, R3D_INSTANCE_ROTATION, false);
+    for (int k = 0; pos && scl && rot && k < b->count; k++) {
+        int box = b->box[k];
+        const MS_Transform *et = &d->entityTransforms[d->objEntities[box]];
+        if (et->rotationDeg.x != 0.0f || et->rotationDeg.y != 0.0f || et->rotationDeg.z != 0.0f) {
+            pos[k] = et->position;
+            scl[k] = b->turnMeshes && d->matDefs[d->boxRefs[box].material].merge ? Vector3Zero() : et->scale;
+            rot[k] = RotationYpr(et->rotationDeg);
+        } else {
+            const BoundingBox *B = &d->boxes[box];
+            pos[k] = Vector3Scale(Vector3Add(B->min, B->max), 0.5f);
+            scl[k] = Vector3Subtract(B->max, B->min);
+            rot[k] = QuaternionIdentity();
+        }
+        if (hide && hide[box]) scl[k] = Vector3Zero();
+    }
+    R3D_UnmapInstances(b->buf, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0) | (rot ? R3D_INSTANCE_ROTATION : 0));
+    for (int r = 0; r < b->drawRanges; r++) {
+        BoundingBox bb = d->boxes[b->box[b->drawFirst[r]]];
+        for (int k = 1; k < b->drawCount[r]; k++) bb = BoundsUnion(bb, d->boxes[b->box[b->drawFirst[r] + k]]);
+        b->drawBounds[r] = bb;
+        if (!b->turnMeshes) continue;
+        // the turned boxes of a merged material: one mesh of their faces, built as UploadBoxes does
+        R3D_UnloadMesh(b->turnMesh[r]);
+        b->turnMesh[r] = (R3D_Mesh){ 0 };
+        if (!d->matDefs[b->drawMat[r]].merge || b->cube.vertexCount != 24) continue;
+        int n = 0;
+        for (int k = 0; k < b->drawCount[r]; k++) {
+            Vector3 deg = d->entityTransforms[d->objEntities[b->box[b->drawFirst[r] + k]]].rotationDeg;
+            n += deg.x != 0.0f || deg.y != 0.0f || deg.z != 0.0f;
+        }
+        if (n == 0) continue;
+        R3D_MeshData md = R3D_LoadMeshData(24 * n, 36 * n);
+        BoundingBox tb = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+        for (int k = 0; md.vertices && md.indices && k < b->drawCount[r]; k++) {
+            int box = b->box[b->drawFirst[r] + k];
+            const MS_Transform *et = &d->entityTransforms[d->objEntities[box]];
+            if (et->rotationDeg.x == 0.0f && et->rotationDeg.y == 0.0f && et->rotationDeg.z == 0.0f) continue;
+            Vector3 h = Vector3Scale(et->scale, 0.5f);
+            MS_TurnedBox t;
+            BoundingBox a;
+            TurnedBoxMake((BoundingBox){ Vector3Subtract(et->position, h), Vector3Add(et->position, h) }, et->rotationDeg, &t, &a);
+            TurnedFaces(&md, &t, MaterialCube(d, b->drawMat[r], &b->cube));
+            tb = BoundsUnion(tb, d->boxes[box]);
+        }
+        if (md.vertices && md.indices) {
+            b->turnBounds[r] = tb;
+            b->turnMesh[r] = R3D_LoadMesh(R3D_PRIMITIVE_TRIANGLES, md, &b->turnBounds[r]);
+        }
+        R3D_UnloadMeshData(md);
+    }
+}
+
+// --- Taking boxes out of the static draws (struct DrawOut)
+
+static void DrawOutFree(struct DrawOut *o)
+{
+    free(o->hiddenOrig); free(o->ranges); free(o->meshOrig);
+    free(o->instMat); free(o->instSlot); free(o->instScaleOrig);
+    memset(o, 0, sizeof(*o));
+}
+
+// The merged meshes of the ranges in o->ranges built again from their boxes minus those in skip
+// (hidden faces as they are in d->hidden); the meshes they had stay in o->meshOrig
+static bool RebuildRanges(SceneData *d, const struct DrawOut *o, const unsigned char *skip, const R3D_MeshData *cube)
+{
+    bool ok = true;
+    CellItem *tmp = malloc(sizeof(CellItem) * (d->boxCount > 0 ? (size_t)d->boxCount : 1));
+    if (!tmp) return false;
+    for (int k = 0; k < o->rangeCount && ok; k++) {
+        DrawRange *R = &d->boxRanges[o->ranges[k]];
+        int at = 0;
+        for (int m = 0; m < R->group; m++) at += d->instCount[m];
+        DrawRange t = *R;
+        t.mesh = (R3D_Mesh){ 0 };
+        t.count = 0;
+        for (int j = 0; j < R->count; j++) {
+            int b = d->boxOrder[at + R->first + j];
+            if (!skip[b]) tmp[t.count++] = (CellItem){ .group = R->group, .index = b, .bounds = d->boxes[b] };
+        }
+        ok = t.count == 0 || BuildBoxMesh(d, &t, tmp, d->hidden, cube);
+        R->mesh = t.mesh;
+    }
+    free(tmp);
+    return ok;
+}
+
+// Takes boxes[0..count) out of the static draws: one of an instanced material gets a zero scale in its
+// buffer; the merged boxes that touch one of them get their hidden faces searched again without the
+// boxes in skip (per box: those out of the static draws, these included, which hide nothing), and the
+// merged ranges of the boxes and of every box whose faces changed are built again without the boxes in
+// skip. Needs the draw index (d->boxOrder ...). False when out of memory; o holds what it changed either
+// way (DrawOutUndo puts it back, DrawOutKeep keeps it)
+static bool DrawOutTake(SceneData *d, const int *boxes, int count, const unsigned char *skip, struct DrawOut *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->trisDrawn = d->boxTrisDrawn;
+    o->meshCount = d->boxMeshCount;
+    size_t nc = count > 0 ? (size_t)count : 1;
+    o->instMat = malloc(sizeof(int) * nc);
+    o->instSlot = malloc(sizeof(int) * nc);
+    o->instScaleOrig = malloc(sizeof(Vector3) * nc);
+    int *matAt = calloc((size_t)d->materialCount + 1, sizeof(int));
+    bool ok = o->instMat && o->instSlot && o->instScaleOrig && matAt;
+    for (int m = 0, at = 0; ok && m < d->materialCount; m++) { matAt[m] = at; at += d->instCount[m]; }
+
+    // Instanced: a zero scale in its slot of its material's buffer
+    bool anyMerged = false;
+    for (int i = 0; ok && i < count; i++) {
+        int b = boxes[i], m = d->boxRefs[b].material;
+        if (m < 0 || m >= d->materialCount) continue;
+        if (d->matDefs[m].merge) { anyMerged = true; continue; }
+        int slot = -1;
+        for (int k = 0; k < d->instCount[m] && slot < 0; k++) if (d->boxOrder[matAt[m] + k] == b) slot = k;
+        if (slot < 0) continue;
+        Vector3 *scl = R3D_MapInstances(d->inst[m], R3D_INSTANCE_SCALE, false);
+        if (scl) {
+            o->instMat[o->instCount] = m;
+            o->instSlot[o->instCount] = slot;
+            o->instScaleOrig[o->instCount++] = scl[slot];
+            scl[slot] = Vector3Zero();
+            R3D_UnmapInstances(d->inst[m], R3D_INSTANCE_SCALE);
+        }
+    }
+
+    // Merged: the faces of the boxes that touch them searched again, the ranges built again
+    R3D_MeshData cube = { 0 };
+    int *touch = NULL, touchCount = 0, touchCap = 0;
+    if (ok && anyMerged && d->hidden) {
+        cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+        o->hiddenOrig = malloc((size_t)d->boxCount);
+        ok = o->hiddenOrig && cube.vertexCount == 24;
+        if (ok) memcpy(o->hiddenOrig, d->hidden, (size_t)d->boxCount);
+        for (int b = 0; ok && b < d->boxCount; b++) {
+            int m = d->boxRefs[b].material;
+            if (skip[b] || m < 0 || m >= d->materialCount || !d->matDefs[m].merge) continue;
+            bool near = false;
+            for (int i = 0; i < count && !near; i++) near = BoxesTouch(d->boxes[b], d->boxes[boxes[i]]);
+            if (!near) continue;
+            int *slot = MS_PUSH(touch, touchCount, touchCap);
+            if (slot) *slot = b;
+            else ok = false;
+        }
+        HideGrid g;
+        if (ok && touchCount > 0 && (ok = HideGridBuild(d, skip, &g))) {
+            if (g.slots) {
+                HideJob J;
+                HideJobInit(&J, d, &g, &cube, d->hidden);
+                int *nb = malloc(sizeof(int) * (size_t)d->boxCount), *stamp = malloc(sizeof(int) * (size_t)d->boxCount);
+                Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
+                ok = nb && stamp && piece;
+                for (int i = 0; ok && i < d->boxCount; i++) stamp[i] = -1;
+                for (int k = 0; ok && k < touchCount; k++) {
+                    d->hidden[touch[k]] = 0;
+                    HideRange(&J, touch[k], touch[k] + 1, nb, stamp, piece);
+                }
+                free(nb); free(stamp); free(piece);
+            }
+            HideGridFree(&g);
+        }
+        // the ranges of the boxes and of every box whose faces changed
+        o->ranges = malloc(sizeof(int) * (size_t)(count + touchCount));
+        o->meshOrig = malloc(sizeof(R3D_Mesh) * (size_t)(count + touchCount));
+        ok = ok && o->ranges && o->meshOrig;
+        for (int k = 0; ok && k < count + touchCount; k++) {
+            int b = k < count ? boxes[k] : touch[k - count];
+            if (d->boxRangeOf[b] < 0 || !d->matDefs[d->boxRefs[b].material].merge) continue;
+            if (k >= count && d->hidden[b] == o->hiddenOrig[b]) continue;
+            int r = d->boxRangeOf[b];
+            bool seen = false;
+            for (int j = 0; j < o->rangeCount && !seen; j++) seen = o->ranges[j] == r;
+            if (seen) continue;
+            o->meshOrig[o->rangeCount] = d->boxRanges[r].mesh;
+            o->ranges[o->rangeCount++] = r;
+        }
+        if (ok) ok = RebuildRanges(d, o, skip, &cube);
+    }
+    free(touch);
+    free(matAt);
+    R3D_UnloadMeshData(cube);
+    return ok;
+}
+
+// The static draws as they were before DrawOutTake: merged meshes, hidden faces, instanced slots
+static void DrawOutUndo(SceneData *d, const struct DrawOut *o)
+{
+    for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++) {
+        R3D_Mesh *cur = &d->boxRanges[o->ranges[k]].mesh;
+        if (memcmp(cur, &o->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(*cur);     // (not rebuilt: it is the original)
+        *cur = o->meshOrig[k];
+    }
+    if (o->hiddenOrig && d->hidden) memcpy(d->hidden, o->hiddenOrig, (size_t)d->boxCount);
+    for (int k = 0; k < o->instCount; k++) {
+        Vector3 *scl = R3D_MapInstances(d->inst[o->instMat[k]], R3D_INSTANCE_SCALE, false);
+        if (scl) {
+            scl[o->instSlot[k]] = o->instScaleOrig[k];
+            R3D_UnmapInstances(d->inst[o->instMat[k]], R3D_INSTANCE_SCALE);
+        }
+    }
+    d->boxTrisDrawn = o->trisDrawn;
+    d->boxMeshCount = o->meshCount;
+}
+
+// The change stays: the meshes it replaced are unloaded (so it is made between frames), o freed
+static void DrawOutKeep(SceneData *d, struct DrawOut *o)
+{
+    for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++)
+        if (memcmp(&d->boxRanges[o->ranges[k]].mesh, &o->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(o->meshOrig[k]);
+    DrawOutFree(o);
+}
+
+// --- The draw index on demand (game builds: a map without units at load doesn't keep it)
+
+// The draw index of boxes, models and shapes, where the upload didn't keep it: the same item sorts as
+// UploadBoxes, BuildModelGroups and BuildShapeGroups and the same hidden-face search, so it is the
+// index of the draws as they were uploaded (no object has moved: no unit existed). False when out of
+// memory.
+static bool DrawIndexBuild(SceneData *d)
+{
+    bool ok = true;
+    if (!d->boxOrder && d->boxCount > 0) {
+        CellItem *items = malloc(sizeof(CellItem) * (size_t)d->boxCount);
+        bool anyMerge = false;
+        int n = items ? BoxCellItems(d, items, &anyMerge) : 0;
+        unsigned char *hidden = NULL;
+        ok = items != NULL;
+        if (ok && anyMerge) {
+            R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+            hidden = calloc((size_t)d->boxCount, 1);
+            ok = cube.vertexCount == 24 && cube.indexCount == 36 && hidden && FindHiddenFaces(d, &cube, hidden);
+            R3D_UnloadMeshData(cube);
+        }
+        if (ok) KeepBoxIndex(d, items, n, &hidden);
+        ok = ok && d->boxOrder;
+        free(hidden);
+        free(items);
+    }
+    if (ok && !d->modelSlotOf && d->modelCount > 0 && d->modelGroupCount > 0) {
+        CellItem *items = malloc(sizeof(CellItem) * (size_t)d->modelCount);
+        int *at = calloc((size_t)d->modelGroupCount + 1, sizeof(int));
+        d->modelSlotOf = malloc(sizeof(int) * (size_t)d->modelCount);
+        d->modelRangeOf = malloc(sizeof(int) * (size_t)d->modelCount);
+        ok = items && at && d->modelSlotOf && d->modelRangeOf;
+        for (int i = 0; ok && i < d->modelCount; i++) {
+            int g = ModelGroupOf(d, i);
+            ok = g >= 0;
+            items[i] = MakeCellItem(g, i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
+        }
+        if (ok) qsort(items, (size_t)d->modelCount, sizeof(CellItem), CompareCellItems);
+        for (int g = 0; ok && g < d->modelGroupCount; g++) at[g + 1] = at[g] + d->modelGroups[g].count;
+        for (int r = 0; ok && r < d->modelRangeCount; r++) {
+            const DrawRange *R = &d->modelRanges[r];
+            for (int k = 0; k < R->count; k++) {
+                int i = items[at[R->group] + R->first + k].index;
+                d->modelSlotOf[i] = R->first + k;
+                d->modelRangeOf[i] = r;
+            }
+        }
+        if (!ok) {
+            free(d->modelSlotOf);
+            free(d->modelRangeOf);
+            d->modelSlotOf = d->modelRangeOf = NULL;
+        }
+        free(items);
+        free(at);
+    }
+    if (ok && !d->shapeRangeOf && d->shapeCount > 0 && d->shapeGroupCount > 0) {
+        ShapeIndexAlloc(d);
+        CellItem *items = malloc(sizeof(CellItem) * SHAPE_PIECES_MAX * (size_t)d->shapeCount);
+        int *at = calloc((size_t)d->shapeGroupCount + 1, sizeof(int));
+        ok = d->shapeRangeOf && items && at;
+        int n = 0;
+        for (int i = 0; ok && i < d->shapeCount; i++) {
+            const MS_Shape *S = &d->shapes[i];
+            ShapePiece pc[SHAPE_PIECES_MAX];
+            int count = ShapePieces(S, pc);
+            for (int k = 0; k < count; k++) {
+                int g = 0;
+                while (g < d->shapeGroupCount && (d->shapeGroups[g].piece != pc[k].piece || d->shapeGroups[g].material != S->ref.material)) g++;
+                items[n++] = MakeCellItem(g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
+            }
+        }
+        if (ok) qsort(items, (size_t)n, sizeof(CellItem), CompareCellItems);
+        for (int g = 0; ok && g < d->shapeGroupCount; g++) at[g + 1] = at[g] + d->shapeGroups[g].count;
+        for (int r = 0; ok && r < d->shapeRangeCount; r++) {
+            const DrawRange *R = &d->shapeRanges[r];
+            for (int k = 0; k < R->count; k++) {
+                int item = items[at[R->group] + R->first + k].index;
+                d->shapeSlotOf[item] = R->first + k;
+                d->shapeRangeOf[item] = r;
+            }
+        }
+        if (!ok) {
+            free(d->shapeRangeOf);
+            free(d->shapeSlotOf);
+            d->shapeRangeOf = d->shapeSlotOf = NULL;
+        }
+        free(items);
+        free(at);
+    }
+    return ok;
+}
+
+// --- Model instances and shape pieces in their buffers
+
+// The scale of model instance i's slot in its static group's buffer (its own scale, or zero: drawn
+// by a unit)
+static void StaticModelScale(SceneData *d, int i, Vector3 scale)
+{
+    if (!d->modelSlotOf || !d->modelRangeOf) return;
+    ModelGroup *G = &d->modelGroups[d->modelRanges[d->modelRangeOf[i]].group];
+    Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
+    if (scl) {
+        scl[d->modelSlotOf[i]] = scale;
+        R3D_UnmapInstances(G->inst, R3D_INSTANCE_SCALE);
+    }
+}
+
+// The same for shape i's pieces
+static void StaticShapeScale(SceneData *d, int i, bool zero)
+{
+    if (!d->shapeRangeOf || !d->shapeSlotOf) return;
+    ShapePiece pc[SHAPE_PIECES_MAX];
+    int n = ShapePieces(&d->shapes[i], pc);
+    for (int k = 0; k < SHAPE_PIECES_MAX; k++) {
+        int item = i * SHAPE_PIECES_MAX + k, r = d->shapeRangeOf[item];
+        if (r < 0) continue;
+        ShapeGroup *G = &d->shapeGroups[d->shapeRanges[r].group];
+        int at = -1;
+        for (int q = 0; q < n && at < 0; q++) if (pc[q].piece == G->piece) at = q;
+        Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
+        if (scl) {
+            scl[d->shapeSlotOf[item]] = zero || at < 0 ? Vector3Zero() : pc[at].scale;
+            R3D_UnmapInstances(G->inst, R3D_INSTANCE_SCALE);
+        }
+    }
+}
+
+// --- The units' state
+
+// One object of a unit at rest (what every pose starts from): its entity transform and its record
+typedef struct {
+    MS_Transform xf;
+    BoundingBox box;                    // boxes: world AABB
+    MS_TurnedBox turn;                  // boxes: their shape (an axis-aligned box: rotation 0, world axes)
+    bool turned;                        // boxes: turned at rest (their record is their own)
+    int turnSlot;                       // boxes: the turned-box record they use while turned (their own, or
+                                        //   one kept for them after turnedCount); -1 for the other kinds
+    MS_ModelInstance model;             // models
+    int localFirst;                     //   the first of their `collide box` boxes in localColliders
+    MS_LightDef light;                  // lights
+    MS_Barrier barrier;                 // barriers
+    MS_Shape shape;                     // shapes
+    MS_TurnedBox hull;                  //   and their collider's shape
+} UnitRest;
+
+// A draw of units' model instances or shape pieces: those of one static group (a ModelGroup /
+// ShapeGroup index), from a buffer of their own, on the units' layer
+typedef struct {
+    int group;
+    R3D_InstanceBuffer inst;
+    int count;
+    BoundingBox bounds;
+    R3D_Mesh *meshes;                   // models: the group's meshes on UNIT_LAYER (a copy of the array)
+} UnitDraw;
+
+struct Units {
+    UnitRest *rest;                     // parallel to movableEntityList
+    int restCap;
+    int reserved;                       // turned-box records kept after turnedCount for axis-aligned boxes
+    int turnedInUse;                    //   and how many of them are in use (their unit is turned)
+    unsigned char *moved;               // per unit: posed since the last MS_PushLights
+    BoundingBox *movedBounds;           //   and everything it covered meanwhile (its bounds before and after)
+    int movedCap, movedBoundsCap;
+    unsigned char *lightMoved;          // per light: its shadow map is drawn again because a unit moved
+    R3D_ShadowMap *lightOverlay;        // per light (R3D patch 35): its static map plus the units (handle 0:
+    unsigned char *lightOverlayValid;   //   not loaded yet: loaded when a unit first reaches the light), and
+                                        //   whether it holds the units as they stand
+    unsigned char *lightBaseUnits;      // per light: its static map was last drawn with the units in it (its
+                                        //   light moved with its unit: one job, every caster, no overlay)
+    int *bvhParent, *colliderLeaf;      // the collider BVH: per node its parent, per collider its leaf
+    bool anyMoved;
+    // The draws (GPU uploads; UnitsGpu): the boxes, the model instances and the shape pieces (their
+    // objects in unit order: modelObj, shapeObj with per object its draw and slot), written by
+    // UnitsWrite when dirty
+    bool gpu, dirty, warnedPaint;
+    struct BoxDraw boxes;
+    UnitDraw *models, *shapes;
+    int modelDrawCount, shapeDrawCount;
+    int *modelObj, *modelDraw, *modelSlot, modelObjCount;
+    int *shapeObj, *shapeDraw, *shapeSlot, shapeObjCount;   // (shape pieces: shape * SHAPE_PIECES_MAX + k)
+};
+
+#ifdef MS_PATCHED_R3D   // (the caches that use it need the patched R3D)
+// The rest bounds of the units' objects (boxes and shapes but ground-like ones, models) into *r, for
+// ContentBounds: the caches' regions are laid out as if every unit stood at rest
+static void UnitsRestContent(const SceneData *d, BoundingBox *r)
+{
+    const struct Units *u = d->units;
+    for (int k = 0; u && k < d->movableEntityCount; k++) {
+        MS_ObjKind kind = d->entityObjects[d->movableEntityList[k]].kind;
+        const UnitRest *R = &u->rest[k];
+        BoundingBox b;
+        if (kind == MS_OBJ_BOX && !GroundLike(R->box)) b = R->box;
+        else if (kind == MS_OBJ_MODEL) b = R->model.bounds;
+        else if (kind == MS_OBJ_SHAPE && !GroundLike(R->shape.box)) b = R->shape.box;
+        else continue;
+        r->min = Vector3Min(r->min, b.min);
+        r->max = Vector3Max(r->max, b.max);
+    }
+}
+#endif
+
+// The rest copies of units first .. movableCount - 1 (made at load for `movable` lines, then for each
+// group unit): their objects' records, a turned-box record kept for each axis-aligned box (in use only
+// while its unit is turned, so at rest every record is the load's), their boxes marked out of the
+// static draws, and the collider BVH's paths (once). False when out of memory.
+static bool UnitsRecords(SceneData *d, int first)
+{
+    if (first >= d->movableCount) return true;
+    struct Units *u = d->units;
+    if (!u && !(u = d->units = calloc(1, sizeof(struct Units)))) return false;
+    if (!MS_RESERVE(u->rest, u->restCap, d->movableEntityCount) ||
+        !MS_RESERVE(u->moved, u->movedCap, d->movableCount) || !MS_RESERVE(u->movedBounds, u->movedBoundsCap, d->movableCount))
+        return false;
+    if (!u->lightMoved && d->lightCount > 0 && !(u->lightMoved = calloc((size_t)d->lightCount, 1))) return false;
+
+    // Room for the boxes' records first (a box can't fail half-way)
+    int boxes = 0, aligned = 0;
+    for (int k = d->movables[first].entityFirst; k < d->movableEntityCount; k++) {
+        MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        if (o.kind != MS_OBJ_BOX) continue;
+        boxes++;
+        aligned += TurnedOf(d, o.index) == NULL;
+    }
+    if (boxes > 0) {
+        if (!d->boxOut && !(d->boxOut = calloc((size_t)d->boxCount, 1))) return false;
+        if (!d->boxTurned) {
+            if (!MS_RESERVE(d->boxTurned, d->boxTurnedCap, d->boxCount)) return false;
+            for (int b = 0; b < d->boxCount; b++) d->boxTurned[b] = -1;
+        }
+        if (!MS_RESERVE(d->turned, d->turnedCap, d->turnedCount + u->reserved + aligned)) return false;
+    }
+    if (!u->bvhParent && d->colliderNodeCount > 0) {
+        int n;
+        PublishedColliders(d, &n);
+        u->bvhParent = malloc(sizeof(int) * (size_t)d->colliderNodeCount);
+        u->colliderLeaf = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+        if (!u->bvhParent || !u->colliderLeaf) return false;
+        u->bvhParent[0] = -1;
+        for (int ni = 0; ni < d->colliderNodeCount; ni++) {
+            const BvhNode *nd = &d->colliderNodes[ni];
+            if (nd->left >= 0) u->bvhParent[nd->left] = u->bvhParent[nd->left + 1] = ni;
+            else for (int k = nd->first; k < nd->first + nd->count; k++) u->colliderLeaf[d->colliderOrder[k]] = ni;
+        }
+    }
+
+    for (int m = first; m < d->movableCount; m++) {
+        const MS_Movable *mv = &d->movables[m];
+        u->moved[m] = 0;
+        for (int k = mv->entityFirst; k < mv->entityFirst + mv->entityCount; k++) {
+            int e = d->movableEntityList[k];
+            MS_ObjRef o = d->entityObjects[e];
+            UnitRest *R = &u->rest[k];
+            memset(R, 0, sizeof(*R));
+            R->xf = d->entityTransforms[e];
+            R->turnSlot = -1;
+            switch (o.kind) {
+            case MS_OBJ_BOX: {
+                const MS_TurnedBox *t = TurnedOf(d, o.index);
+                R->box = d->boxes[o.index];
+                R->turned = t != NULL;
+                if (t) {
+                    R->turn = *t;
+                    R->turnSlot = d->boxTurned[o.index];
+                } else {
+                    R->turn = (MS_TurnedBox){ .center = R->xf.position, .size = R->xf.scale,
+                                              .axis = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
+                    R->turnSlot = d->turnedCount + u->reserved++;
+                    d->turned[R->turnSlot] = R->turn;
+                }
+                d->boxOut[o.index] = 1;
+                break;
+            }
+            case MS_OBJ_MODEL:
+                R->model = d->models[o.index];
+                for (int i = 0; i < o.index; i++) if (d->models[i].collide == MS_COLLIDE_BOXES) R->localFirst += d->models[i].colliderCount;
+                break;
+            case MS_OBJ_LIGHT: R->light = d->lights[o.index]; break;
+            case MS_OBJ_BARRIER: R->barrier = d->barriers[o.index]; break;
+            case MS_OBJ_SHAPE:
+                R->shape = d->shapes[o.index];
+                R->hull = d->shapeHull[o.index];
+                break;
+            default: break;
+            }
+        }
+    }
+    return true;
+}
+
+static void UnitDrawsFree(UnitDraw *draws, int count)
+{
+    for (int k = 0; k < count; k++) {
+        if (draws[k].inst.capacity > 0) R3D_UnloadInstanceBuffer(draws[k].inst);
+        free(draws[k].meshes);
+    }
+    free(draws);
+}
+
+// The units' draws (not their records): freed with the GPU state of a load
+static void UnitsFreeGpu(SceneData *d)
+{
+    struct Units *u = d->units;
+    if (!u) return;
+    BoxDrawFree(&u->boxes);
+    UnitDrawsFree(u->models, u->modelDrawCount);
+    UnitDrawsFree(u->shapes, u->shapeDrawCount);
+    free(u->modelObj); free(u->modelDraw); free(u->modelSlot);
+    free(u->shapeObj); free(u->shapeDraw); free(u->shapeSlot);
+    u->models = u->shapes = NULL;
+    u->modelObj = u->modelDraw = u->modelSlot = u->shapeObj = u->shapeDraw = u->shapeSlot = NULL;
+    u->modelDrawCount = u->shapeDrawCount = u->modelObjCount = u->shapeObjCount = 0;
+    u->gpu = u->dirty = false;
+}
+
+// The lights' overlay maps (with the GPU state of a load: FreeGpu)
+static void UnitsFreeOverlays(SceneData *d)
+{
+    struct Units *u = d->units;
+    if (!u) return;
+    for (int i = 0; u->lightOverlay && i < d->lightCount; i++)
+        if (u->lightOverlay[i].handle) R3D_UnloadShadowMap(u->lightOverlay[i]);
+    free(u->lightOverlay);
+    free(u->lightOverlayValid);
+    free(u->lightBaseUnits);
+    u->lightOverlay = NULL;
+    u->lightOverlayValid = NULL;
+    u->lightBaseUnits = NULL;
+}
+
+static void UnitsFree(SceneData *d)
+{
+    struct Units *u = d->units;
+    if (u) {
+        UnitsFreeGpu(d);
+        UnitsFreeOverlays(d);
+        free(u->rest);
+        free(u->moved);
+        free(u->movedBounds);
+        free(u->lightMoved);
+        free(u->bvhParent);
+        free(u->colliderLeaf);
+        free(u);
+        d->units = NULL;
+    }
+    free(d->boxOut);
+    d->boxOut = NULL;
+}
+
+// The draws of the units' objects of one kind (models: ModelGroup indices; shapes: ShapeGroup indices):
+// group[k] of object k; per distinct group a UnitDraw with a buffer of its objects (in their order), and
+// per object its draw and slot. False when out of memory.
+static bool UnitDrawsBuild(const int *group, int count, UnitDraw **draws, int *drawCount, int *drawOf, int *slotOf,
+                           bool (*painted)(const SceneData *, int), const SceneData *d)
+{
+    *draws = calloc((size_t)(count > 0 ? count : 1), sizeof(UnitDraw));
+    *drawCount = 0;
+    if (!*draws) return false;
+    for (int k = 0; k < count; k++) {
+        int w = 0;
+        while (w < *drawCount && (*draws)[w].group != group[k]) w++;
+        if (w == *drawCount) (*draws)[(*drawCount)++].group = group[k];
+        drawOf[k] = w;
+        slotOf[k] = (*draws)[w].count++;
+    }
+    for (int w = 0; w < *drawCount; w++) {
+        UnitDraw *D = &(*draws)[w];
+        D->inst = R3D_LoadInstanceBuffer(D->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE |
+                                                   (painted(d, D->group) ? R3D_INSTANCE_CUSTOM : 0));
+        if (D->inst.capacity < D->count) return false;
+    }
+    return true;
+}
+
+static bool ModelGroupPainted(const SceneData *d, int g) { return d->modelGroups[g].painted; }
+static bool ShapeGroupPainted(const SceneData *d, int g) { return d->shapeGroups[g].painted; }
+
+// The units' buffers from the objects' records (models and shapes; the boxes through BoxDrawWrite,
+// where hide, per box, gives some a zero scale: the editor preview's selection), and the draws' bounds
+static void UnitsWrite(SceneData *d, const unsigned char *hide)
+{
+    struct Units *u = d->units;
+    BoxDrawWrite(d, &u->boxes, hide);
+    for (int w = 0; w < u->modelDrawCount; w++)
+        u->models[w].bounds = (BoundingBox){ { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+    for (int k = 0; k < u->modelObjCount; k++) {
+        UnitDraw *D = &u->models[u->modelDraw[k]];
+        const MS_ModelInstance *M = &d->models[u->modelObj[k]];
+        int s = u->modelSlot[k];
+        Vector3 *pos = R3D_MapInstances(D->inst, R3D_INSTANCE_POSITION, false);
+        Quaternion *rot = R3D_MapInstances(D->inst, R3D_INSTANCE_ROTATION, false);
+        Vector3 *scl = R3D_MapInstances(D->inst, R3D_INSTANCE_SCALE, false);
+        if (pos) pos[s] = M->translation;
+        if (rot) rot[s] = M->rotation;
+        if (scl) scl[s] = M->scale;
+        R3D_UnmapInstances(D->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+        D->bounds = BoundsUnion(D->bounds, M->bounds);
+    }
+    for (int w = 0; w < u->shapeDrawCount; w++)
+        u->shapes[w].bounds = (BoundingBox){ { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+    for (int k = 0; k < u->shapeObjCount; k++) {
+        UnitDraw *D = &u->shapes[u->shapeDraw[k]];
+        int i = u->shapeObj[k] / SHAPE_PIECES_MAX;
+        const ShapeGroup *G = &d->shapeGroups[D->group];
+        ShapePiece pc[SHAPE_PIECES_MAX];
+        int n = ShapePieces(&d->shapes[i], pc), at = -1, s = u->shapeSlot[k];
+        // (the piece by its mesh: a capsule's caps keep their slots when its side comes or goes)
+        for (int q = 0; q < n && at < 0; q++) if (pc[q].piece == G->piece) at = q;
+        Vector3 *pos = R3D_MapInstances(D->inst, R3D_INSTANCE_POSITION, false);
+        Quaternion *rot = R3D_MapInstances(D->inst, R3D_INSTANCE_ROTATION, false);
+        Vector3 *scl = R3D_MapInstances(D->inst, R3D_INSTANCE_SCALE, false);
+        if (pos) pos[s] = at >= 0 ? pc[at].pos : d->shapes[i].shape.center;
+        if (rot) rot[s] = ShapeRotation(&d->shapes[i]);
+        if (scl) scl[s] = at >= 0 ? pc[at].scale : Vector3Zero();
+        R3D_UnmapInstances(D->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+        D->bounds = BoundsUnion(D->bounds, d->shapes[i].box);
+    }
+    u->dirty = false;
+}
+
+// Units first .. movableCount - 1 leave the static draws (their boxes through DrawOutTake, their model
+// instances and shape pieces by a zero scale), then the units' draws are built again for every unit.
+// The draw index is built first where the upload didn't keep it. Needs the GPU upload; nothing to do
+// without it. False when out of memory (the last error says so).
+static bool UnitsGpu(SceneData *d, int first)
+{
+    struct Units *u = d->units;
+    if (!u || !d->gpu || first >= d->movableCount) return true;
+    if (!DrawIndexBuild(d)) return ErrSet("%s: out of memory (the draw index)", d->path);
+
+    // The new units' objects leave the static draws
+    int from = d->movables[first].entityFirst, n = d->movableEntityCount - from, boxes = 0;
+    int *list = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    if (!list) return ErrSet("%s: out of memory", d->path);
+    for (int k = from; k < d->movableEntityCount; k++) {
+        MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        if (o.kind == MS_OBJ_BOX) list[boxes++] = o.index;
+        else if (o.kind == MS_OBJ_MODEL) StaticModelScale(d, o.index, Vector3Zero());
+        else if (o.kind == MS_OBJ_SHAPE) StaticShapeScale(d, o.index, true);
+    }
+    struct DrawOut out;
+    bool ok = boxes == 0 || DrawOutTake(d, list, boxes, d->boxOut, &out);
+    if (boxes > 0) {
+        if (ok) DrawOutKeep(d, &out);
+        else {
+            DrawOutUndo(d, &out);
+            DrawOutFree(&out);
+        }
+    }
+    free(list);
+    if (!ok) return ErrSet("%s: out of memory (movable units)", d->path);
+
+    // The units' draws again, from every unit's objects
+    UnitsFreeGpu(d);
+    int nb = 0, nm = 0, ns = 0;
+    for (int k = 0; k < d->movableEntityCount; k++) {
+        MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        nb += o.kind == MS_OBJ_BOX;
+        nm += o.kind == MS_OBJ_MODEL && d->modelSlotOf;
+        if (o.kind == MS_OBJ_SHAPE && d->shapeRangeOf)
+            for (int q = 0; q < SHAPE_PIECES_MAX; q++) ns += d->shapeRangeOf[o.index * SHAPE_PIECES_MAX + q] >= 0;
+    }
+    int *bl = malloc(sizeof(int) * (size_t)(nb > 0 ? nb : 1)), *mg = malloc(sizeof(int) * (size_t)(nm > 0 ? nm : 1));
+    int *sg = malloc(sizeof(int) * (size_t)(ns > 0 ? ns : 1));
+    size_t mc = (size_t)(nm > 0 ? nm : 1), sc = (size_t)(ns > 0 ? ns : 1);
+    u->modelObj = malloc(sizeof(int) * mc);
+    u->modelDraw = malloc(sizeof(int) * mc);
+    u->modelSlot = malloc(sizeof(int) * mc);
+    u->shapeObj = malloc(sizeof(int) * sc);
+    u->shapeDraw = malloc(sizeof(int) * sc);
+    u->shapeSlot = malloc(sizeof(int) * sc);
+    ok = bl && mg && sg && u->modelObj && u->modelDraw && u->modelSlot && u->shapeObj && u->shapeDraw && u->shapeSlot;
+    nb = 0;
+    for (int k = 0; ok && k < d->movableEntityCount; k++) {
+        MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        if (o.kind == MS_OBJ_BOX) {
+            bl[nb++] = o.index;
+            int m = d->boxRefs[o.index].material;
+            if (!u->warnedPaint && m >= 0 && d->matDefs[m].painted && d->boxPaintKey && d->boxPaintKey[o.index]) {
+                u->warnedPaint = true;
+                TraceLog(LOG_WARNING, "monolith_scene: %s:%d: paint on a box of a movable object is not drawn (its box is drawn "
+                         "as a plain cube while it can move)", SrcName(d, d->boxRefs[o.index].file), d->boxRefs[o.index].line);
+            }
+        } else if (o.kind == MS_OBJ_MODEL && d->modelSlotOf) {
+            mg[u->modelObjCount] = d->modelRanges[d->modelRangeOf[o.index]].group;
+            u->modelObj[u->modelObjCount++] = o.index;
+        } else if (o.kind == MS_OBJ_SHAPE && d->shapeRangeOf) {
+            for (int q = 0; q < SHAPE_PIECES_MAX; q++) {
+                int item = o.index * SHAPE_PIECES_MAX + q, r = d->shapeRangeOf[item];
+                if (r < 0) continue;
+                sg[u->shapeObjCount] = d->shapeRanges[r].group;
+                u->shapeObj[u->shapeObjCount++] = item;
+            }
+        }
+    }
+    ok = ok && BoxDrawBuild(d, &u->boxes, bl, nb, false);
+    ok = ok && UnitDrawsBuild(mg, u->modelObjCount, &u->models, &u->modelDrawCount, u->modelDraw, u->modelSlot,
+                              ModelGroupPainted, d);
+    ok = ok && UnitDrawsBuild(sg, u->shapeObjCount, &u->shapes, &u->shapeDrawCount, u->shapeDraw, u->shapeSlot,
+                              ShapeGroupPainted, d);
+    // Models: the group's meshes on the units' layer; painted groups carry their instances' paint keys
+    for (int w = 0; ok && w < u->modelDrawCount; w++) {
+        UnitDraw *D = &u->models[w];
+        const ModelGroup *G = &d->modelGroups[D->group];
+        int count = G->model.meshCount;
+        D->meshes = malloc(sizeof(R3D_Mesh) * (size_t)(count > 0 ? count : 1));
+        ok = D->meshes != NULL;
+        for (int k = 0; ok && k < count; k++) {
+            D->meshes[k] = G->model.meshes[k];
+            D->meshes[k].layerMask = UNIT_LAYER;
+        }
+    }
+    for (int pass = 0; ok && pass < 2; pass++) {
+        const int *obj = pass == 0 ? u->modelObj : u->shapeObj, *drawOf = pass == 0 ? u->modelDraw : u->shapeDraw;
+        const int *slotOf = pass == 0 ? u->modelSlot : u->shapeSlot;
+        int count = pass == 0 ? u->modelObjCount : u->shapeObjCount;
+        UnitDraw *draws = pass == 0 ? u->models : u->shapes;
+        for (int k = 0; k < count; k++) {
+            UnitDraw *D = &draws[drawOf[k]];
+            bool painted = pass == 0 ? d->modelGroups[D->group].painted : d->shapeGroups[D->group].painted;
+            if (!painted) continue;
+            const int *keys = pass == 0 ? d->modelPaintKey : d->shapePaintKey;
+            int i = pass == 0 ? obj[k] : obj[k] / SHAPE_PIECES_MAX;
+            Vector4 *cus = R3D_MapInstances(D->inst, R3D_INSTANCE_CUSTOM, false);
+            if (cus) {
+                cus[slotOf[k]] = (Vector4){ keys ? (float)keys[i] : 0.0f, 2.0f, 0.0f, 0.0f };
+                R3D_UnmapInstances(D->inst, R3D_INSTANCE_CUSTOM);
+            }
+        }
+    }
+    free(bl);
+    free(mg);
+    free(sg);
+    if (!ok) {
+        UnitsFreeGpu(d);
+        return ErrSet("%s: out of memory (movable units)", d->path);
+    }
+    u->gpu = true;
+    UnitsWrite(d, NULL);
+    return true;
+}
+
+#ifdef MONOLITH_EDITOR
+// Model instance i written into the buffer that draws it (a unit's, else its static group's slot,
+// whose range grows to its bounds): the editor preview moves single instances
+static void ModelInstanceWrite(SceneData *d, int i)
+{
+    const struct Units *u = d->units;
+    if (u && d->entityMovables[d->objEntities[d->boxCount + i]] >= 0) {
+        d->units->dirty = true;
+        return;
+    }
+    if (!d->modelSlotOf || !d->modelRangeOf) return;
+    const MS_ModelInstance *M = &d->models[i];
+    DrawRange *R = &d->modelRanges[d->modelRangeOf[i]];
+    ModelGroup *G = &d->modelGroups[R->group];
+    int k = d->modelSlotOf[i];
+    Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
+    Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
+    Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
+    if (pos) pos[k] = M->translation;
+    if (rot) rot[k] = M->rotation;
+    if (scl) scl[k] = M->scale;
+    R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+    R->bounds = BoundsUnion(R->bounds, M->bounds);
+}
+
+// Shape i's pieces written into the buffers that draw them (as ModelInstanceWrite; a piece it didn't
+// have when the draws were built, a capsule's side, waits for the edit)
+static void ShapeInstancesWrite(SceneData *d, int i)
+{
+    const struct Units *u = d->units;
+    if (u && d->entityMovables[d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + i]] >= 0) {
+        d->units->dirty = true;
+        return;
+    }
+    if (!d->shapeRangeOf || !d->shapeSlotOf) return;
+    for (int k = 0; k < SHAPE_PIECES_MAX; k++) {
+        int item = i * SHAPE_PIECES_MAX + k, r = d->shapeRangeOf[item];
+        if (r < 0) continue;
+        DrawRange *R = &d->shapeRanges[r];
+        ShapeGroup *G = &d->shapeGroups[R->group];
+        ShapePiece pc[SHAPE_PIECES_MAX];
+        int n = ShapePieces(&d->shapes[i], pc), slot = d->shapeSlotOf[item];
+        // (the piece by its mesh: a capsule's caps keep their slots when its side comes or goes)
+        int at = -1;
+        for (int q = 0; q < n && at < 0; q++) if (pc[q].piece == G->piece) at = q;
+        Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
+        Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
+        Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
+        if (pos) pos[slot] = at >= 0 ? pc[at].pos : d->shapes[i].shape.center;
+        if (rot) rot[slot] = ShapeRotation(&d->shapes[i]);
+        if (scl) scl[slot] = at >= 0 ? pc[at].scale : Vector3Zero();
+        R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+        R->bounds = BoundsUnion(R->bounds, d->shapes[i].box);
+    }
+}
+#endif
+
+// --- Poses
+
+// Collider c's BVH nodes after it moved: its leaf and every node above it (UnitsRecords' paths)
+static void UnitRefit(SceneData *d, int c)
+{
+    const struct Units *u = d->units;
+    if (!u->colliderLeaf) return;
+    int n;
+    const BoundingBox *col = PublishedColliders(d, &n);
+    for (int ni = u->colliderLeaf[c]; ni >= 0; ni = u->bvhParent[ni]) {
+        BvhNode *nd = &d->colliderNodes[ni];
+        if (nd->left < 0) {
+            nd->mn = (Vector3){ INFINITY, INFINITY, INFINITY };
+            nd->mx = (Vector3){ -INFINITY, -INFINITY, -INFINITY };
+            for (int k = nd->first; k < nd->first + nd->count; k++) {
+                nd->mn = Vector3Min(nd->mn, col[d->colliderOrder[k]].min);
+                nd->mx = Vector3Max(nd->mx, col[d->colliderOrder[k]].max);
+            }
+        } else {
+            nd->mn = Vector3Min(d->colliderNodes[nd->left].mn, d->colliderNodes[nd->left + 1].mn);
+            nd->mx = Vector3Max(d->colliderNodes[nd->left].mx, d->colliderNodes[nd->left + 1].mx);
+        }
+    }
+}
+
+// A posed point: turned by q about the pivot, then moved by t
+static inline Vector3 PosePoint(Vector3 x, Vector3 pivot, Quaternion q, Vector3 t)
+{
+    return Vector3Add(Vector3Add(pivot, Vector3RotateByQuaternion(Vector3Subtract(x, pivot), q)), t);
+}
+
+// Whether rotation matrix r only permutes the axes and flips signs (a turn in 90 degree steps)
+static bool AxisSteps(const Matrix *r)
+{
+    const float e[9] = { r->m0, r->m1, r->m2, r->m4, r->m5, r->m6, r->m8, r->m9, r->m10 };
+    for (int k = 0; k < 9; k++)
+        if (fabsf(e[k]) > 1e-5f && fabsf(fabsf(e[k]) - 1.0f) > 1e-5f) return false;
+    return true;
+}
+
+// The world AABB of a model instance posed (its transform set): its file's vertices under the transform
+// (the bounds' tightness of ResolveModels), else the file's AABB turned and re-boxed
+static BoundingBox PosedModelBounds(const SceneData *d, const MS_ModelInstance *M)
+{
+    const MS_ModelFile *F = &d->modelFiles[M->file];
+    const ModelPick *mp = d->modelPick ? &d->modelPick[M->file] : NULL;
+    if (!F->loaded || !mp || !mp->pos || mp->vertCount <= 0) return TransformBox(F->loaded ? F->bounds : (BoundingBox){ 0 }, M->transform);
+    BoundingBox r = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+    for (int k = 0; k < mp->vertCount; k++) {
+        Vector3 p = Vector3Transform(mp->pos[k], M->transform);
+        r.min = Vector3Min(r.min, p);
+        r.max = Vector3Max(r.max, p);
+    }
+    return r;
+}
+
+// Unit m's objects at pose (q normalised, t), every record written from its rest copy (identity and
+// 0 0 0: the rest copies themselves); its bounds, its colliders and their BVH paths; marked moved
+static void UnitPose(SceneData *d, int m, Quaternion q, Vector3 t)
+{
+    struct Units *u = d->units;
+    MS_Movable *mv = &d->movables[m];
+    bool turn = q.x != 0.0f || q.y != 0.0f || q.z != 0.0f, posed = turn || t.x != 0.0f || t.y != 0.0f || t.z != 0.0f;
+    Vector3 pv = mv->pivot;
+    Matrix rq = QuaternionToMatrix(q);
+    BoundingBox all = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } }, lights = all;
+    for (int k = mv->entityFirst; k < mv->entityFirst + mv->entityCount; k++) {
+        int e = d->movableEntityList[k], i = d->entityObjects[e].index;
+        const UnitRest *R = &u->rest[k];
+        MS_Transform *xf = &d->entityTransforms[e];
+        *xf = R->xf;
+        BoundingBox eb;
+        switch (d->entityObjects[e].kind) {
+        case MS_OBJ_BOX: {
+            MS_TurnedBox tb = R->turn;
+            int was = d->boxTurned[i];
+            if (!turn) {
+                // moved only: its rest shape and AABB, shifted (an axis-aligned box stays one)
+                eb = (BoundingBox){ Vector3Add(R->box.min, t), Vector3Add(R->box.max, t) };
+                tb.center = Vector3Add(tb.center, t);
+                if (R->turned) d->turned[R->turnSlot] = tb;
+                else d->boxTurned[i] = -1;
+                xf->position = Vector3Add(xf->position, t);
+            } else {
+                Quaternion rn = QuaternionNormalize(QuaternionMultiply(q, R->turned ? RotationYpr(R->turn.rotationDeg)
+                                                                                    : QuaternionIdentity()));
+                Matrix rm = QuaternionToMatrix(rn);
+                tb.center = PosePoint(R->turn.center, pv, q, t);
+                tb.rotationDeg = YprOf(rn);
+                tb.axis[0] = (Vector3){ rm.m0, rm.m1, rm.m2 };
+                tb.axis[1] = (Vector3){ rm.m4, rm.m5, rm.m6 };
+                tb.axis[2] = (Vector3){ rm.m8, rm.m9, rm.m10 };
+                eb = TurnedAabb(&tb);
+                d->turned[R->turnSlot] = tb;
+                d->boxTurned[i] = R->turnSlot;
+                *xf = (MS_Transform){ tb.center, tb.rotationDeg, tb.size };
+            }
+            if (!R->turned) u->turnedInUse += (d->boxTurned[i] >= 0) - (was >= 0);
+            d->boxes[i] = eb;
+            if (OwnColliders(d)) d->colliders[i] = eb;
+            UnitRefit(d, i);
+            break;
+        }
+        case MS_OBJ_MODEL: {
+            MS_ModelInstance *M = &d->models[i];
+            *M = R->model;
+            if (posed) {
+                M->position = PosePoint(R->model.position, pv, q, t);
+                M->translation = PosePoint(R->model.translation, pv, q, t);
+                if (turn) {
+                    M->rotation = QuaternionNormalize(QuaternionMultiply(q, R->model.rotation));
+                    M->rotationDeg = YprOf(M->rotation);
+                    // the linear part turned: rq * the rest's (column-major, m[col * 4 + row])
+                    const float *a = (const float *)&rq, *b = (const float *)&R->model.transform;
+                    float *c = (float *)&M->transform;
+                    for (int col = 0; col < 3; col++)
+                        for (int row = 0; row < 3; row++)
+                            c[col * 4 + row] = a[0 * 4 + row] * b[col * 4 + 0] + a[1 * 4 + row] * b[col * 4 + 1] +
+                                               a[2 * 4 + row] * b[col * 4 + 2];
+                }
+                M->transform.m12 = M->translation.x;
+                M->transform.m13 = M->translation.y;
+                M->transform.m14 = M->translation.z;
+                M->bounds = PosedModelBounds(d, M);
+                xf->position = M->position;
+                xf->rotationDeg = M->rotationDeg;
+            }
+            if (M->collide == MS_COLLIDE_AABB && M->colliderCount > 0) d->colliders[M->colliderFirst] = M->bounds;
+            else if (M->collide == MS_COLLIDE_BOXES)
+                for (int c = 0; c < M->colliderCount; c++)
+                    d->colliders[M->colliderFirst + c] = TransformBox(d->localColliders[R->localFirst + c], M->transform);
+            for (int c = 0; c < M->colliderCount; c++) UnitRefit(d, M->colliderFirst + c);
+            eb = M->bounds;
+            break;
+        }
+        case MS_OBJ_LIGHT: {
+            MS_LightDef *L = &d->lights[i];
+            *L = R->light;
+            if (posed) {
+                L->light.position = PosePoint(R->light.light.position, pv, q, t);
+                if (turn) L->light.direction = Vector3RotateByQuaternion(R->light.light.direction, q);
+                if (L->clip) {
+                    // the clip box turns in 90 degree steps (about the pivot); else it keeps its rest
+                    // orientation and moves with the translation
+                    BoundingBox c = R->light.clipBox;
+                    if (turn && AxisSteps(&rq)) {
+                        Vector3 a = PosePoint(c.min, pv, q, t), b = PosePoint(c.max, pv, q, t);
+                        L->clipBox = (BoundingBox){ Vector3Min(a, b), Vector3Max(a, b) };
+                    } else L->clipBox = (BoundingBox){ Vector3Add(c.min, t), Vector3Add(c.max, t) };
+                }
+                xf->position = L->light.position;
+            }
+            if (d->lightShadowDrawn && L->shadow) {
+                d->lightShadowDrawn[i] = false;     // (its own shadow map: drawn again where it stands now)
+                if (u->lightMoved) u->lightMoved[i] = 1;
+            }
+            lights = BoundsUnion(lights, (BoundingBox){ L->light.position, L->light.position });
+            continue;
+        }
+        case MS_OBJ_BARRIER: {
+            MS_Barrier *B = &d->barriers[i];
+            *B = R->barrier;
+            if (posed) {
+                Vector3 c = PosePoint(R->barrier.shape.center, pv, q, t), h = Vector3Scale(R->barrier.shape.size, 0.5f);
+                Vector3 deg = turn ? YprOf(QuaternionNormalize(QuaternionMultiply(q, RotationYpr(R->barrier.shape.rotationDeg))))
+                                   : R->barrier.shape.rotationDeg;
+                MS_Barrier b = { .ref = R->barrier.ref };
+                if (BarrierMake((BoundingBox){ Vector3Subtract(c, h), Vector3Add(c, h) }, deg, &b)) *B = b;
+                *xf = (MS_Transform){ B->shape.center, B->shape.rotationDeg, B->shape.size };
+            }
+            d->colliders[BarrierColliderFirst(d) + i] = B->box;
+            UnitRefit(d, BarrierColliderFirst(d) + i);
+            eb = B->box;
+            break;
+        }
+        default: {
+            MS_Shape *S = &d->shapes[i];
+            *S = R->shape;
+            d->shapeHull[i] = R->hull;
+            if (posed) {
+                Vector3 c = PosePoint(R->shape.shape.center, pv, q, t), h = Vector3Scale(R->shape.shape.size, 0.5f);
+                Vector3 deg = turn ? YprOf(QuaternionNormalize(QuaternionMultiply(q, RotationYpr(R->shape.shape.rotationDeg))))
+                                   : R->shape.shape.rotationDeg;
+                MS_Shape sh = { .ref = R->shape.ref };
+                MS_TurnedBox hull;
+                if (ShapeMake(R->shape.kind, (BoundingBox){ Vector3Subtract(c, h), Vector3Add(c, h) }, deg, &sh, &hull)) {
+                    *S = sh;
+                    d->shapeHull[i] = hull;
+                }
+                *xf = (MS_Transform){ S->shape.center, S->shape.rotationDeg, S->shape.size };
+            }
+            d->colliders[ShapeColliderFirst(d) + i] = S->box;
+            UnitRefit(d, ShapeColliderFirst(d) + i);
+            eb = S->box;
+            break;
+        }
+        }
+        all = BoundsUnion(all, eb);
+    }
+    if (all.min.x > all.max.x) all = lights.min.x <= lights.max.x ? lights : (BoundingBox){ PosePoint(pv, pv, q, t), PosePoint(pv, pv, q, t) };
+    if (!u->moved[m]) u->movedBounds[m] = mv->bounds;
+    u->movedBounds[m] = BoundsUnion(u->movedBounds[m], all);
+    u->moved[m] = 1;
+    u->anyMoved = true;
+    u->dirty = true;
+    mv->bounds = all;
+    mv->rotation = q;
+    mv->translation = t;
+}
+
+// Whether a unit moved since the last frame reaches the shadow map of this light-space matrix / of this
+// light's sphere
+#ifndef MS_PATCHED_R3D   // (the patched path: UnitsMovedRect)
+static bool UnitsHitMap(const SceneData *d, Matrix viewProj)
+{
+    for (int m = 0; m < d->movableCount; m++)
+        if (d->units->moved[m] && BoxHitsMap(d->units->movedBounds[m], viewProj)) return true;
+    return false;
+}
+#endif
+
+static bool UnitsHitSphere(const SceneData *d, Vector3 c, float r)
+{
+    for (int m = 0; m < d->movableCount; m++)
+        if (d->units->moved[m] && BoxHitsSphere(d->units->movedBounds[m], c, r)) return true;
+    return false;
+}
+
+// The frame has drawn again what the moves reached: nothing has moved since
+static void UnitsMovedClear(SceneData *d)
+{
+    struct Units *u = d->units;
+    if (!u || !u->anyMoved) return;
+    memset(u->moved, 0, (size_t)d->movableCount);
+    u->anyMoved = false;
+}
+
+// #endregion
+
 #ifdef MONOLITH_EDITOR
 // ======================================================================================
 // #region Live edits (editor; docs/live-editing.md)
@@ -11296,7 +13302,8 @@ static bool BoxSame(const SceneData *a, int i, const SceneData *b, int j)
 {
     const MS_TurnedBox *ta = TurnedOf(a, i), *tb = TurnedOf(b, j);
     return memcmp(&a->boxes[i], &b->boxes[j], sizeof(BoundingBox)) == 0 && a->boxRefs[i].material == b->boxRefs[j].material &&
-           !ta == !tb && (!ta || memcmp(ta, tb, sizeof(MS_TurnedBox)) == 0);
+           !ta == !tb && (!ta || memcmp(ta, tb, sizeof(MS_TurnedBox)) == 0) &&
+           RefMovable(a, &a->boxRefs[i]) == RefMovable(b, &b->boxRefs[j]);     // (movable: drawn otherwise)
 }
 
 // A model instance: file, placement, materials, shadow, colliders (what its draw and its cache
@@ -11318,7 +13325,7 @@ static bool ModelSame(const SceneData *a, int i, const SceneData *b, int j)
         A->colliderCount != B->colliderCount || A->origin != B->origin ||
         memcmp(&A->transform, &B->transform, sizeof(Matrix)) != 0 || memcmp(&A->bounds, &B->bounds, sizeof(BoundingBox)) != 0 ||
         memcmp(&A->position, &B->position, sizeof(Vector3)) != 0 || memcmp(&A->rotationDeg, &B->rotationDeg, sizeof(Vector3)) != 0 ||
-        memcmp(&A->scale, &B->scale, sizeof(Vector3)) != 0)
+        memcmp(&A->scale, &B->scale, sizeof(Vector3)) != 0 || RefMovable(a, &A->ref) != RefMovable(b, &B->ref))
         return false;
     for (int k = 0; k < A->slotCount; k++)
         if (a->modelSlots[A->slotFirst + k].slot != b->modelSlots[B->slotFirst + k].slot ||
@@ -11364,7 +13371,8 @@ static bool ShapeSame(const SceneData *a, int i, const SceneData *b, int j)
 {
     const MS_Shape *A = &a->shapes[i], *B = &b->shapes[j];
     return A->kind == B->kind && A->turned == B->turned && A->ref.material == B->ref.material &&
-           memcmp(&A->box, &B->box, sizeof(BoundingBox)) == 0 && memcmp(&A->shape, &B->shape, sizeof(MS_TurnedBox)) == 0;
+           memcmp(&A->box, &B->box, sizeof(BoundingBox)) == 0 && memcmp(&A->shape, &B->shape, sizeof(MS_TurnedBox)) == 0 &&
+           RefMovable(a, &A->ref) == RefMovable(b, &B->ref);
 }
 
 // Matches every new object of one kind to an old one: from[j] = old index or -1; *changed counts
@@ -11399,42 +13407,19 @@ static void DirtyAdd(MS_Private *p, BoundingBox b)
 
 static bool DirtyAll(const MS_Private *p) { return p->dirtyCount < 0; }
 
-static inline bool BoxesTouch(BoundingBox a, BoundingBox b)
-{
-    return a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y && a.min.z <= b.max.z &&
-           a.max.z >= b.min.z;
-}
-
 // Does a dirty box reach the light-space square of an orthographic shadow map (its viewProj; depth
 // ignored: casters toward the light are pancaked onto the near plane)?
 static bool DirtyHitsMap(const MS_Private *p, int from, int to, Matrix viewProj)
 {
     if (DirtyAll(p)) return true;
-    const float m = 1.01f;      // a little margin for float rounding
-    for (int i = from; i < to; i++) {
-        const BoundingBox *b = &p->dirty[i];
-        float x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
-        for (int c = 0; c < 8; c++) {
-            Vector3 q = { (c & 1) ? b->max.x : b->min.x, (c & 2) ? b->max.y : b->min.y, (c & 4) ? b->max.z : b->min.z };
-            Vector3 n = Vector3Transform(q, viewProj);
-            x0 = fminf(x0, n.x); x1 = fmaxf(x1, n.x);
-            y0 = fminf(y0, n.y); y1 = fmaxf(y1, n.y);
-        }
-        if (x1 >= -m && x0 <= m && y1 >= -m && y0 <= m) return true;
-    }
+    for (int i = from; i < to; i++) if (BoxHitsMap(p->dirty[i], viewProj)) return true;
     return false;
 }
 
 static bool DirtyHitsSphere(const MS_Private *p, int from, int to, Vector3 c, float r)
 {
     if (DirtyAll(p)) return true;
-    for (int i = from; i < to; i++) {
-        const BoundingBox *b = &p->dirty[i];
-        float dx = fmaxf(fmaxf(b->min.x - c.x, 0.0f), c.x - b->max.x);
-        float dy = fmaxf(fmaxf(b->min.y - c.y, 0.0f), c.y - b->max.y);
-        float dz = fmaxf(fmaxf(b->min.z - c.z, 0.0f), c.z - b->max.z);
-        if (dx * dx + dy * dy + dz * dz <= r * r * 1.0001f + 1e-4f) return true;
-    }
+    for (int i = from; i < to; i++) if (BoxHitsSphere(p->dirty[i], c, r)) return true;
     return false;
 }
 
@@ -11738,7 +13723,8 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
     }
     qsort(items, n, sizeof(CellItem), CompareCellItems);
     // what old drew: per material its ranges and where its items start
-    bool canKeep = old->boxOrder && old->instCount && old->boxOrderCount > 0;
+    // (the old draws without the boxes of movable units: never kept, the new ones may have them)
+    bool canKeep = old->boxOrder && old->instCount && old->boxOrderCount > 0 && !old->boxOut;
     for (int m = 0, at = 0, oat = 0; m < mc; m++) {
         ri.at[m] = at;
         ri.oldAt[m] = oat;
@@ -11759,7 +13745,8 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
         ok = cube.vertexCount == 24 && cube.indexCount == 36 && hidden;
         // (over HIDE_ENTRIES_MAX a full search hides nothing: as it, or the copied faces would not be a search's)
         long long total = ok ? HideTotal(d) : 0, oldTotal = ok && old->hidden ? HideTotal(old) : 0;
-        bool partial = ok && old->hidden && dirtyBoxes <= LIVE_HIDE_PARTIAL_MAX && !DirtyAll(p) && oldTotal <= HIDE_ENTRIES_MAX;
+        bool partial = ok && old->hidden && dirtyBoxes <= LIVE_HIDE_PARTIAL_MAX && !DirtyAll(p) && oldTotal <= HIDE_ENTRIES_MAX &&
+                       !old->boxOut;
         if (ok && total > HIDE_ENTRIES_MAX) memset(hidden, 0, (size_t)d->boxCount);
         else if (partial) {
             // A box's faces depend only on the boxes that touch it: copied for an unchanged box
@@ -12115,7 +14102,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     }
     if (ok) {
         double te = GetTime();
-        if (!BuildEntities(d)) {
+        if (!BuildEntities(d) || !BuildPivots(d) || !UnitsRecords(d, 0)) {
             ErrSet("%s: out of memory", d->path);
             ok = false;
         }
@@ -12289,6 +14276,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         if (ok) ok = PaintMeshesLive(old, d, &B, &st);
         if (ok) ok = BuildModelGroups(d);
         if (ok) ok = BuildShapeGroups(d);
+        if (ok && d->units) ok = UnitsGpu(d, 0);     // (the units of `movable` lines leave the static draws)
     }
     if (ok) ok = ShapeMeshesLoad(p, d);     // (the first map text with shapes)
     st.uploadMs = (GetTime() - tu) * 1000.0 - st.hiddenMs - st.meshesMs;
@@ -12351,24 +14339,19 @@ void MS_EditMarkSaved(MS_Scene *s)
     s->mtime = d->mtime;
 }
 
-// --- Preview: objects follow a transform without a new text
+// --- Preview: objects follow a transform without a new text. Begin takes the selection out of the
+// static draws and draws its boxes as the movable units' boxes are drawn (DrawOutTake, struct BoxDraw:
+// region "Movable units"); End puts the static draws back (DrawOutUndo)
 
 static void PreviewFree(struct EditPreview *v)
 {
     if (!v) return;
-    if (v->buf.capacity > 0) R3D_UnloadInstanceBuffer(v->buf);
-    for (int r = 0; v->turnMesh && r < v->drawRanges; r++) R3D_UnloadMesh(v->turnMesh[r]);
-    R3D_UnloadMeshData(v->cube);
+    BoxDrawFree(&v->draw);
+    DrawOutFree(&v->out);
     free(v->objs); free(v->boxOrig); free(v->turnOrig); free(v->modelOrig); free(v->localFirst); free(v->colliderOrig); free(v->colliderAt);
-    free(v->lightOrig); free(v->barrierOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel); free(v->hiddenOrig); free(v->ranges);
-    free(v->meshOrig); free(v->instMat); free(v->instSlot); free(v->instScaleOrig); free(v->modelRangeOrig);
-    free(v->bufBox); free(v->turnMesh); free(v->turnBounds); free(v->drawMat); free(v->drawFirst); free(v->drawCount); free(v->drawBounds);
+    free(v->lightOrig); free(v->barrierOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel);
+    free(v->modelRangeOrig);
     free(v);
-}
-
-static BoundingBox BoundsUnion(BoundingBox a, BoundingBox b)
-{
-    return (BoundingBox){ Vector3Min(a.min, b.min), Vector3Max(a.max, b.max) };
 }
 
 // The collider BVH's node bounds after colliders moved (nodes come after their parent)
@@ -12424,154 +14407,6 @@ static void ResolveOneModel(SceneData *d, int i, int localFirst)
     free(cache.e);
 }
 
-// Writes model instance i into its group's instance buffer
-static void PreviewModelInstance(SceneData *d, int i)
-{
-    if (!d->modelSlotOf || !d->modelRangeOf) return;
-    const MS_ModelInstance *M = &d->models[i];
-    DrawRange *R = &d->modelRanges[d->modelRangeOf[i]];
-    ModelGroup *G = &d->modelGroups[R->group];
-    int k = d->modelSlotOf[i];
-    Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
-    Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
-    Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
-    if (pos) pos[k] = M->translation;
-    if (rot) rot[k] = M->rotation;
-    if (scl) scl[k] = M->scale;
-    R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
-    R->bounds = BoundsUnion(R->bounds, M->bounds);
-}
-
-// Writes shape i's pieces into their groups' instance buffers (a piece it didn't have when the draws
-// were built, a capsule's side, waits for the edit)
-static void PreviewShapeInstances(SceneData *d, int i)
-{
-    if (!d->shapeRangeOf || !d->shapeSlotOf) return;
-    for (int k = 0; k < SHAPE_PIECES_MAX; k++) {
-        int item = i * SHAPE_PIECES_MAX + k, r = d->shapeRangeOf[item];
-        if (r < 0) continue;
-        DrawRange *R = &d->shapeRanges[r];
-        ShapeGroup *G = &d->shapeGroups[R->group];
-        ShapePiece pc[SHAPE_PIECES_MAX];
-        int n = ShapePieces(&d->shapes[i], pc), slot = d->shapeSlotOf[item];
-        // (the piece by its mesh: a capsule's caps keep their slots when its side comes or goes)
-        int at = -1;
-        for (int q = 0; q < n && at < 0; q++) if (pc[q].piece == G->piece) at = q;
-        Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
-        Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
-        Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
-        if (pos) pos[slot] = at >= 0 ? pc[at].pos : d->shapes[i].shape.center;
-        if (rot) rot[slot] = ShapeRotation(&d->shapes[i]);
-        if (scl) scl[slot] = at >= 0 ? pc[at].scale : Vector3Zero();
-        R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
-        R->bounds = BoundsUnion(R->bounds, d->shapes[i].box);
-    }
-}
-
-// The preview buffer slots of the selected boxes, and the draw ranges' bounds
-static void PreviewBoxBuffer(SceneData *d, struct EditPreview *v)
-{
-    if (v->bufCount == 0) return;
-    Vector3 *pos = R3D_MapInstances(v->buf, R3D_INSTANCE_POSITION, false);
-    Vector3 *scl = R3D_MapInstances(v->buf, R3D_INSTANCE_SCALE, false);
-    Quaternion *rot = R3D_MapInstances(v->buf, R3D_INSTANCE_ROTATION, false);
-    for (int k = 0; pos && scl && rot && k < v->bufCount; k++) {
-        // a box with a rotation: its transform (centre, size, rotation); else its bounds as today.
-        // (A turned box of a merged material is drawn by turnMesh instead, as its range will.)
-        const MS_Transform *et = &d->entityTransforms[d->objEntities[v->bufBox[k]]];
-        if (et->rotationDeg.x != 0.0f || et->rotationDeg.y != 0.0f || et->rotationDeg.z != 0.0f) {
-            pos[k] = et->position;
-            scl[k] = d->matDefs[d->boxRefs[v->bufBox[k]].material].merge ? Vector3Zero() : et->scale;
-            rot[k] = RotationYpr(et->rotationDeg);
-            continue;
-        }
-        const BoundingBox *B = &d->boxes[v->bufBox[k]];
-        pos[k] = Vector3Scale(Vector3Add(B->min, B->max), 0.5f);
-        scl[k] = Vector3Subtract(B->max, B->min);
-        rot[k] = QuaternionIdentity();
-    }
-    R3D_UnmapInstances(v->buf, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0) | (rot ? R3D_INSTANCE_ROTATION : 0));
-    for (int r = 0; r < v->drawRanges; r++) {
-        BoundingBox b = d->boxes[v->bufBox[v->drawFirst[r]]];
-        for (int k = 1; k < v->drawCount[r]; k++) b = BoundsUnion(b, d->boxes[v->bufBox[v->drawFirst[r] + k]]);
-        v->drawBounds[r] = b;
-        // the turned boxes of a merged material: one mesh of their faces, built as UploadBoxes does
-        R3D_UnloadMesh(v->turnMesh[r]);
-        v->turnMesh[r] = (R3D_Mesh){ 0 };
-        if (!d->matDefs[v->drawMat[r]].merge || v->cube.vertexCount != 24) continue;
-        int n = 0;
-        for (int k = 0; k < v->drawCount[r]; k++) {
-            Vector3 deg = d->entityTransforms[d->objEntities[v->bufBox[v->drawFirst[r] + k]]].rotationDeg;
-            n += deg.x != 0.0f || deg.y != 0.0f || deg.z != 0.0f;
-        }
-        if (n == 0) continue;
-        R3D_MeshData md = R3D_LoadMeshData(24 * n, 36 * n);
-        BoundingBox tb = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
-        for (int k = 0; md.vertices && md.indices && k < v->drawCount[r]; k++) {
-            int box = v->bufBox[v->drawFirst[r] + k];
-            const MS_Transform *et = &d->entityTransforms[d->objEntities[box]];
-            if (et->rotationDeg.x == 0.0f && et->rotationDeg.y == 0.0f && et->rotationDeg.z == 0.0f) continue;
-            Vector3 h = Vector3Scale(et->scale, 0.5f);
-            MS_TurnedBox t;
-            BoundingBox a;
-            TurnedBoxMake((BoundingBox){ Vector3Subtract(et->position, h), Vector3Add(et->position, h) }, et->rotationDeg, &t, &a);
-            TurnedFaces(&md, &t, MaterialCube(d, v->drawMat[r], &v->cube));
-            tb = BoundsUnion(tb, d->boxes[box]);
-        }
-        if (md.vertices && md.indices) {
-            v->turnBounds[r] = tb;
-            v->turnMesh[r] = R3D_LoadMesh(R3D_PRIMITIVE_TRIANGLES, md, &v->turnBounds[r]);
-        }
-        R3D_UnloadMeshData(md);
-    }
-}
-
-// The merged meshes of the ranges in v->ranges built again from their boxes minus the selected
-// ones (hidden faces as they are in d->hidden); the meshes they had stay in v->meshOrig
-static bool PreviewRebuildRanges(SceneData *d, struct EditPreview *v, const R3D_MeshData *cube)
-{
-    int at = 0, m = 0;
-    bool ok = true;
-    CellItem *tmp = malloc(sizeof(CellItem) * (d->boxCount > 0 ? (size_t)d->boxCount : 1));
-    if (!tmp) return false;
-    for (int k = 0; k < v->rangeCount && ok; k++) {
-        DrawRange *R = &d->boxRanges[v->ranges[k]];
-        at = 0;
-        for (m = 0; m < R->group; m++) at += d->instCount[m];
-        DrawRange t = *R;
-        t.mesh = (R3D_Mesh){ 0 };
-        t.count = 0;
-        for (int j = 0; j < R->count; j++) {
-            int b = d->boxOrder[at + R->first + j];
-            if (!v->boxSel[b]) tmp[t.count++] = (CellItem){ .group = R->group, .index = b, .bounds = d->boxes[b] };
-        }
-        ok = t.count == 0 || BuildBoxMesh(d, &t, tmp, d->hidden, cube);
-        R->mesh = t.mesh;
-    }
-    free(tmp);
-    return ok;
-}
-
-// The box draws as they were at Begin: merged meshes, hidden faces, instanced slots
-static void PreviewUndoDraws(SceneData *d, struct EditPreview *v)
-{
-    for (int k = 0; v->ranges && v->meshOrig && k < v->rangeCount; k++) {
-        R3D_Mesh *cur = &d->boxRanges[v->ranges[k]].mesh;
-        if (memcmp(cur, &v->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(*cur);     // (not rebuilt: it is the original)
-        *cur = v->meshOrig[k];
-    }
-    if (v->hiddenOrig && d->hidden) memcpy(d->hidden, v->hiddenOrig, (size_t)d->boxCount);
-    for (int k = 0; k < v->instCount; k++) {
-        Vector3 *scl = R3D_MapInstances(d->inst[v->instMat[k]], R3D_INSTANCE_SCALE, false);
-        if (scl) {
-            scl[v->instSlot[k]] = v->instScaleOrig[k];
-            R3D_UnmapInstances(d->inst[v->instMat[k]], R3D_INSTANCE_SCALE);
-        }
-    }
-    d->boxTrisDrawn = v->trisDrawn;
-    d->boxMeshCount = v->meshCount;
-}
-
 bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
 {
     MS_Private *p = s->priv;
@@ -12604,22 +14439,11 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     v->reach = calloc(nc, sizeof(BoundingBox));
     v->boxSel = calloc(d->boxCount > 0 ? (size_t)d->boxCount : 1, 1);
     v->modelRangeOrig = malloc(sizeof(BoundingBox) * (d->modelRangeCount > 0 ? (size_t)d->modelRangeCount : 1));
-    v->bufBox = malloc(sizeof(int) * nc);
-    v->turnMesh = calloc(nc, sizeof(R3D_Mesh));
-    v->turnBounds = calloc(nc, sizeof(BoundingBox));
-    v->drawMat = malloc(sizeof(int) * nc);
-    v->drawFirst = malloc(sizeof(int) * nc);
-    v->drawCount = malloc(sizeof(int) * nc);
-    v->drawBounds = malloc(sizeof(BoundingBox) * nc);
-    v->instMat = malloc(sizeof(int) * nc);
-    v->instSlot = malloc(sizeof(int) * nc);
-    v->instScaleOrig = malloc(sizeof(Vector3) * nc);
-    v->trisDrawn = d->boxTrisDrawn;
-    v->meshCount = d->boxMeshCount;
+    int *boxes = malloc(sizeof(int) * nc), boxCount = 0;
+    v->out.trisDrawn = d->boxTrisDrawn;     // (what DrawOutUndo restores, also when DrawOutTake never ran)
+    v->out.meshCount = d->boxMeshCount;
     bool ok = v->objs && v->boxOrig && v->turnOrig && v->modelOrig && v->localFirst && v->colliderAt && v->lightOrig && v->barrierOrig &&
-              v->shapeOrig && v->shapeRangeOrig && v->entityOrig && v->reach &&
-              v->boxSel && v->modelRangeOrig && v->bufBox && v->turnMesh && v->turnBounds && v->drawMat && v->drawFirst && v->drawCount && v->drawBounds &&
-              v->instMat && v->instSlot && v->instScaleOrig;
+              v->shapeOrig && v->shapeRangeOrig && v->entityOrig && v->reach && v->boxSel && v->modelRangeOrig && boxes;
     // What everything was at Begin
     int colliders = 0;
     for (int i = 0; ok && i < count; i++) {
@@ -12663,122 +14487,24 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     for (int r = 0; ok && r < d->shapeRangeCount; r++) v->shapeRangeOrig[r] = d->shapeRanges[r].bounds;
 
     // The selected boxes leave their draws: merged ranges are built again without them (with the
-    // faces they hid shown again), instanced ones get a zero scale in their buffer
-    R3D_MeshData cube = { 0 };
-    if (ok) {
-        int at = 0;
-        int *matAt = calloc(d->materialCount + 1, sizeof(int));
-        ok = matAt != NULL;
-        for (int m = 0; ok && m < d->materialCount; m++) { matAt[m] = at; at += d->instCount[m]; }
-        // boxes that touch a selected merged box: their faces are searched again without it
-        int *touch = NULL, touchCount = 0, touchCap = 0;
-        bool anyMerged = false;
-        for (int i = 0; ok && i < count; i++) {
-            if (objs[i].kind != MS_OBJ_BOX) continue;
-            int b = objs[i].index, m = d->boxRefs[b].material;
-            if (m < 0 || m >= d->materialCount) continue;
-            if (d->matDefs[m].merge) { anyMerged = true; continue; }
-            // instanced: its slot in the material's buffer
-            int slot = -1;
-            for (int k = 0; k < d->instCount[m] && slot < 0; k++) if (d->boxOrder[matAt[m] + k] == b) slot = k;
-            if (slot < 0) continue;
-            Vector3 *scl = R3D_MapInstances(d->inst[m], R3D_INSTANCE_SCALE, false);
-            if (scl) {
-                v->instMat[v->instCount] = m;
-                v->instSlot[v->instCount] = slot;
-                v->instScaleOrig[v->instCount++] = scl[slot];
-                scl[slot] = Vector3Zero();
-                R3D_UnmapInstances(d->inst[m], R3D_INSTANCE_SCALE);
-            }
-        }
-        if (ok && anyMerged && d->hidden) {
-            cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-            v->hiddenOrig = malloc((size_t)d->boxCount);
-            ok = v->hiddenOrig && cube.vertexCount == 24;
-            if (ok) memcpy(v->hiddenOrig, d->hidden, (size_t)d->boxCount);
-            for (int b = 0; ok && b < d->boxCount; b++) {
-                int m = d->boxRefs[b].material;
-                if (v->boxSel[b] || m < 0 || m >= d->materialCount || !d->matDefs[m].merge) continue;
-                bool near = false;
-                for (int i = 0; i < count && !near; i++)
-                    near = objs[i].kind == MS_OBJ_BOX && BoxesTouch(d->boxes[b], d->boxes[objs[i].index]);
-                if (!near) continue;
-                int *slot = MS_PUSH(touch, touchCount, touchCap);
-                if (slot) *slot = b;
-                else ok = false;
-            }
-            HideGrid g;
-            if (ok && touchCount > 0 && (ok = HideGridBuild(d, v->boxSel, &g))) {
-                if (g.slots) {
-                    HideJob J;
-                    HideJobInit(&J, d, &g, &cube, d->hidden);
-                    int *nb = malloc(sizeof(int) * (size_t)d->boxCount), *stamp = malloc(sizeof(int) * (size_t)d->boxCount);
-                    Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
-                    ok = nb && stamp && piece;
-                    for (int i = 0; ok && i < d->boxCount; i++) stamp[i] = -1;
-                    for (int k = 0; ok && k < touchCount; k++) {
-                        d->hidden[touch[k]] = 0;
-                        HideRange(&J, touch[k], touch[k] + 1, nb, stamp, piece);
-                    }
-                    free(nb); free(stamp); free(piece);
-                }
-                HideGridFree(&g);
-            }
-            // the ranges of the selected merged boxes and of every box whose faces changed
-            v->ranges = malloc(sizeof(int) * (size_t)(count + touchCount));
-            v->meshOrig = malloc(sizeof(R3D_Mesh) * (size_t)(count + touchCount));
-            ok = ok && v->ranges && v->meshOrig;
-            for (int k = 0; ok && k < count + touchCount; k++) {
-                int b = k < count ? (objs[k].kind == MS_OBJ_BOX ? objs[k].index : -1) : touch[k - count];
-                if (b < 0 || d->boxRangeOf[b] < 0 || !d->matDefs[d->boxRefs[b].material].merge) continue;
-                if (k >= count && d->hidden[b] == v->hiddenOrig[b]) continue;
-                int r = d->boxRangeOf[b];
-                bool seen = false;
-                for (int j = 0; j < v->rangeCount && !seen; j++) seen = v->ranges[j] == r;
-                if (seen) continue;
-                v->meshOrig[v->rangeCount] = d->boxRanges[r].mesh;
-                v->ranges[v->rangeCount++] = r;
-            }
-            if (ok) ok = PreviewRebuildRanges(d, v, &cube);
-        }
-        free(touch);
-        free(matAt);
-    }
-    R3D_UnloadMeshData(cube);
+    // faces they hid shown again; the units' boxes are out of them already and hide nothing either),
+    // instanced ones get a zero scale in their buffer
+    for (int i = 0; ok && i < count; i++) if (objs[i].kind == MS_OBJ_BOX) boxes[boxCount++] = objs[i].index;
+    unsigned char *skip = ok ? malloc(d->boxCount > 0 ? (size_t)d->boxCount : 1) : NULL;
+    ok = ok && skip;
+    for (int b = 0; ok && b < d->boxCount; b++) skip[b] = v->boxSel[b] || (d->boxOut && d->boxOut[b]);
+    if (ok) ok = DrawOutTake(d, boxes, boxCount, skip, &v->out);
+    free(skip);
 
     // The preview draw: the selected boxes as cubes, one range per material
-    for (int i = 0; ok && i < count; i++)
-        if (objs[i].kind == MS_OBJ_BOX && d->boxRefs[objs[i].index].material >= 0) v->bufBox[v->bufCount++] = objs[i].index;
-    if (ok && v->bufCount > 0) {
-        // (insertion sort by material, then box: a selection is small)
-        for (int a = 1; a < v->bufCount; a++)
-            for (int b = a; b > 0; b--) {
-                int x = v->bufBox[b - 1], y = v->bufBox[b];
-                int mx = d->boxRefs[x].material, my = d->boxRefs[y].material;
-                if (mx < my || (mx == my && x < y)) break;
-                v->bufBox[b - 1] = y;
-                v->bufBox[b] = x;
-            }
-        for (int k = 0; k < v->bufCount; k++) {
-            int m = d->boxRefs[v->bufBox[k]].material;
-            if (v->drawRanges == 0 || v->drawMat[v->drawRanges - 1] != m) {
-                v->drawMat[v->drawRanges] = m;
-                v->drawFirst[v->drawRanges] = k;
-                v->drawCount[v->drawRanges++] = 0;
-            }
-            v->drawCount[v->drawRanges - 1]++;
-        }
-        // (with rotations: a box may turn during the preview; identity draws as without them)
-        v->buf = R3D_LoadInstanceBuffer(v->bufCount, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE);
-        v->cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-        ok = v->buf.capacity >= v->bufCount;
-        if (ok) PreviewBoxBuffer(d, v);
-    }
+    if (ok && (ok = BoxDrawBuild(d, &v->draw, boxes, boxCount, true))) BoxDrawWrite(d, &v->draw, NULL);
+    free(boxes);
     if (!ok) {
-        PreviewUndoDraws(d, v);
+        DrawOutUndo(d, &v->out);
         PreviewFree(v);
         return false;
     }
+    if (d->units) d->units->dirty = true;    // (a selected unit's boxes: drawn by the preview meanwhile)
     p->pv = v;
     unsigned int oldVersion = s->version++;
     p->dirtyCount = 0;
@@ -12826,7 +14552,7 @@ bool MS_EditPreviewSet(MS_Scene *s, const MS_Transform *tr)
             M->rotationDeg = tr[i].rotationDeg;
             M->scale = tr[i].scale;
             ResolveOneModel(d, o.index, v->localFirst[i]);
-            PreviewModelInstance(d, o.index);
+            ModelInstanceWrite(d, o.index);
             after = M->bounds;
             d->entityTransforms[e] = (MS_Transform){ M->position, M->rotationDeg, M->scale };
             colliders = colliders || M->colliderCount > 0;
@@ -12856,7 +14582,7 @@ bool MS_EditPreviewSet(MS_Scene *s, const MS_Transform *tr)
                 *S = sh;
                 d->shapeHull[o.index] = hull;
             }
-            PreviewShapeInstances(d, o.index);
+            ShapeInstancesWrite(d, o.index);
             after = S->box;
             d->colliders[ShapeColliderFirst(d) + o.index] = S->box;
             d->entityTransforms[e] = (MS_Transform){ S->shape.center, S->shape.rotationDeg, S->shape.size };
@@ -12878,7 +14604,7 @@ bool MS_EditPreviewSet(MS_Scene *s, const MS_Transform *tr)
         DirtyAdd(p, after);
         v->reach[i] = BoundsUnion(v->reach[i], after);
     }
-    if (boxes) PreviewBoxBuffer(d, v);
+    if (boxes) BoxDrawWrite(d, &v->draw, NULL);
     if (colliders) RefitColliderBvh(d);
     FinishGeometry(d);
     s->bounds = d->bounds;
@@ -12911,7 +14637,7 @@ void MS_EditPreviewEnd(MS_Scene *s)
             if (M->colliderCount > 0 && v->colliderOrig)
                 memcpy(&d->colliders[M->colliderFirst], &v->colliderOrig[v->colliderAt[i]], sizeof(BoundingBox) * M->colliderCount);
             colliders = colliders || M->colliderCount > 0;
-            PreviewModelInstance(d, o.index);
+            ModelInstanceWrite(d, o.index);
             d->entityTransforms[d->objEntities[d->boxCount + o.index]] = v->entityOrig[i];
         } else if (o.kind == MS_OBJ_BARRIER) {
             d->barriers[o.index] = v->barrierOrig[i];
@@ -12925,7 +14651,7 @@ void MS_EditPreviewEnd(MS_Scene *s)
             MS_Shape sh;
             ShapeMake(S->kind, d->shapeWritten[o.index], S->turned ? S->shape.rotationDeg : (Vector3){ 0 }, &sh,
                       &d->shapeHull[o.index]);
-            PreviewShapeInstances(d, o.index);
+            ShapeInstancesWrite(d, o.index);
             d->colliders[ShapeColliderFirst(d) + o.index] = S->box;
             d->entityTransforms[d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + o.index]] =
                 v->entityOrig[i];
@@ -12940,7 +14666,8 @@ void MS_EditPreviewEnd(MS_Scene *s)
     }
     for (int r = 0; v->modelRangeOrig && r < d->modelRangeCount; r++) d->modelRanges[r].bounds = v->modelRangeOrig[r];
     for (int r = 0; v->shapeRangeOrig && r < d->shapeRangeCount; r++) d->shapeRanges[r].bounds = v->shapeRangeOrig[r];
-    PreviewUndoDraws(d, v);
+    DrawOutUndo(d, &v->out);
+    if (d->units) d->units->dirty = true;    // (the selected units' boxes: drawn by the units again)
     if (colliders) RefitColliderBvh(d);
     FinishGeometry(d);
     s->bounds = d->bounds;
@@ -12949,27 +14676,6 @@ void MS_EditPreviewEnd(MS_Scene *s)
     unsigned int oldVersion = s->version++;
     MS_EditStats st = { 0 };
     Restamp(s, oldVersion, d, 0, false, &st);
-}
-
-// The preview's boxes (MS_DrawGeometry)
-static void PreviewDraw(MS_Private *p)
-{
-    const struct EditPreview *v = p->pv;
-    const SceneData *d = p->d;
-    for (int r = 0; v && r < v->drawRanges; r++) {
-        int c = d->matDefs[v->drawMat[r]].faceCube;     // (a face layout's cube, else R3D's)
-        bool noShadow = d->materials[v->drawMat[r]].noShadow;   // (`shadow off`, as DrawBoxRange)
-        R3D_Mesh cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube, turn = v->turnMesh[r];
-        if (noShadow) cube.shadowCastMode = turn.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
-        R3D_BeginCluster(v->drawBounds[r]);
-        R3D_DrawMeshInstancedEx(cube, d->materials[v->drawMat[r]].material, v->buf, v->drawFirst[r], v->drawCount[r]);
-        R3D_EndCluster();
-        if (turn.vertexCount > 0) {
-            R3D_BeginCluster(v->turnBounds[r]);
-            R3D_DrawMeshInstancedEx(turn, d->materials[v->drawMat[r]].material, d->unit, 0, 1);
-            R3D_EndCluster();
-        }
-    }
 }
 
 // #endregion
@@ -14084,6 +15790,9 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
 static R3D_ShadowMap SunShadowMap(const MS_Private *p, int slot)
 {
     R3D_ShadowMap m = p->sunShadow[slot];
+#ifdef MS_PATCHED_R3D
+    if (p->d->units) m.cullMask = R3D_LAYER_01;     // (the static casters: the movable units go into the overlay)
+#endif
     m.softness = p->rs.shadowSoftness > 0.0f ? p->rs.shadowSoftness : p->d->env.sun.softness;
     m.depthBias = p->d->env.sun.depthBias;
     m.slopeBias = p->d->env.sun.slopeBias;
@@ -14166,6 +15875,164 @@ static void ApplyFogZones(MS_Private *p, Vector3 eye)
     p->fogZoneWrote = true;
 }
 
+#ifdef MS_PATCHED_R3D
+// --- Shadows of the movable units (R3D patch 35): a map a unit stands in is sampled as an overlay, its
+// static depth (`base`, drawn from the static casters as before: R3D_LAYER_01) plus the units' draws
+// (UNIT_LAYER) on top. The overlay is drawn again only when a unit in that map moved, the base was drawn,
+// or it was last drawn over another map; else it is sampled as it is. A map no unit reaches is pushed as
+// before, so a map without units has no overlay, no extra pass and no extra memory.
+
+// Whether a unit, where it stands now, reaches the square of this orthographic map / this sphere
+static bool UnitsReachMap(const SceneData *d, Matrix viewProj)
+{
+    for (int m = 0; m < d->movableCount; m++) if (BoxHitsMap(d->movables[m].bounds, viewProj)) return true;
+    return false;
+}
+
+static bool UnitsReachSphere(const SceneData *d, Vector3 c, float r)
+{
+    for (int m = 0; m < d->movableCount; m++) if (BoxHitsSphere(d->movables[m].bounds, c, r)) return true;
+    return false;
+}
+
+// The part of an orthographic shadow map (uv 0..1, its lower left corner first) the units that moved since
+// the last frame cover, before and after (their light-space boxes, clamped to the map); false when none of
+// them reaches it
+static bool UnitsMovedRect(const SceneData *d, Matrix viewProj, Rectangle *r)
+{
+    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (int m = 0; m < d->movableCount; m++) {
+        if (!d->units->moved[m] || !BoxHitsMap(d->units->movedBounds[m], viewProj)) continue;
+        const BoundingBox *b = &d->units->movedBounds[m];
+        for (int c = 0; c < 8; c++) {
+            Vector3 q = { (c & 1) ? b->max.x : b->min.x, (c & 2) ? b->max.y : b->min.y, (c & 4) ? b->max.z : b->min.z };
+            Vector3 n = Vector3Transform(q, viewProj);
+            x0 = fminf(x0, n.x); x1 = fmaxf(x1, n.x);
+            y0 = fminf(y0, n.y); y1 = fmaxf(y1, n.y);
+        }
+    }
+    if (!(x0 <= x1)) return false;
+    x0 = Clamp(x0 * 0.5f + 0.5f, 0.0f, 1.0f);
+    y0 = Clamp(y0 * 0.5f + 0.5f, 0.0f, 1.0f);
+    x1 = Clamp(x1 * 0.5f + 0.5f, 0.0f, 1.0f);
+    y1 = Clamp(y1 * 0.5f + 0.5f, 0.0f, 1.0f);
+    *r = (Rectangle){ x0, y0, x1 - x0, y1 - y0 };
+    return true;
+}
+
+// The sun with its static map `base` (fixedViewProj: a tile's matrix, NULL: R3D's camera fit; viewProj:
+// the matrix the map is sampled with, for the reach test; key: which map it is), or with the overlay
+// while a unit stands in it. True when the overlay was drawn this frame.
+static bool SunPushUnits(MS_Private *p, R3D_Light sun, R3D_ShadowMap base, const Matrix *fixedViewProj, Matrix viewProj,
+                         int key, bool update)
+{
+    const SceneData *d = p->d;
+    bool reach = d->units && d->units->gpu && UnitsReachMap(d, viewProj);
+    if (reach && !p->sunOverlayLoaded) {
+        // (once per scene, when a unit first reaches the sun's map: one more directional layer)
+        p->sunOverlay = R3D_LoadShadowMap(R3D_LIGHT_DIR);
+        p->sunOverlayLoaded = R3D_IsShadowMapValid(p->sunOverlay);
+        p->sunOverlayTile = -1;
+    }
+    if (!reach || !p->sunOverlayLoaded) {
+        p->sunOverlayTile = -1;
+        if (fixedViewProj) R3D_PushLightFixedShadow(sun, base, *fixedViewProj, update);
+        else R3D_PushLightEx(sun, base, update);
+        return false;
+    }
+    R3D_ShadowMap over = base;
+    over.handle = p->sunOverlay.handle;
+    over.cullMask = UNIT_LAYER;
+    Rectangle rect;
+    if (update || p->sunOverlayTile != key) {
+        // all of it: the base was drawn, or the overlay holds another map
+        R3D_PushLightShadowOver(sun, over, base, fixedViewProj, update);
+        p->sunOverlayTile = key;
+        return true;
+    }
+    if (d->units->anyMoved && UnitsMovedRect(d, viewProj, &rect)) {
+        // only where the units that moved were and are (the rest of the overlay holds the others as they stand)
+        R3D_PushLightShadowOverRect(sun, over, base, fixedViewProj, false, rect);
+        return true;
+    }
+    if (fixedViewProj) R3D_PushLightFixedShadow(sun, over, *fixedViewProj, false);
+    else R3D_PushLightEx(sun, over, false);
+    return false;
+}
+
+// Point / spot light i with its static map `base` (draw: it is stale) or its overlay while a unit is in its
+// range (loaded the first time one is, at the static map's size). A light that moved with its own unit
+// (byUnit) has its map drawn again anyway: then it is drawn once from every caster, the units in its range
+// included, and sampled without an overlay (lightBaseUnits); when another unit in its range moves while it
+// stands, its map is drawn from the static casters again and the overlay takes over. 0: not pushed here (no
+// unit in range: the caller pushes `base`), 1: pushed with the overlay as it is, 2: pushed with the overlay
+// drawn this frame, 3: pushed with its map drawn from every caster.
+static unsigned char LightPushUnits(SceneData *d, int i, R3D_Light light, R3D_ShadowMap base, bool draw, bool byUnit,
+                                    bool moved)
+{
+    struct Units *u = d->units;
+    if (!u || !u->gpu) return 0;
+    bool reach = UnitsReachSphere(d, light.position, light.range);
+    if (!reach && !(u->lightBaseUnits && u->lightBaseUnits[i])) {
+        if (u->lightOverlayValid) u->lightOverlayValid[i] = 0;
+        return 0;
+    }
+    if (!u->lightOverlay) {
+        u->lightOverlay = calloc((size_t)d->lightCount, sizeof(R3D_ShadowMap));
+        u->lightOverlayValid = calloc((size_t)d->lightCount, 1);
+        u->lightBaseUnits = calloc((size_t)d->lightCount, 1);
+        if (!u->lightOverlay || !u->lightOverlayValid || !u->lightBaseUnits) {
+            free(u->lightOverlay);
+            free(u->lightOverlayValid);
+            free(u->lightBaseUnits);
+            u->lightOverlay = NULL;
+            u->lightOverlayValid = NULL;
+            u->lightBaseUnits = NULL;
+            return 0;
+        }
+    }
+    if (byUnit) {
+        R3D_ShadowMap all = base;
+        all.cullMask = R3D_LAYER_ALL;
+        R3D_PushLightEx(light, all, true);
+        u->lightBaseUnits[i] = 1;
+        u->lightOverlayValid[i] = 0;
+        return 3;
+    }
+    if (u->lightBaseUnits[i]) {
+        // its map holds the units as they stood when it moved: kept while none of them moves (or none is in
+        // range any more), else drawn again from the static casters, with the overlay on top
+        bool hit = moved && UnitsHitSphere(d, light.position, light.range);
+        if (!hit && reach && !draw) {
+            R3D_PushLightEx(light, base, false);
+            return 1;
+        }
+        u->lightBaseUnits[i] = 0;
+        if (!reach) {
+            R3D_PushLightEx(light, base, true);     // (a unit left its range: the static casters only)
+            return 3;
+        }
+        draw = true;
+        u->lightOverlayValid[i] = 0;
+    }
+    if (!u->lightOverlay[i].handle) {
+        u->lightOverlay[i] = R3D_LoadShadowMapSized(light.type, R3D_GetShadowMapSize(base));
+        u->lightOverlayValid[i] = 0;
+        if (!u->lightOverlay[i].handle) return 0;
+    }
+    R3D_ShadowMap over = base;
+    over.handle = u->lightOverlay[i].handle;
+    over.cullMask = UNIT_LAYER;
+    if (draw || !u->lightOverlayValid[i] || (moved && UnitsHitSphere(d, light.position, light.range))) {
+        R3D_PushLightShadowOver(light, over, base, NULL, draw);
+        u->lightOverlayValid[i] = 1;
+        return 2;
+    }
+    R3D_PushLightEx(light, over, false);
+    return 1;
+}
+#endif
+
 bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 {
     MS_Private *p = s->priv;
@@ -14190,11 +16057,18 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     }
     p->frameStart = now;
     p->viewPos = camera.position;
+    // Movable units (region "Movable units"). With the patched R3D a map a unit stands in is sampled as an
+    // overlay: its static depth (static casters only, drawn when stale as before) plus the units, drawn
+    // again only when a unit there moved (SunPushUnits, R3D patch 35). Without it the maps a moved unit
+    // reaches are drawn again in full.
+    struct Units *u = d->units;
+    bool moved = u && u->anyMoved;
     if (SunOn(p)) {
         R3D_Light sun = d->sunLight;
         // (the tiles and the camera-fitted cache key on the range, so a new one redraws them)
         if (p->rs.shadowRange > 0.0f) sun.range = p->rs.shadowRange;
         int mapSize = R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE);
+        bool byUnits = false, over = false;
         if (!d->env.sun.shadow || !p->rs.sunShadow) R3D_PushLight(sun);
 #ifdef MS_PATCHED_R3D
         else if (p->rs.shadowMode == MS_SHADOW_TILES) {
@@ -14202,15 +16076,30 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             int tile = SunShadowTileSelect(&p->tiles, sun.direction, sun.range, mapSize, ShadowHome(d),
                                            camera.position, s->version, &update);
             if (update) TraceLog(LOG_INFO, "monolith_scene: sun shadow tile %d drawn (%d so far)", tile, p->tiles.renders);
-            R3D_PushLightFixedShadow(sun, SunShadowMap(p, tile), p->tiles.tile[tile].viewProj, update);
+            Matrix vp = p->tiles.tile[tile].viewProj;
+            over = SunPushUnits(p, sun, SunShadowMap(p, tile), &vp, vp, tile, update);
         }
-#endif
         else {
             // Only re-render the shadow map when the cached one no longer covers the view
             update = p->rs.shadowMode == MS_SHADOW_ALWAYS ||
                 SunShadowNeedsUpdate(&p->camCache, sun.direction, sun.range, camera, aspect, mapSize, s->version);
+            over = SunPushUnits(p, sun, SunShadowMap(p, 0), NULL, p->camCache.viewProj, SUN_TILE_COUNT, update);
+        }
+#else
+        else {
+            // Only re-render the shadow map when the cached one no longer covers the view (or a unit moved in it)
+            if (moved && p->camCache.valid && UnitsHitMap(d, p->camCache.viewProj)) {
+                p->camCache.valid = false;
+                byUnits = true;
+            }
+            update = p->rs.shadowMode == MS_SHADOW_ALWAYS ||
+                SunShadowNeedsUpdate(&p->camCache, sun.direction, sun.range, camera, aspect, mapSize, s->version);
             R3D_PushLightEx(sun, SunShadowMap(p, 0), update);
         }
+#endif
+        if (update && byUnits) p->stats.movableShadowDraws++;
+        else if (update) p->stats.sunTileRenders++;
+        if (over) p->stats.movableShadowDraws++;
     }
     for (int i = 0; i < d->lightCount; i++) {
         const MS_LightDef *L = &d->lights[i];
@@ -14222,11 +16111,39 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         light.clipMax = L->clipBox.max;
 #endif
         if (!L->shadow || !d->lightShadow[i].handle) { R3D_PushLight(light); continue; }
-        // Static scene: point / spot shadows are drawn once; extra directional lights follow the camera
-        bool draw = !d->lightShadowDrawn[i] || L->light.type == R3D_LIGHT_DIR;
-        R3D_PushLightEx(light, d->lightShadow[i], draw);
+        bool dir = L->light.type == R3D_LIGHT_DIR;
+        // Static scene: point / spot shadows are drawn once (a unit's own light: again where it moved);
+        // extra directional lights follow the camera
+        bool draw = !d->lightShadowDrawn[i] || dir;
+        bool byUnit = u && u->lightMoved && u->lightMoved[i];
+        if (u && u->lightMoved) u->lightMoved[i] = 0;
+        R3D_ShadowMap base = d->lightShadow[i];
+#ifdef MS_PATCHED_R3D
+        if (u) base.cullMask = R3D_LAYER_01;    // (the static casters: the units go into the overlay)
+        unsigned char pushed = dir ? 0 : LightPushUnits(d, i, light, base, draw, byUnit, moved);
+        if (pushed != 0) {
+            d->lightShadowDrawn[i] = true;
+            if (pushed == 3) p->stats.movableShadowDraws++;     // (every caster, for a unit)
+            else {
+                if (draw) {
+                    if (byUnit) p->stats.movableShadowDraws++;
+                    else p->stats.lightShadowRenders++;
+                }
+                if (pushed == 2) p->stats.movableShadowDraws++;
+            }
+            continue;
+        }
+#else
+        if (moved && !dir && !draw && UnitsHitSphere(d, L->light.position, L->light.range)) draw = byUnit = true;
+#endif
+        R3D_PushLightEx(light, base, draw);
         d->lightShadowDrawn[i] = true;
+        if (draw && !dir) {
+            if (byUnit) p->stats.movableShadowDraws++;
+            else p->stats.lightShadowRenders++;
+        }
     }
+    if (moved) UnitsMovedClear(d);
     return update;
 }
 
@@ -14462,6 +16379,74 @@ void MS_ClearClipBox(MS_Scene *s)
 
 #endif
 
+// --- The draws outside the static ones (region "Movable units")
+
+// Its draws (MS_DrawGeometry), one cluster per range, on `layer`; `shadow off` and a 3D snip's clip as
+// DrawBoxRange
+static void BoxDrawDraw(const MS_Private *p, const SceneData *d, const struct BoxDraw *b, R3D_Layer layer)
+{
+    for (int r = 0; r < b->drawRanges; r++) {
+        int m = b->drawMat[r], c = d->matDefs[m].faceCube;     // (a face layout's cube, else R3D's)
+        R3D_Mesh cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube;
+        R3D_Mesh turn = b->turnMesh ? b->turnMesh[r] : (R3D_Mesh){ 0 };
+        cube.layerMask = turn.layerMask = layer;
+        if (d->materials[m].noShadow) cube.shadowCastMode = turn.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
+        R3D_Material mat = d->materials[m].material;
+#ifdef MONOLITH_EDITOR
+        if (p->clipOn && p->clip->mat[m]) mat.shader = p->clip->mat[m];     // (a 3D snip: MS_SetClipBox)
+#endif
+        R3D_BeginCluster(b->drawBounds[r]);
+        R3D_DrawMeshInstancedEx(cube, mat, b->buf, b->drawFirst[r], b->drawCount[r]);
+        R3D_EndCluster();
+        if (turn.vertexCount > 0) {
+            R3D_BeginCluster(b->turnBounds[r]);
+            R3D_DrawMeshInstancedEx(turn, mat, d->unit, 0, 1);
+            R3D_EndCluster();
+        }
+    }
+}
+
+// The units' draws (MS_DrawGeometry), their buffers written first when a pose (or the preview) changed
+// them; a 3D snip's clip and `shadow off` as the static draws
+static void UnitsDraw(const MS_Private *p, SceneData *d)
+{
+    struct Units *u = d->units;
+    if (!u || !u->gpu) return;
+#ifdef MONOLITH_EDITOR
+    if (u->dirty) UnitsWrite(d, p->pv ? p->pv->boxSel : NULL);    // (the preview's selection: drawn by it)
+#else
+    if (u->dirty) UnitsWrite(d, NULL);
+#endif
+    BoxDrawDraw(p, d, &u->boxes, UNIT_LAYER);
+    for (int w = 0; w < u->modelDrawCount; w++) {
+        const UnitDraw *D = &u->models[w];
+        const ModelGroup *G = &d->modelGroups[D->group];
+        R3D_Model model = G->model;
+        model.meshes = D->meshes;
+#ifdef MONOLITH_EDITOR
+        if (p->clipOn) model.materials = p->clip->groupMats[D->group];     // (a 3D snip: MS_SetClipBox)
+#endif
+        R3D_BeginCluster(D->bounds);
+        R3D_DrawModelInstancedEx(model, D->inst, 0, D->count);
+        R3D_EndCluster();
+    }
+    for (int w = 0; p->shapeMeshLoaded && w < u->shapeDrawCount; w++) {
+        const UnitDraw *D = &u->shapes[w];
+        const ShapeGroup *G = &d->shapeGroups[D->group];
+        const MS_Material *M = &d->materials[G->material];
+        R3D_Mesh mesh = p->shapeMesh[G->piece];
+        mesh.layerMask = UNIT_LAYER;
+        if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
+        R3D_Material mat = M->material;
+#ifdef MONOLITH_EDITOR
+        if (p->clipOn && p->clip->mat[G->material]) mat.shader = p->clip->mat[G->material];    // (a 3D snip)
+#endif
+        R3D_BeginCluster(D->bounds);
+        R3D_DrawMeshInstancedEx(mesh, mat, D->inst, 0, D->count);
+        R3D_EndCluster();
+    }
+}
+
 // Is range R beyond its draw distance from the camera of the last MS_PushLights?
 static bool RangeFar(const MS_Private *p, const SceneData *d, const DrawRange *R, bool box)
 {
@@ -14552,7 +16537,8 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
     int n = p->drawHiddenCount;
     for (int r = 0; r < d->boxRangeCount; r++)
         if (r >= n || !p->drawHidden[r]) DrawBoxRange(p, d, &d->boxRanges[r]);
-    if (p->pv) PreviewDraw(p);
+    if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);
+    UnitsDraw(p, (SceneData *)d);
     for (int r = 0; r < d->modelRangeCount; r++)
         if (d->boxRangeCount + r >= n || !p->drawHidden[d->boxRangeCount + r]) DrawModelRange(p, d, &d->modelRanges[r]);
     for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);    // (not in the inspector)
@@ -14572,8 +16558,9 @@ void MS_DrawGeometry(MS_Scene *s)
 #endif
     for (int r = 0; r < d->boxRangeCount; r++) DrawBoxRange(p, d, &d->boxRanges[r]);
 #ifdef MONOLITH_EDITOR
-    if (p->pv) PreviewDraw(p);      // the boxes of a transform preview
+    if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);      // the boxes of a transform preview
 #endif
+    UnitsDraw(p, d);                // the movable units' objects
     for (int r = 0; r < d->modelRangeCount; r++) DrawModelRange(p, d, &d->modelRanges[r]);
     for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);
 #ifdef MONOLITH_EDITOR
@@ -14588,6 +16575,7 @@ void MS_DrawGeometry(MS_Scene *s)
         if (!BakeOcclusionVolume(d, p->rs.aoVolumeVoxel, p->rs.aoVolumeIntensity)) R3D_ClearWorldOcclusion();
 #endif
         p->aoVersion = s->version;
+        p->stats.aoBakes++;
     }
     bool fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
 #ifdef MONOLITH_EDITOR
@@ -14604,9 +16592,13 @@ void MS_DrawGeometry(MS_Scene *s)
             if (p->tiles.current == slot) p->tiles.current = -1;
         }
         BoundingBox region = FogCacheRegion(d, p->rs.fogCacheVoxel);
-        R3D_BakeFogSunVisibility(SunShadowMap(p, slot), SunShadowBoxMatrix(d->sunLight.direction, region, 2.0f),
+        // (the static draws only: the movable units' draws are on another layer, in no static cache)
+        R3D_ShadowMap bake = SunShadowMap(p, slot);
+        bake.cullMask = R3D_LAYER_01;
+        R3D_BakeFogSunVisibility(bake, SunShadowBoxMatrix(d->sunLight.direction, region, 2.0f),
                                  region, p->rs.fogCacheVoxel, p->rs.fogCacheSub);
         p->fogCacheVersion = s->version;
+        p->stats.fogCacheBakes++;
     }
 #endif
 }
@@ -14620,6 +16612,110 @@ bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
         MS_DrawGeometry(s);
     R3D_End();
     return update;
+}
+
+// --- Movable units: the public calls (region "Movable units" has the records, draws and poses)
+
+// The scene's version + 1 for a change only the units' draws show (a pose, a unit made): the frame is
+// drawn again (frame reuse keys on the version) and every static cache keeps what it holds, stamped
+// with the new version as if drawn for it (the shadow maps a move reaches: MS_PushLights)
+static void UnitsStamp(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    unsigned int old = s->version++;
+    if (p->frameVersion == old) p->frameVersion = s->version;   // (not a load: no first-frame log)
+    if (p->tiles.version == old) p->tiles.version = s->version;
+    if (p->camCache.valid && p->camCache.version == old) p->camCache.version = s->version;
+    if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
+    if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
+#ifdef MONOLITH_EDITOR
+    if (p->clip && p->clip->version == old) p->clip->version = s->version;
+#endif
+}
+
+// The scene's view of the turned-box records: the kept records of axis-aligned boxes count while one
+// of them is in use (a unit turned), so at rest the scene shows what a load shows
+static void UnitsPublishTurned(MS_Scene *s)
+{
+    const SceneData *d = s->priv->d;
+    int reserved = d->units ? d->units->reserved : 0;
+    s->turnedBoxes = d->turned;
+    s->turnedBoxCount = d->turnedCount + (d->units && d->units->turnedInUse > 0 ? reserved : 0);
+    s->boxTurned = s->turnedBoxCount > 0 ? d->boxTurned : NULL;
+}
+
+int MS_MakeGroupMovable(MS_Scene *s, int group)
+{
+    MS_Private *p = s->priv;
+    SceneData *d = p->d;
+    if (!d || group < 0 || group >= d->groupRecCount) {
+        ErrSet("%s: MS_MakeGroupMovable: no group %d", d ? d->path : "monolith_scene", group);
+        return -1;
+    }
+    int m = MS_GroupMovable(s, group);
+    if (m >= 0) return m;
+    const MS_Group *G = &d->groupRecs[group];
+    for (int k = 0; k < G->entityCount; k++) {
+        int e = d->groupEntityList[G->entityFirst + k];
+        if (d->entityMovables[e] < 0) continue;
+        const MS_Source *src = &d->entitySources[e];
+        ErrSet("%s:%d: group \"%s\" holds a `movable` line, which moves on its own: units don't nest, so the group "
+               "can't be turned as one", SrcName(d, src->file), src->line, G->name);
+        return -1;
+    }
+#ifdef MONOLITH_EDITOR
+    if (p->pv) MS_EditPreviewEnd(s);    // (its draws are built on the static draws as they are)
+#endif
+    double t0 = GetTime();
+    int first = d->movableCount;
+    m = AddMovable(d, group, d->groupEntityList + G->entityFirst, 0, G->entityCount, G->pivot.point);
+    if (m < 0 || !UnitsRecords(d, first) || !UnitsGpu(d, first)) {
+        // (out of memory: a unit made half-way draws its objects as far as it got)
+        if (m >= 0) ErrAppendF(" (group \"%s\")", G->name);
+        else ErrSet("%s: out of memory (group \"%s\")", d->path, G->name);
+        return -1;
+    }
+    // Its objects leave the occlusion volume and the fog cache: both baked again by the next frame
+    if (p->aoVersion) p->aoVersion = 0;
+    if (p->fogCacheVersion) p->fogCacheVersion = 0;
+    s->movables = d->movables;
+    s->movableCount = d->movableCount;
+    s->movableEntityList = d->movableEntityList;
+    UnitsPublishTurned(s);
+    UnitsStamp(s);
+    double ms = (GetTime() - t0) * 1000.0;
+    p->stats.movableUnitsMade++;
+    p->stats.movableMakeMs += ms;
+    TraceLog(LOG_INFO, "monolith_scene: group \"%s\" made movable in %.1f ms", G->name, ms);
+    return m;
+}
+
+bool MS_SetMovablePose(MS_Scene *s, int m, Quaternion rotation, Vector3 translation)
+{
+    SceneData *d = s->priv->d;
+    if (!d || !d->units || m < 0 || m >= d->movableCount) return false;
+    if (!isfinite(translation.x) || !isfinite(translation.y) || !isfinite(translation.z)) return false;
+    float len = QuaternionLength(rotation);
+    Quaternion q = len > 0.0f && isfinite(len) ? QuaternionNormalize(rotation) : QuaternionIdentity();
+    if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) q = QuaternionIdentity();
+    const MS_Movable *mv = &d->movables[m];
+    if (memcmp(&q, &mv->rotation, sizeof(q)) == 0 && memcmp(&translation, &mv->translation, sizeof(translation)) == 0) return true;
+    UnitPose(d, m, q, translation);
+    UnitsPublishTurned(s);
+    UnitsStamp(s);
+    return true;
+}
+
+bool MS_SetGroupPose(MS_Scene *s, int group, Quaternion rotation, Vector3 translation)
+{
+    int m = MS_GroupMovable(s, group);
+    if (m < 0 && (m = MS_MakeGroupMovable(s, group)) < 0) return false;
+    return MS_SetMovablePose(s, m, rotation, translation);
+}
+
+MS_CacheStats MS_GetCacheStats(const MS_Scene *s)
+{
+    return s->priv->stats;
 }
 
 // #endregion
@@ -15078,6 +17174,71 @@ int MS_FindEntity(const MS_Scene *s, MS_EntityId id)
         if (d->entityIds[e].stmt == id.stmt && d->entityIds[e].index == id.index) return e;
     }
     return -1;
+}
+
+// --- Groups and movable units: lookups (docs/movable-objects.md 3; the poses: region "Movable units")
+
+int MS_FindGroup(const MS_Scene *s, const char *name)
+{
+    const SceneData *d = s->priv->d;
+    for (int g = 0; d && name && g < d->groupRecCount; g++)
+        if (strcmp(d->groupRecs[g].name, name) == 0) return g;
+    return -1;
+}
+
+int MS_FindGroupById(const MS_Scene *s, int id)
+{
+    const SceneData *d = s->priv->d;
+    int g = d ? GroupIdFind(d, id) : -1;
+    return g >= 0 ? d->groupRecOf[g] : -1;
+}
+
+const int *MS_GroupEntities(const MS_Scene *s, int group, int *count)
+{
+    const SceneData *d = s->priv->d;
+    *count = 0;
+    if (!d || group < 0 || group >= d->groupRecCount) return NULL;
+    *count = d->groupRecs[group].entityCount;
+    return d->groupEntityList + d->groupRecs[group].entityFirst;
+}
+
+Vector3 MS_GroupPivot(const MS_Scene *s, int group)
+{
+    const SceneData *d = s->priv->d;
+    return d && group >= 0 && group < d->groupRecCount ? d->groupRecs[group].pivot.point : Vector3Zero();
+}
+
+int MS_FindMovable(const MS_Scene *s, int entity)
+{
+    const SceneData *d = s->priv->d;
+    return d && entity >= 0 && entity < d->entityCount ? d->entityMovables[entity] : -1;
+}
+
+int MS_GroupMovable(const MS_Scene *s, int group)
+{
+    const SceneData *d = s->priv->d;
+    for (int m = 0; d && group >= 0 && m < d->movableCount; m++)
+        if (d->movables[m].group == group) return m;
+    return -1;
+}
+
+void MS_GetMovablePose(const MS_Scene *s, int m, Quaternion *rotation, Vector3 *translation)
+{
+    const SceneData *d = s->priv->d;
+    bool in = d && m >= 0 && m < d->movableCount;
+    if (rotation) *rotation = in ? d->movables[m].rotation : QuaternionIdentity();
+    if (translation) *translation = in ? d->movables[m].translation : Vector3Zero();
+}
+
+BoundingBox MS_MovableBounds(const MS_Scene *s, int m)
+{
+    const SceneData *d = s->priv->d;
+    return d && m >= 0 && m < d->movableCount ? d->movables[m].bounds : (BoundingBox){ 0 };
+}
+
+void MS_GetGroupPose(const MS_Scene *s, int group, Quaternion *rotation, Vector3 *translation)
+{
+    MS_GetMovablePose(s, MS_GroupMovable(s, group), rotation, translation);
 }
 
 // #endregion

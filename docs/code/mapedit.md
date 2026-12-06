@@ -24,6 +24,8 @@ In the editor (edit mode, `--edit-script`) the edits change the working copy (`M
 | move-to-file | the selection's whole lines into another map-text file (the edit script only): [move-to-file](#move-to-file) |
 | id remove | the objects' lines lose their `id N` prefix (with the blanks after it) and nothing else; the objects stay, their entity ids become implicit (lines without an id are left alone; refused when no selected line has one) |
 | group-rename, group-delete, group-new, group-move, group-duplicate | a whole group by name: [Groups](#groups) |
+| pivot, movable | the selected lines' `pivot` key (added, replaced, removed) or `movable` flag: [Pivots](#pivots) |
+| group-pivot, group-id | a group's pivot or id, on its first statement: [Pivots](#pivots) |
 
 ### Turn
 
@@ -38,6 +40,27 @@ Any angle about any axis (yaw / pitch / roll or an axis), global or local (the o
 ### Splitting a `repeat` line
 
 Splitting a `repeat` line keeps the copies in their map order: the rows before the changed copy, its row split around it, the rows after. Each untouched piece is written with plain `repeat` prefixes and adjusted start values when that gives exactly the same floats for every copy (whole and half numbers), else with `repeat n dx dy dz from k` (the same i * d products as before, so always exact).
+
+## Pivots
+
+([movable-objects.md](../movable-objects.md) §1, §8.) `Analyze` takes a line's `pivot …` key and `movable` flag out of its tokens as the parser does (`TakePivotTokens`: anywhere after the keyword, at most one each; a run of them followed by a number is refused as an unexpected layout) and puts their tokens behind the others in `Stmt.tok`, so the primitive's numbers and keys keep their indices. Splices are by byte offset, so the order doesn't matter to them; `RwDropTokens` takes the blanks after a run only when another token of the line follows, and `RwDropTokensBefore` (a dropped `rot`, a removed `pivot` or `movable`) the blanks before it. `Stmt.pivotForm` / `pivotSign` / `pivotWords` / `pivotTok` / `movableTok` say what the line writes.
+
+**A world pivot's numbers are positional** (`Stmt.pivotPos`, the last three `posTok`): moved, duplicated, shifted by `repeat` and split exactly like a position (a split `repeat` copy's own line gets the copy's pivot, the pieces keep theirs, folded or `from` by the same exactness rule). The transforms map it as the object's own frame goes (`RwTransform` around `RwTransformObj`): a global turn orbits it about the turn's pivot (6 decimals), a local turn or a set rotation turns it about the object's centre / origin by the world turn the object gets, a scale or a resize maps it as the object's frame is scaled (about the scale's pivot, by the factors along the object's own axes). A relative pivot's text stays: the runtime resolves it on the object as it now is. One exception: a box written plain again after a turn (a signed permutation, written as corners without `rot`) has the world's axes as its own, so its relative pivot's axis words are permuted to name the same point of it (`PermutedSigns`; `edge -x -z` turned 90 degrees becomes `edge -x +z`); a shape keeps its `rot` anyway.
+
+**A turn without a pivot** (`turn <yaw>`, R / SHIFT+R): a whole-group selection (`MapEditWholeGroup`: every object of one group and nothing else; lights count only for a group of lights) whose group writes a pivot turns about it (`ApplyStep` puts it into the op the step keeps); otherwise each line with a written pivot turns about its own (`LinePivot`: a world point, a relative one on its own box, a model's from the scene's resolved point kept at its offset from the position; every copy of a `repeat` line about its own, so the steps stay), the rest about their centre / origin as before. A plain 180 degree turn of boxes is refused as "the same box" only when no line has a written pivot. `MapEditSelectionPivot` gives the editor the same point (R / SHIFT+R on whole groups, the rotate modal and gizmo).
+
+**Groups' pivots follow whole groups** (`GroupPivotsFollow`): after a move, a global turn about a pivot or a scale about one, every group the selection holds whole gets its written pivot rewritten on each statement that writes it: a world point as the objects' numbers are; a relative one stays, but a turn in 90 degree steps permutes its axis words (the same point of the turned bounds) and any other turn writes it as the world point it turned to (the step's text says so: "1 group's relative pivot written as the world point it turned to"). Local turns, set rotations, scales without a pivot and resizes leave groups' pivots.
+
+| Op (script) | What it writes |
+|---|---|
+| `EDIT_PIVOT` (`pivot <x> <y> <z>` / `pivot center\|face <±a>\|edge <±a> <±b>\|corner <±x> <±y> <±z>` / `pivot remove`) | each selected line's `pivot` key: replaced where it has one, else appended after the line's last token; removed with the blanks before it. A whole line (a `repeat` line is not split: the point is copy 0's, each copy's shifted with it; `pivotOfCopy`: the point is the first selected copy's, its shift taken off, as the J key writes it). A line without an id gets the next free one. Relative axes are written in x y z order. Refused on a light, and when every line has that pivot already |
+| `EDIT_MOVABLE` (`movable on\|off`) | each selected line's `movable` flag appended or removed (an id as above); refused on a light, and when nothing changes |
+| `EDIT_GROUP_PIVOT` (`group-pivot "<name>" <pivot words>\|remove`) | the pivot on the group's first statement (`MS_Group.line` / `file`), every other statement's removed; setting one on a group without an id writes the next free id on the first statement too (a group with a hinge has an id the game can use) |
+| `EDIT_GROUP_ID` (`group-id "<name>" [<n>\|remove]`) | `id n ` before the first statement's `group` (no `n`: the next free id; refused when the group has one), every other statement's id removed; `remove` removes every statement's. An id a line or another group has is refused (`IdLine` finds group lines too: line and group ids are one number space, so `MaxId` and the `id` edit count both) |
+
+`EDIT_PIVOT` / `EDIT_MOVABLE` go through `ApplyStep` with a self-check once the text is loaded (`PivotSelfCheck`: every edited object has the form and signs, or the flag, written; else the texts go back and the edit is refused). `EDIT_GROUP_PIVOT` / `EDIT_GROUP_ID` are group ops by name (`IsGroupOp`, `MoveStep`'s self-check). The self-check of every `MoveStep` op now also compares each entity's pivot and `movable` flag (`SnapEntity.pivot`) and each group's id and written pivot (`SnapGroup`; a relative pivot's point is not compared: it follows the bounds): rename keeps them under the new name, group-pivot / group-id set them (`idAny`: a new id any group didn't have), group-new makes a group without either, group-duplicate one with the source's pivot shifted and a new id when the source has one, delete drops them. A group whose statement holding its id or pivot would go (group-new / group-move of that statement's only objects while other statements stay) is refused: "a group would lose or change its pivot (… remove it first …)".
+
+`group "<name>"` lines are read by `GroupLineAt` (`[id n] group "name" [pivot …]`); `ScopeLine` takes them with their keys, so every group op sees them. `group-rename` changes only the name's bytes (the id and pivot stay); `group-delete` deletes the statements with their keys; `group-new` writes a plain `group "<name>"`; `move-to-file` writes a statement that goes (no other object left in its scope) and writes an id or a pivot whole into the target (so the group keeps them); `group-duplicate` writes `id <next free> group "<new>" pivot <shifted>` when the source has an id / pivot.
 
 ## Entity ids
 
@@ -80,7 +103,7 @@ A map whose main file imports parts ([map-format.md](../map-format.md) §2.10, `
 
 ## Groups
 
-A group is its **name** ([editor-tools.md](../editor-tools.md) 3.1, [map-format.md](../map-format.md) §2.3): every `group "<name>"` statement with that name, in any file, is one group (a repeated name, as `"plain: grass"` in nine parts of a map, is edited as one). Five ops, each **one step** (one undo, byte for byte in every file it touched), live, rebased by op and its strings (`EditStep.groupName` / `groupNew`, `KeepOp`), all through `MoveStep` with move-to-file's self-check:
+A group is its **name** ([editor-tools.md](../editor-tools.md) 3.1, [map-format.md](../map-format.md) §2.3): every `group "<name>"` statement with that name, in any file, is one group (a repeated name, as `"plain: grass"` in nine parts of a map, is edited as one). Five ops (and the keys `group-pivot` / `group-id`: [Pivots](#pivots)), each **one step** (one undo, byte for byte in every file it touched), live, rebased by op and its strings (`EditStep.groupName` / `groupNew`, `KeepOp`), all through `MoveStep` with move-to-file's self-check:
 
 | Op (script) | What it writes |
 |---|---|
@@ -132,11 +155,15 @@ A group is its **name** ([editor-tools.md](../editor-tools.md) 3.1, [map-format.
 | `group-delete "<name>"` | the group's object lines, its `group` lines, their comments, the `use` lines left empty, its paint entries |
 | `group-new "<name>"` | the selection's whole lines into a new group at the end of their file |
 | `group-move "<name>"` | the selection's whole lines to the end of that group's last block |
-| `group-duplicate "<name>" "<new>" <dx> <dy> <dz>` | a shifted copy of the group as a new group right after it |
+| `group-duplicate "<name>" "<new>" <dx> <dy> <dz>` | a shifted copy of the group as a new group right after it (its id: the next free one when the source has one; its pivot shifted) |
+| `pivot <x> <y> <z>` \| `pivot center` \| `pivot face <±a>` \| `pivot edge <±a> <±b>` \| `pivot corner <±x> <±y> <±z>` \| `pivot remove` | the selected lines' `pivot` key: [Pivots](#pivots) |
+| `movable on\|off` | the selected lines' `movable` flag |
+| `group-pivot "<name>" <pivot words>\|remove` | the group's pivot on its first statement (a new one gives a group without an id the next free id) |
+| `group-id "<name>" [<n>\|remove]` | the group's id on its first statement (no `n`: the next free one) |
 | `undo`, `redo` | undo / redo one step |
 | `print` | the selection (entity id, kind, line (`line parts/lake.map:41` in a part), copy); with `--edit-script` also the unsaved count and the steps a rebase could not apply |
 
-**`turn <yaw> [<pitch> <roll>] [local] [pivot <x> <y> <z>]`:** R = Ry Rx Rz of the three angles composed on the left (global) or on the right (`local`: the object's own axes) of a model's or box's rotation. With a pivot the objects orbit it (a whole `repeat` line: its steps turn too; `local`: each about its own centre / origin). A yaw alone adds to the yaw and a local roll alone to the roll, exactly; other turns are written with 6 decimals. A box that ends up axis-aligned is written as corners, without `rot`.
+**`turn <yaw> [<pitch> <roll>] [local] [pivot <x> <y> <z>]`:** R = Ry Rx Rz of the three angles composed on the left (global) or on the right (`local`: the object's own axes) of a model's or box's rotation. With a pivot the objects orbit it (a whole `repeat` line: its steps turn too; `local`: each about its own centre / origin). Without one, global: a whole group writing a pivot turns about it, a line writing one about its own ([Pivots](#pivots)). A yaw alone adds to the yaw and a local roll alone to the roll, exactly; other turns are written with 6 decimals. A box that ends up axis-aligned is written as corners, without `rot`.
 
 **`paint-add "<material>"|own ["<atlas>"] faces <+x,-x,...>|slot <N> <x> <y> <w> <h> [nearest]`:** the draw mode's first stroke on a face / slot ([painting.md](../painting.md) 3.3, 10.3). It writes a `paint` statement for the selected object (one) in the paint block of the object's file (`# paint (draw mode)` at the end of that file, sorted by material, entity, face / slot). The material gets `paint "<atlas>"` (with `nearest`: also `paint_filter nearest`; with `own`, `nearest` goes on the statement) when it has no paint key; the line gets an id when it has none. Faces in other entries of the object in that material leave them (an entry left without faces goes).
 

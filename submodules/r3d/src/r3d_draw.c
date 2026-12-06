@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <float.h>
+#include <limits.h>
 #include <rlgl.h>
 #include <glad.h>
 
@@ -574,6 +575,17 @@ void R3D_PushLightEx(R3D_Light light, R3D_ShadowMap map, bool updateShadow)
 void R3D_PushLightFixedShadow(R3D_Light light, R3D_ShadowMap map, Matrix lightViewProj, bool updateShadow)
 {
     r3d_light_push(&light, &map, updateShadow, &lightViewProj);
+}
+
+void R3D_PushLightShadowOver(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase)
+{
+    r3d_light_push_over(&light, &map, &base, updateBase, baseViewProj, NULL);
+}
+
+void R3D_PushLightShadowOverRect(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase,
+                                 Rectangle rect)
+{
+    r3d_light_push_over(&light, &map, &base, updateBase, baseViewProj, &rect);
 }
 
 static float fogSunVolBakeMs;   //< local patch, see pass_scene_fog_sunvol()
@@ -1999,6 +2011,7 @@ void raster_unlit(const r3d_render_call_t* call, bool opaque)
 void pass_scene_shadows(void)
 {
     r3d_driver_disable(GL_STENCIL_TEST);
+    r3d_driver_disable(GL_SCISSOR_TEST);    //< local patch 35: overlay jobs scissor their rect
     r3d_driver_enable(GL_DEPTH_TEST);
 
     r3d_driver_set_depth_func(GL_LEQUAL);
@@ -2012,7 +2025,15 @@ void pass_scene_shadows(void)
     R3D_LIGHT_FOR_EACH_SHADOW_JOB(job)
     {
         r3d_light_bind_shadow_fbo(job->type, job->shadowTier, job->shadowLayer, job->layerFace);
-        glClear(GL_DEPTH_BUFFER_BIT);
+        // Local patch 35: an overlay job starts from its base layer's depth (rendered by an
+        // earlier job of this frame or cached), not from a clear
+        if (job->baseLayer > 0) r3d_light_copy_shadow_layer(job->type, job->shadowTier, job->baseLayer - 1, job->layerFace, job->rect);
+        else glClear(GL_DEPTH_BUFFER_BIT);
+        bool scissor = job->baseLayer > 0 && job->rect[2] > 0;    //< only its rect is drawn again
+        if (scissor) {
+            r3d_driver_enable(GL_SCISSOR_TEST);
+            r3d_driver_set_scissor(job->rect[0], job->rect[1], job->rect[2], job->rect[3]);
+        }
 
         const R3D_Frustum* frustum = &job->frustum;
         r3d_render_cull_groups(frustum);
@@ -2031,6 +2052,7 @@ void pass_scene_shadows(void)
                 }
             }
         }
+        if (scissor) r3d_driver_disable(GL_SCISSOR_TEST);
     }
 
     #undef COND
@@ -2073,11 +2095,26 @@ void pass_scene_shadow_minmax(void)
 
     for (int layer = 0; layer < (int)layerCount; layer++)
     {
-        bool rendered = all;
+        // Local patch 35: an overlay job that redrew only its rect rebuilds only the tiles it covers
+        // (whole tiles: the second pass reads 2x2 first-pass texels per tile, the first 8x8 texels each)
+        bool rendered = all, whole = all;
+        int x0 = INT_MAX, y0 = INT_MAX, x1 = 0, y1 = 0;
         R3D_LIGHT_FOR_EACH_SHADOW_JOB(job) {
-            if (job->type == R3D_LIGHT_DIR && job->shadowLayer == layer) rendered = true;
+            if (job->type != R3D_LIGHT_DIR || job->shadowLayer != layer) continue;
+            rendered = true;
+            if (job->baseLayer == 0 || job->rect[2] <= 0) { whole = true; continue; }
+            x0 = R3D_MIN(x0, job->rect[0]);
+            y0 = R3D_MIN(y0, job->rect[1]);
+            x1 = R3D_MAX(x1, job->rect[0] + job->rect[2]);
+            y1 = R3D_MAX(y1, job->rect[1] + job->rect[3]);
         }
         if (!rendered) continue;
+        int tile = R3D_SHADOW_MINMAX_TILE, tiles = r3d_light_shadow_minmax_size();
+        int t0x = whole ? 0 : x0 / tile, t0y = whole ? 0 : y0 / tile;
+        int t1x = whole ? tiles : R3D_MIN((x1 + tile - 1) / tile, tiles), t1y = whole ? tiles : R3D_MIN((y1 + tile - 1) / tile, tiles);
+        if (!whole) r3d_driver_enable(GL_SCISSOR_TEST);
+        int per = tile / 8;     //< first-pass texels per tile and axis
+        if (!whole) r3d_driver_set_scissor(t0x * per, t0y * per, (t1x - t0x) * per, (t1y - t0y) * per);
 
         R3D_SHADER_BIND_SAMPLER(prepare.shadowMinMax, uSourceTex, 0); //< No feedback loop with the mid target
         r3d_light_bind_shadow_minmax_mid_fbo();
@@ -2086,9 +2123,11 @@ void pass_scene_shadow_minmax(void)
         R3D_RENDER_SCREEN();
 
         r3d_light_bind_shadow_minmax_fbo(layer);
+        if (!whole) r3d_driver_set_scissor(t0x, t0y, t1x - t0x, t1y - t0y);
         R3D_SHADER_SET_INT(prepare.shadowMinMax, uPass, 1);
         R3D_SHADER_BIND_SAMPLER(prepare.shadowMinMax, uSourceTex, r3d_light_shadow_minmax_mid_map());
         R3D_RENDER_SCREEN();
+        r3d_driver_disable(GL_SCISSOR_TEST);
     }
 
     // r3d_shader_bind_sampler() resets the active unit, so select the shadow map again

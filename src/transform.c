@@ -123,6 +123,16 @@ static Vector3 SelectionPivot(const MS_ObjRef *objs, const unsigned char *cls, i
     return e >= 0 ? scene->entityTransforms[e].position : (Vector3){ 0 };
 }
 
+// The pivot a turn of objs[] uses (the rotate modal and the gizmo): the selection's written pivot (a
+// whole group's, or one line copy's: docs/movable-objects.md 8) when it has one, else SelectionPivot
+static Vector3 TurnPivot(const MS_ObjRef *objs, const unsigned char *cls, int n)
+{
+    double p[3];
+    int group;
+    if (MapEditSelectionPivot(objs, n, p, &group)) return (Vector3){ (float)p[0], (float)p[1], (float)p[2] };
+    return SelectionPivot(objs, cls, n);
+}
+
 // The active object's axes (R = Ry Rx Rz of its rotationDeg, as the runtime turns it): the first
 // box, block or model of objs[]; false (and the world axes) when there is none
 static bool ActiveAxes(const MS_ObjRef *objs, const unsigned char *cls, int n, Vector3 axes[3])
@@ -664,7 +674,7 @@ unsigned char TransformBegin(TransformModal *t, Designer *d, TransformKind kind)
         if (e < 0) t->cls[i] = EDIT_CLASS_NONE;
     }
     t->hasLocal = ActiveAxes(t->objs, t->cls, n, t->localAxes);
-    t->pivot = SelectionPivot(t->objs, t->cls, n);
+    t->pivot = kind == TRANSFORM_ROTATE ? TurnPivot(t->objs, t->cls, n) : SelectionPivot(t->objs, t->cls, n);
     t->kind = kind;
     ResetValues(t);
     t->mouse = (Vector2){ 0, 0 };
@@ -952,7 +962,7 @@ static bool IdleFrame(TransformModal *t, Designer *d, Camera3D cam, GizmoFrame *
     Vector3 axes[3];
     bool local = ActiveAxes(d->selected, t->gcls, d->selectedCount, axes);
     if (!(t->gizmoLocal && local)) for (int a = 0; a < 3; a++) axes[a] = Unit(a);
-    return MakeFrame(cam, SelectionPivot(d->selected, t->gcls, d->selectedCount), axes, g);
+    return MakeFrame(cam, TurnPivot(d->selected, t->gcls, d->selectedCount), axes, g);
 }
 
 GizmoPart TransformGizmoHover(TransformModal *t, Designer *d, Camera3D cam, Vector2 px, bool enabled)

@@ -171,6 +171,34 @@ R3DAPI void R3D_PushLightEx(R3D_Light light, R3D_ShadowMap map, bool updateShado
 R3DAPI void R3D_PushLightFixedShadow(R3D_Light light, R3D_ShadowMap map, Matrix lightViewProj, bool updateShadow);
 
 /**
+ * @brief Pushes a light whose shadow is a cached map plus dynamic casters on top of it.
+ *
+ * Local monolith patch 35 (see patches.md). `base` holds the static casters: it is rendered
+ * (from its own cullMask) only when it was never rendered or updateBase is true; for a
+ * directional light with baseViewProj (a caller-fitted matrix, as R3D_PushLightFixedShadow),
+ * else with R3D's fit. `map` is rendered on every call: a copy of base's depth, then the
+ * casters of map's cullMask drawn on top (give the static and the dynamic draws different
+ * layers and the two maps those cull masks), with base's matrix; the light samples `map`.
+ * So moving casters cast shadows every frame without drawing the static ones again. Both
+ * maps must have the light's type and, for point lights, the same size tier; otherwise this
+ * is R3D_PushLightEx / R3D_PushLightFixedShadow with `base`.
+ */
+R3DAPI void R3D_PushLightShadowOver(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase);
+
+/**
+ * @brief R3D_PushLightShadowOver() that redraws only part of a directional overlay.
+ *
+ * Local monolith patch 35. rect is the part of the map that changed (uv 0..1 of the map: x, y from its
+ * lower left corner, width, height; e.g. the light-space box of the casters that moved, before and
+ * after). While both maps are drawn already and base is not drawn this frame, only those texels of
+ * `map` are copied from base and get its casters again (scissored; the min/max tiles of the volumetric
+ * fog are rebuilt there only); the rest keeps what it holds. An empty rect samples `map` as it is. Any
+ * other case, and other light types, draw all of `map` as R3D_PushLightShadowOver().
+ */
+R3DAPI void R3D_PushLightShadowOverRect(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj,
+                                        bool updateBase, Rectangle rect);
+
+/**
  * @brief Bakes the sun visibility the volumetric fog samples into a 3D texture.
  *
  * Local monolith patch (see patches.md). For a static directional light over static

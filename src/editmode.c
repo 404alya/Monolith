@@ -13,6 +13,10 @@
 #include <math.h>
 
 #define STEP_TURN_DEG   90.0    // R / SHIFT+R (docs/live-editing.md 11.10)
+// The pivot markers (scene-side colours, like the gizmo's axes: docs/movable-objects.md 9)
+#define PIVOT_COLOR         (Color){ 255, 196, 64, 255 }
+#define PIVOT_EDGE          (Color){ 40, 28, 0, 255 }
+#define PIVOT_MARKERS_MAX   256     // markers drawn for one selection (one per line copy)
 #define WARN_TIME       3.0f
 
 static bool KeyRepeat(int key) { return IsKeyPressed(key) || IsKeyPressedRepeat(key); }
@@ -168,7 +172,8 @@ static EditModeResult Done(EditMode *m, Designer *d, unsigned char r, MS_EntityI
 static EditModeResult ApplyTo(EditMode *m, Designer *d, int key, const MS_ObjRef *sel, int selCount, const EditOp *op)
 {
     // (the group ops by name need no selection: it only rides along)
-    bool byName = op->kind == EDIT_GROUP_RENAME || op->kind == EDIT_GROUP_DELETE || op->kind == EDIT_GROUP_DUPLICATE;
+    bool byName = op->kind == EDIT_GROUP_RENAME || op->kind == EDIT_GROUP_DELETE || op->kind == EDIT_GROUP_DUPLICATE ||
+                  op->kind == EDIT_GROUP_PIVOT || op->kind == EDIT_GROUP_ID;
     if (op->kind != EDIT_ADD && op->kind != EDIT_BARRIER_ADD && op->kind != EDIT_SHAPE_ADD && !byName && selCount == 0) {
         SayStatic(m, true, "nothing selected (LMB selects, SHIFT+LMB adds, CTRL+LMB a group)");
         return EDITMODE_NONE;
@@ -266,7 +271,8 @@ static void SelectionCentre(const Designer *d, double out[3])
 }
 
 // R / SHIFT+R on whole groups: one turn of every object of those group statements (their lights too,
-// which orbit the pivot) about the vertical through the selection's centre
+// which orbit the pivot) about the vertical through the group's written pivot (one whole group writing
+// one: docs/movable-objects.md 8), else through the selection's centre
 static EditModeResult GroupTurn(EditMode *m, Designer *d, int key, const bool *groups, double degrees)
 {
     MS_ObjRef *objs = malloc(sizeof(MS_ObjRef) * (size_t)(scene->entityCount > 0 ? scene->entityCount : 1));
@@ -277,7 +283,8 @@ static EditModeResult GroupTurn(EditMode *m, Designer *d, int key, const bool *g
         if (r && r->group >= 0 && r->group < scene->groupCount && groups[r->group]) objs[n++] = scene->entityObjects[e];
     }
     EditOp op = { .kind = EDIT_ROTATE, .degrees = degrees, .hasPivot = true };
-    SelectionCentre(d, op.pivot);
+    int g;
+    if (!MapEditSelectionPivot(objs, n, op.pivot, &g) || g < 0) SelectionCentre(d, op.pivot);
     EditModeResult r = ApplyTo(m, d, key, objs, n, &op);
     free(objs);
     return r;
@@ -515,11 +522,194 @@ static EditModeResult BarrierAdd(EditMode *m, Designer *d, BoundingBox b)
     return r;
 }
 
-// CTRL+I: the panel for one line; several lines get the next free ids at once
+// --- Pivots and movable lines (docs/movable-objects.md 9) ------------------------------------------
+
+// An object's own box, as the runtime resolves a relative pivot on it: a box (turned: its turned shape),
+// barrier and shape as they are, a model's file bounds as placed. False: none (a light, a model whose
+// file isn't loaded)
+static bool OwnBox(MS_ObjRef o, Vector3 *c, Vector3 ax[3], Vector3 *size)
+{
+    ax[0] = (Vector3){ 1, 0, 0 };
+    ax[1] = (Vector3){ 0, 1, 0 };
+    ax[2] = (Vector3){ 0, 0, 1 };
+    const MS_TurnedBox *t = NULL;
+    if (o.kind == MS_OBJ_BOX && o.index >= 0 && o.index < scene->boxCount) {
+        if (scene->boxTurned && scene->boxTurned[o.index] >= 0) t = &scene->turnedBoxes[scene->boxTurned[o.index]];
+        else {
+            BoundingBox b = scene->boxes[o.index];
+            *c = Vector3Scale(Vector3Add(b.min, b.max), 0.5f);
+            *size = Vector3Subtract(b.max, b.min);
+            return true;
+        }
+    } else if (o.kind == MS_OBJ_BARRIER && o.index >= 0 && o.index < scene->barrierCount) t = &scene->barriers[o.index].shape;
+    else if (o.kind == MS_OBJ_SHAPE && o.index >= 0 && o.index < scene->shapeCount) t = &scene->shapes[o.index].shape;
+    else if (o.kind == MS_OBJ_MODEL && o.index >= 0 && o.index < scene->modelCount) {
+        const MS_ModelInstance *M = &scene->models[o.index];
+        const MS_ModelFile *F = &scene->modelFiles[M->file];
+        if (!F->loaded) return false;
+        *c = Vector3Transform(Vector3Scale(Vector3Add(F->bounds.min, F->bounds.max), 0.5f), M->transform);
+        Matrix r = QuaternionToMatrix(M->rotation);
+        ax[0] = (Vector3){ r.m0, r.m1, r.m2 };
+        ax[1] = (Vector3){ r.m4, r.m5, r.m6 };
+        ax[2] = (Vector3){ r.m8, r.m9, r.m10 };
+        *size = Vector3Multiply(Vector3Subtract(F->bounds.max, F->bounds.min), M->scale);
+        return true;
+    }
+    if (!t) return false;
+    *c = t->center;
+    for (int a = 0; a < 3; a++) ax[a] = t->axis[a];
+    *size = t->size;
+    return true;
+}
+
+// The snap point of a box (c, ax[], size) nearest the cursor on screen among its centre, face centres,
+// edge midpoints and corners: improves *best (screen distance) and then sets *point and sign[]
+static void NearestSnap(Camera3D cam, Vector2 cursor, Vector3 c, const Vector3 ax[3], Vector3 size, float *best,
+                        Vector3 *point, signed char sign[3])
+{
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    for (int s = 0; s < 27; s++) {
+        int sg[3] = { s % 3 - 1, (s / 3) % 3 - 1, s / 9 - 1 };
+        Vector3 p = c;
+        for (int a = 0; a < 3; a++) p = Vector3Add(p, Vector3Scale(ax[a], 0.5f * (float)sg[a] * ((const float *)&size)[a]));
+        if (Vector3DotProduct(Vector3Subtract(p, cam.position), fwd) <= 0.0f) continue;     // (behind the camera)
+        float dist = Vector2Distance(GetWorldToScreenEx(p, cam, GetScreenWidth(), GetScreenHeight()), cursor);
+        if (dist >= *best) continue;
+        *best = dist;
+        *point = p;
+        for (int a = 0; a < 3; a++) sign[a] = (signed char)sg[a];
+    }
+}
+
+// The objects of one copy of one line: true with its first entity (else a selection of several)
+static bool OneCopy(const Designer *d, int *first)
+{
+    int e0 = d->selectedCount > 0 ? MS_ObjectEntity(scene, d->selected[0]) : -1;
+    *first = e0;
+    for (int i = 1; e0 >= 0 && i < d->selectedCount; i++) {
+        int e = MS_ObjectEntity(scene, d->selected[i]);
+        if (e < 0 || scene->entitySources[e].prim != scene->entitySources[e0].prim || scene->entitySources[e].copy != scene->entitySources[e0].copy)
+            return false;
+    }
+    return e0 >= 0;
+}
+
+// The form of a relative pivot with these signs: center, face, edge or corner
+static unsigned char FormOf(const signed char sign[3])
+{
+    return (unsigned char)(MS_PIVOT_CENTER + (sign[0] != 0) + (sign[1] != 0) + (sign[2] != 0));
+}
+
+// J: the selection's pivot at the snap point nearest the cursor. A whole group: a point of its bounds,
+// written relative (`group-pivot "<name>" edge -x -z`); one copy of a line: a point of its own box (one
+// object: in its own frame, turned with it; a stairs / waffle copy: its bounds), relative (`pivot edge -x
+// -z`); several lines: a point of their boxes or the selection's centre, a world point on each line.
+// SHIFT+J removes the pivot (of the group, or of the selected lines)
+static EditModeResult PivotKey(EditMode *m, Designer *d, Camera3D cam, bool remove)
+{
+    if (d->selectedCount == 0) {
+        SayStatic(m, true, "nothing selected (LMB selects, SHIFT+LMB adds, CTRL+LMB a group)");
+        return EDITMODE_NONE;
+    }
+    int g = MapEditWholeGroup(d->selected, d->selectedCount), first;
+    EditOp op = { .kind = g >= 0 ? EDIT_GROUP_PIVOT : EDIT_PIVOT };
+    char *name = g >= 0 ? MS_StrDup(scene->groupRecords[g].name) : NULL;     // (the edit gives the scene new names)
+    if (g >= 0 && !name) { SayStatic(m, true, "out of memory"); return EDITMODE_NONE; }
+    op.groupName = name;
+    if (!remove) {
+        Vector2 cursor = GetMousePosition();
+        float best = INFINITY;
+        Vector3 point = { 0 }, c, ax[3], size;
+        signed char sign[3] = { 0, 0, 0 };
+        bool relative = true;
+        if (g >= 0) {
+            BoundingBox b = scene->groupRecords[g].bounds;
+            ax[0] = (Vector3){ 1, 0, 0 };
+            ax[1] = (Vector3){ 0, 1, 0 };
+            ax[2] = (Vector3){ 0, 0, 1 };
+            NearestSnap(cam, cursor, Vector3Scale(Vector3Add(b.min, b.max), 0.5f), ax, Vector3Subtract(b.max, b.min), &best, &point, sign);
+        } else if (OneCopy(d, &first)) {
+            if (d->selectedCount == 1 && OwnBox(d->selected[0], &c, ax, &size)) NearestSnap(cam, cursor, c, ax, size, &best, &point, sign);
+            else {
+                // (a stairs / waffle copy, or a model not loaded: the world bounds of the copy)
+                BoundingBox b = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+                for (int i = 0; i < d->selectedCount; i++) {
+                    BoundingBox o = MS_ObjectBounds(scene, d->selected[i]);
+                    b.min = Vector3Min(b.min, o.min);
+                    b.max = Vector3Max(b.max, o.max);
+                }
+                ax[0] = (Vector3){ 1, 0, 0 };
+                ax[1] = (Vector3){ 0, 1, 0 };
+                ax[2] = (Vector3){ 0, 0, 1 };
+                NearestSnap(cam, cursor, Vector3Scale(Vector3Add(b.min, b.max), 0.5f), ax, Vector3Subtract(b.max, b.min), &best, &point, sign);
+            }
+        } else {
+            // several lines: their boxes' points and the selection's centre, a world point
+            relative = false;
+            for (int i = 0; i < d->selectedCount; i++)
+                if (OwnBox(d->selected[i], &c, ax, &size)) NearestSnap(cam, cursor, c, ax, size, &best, &point, sign);
+            double centre[3];
+            SelectionCentre(d, centre);
+            Vector3 cc = { (float)centre[0], (float)centre[1], (float)centre[2] };
+            Vector2 sc = GetWorldToScreenEx(cc, cam, GetScreenWidth(), GetScreenHeight());
+            if (Vector2Distance(sc, cursor) < best) { best = Vector2Distance(sc, cursor); point = cc; }
+        }
+        if (best == INFINITY) {
+            free(name);
+            SayStatic(m, true, "no snap point of the selection in view");
+            return EDITMODE_NONE;
+        }
+        if (relative) {
+            op.pivotForm = FormOf(sign);
+            memcpy(op.pivotSign, sign, sizeof(sign));
+        } else {
+            op.pivotForm = MS_PIVOT_POINT;
+            op.pivotOfCopy = true;      // (each line's own repeat shift taken off)
+            const float p[3] = { point.x, point.y, point.z };
+            for (int a = 0; a < 3; a++) op.pivot[a] = round((double)p[a] * 1e4) / 1e4;
+        }
+    }
+    EditModeResult r = Apply(m, d, KEY_J, &op);
+    free(name);
+    return r;
+}
+
+// T: the selected lines' `movable` flag on, or off when every one of them has it
+static EditModeResult MovableKey(EditMode *m, Designer *d)
+{
+    bool all = d->selectedCount > 0;
+    for (int i = 0; all && i < d->selectedCount; i++) {
+        int e = MS_ObjectEntity(scene, d->selected[i]);
+        int u = e >= 0 && scene->entityMovables ? scene->entityMovables[e] : -1;
+        all = u >= 0 && u < scene->movableCount && scene->movables[u].group < 0;
+    }
+    return Apply(m, d, KEY_T, &(EditOp){ .kind = EDIT_MOVABLE, .movable = !all });
+}
+
+static void CloseIdPanel(EditMode *m)
+{
+    m->idOpen = false;
+    free(m->idGroup);
+    m->idGroup = NULL;
+}
+
+// CTRL+I: the panel for one line (or a whole group: the group's id); several lines get the next free
+// ids at once
 static EditModeResult IdKey(EditMode *m, Designer *d)
 {
     if (d->selectedCount == 0) {
         SayStatic(m, true, "nothing selected (LMB selects, SHIFT+LMB adds, CTRL+LMB a group)");
+        return EDITMODE_NONE;
+    }
+    int g = MapEditWholeGroup(d->selected, d->selectedCount);
+    if (g >= 0) {
+        CloseIdPanel(m);
+        if (!(m->idGroup = MS_StrDup(scene->groupRecords[g].name))) { SayStatic(m, true, "out of memory"); return EDITMODE_NONE; }
+        m->idOpen = true;
+        m->idHas = scene->groupRecords[g].id;
+        m->idNext = MapEditNextId();
+        snprintf(m->idText, sizeof(m->idText), "%d", m->idHas ? m->idHas : m->idNext);
+        while (GetCharPressed()) {}     // (nothing typed before the panel opened goes into it)
         return EDITMODE_NONE;
     }
     int first = MS_ObjectEntity(scene, d->selected[0]);
@@ -538,6 +728,7 @@ void EditModeOpenIdPanel(EditMode *m, Designer *d, const char *text)
     int e = d->selectedCount > 0 ? MS_ObjectEntity(scene, d->selected[0]) : -1;
     if (e < 0) return;
     MS_EntityId id = scene->entityIds[e];
+    CloseIdPanel(m);
     m->idOpen = true;
     m->idLine = scene->entitySources[e].line;
     m->idFile = scene->entitySources[e].file;
@@ -550,7 +741,7 @@ void EditModeOpenIdPanel(EditMode *m, Designer *d, const char *text)
 
 static EditModeResult IdPanel(EditMode *m, Designer *d)
 {
-    if (IsKeyPressed(KEY_ESCAPE)) { m->idOpen = false; return EDITMODE_NONE; }
+    if (IsKeyPressed(KEY_ESCAPE)) { CloseIdPanel(m); return EDITMODE_NONE; }
     size_t n = strlen(m->idText);
     if (KeyRepeat(KEY_BACKSPACE) && n > 0) m->idText[--n] = '\0';
     for (int c = GetCharPressed(); c; c = GetCharPressed())
@@ -558,8 +749,11 @@ static EditModeResult IdPanel(EditMode *m, Designer *d)
     if (!IsKeyPressed(KEY_ENTER) && !IsKeyPressed(KEY_KP_ENTER)) return EDITMODE_NONE;
     long v = n ? strtol(m->idText, NULL, 10) : 0;
     if (v > 2147483647L) { SayStatic(m, true, "an id is a number from 1 to 2147483647"); return EDITMODE_NONE; }
-    EditModeResult r = Apply(m, d, KEY_ENTER, &(EditOp){ .kind = EDIT_ID, .id = (int)v });
-    if (r == EDITMODE_RELOADED) m->idOpen = false;      // (refused: stays open with the reason shown)
+    // (a group's panel: its id, empty: the next free one; the name is the panel's copy)
+    EditOp op = m->idGroup ? (EditOp){ .kind = EDIT_GROUP_ID, .groupName = m->idGroup, .id = (int)v }
+                           : (EditOp){ .kind = EDIT_ID, .id = (int)v };
+    EditModeResult r = Apply(m, d, KEY_ENTER, &op);
+    if (r == EDITMODE_RELOADED) CloseIdPanel(m);        // (refused: stays open with the reason shown)
     return r;
 }
 
@@ -628,6 +822,43 @@ static EditModeResult GizmoStart(EditMode *m, Designer *d, Camera3D cam, GizmoPa
     return EDITMODE_NONE;
 }
 
+// One pivot marker at p (2D): a diamond, solid when the map writes the pivot, hollow for the default;
+// a group's is larger
+static void PivotMarker(Camera3D cam, Vector3 p, bool written, bool group)
+{
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    if (Vector3DotProduct(Vector3Subtract(p, cam.position), fwd) <= 0.0f) return;
+    Vector2 s = GetWorldToScreenEx(p, cam, GetScreenWidth(), GetScreenHeight());
+    float r = group ? 9.0f : 6.0f;
+    Vector2 top = { s.x, s.y - r }, right = { s.x + r, s.y }, bottom = { s.x, s.y + r }, left = { s.x - r, s.y };
+    if (written) {
+        DrawTriangle(top, left, bottom, PIVOT_COLOR);
+        DrawTriangle(top, bottom, right, PIVOT_COLOR);
+    }
+    DrawLineEx(top, right, 2.0f, written ? PIVOT_EDGE : PIVOT_COLOR);
+    DrawLineEx(right, bottom, 2.0f, written ? PIVOT_EDGE : PIVOT_COLOR);
+    DrawLineEx(bottom, left, 2.0f, written ? PIVOT_EDGE : PIVOT_COLOR);
+    DrawLineEx(left, top, 2.0f, written ? PIVOT_EDGE : PIVOT_COLOR);
+}
+
+// The pivot markers of the selection: one per selected line copy (at most PIVOT_MARKERS_MAX), and a
+// whole group's (larger); nothing allocated
+static void DrawPivotMarkers(const Designer *d, Camera3D cam)
+{
+    if (d->selectedCount == 0 || !scene->entityPivots) return;
+    int g = MapEditWholeGroup(d->selected, d->selectedCount);
+    if (g >= 0) PivotMarker(cam, scene->groupRecords[g].pivot.point, scene->groupRecords[g].pivot.written, true);
+    int drawn = 0, lastPrim = -1, lastCopy = -1;
+    for (int i = 0; i < d->selectedCount && drawn < PIVOT_MARKERS_MAX; i++) {
+        int e = MS_ObjectEntity(scene, d->selected[i]);
+        if (e < 0 || (scene->entitySources[e].prim == lastPrim && scene->entitySources[e].copy == lastCopy)) continue;
+        lastPrim = scene->entitySources[e].prim;
+        lastCopy = scene->entitySources[e].copy;
+        PivotMarker(cam, scene->entityPivots[e].point, scene->entityPivots[e].written, false);
+        drawn++;
+    }
+}
+
 bool EditModeGizmoHover(EditMode *m, Designer *d, Camera3D cam, Vector2 px, bool enabled)
 {
     if (!m->active || m->idOpen) enabled = false;
@@ -636,6 +867,7 @@ bool EditModeGizmoHover(EditMode *m, Designer *d, Camera3D cam, Vector2 px, bool
 
 void EditModeDrawGizmo(EditMode *m, Designer *d, Camera3D cam)
 {
+    if (m->active) DrawPivotMarkers(d, cam);
     if (m->active && !m->idOpen) TransformDrawGizmo(&m->modal, d, cam);
 }
 
@@ -803,7 +1035,7 @@ EditModeResult EditModeUpdate(EditMode *m, Designer *d, Camera3D cam, float dt)
     if (m->leaveWarnTime > 0.0f) m->leaveWarnTime -= dt;
     if (TransformRunning(&m->modal)) return ModalUpdate(m, d, cam);     // (it takes every key)
     if (m->active && ((d->volumeMode && !d->barrierPlace) || d->snipping)) m->active = false;    // V / C took over
-    if (!m->active) m->idOpen = false;
+    if (!m->active && m->idOpen) CloseIdPanel(m);
     if (m->idOpen) return IdPanel(m, d);
     // A barrier made by hand is written here (also from volume mode: the edit itself needs no open mode);
     // while one is being made the three clicks own the keys
@@ -875,6 +1107,8 @@ EditModeResult EditModeUpdate(EditMode *m, Designer *d, Camera3D cam, float dt)
         }
         if (IsKeyPressed(KEY_G)) return ModalStart(m, d, TRANSFORM_GRAB);
         if (IsKeyPressed(KEY_S)) return ModalStart(m, d, TRANSFORM_SCALE);
+        if (IsKeyPressed(KEY_J)) return PivotKey(m, d, cam, shift);     // (SHIFT+J: removed)
+        if (IsKeyPressed(KEY_T) && !shift) return MovableKey(m, d);
         if (IsKeyPressed(KEY_L)) {
             m->modal.gizmoLocal = !m->modal.gizmoLocal;
             SayStatic(m, false, m->modal.gizmoLocal ? "gizmo: local axes (the first selected box or model)" : "gizmo: global axes");
@@ -885,6 +1119,27 @@ EditModeResult EditModeUpdate(EditMode *m, Designer *d, Camera3D cam, float dt)
     if (ctrl && IsKeyPressed(KEY_I)) return IdKey(m, d);
     // (plain I opens the model picker: main.c)
     return EDITMODE_NONE;
+}
+
+// "pivot edge -x -z" / "pivot 1.5 0 -2" / "pivot (default) 1.5 1.1 -2": the selection's pivot for the
+// HUD (a whole group's with its name and id, else the first selected object's); false: none to show
+static bool PivotText(const Designer *d, char *out, int outSize)
+{
+    if (!scene->entityPivots) return false;
+    int g = MapEditWholeGroup(d->selected, d->selectedCount), e = MS_ObjectEntity(scene, d->selected[0]);
+    const MS_Pivot *p = g >= 0 ? &scene->groupRecords[g].pivot : e >= 0 ? &scene->entityPivots[e] : NULL;
+    if (!p) return false;
+    char where[96] = "";
+    if (g >= 0) snprintf(where, sizeof(where), "group \"%s\"%s: ", scene->groupRecords[g].name,
+                         scene->groupRecords[g].id ? TextFormat(" id %d", scene->groupRecords[g].id) : "");
+    char axes[16] = "";
+    for (int a = 0, n = 0; a < 3; a++)
+        if (p->sign[a]) n += snprintf(axes + n, sizeof(axes) - (size_t)n, " %c%c", p->sign[a] < 0 ? '-' : '+', 'x' + a);
+    const char *form = MsgNameOr(MS_PivotFormName((MS_PivotForm)p->form));
+    if (!p->written) snprintf(out, outSize, "%spivot (default) %.4g %.4g %.4g", where, p->point.x, p->point.y, p->point.z);
+    else if (p->form == MS_PIVOT_POINT) snprintf(out, outSize, "%spivot %.4g %.4g %.4g", where, p->point.x, p->point.y, p->point.z);
+    else snprintf(out, outSize, "%spivot %s%s (at %.4g %.4g %.4g)", where, form, axes, p->point.x, p->point.y, p->point.z);
+    return true;
 }
 
 static void HudText(const char *text, int x, int y, Color c)
@@ -921,6 +1176,12 @@ int EditModeDrawHud(const EditMode *m, const Designer *d, int x, int y)
         HudText(TextFormat("%s  |  undo %d, redo %d  |  %s", sel,
                            m->ed.undoCount, m->ed.redoCount, m->ed.autoSave ? "auto save" : "manual save"), x, y, dim);
         y += UI_HUD_LINE;
+        // The selection's pivot (a whole group's, else the first object's): written, or the default
+        char piv[192];
+        if (d->selectedCount > 0 && PivotText(d, piv, sizeof(piv))) {
+            HudText(piv, x, y, dim);
+            y += UI_HUD_LINE;
+        }
     }
     // Unsaved edits and the ones a rebase could not apply: in every spectator mode
     int unsaved = EditModeUnsaved(m);
@@ -939,7 +1200,8 @@ int EditModeDrawHud(const EditMode *m, const Designer *d, int x, int y)
     if (m->idOpen) {
         // The id panel: a boxed number field under the mode's lines
         y += 8;
-        const char *title = TextFormat("ID for line %s%s%d  (now: %s)", MAPEDIT_LINE_AT(m->idFile, m->idLine),
+        const char *title = m->idGroup ? TextFormat("ID for group \"%s\"  (now: %s)", m->idGroup, m->idHas ? TextFormat("id %d", m->idHas) : "none")
+                          : TextFormat("ID for line %s%s%d  (now: %s)", MAPEDIT_LINE_AT(m->idFile, m->idLine),
                                        m->idHas ? TextFormat("id %d", m->idHas) : "implicit, changes when the line does");
         const char *hint = TextFormat("{ENTER} set|{ESC} cancel|empty: the next free id (%d)|1..2147483647, unique in the map",
                                       m->idNext);
@@ -964,6 +1226,7 @@ int EditModeDrawHud(const EditMode *m, const Designer *d, int x, int y)
 
 void EditModeFree(EditMode *m)
 {
+    free(m->idGroup);
     TransformFree(&m->modal);
     FreeModels(m);
     free(m->models);

@@ -427,6 +427,9 @@ static void FitText(const char *s, int n, int x, int y, int room, int size, Colo
     else UiText(cut, x, y, size, c);
 }
 
+// The rows show a column of group ids and pivots (some group has one: set by GroupsPanelDraw)
+static bool keysColumn;
+
 static void DrawItemRow(int item, Rectangle row, bool selected, void *user)
 {
     const GroupsPanel *p = user;
@@ -454,6 +457,16 @@ static void DrawItemRow(int item, Rectangle row, bool selected, void *user)
     const char *objs = TextFormat("%d obj", it->objects);
     UiText(objs, right - UiMeasure(objs, UI_S), sy, UI_S, UI_DIM);
     right -= 72;
+    // Its group id and whether it writes a pivot (docs/movable-objects.md 9; the record by name), in a
+    // column only maps with group ids or pivots have
+    int rec = keysColumn ? MS_FindGroup(scene, it->name) : -1;
+    if (rec >= 0 && (scene->groupRecords[rec].id || scene->groupRecords[rec].pivot.written)) {
+        const MS_Group *G = &scene->groupRecords[rec];
+        const char *keys = TextFormat("%s%s%s", G->id ? TextFormat("id %d", G->id) : "", G->id && G->pivot.written ? "  " : "",
+                                      G->pivot.written ? "pivot" : "");
+        UiText(keys, right - UiMeasure(keys, UI_S), sy, UI_S, UI_DIM);
+    }
+    if (keysColumn) right -= 120;
     // (a group whose name repeats: how many statements it has)
     int sw = 0;
     if (it->statements > 1) {
@@ -474,6 +487,9 @@ void GroupsPanelDraw(GroupsPanel *p, const Designer *d, int screenW, int screenH
     if (h < 200.0f) h = fminf(200.0f, (float)screenH - 20.0f);
     float y = (float)screenH - 90.0f - h;
     Rectangle r = { (float)screenW - w - 20.0f, y > 110.0f ? y : 110.0f, w, h };
+    keysColumn = false;
+    for (int g = 0; g < scene->groupRecordCount && !keysColumn; g++)
+        keysColumn = scene->groupRecords[g].id || scene->groupRecords[g].pivot.written;
     p->visibleRows = UiListDraw(&p->list, r, "Groups of the map", 24, DrawItemRow, p, HINTS);
 
     // Above it: the text field, or the armed DELETE

@@ -395,6 +395,34 @@ int main(int argc, char **argv)
     ExpectIn("import-duplicate-id", "monolith 3\nid 5 box 0 0 0 1 1 1\nimport \"parts/dup.map\"\n", "parts/dup.map", 3,
              "duplicate id 5 (also at import-duplicate-id.map:2)");
     ExpectExact("duplicate-id", "monolith 3\nid 5 box 0 0 0 1 1 1\nid 5 box 0 0 0 1 1 1\n", 3, "duplicate id 5 (also on line 2)");
+    // pivots, `movable` and group ids (docs/movable-objects.md 1): the forms and counts, a light, a group's
+    // two pivots or two ids, an id shared by a group and a line (both ways) or by two groups, in another file
+    ExpectExact("pivot-count", "monolith 3\nbox 0 0 0 1 1 1 pivot 1 2\n", 2, "pivot takes 3 numbers: pivot x y z");
+    ExpectExact("pivot-count-many", "monolith 3\nbox 0 0 0 1 1 1 pivot 1 2 3 4\n", 2, "pivot takes 3 numbers: pivot x y z");
+    ExpectExact("pivot-word", "monolith 3\nbox 0 0 0 1 1 1 pivot hinge\n", 2, "bad pivot 'hinge' (expected center face edge corner)");
+    ExpectExact("pivot-axis-twice", "monolith 3\nbox 0 0 0 1 1 1 pivot edge -x +x\n", 2, "pivot edge names the x axis twice");
+    ExpectExact("pivot-edge-one", "monolith 3\nbox 0 0 0 1 1 1 pivot edge -x\n", 2,
+                "pivot edge takes two different axes: pivot edge -x -z");
+    ExpectExact("pivot-corner-two", "monolith 3\nbox 0 0 0 1 1 1 pivot corner -x -y\n", 2,
+                "pivot corner takes the three axes: pivot corner -x +y -z");
+    ExpectExact("pivot-twice", "monolith 3\nbox 0 0 0 1 1 1 pivot center pivot face +y\n", 2, "only one pivot per line");
+    ExpectExact("movable-twice", "monolith 3\nbox 0 0 0 1 1 1 movable movable\n", 2, "movable is written twice");
+    ExpectExact("pivot-light", "monolith 3\nbox 0 0 0 1 1 1\nlight point 0 2 0 movable\n", 3,
+                "a light turns with its group: it takes no pivot or movable");
+    ExpectExact("group-movable", "monolith 3\nbox 0 0 0 1 1 1\ngroup \"a\" movable\n", 3,
+                "movable is for object lines (every group can be turned as it is)");
+    ExpectExact("group-two-pivots", "monolith 3\ngroup \"a\" pivot 0 0 0\nbox 0 0 0 1 1 1\ngroup \"a\" pivot edge -x -z\n", 4,
+                "group \"a\" has two pivots: here and on line 2 (write it on one of its group lines)");
+    ExpectExact("group-two-ids", "monolith 3\nid 40 group \"a\"\nbox 0 0 0 1 1 1\nid 41 group \"a\"\n", 4,
+                "group \"a\" has two ids: 41 here and 40 on line 2 (write it on one of its group lines)");
+    ExpectExact("group-id-line", "monolith 3\nid 40 box 0 0 0 1 1 1\nid 40 group \"a\"\n", 3, "duplicate id 40 (also on line 2)");
+    ExpectExact("line-id-group", "monolith 3\nid 40 group \"a\"\nid 40 box 0 0 0 1 1 1\n", 3,
+                "duplicate id 40 (also on line 2, group \"a\")");
+    ExpectExact("group-id-groups", "monolith 3\nid 40 group \"a\"\nbox 0 0 0 1 1 1\nid 40 group \"b\"\n", 4,
+                "duplicate id 40 (also on line 2, group \"a\")");
+    WritePart("parts/door.map", "monolith 3\nid 40 group \"door\"\nbox 0 0 0 1 1 1\n");
+    ExpectIn("import-group-id", "monolith 3\nimport \"parts/door.map\"\nid 40 box 0 0 0 1 1 1\n", "import-group-id.map", 3,
+             "duplicate id 40 (also on line parts/door.map:2, group \"door\")");
     WritePart("parts/empty.map", "monolith 3\n# nothing\n");
     ExpectFile("import-empty", "monolith 3\nimport \"parts/empty.map\"\n", "map is empty (no boxes, models or shapes)");
 

@@ -53,7 +53,19 @@ typedef enum {
                             // the file that holds them (move-to-file's scope rules)
     EDIT_GROUP_MOVE,        // the selection's whole lines to the end of group groupName's last block
     EDIT_GROUP_DUPLICATE,   // a copy of every object line of group groupName, shifted by delta[], in a new
-                            // block `group "<groupNew>"` right after its last block
+                            // block `group "<groupNew>"` right after its last block (its id: the next free
+                            // one when the source has one; its world pivot shifted, a relative one as it is)
+    // Pivots, movable lines and group ids (docs/movable-objects.md 8)
+    EDIT_PIVOT,             // the selected lines' `pivot` key: pivotForm (MS_PivotForm; MS_PIVOT_DEFAULT
+                            // removes it) with pivotSign[] or, MS_PIVOT_POINT, pivot[] (the line's own
+                            // numbers: copy 0's point; with pivotOfCopy the world point of the first
+                            // selected copy of each line, its `repeat` shift taken off)
+    EDIT_MOVABLE,           // the selected lines' `movable` flag: on with movable, else off
+    EDIT_GROUP_PIVOT,       // group groupName's pivot (pivotForm, pivotSign[], pivot[] as EDIT_PIVOT) on its
+                            // first statement, every other statement's removed; setting one gives the
+                            // group the next free id when it has none
+    EDIT_GROUP_ID,          // group groupName's id on its first statement (id > 0: that one, 0: the next
+                            // free one, -1: removed from every statement), every other statement's removed
 } EditOpKind;
 
 // Faces of a paint entry (bits of EditOp.paint.faces): +x -x +y -y +z -z
@@ -74,7 +86,13 @@ typedef struct {
     double pitch, roll;
     double axis[3], angle;
     bool local, hasPivot;
-    double pivot[3];        // EDIT_ROTATE, EDIT_SCALE (world; without hasPivot: each object's own centre)
+    double pivot[3];        // EDIT_ROTATE, EDIT_SCALE (world; without hasPivot: each object's own centre;
+                            // a global turn of a whole group with a written pivot, or of a line with one:
+                            // about that); EDIT_PIVOT / EDIT_GROUP_PIVOT: the point of `pivot x y z`
+    unsigned char pivotForm;    // EDIT_PIVOT, EDIT_GROUP_PIVOT: MS_PivotForm (MS_PIVOT_DEFAULT: remove)
+    signed char pivotSign[3];   // ... a relative form's signs (-1 / 0 / +1 per axis)
+    bool pivotOfCopy;           // EDIT_PIVOT: pivot[] is the world point of the first selected copy
+    bool movable;               // EDIT_MOVABLE: on (true) or off
     double factor[3];       // EDIT_SCALE: per world axis, > 0 (box corners, block centre + sizes, model
                             // position + `scale`: each model axis takes the factor of the world axis
                             // nearest to it; local: factor[i] scales the models' own axis i)
@@ -92,7 +110,8 @@ typedef struct {
     const char *groupName;  // EDIT_GROUP_*: the group (by name, every statement of it)
     const char *groupNew;   // EDIT_GROUP_RENAME / NEW / DUPLICATE: the new name
     int id;                 // EDIT_ID: the id the selected objects' line gets (1..2147483647, unique in
-                            // the file; one line only); 0 = each line without an id gets the next free one
+                            // the file; one line only); 0 = each line without an id gets the next free one;
+                            // EDIT_GROUP_ID: the group's (0: the next free one, -1: removed)
     const char *matName;    // EDIT_MATERIAL_SET: the material
     const char *matKeys;    // its keys as written, e.g. "paint_filter nearest" ("-key" removes one)
     struct {                // EDIT_PAINT_ADD / SET / REMOVE
@@ -319,8 +338,19 @@ void MapEditAnchor(MS_ObjRef o, double out[3]);
 // written there and in `select id 12`), else "id a7d95ba7:0 (implicit)" (hex, as --dump-entities
 // and `select entity` write it); "" when the object has no entity
 void MapEditIdText(MS_ObjRef o, char *out, int outSize);
-// The next free `id` of the loaded map (the largest one in any of its map-text files + 1)
+// The next free `id` of the loaded map (the largest one in any of its map-text files + 1; lines and
+// groups share the number space)
 int MapEditNextId(void);
+
+// The written pivot of a selection (docs/movable-objects.md 8): every object of one group (its lights
+// count only when it has nothing else) and nothing else, the group writing a pivot (*group: its record),
+// or all objects of one copy of a line writing a pivot (*group -1); out[] its world point. False: none
+// written (R / SHIFT+R and the gizmo turn about the selection's centre then)
+bool MapEditSelectionPivot(const MS_ObjRef *sel, int selCount, double out[3], int *group);
+// The group (groupRecords index) the selection is whole: every selected object in it and every object
+// of it selected (its lights count only when it has nothing else; each object selected once), else -1.
+// Allocates nothing (the edit mode asks every frame)
+int MapEditWholeGroup(const MS_ObjRef *sel, int selCount);
 
 // A short description of where an object comes from: "line 120 (copy 3 of 8, id 7)", "line
 // parts/lake.map:41, id 7" for a line in a part

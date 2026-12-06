@@ -138,6 +138,64 @@ typedef struct {
     int copy, part;         // `repeat` copy and the object within it (= MS_Ref)
 } MS_Source;
 
+// ======================================================================================
+// Pivots, groups and movable units (monolith's docs/movable-objects.md)
+// ======================================================================================
+// Every object and every group has a pivot: the point it turns about. A line or a group
+// statement may write one (`pivot x y z`, a world point, or `pivot edge -x -z` ..., a point of the
+// object's own box that follows it when it is resized, moved or turned); without one it has the
+// default: a box's, shape's or barrier's centre, a model's position as written, a light's
+// position, a stairs / waffle copy's bounds centre, a group's bounds centre.
+
+// How a pivot is given. MS_PIVOT_DEFAULT: not written (the default point). MS_PIVOT_POINT:
+// `pivot x y z`. The others name a point of the object's own box (a group's: of its bounds, on the
+// world axes) by the signs of MS_Pivot.sign: center (0 0 0), face (one axis), edge (two), corner (three).
+typedef enum {
+    MS_PIVOT_DEFAULT = 0, MS_PIVOT_POINT, MS_PIVOT_CENTER, MS_PIVOT_FACE, MS_PIVOT_EDGE, MS_PIVOT_CORNER,
+    MS_PIVOT_FORM_COUNT
+} MS_PivotForm;
+
+typedef struct {
+    Vector3 point;          // the world point at rest (resolved at load and after each edit)
+    bool written;           // the map writes it (form != MS_PIVOT_DEFAULT)
+    unsigned char form;     // MS_PivotForm
+    signed char sign[3];    // relative forms: -1, 0 or +1 along the object's own x, y, z (a group's:
+                            // the world's), e.g. `edge -x -z` = { -1, 0, -1 }; 0 0 0 otherwise
+} MS_Pivot;
+
+// "default", "point", "center", "face", "edge", "corner"; a form outside the enum is a bug: an
+// assert, NULL under NDEBUG
+const char *MS_PivotFormName(MS_PivotForm form);
+
+// A group: every `group "<name>"` statement with that name, in any file, is one group (the
+// statements are scene->groups[], MS_Ref.group; scene->groupRecordOf[] maps them here). Its id is the
+// `id n` written on one of its statements (0 = none; ids share one number space with line ids, so an
+// id names exactly one line or group); its pivot the one written on one of them, else the centre of
+// its bounds.
+typedef struct {
+    const char *name;
+    int id;                 // `id n group "<name>"`, 0 = none
+    MS_Pivot pivot;         // written (sign: world axes of `bounds`) or the default (bounds centre)
+    BoundingBox bounds;     // its objects at rest (boxes, shapes, models, barriers; its lights'
+                            // positions only when it has nothing else)
+    int entityFirst, entityCount;   // its entities: groupEntityList[entityFirst ..], map order
+    int line, file;         // its first `group` statement
+} MS_Group;
+
+// A movable unit: objects that game code moves and turns as one, relative to where the map places
+// them, about the unit's pivot (MS_SetMovablePose). Made at load for each copy of a `movable` line,
+// and for a group when it is first turned (MS_MakeGroupMovable). Its objects leave the static draws
+// and caches and cast their shadows dynamically (docs/movable-objects.md).
+typedef struct {
+    int group;              // the group it moves (index into groupRecords), -1 = a `movable` line's copy
+    int entityFirst, entityCount;   // its entities: movableEntityList[entityFirst ..], map order
+    Vector3 pivot;          // world, at rest
+    BoundingBox restBounds; // its objects at rest (as MS_Group.bounds)
+    BoundingBox bounds;     // at the current pose (a turned box's / model's world AABB)
+    Quaternion rotation;    // the current pose: turned by rotation about pivot, then moved by
+    Vector3 translation;    //   translation (identity and 0 0 0 at rest)
+} MS_Movable;
+
 // Strings in scene contents (names, paths) are heap strings owned by the scene
 typedef struct {
     const char *name;
@@ -278,8 +336,12 @@ typedef struct {
     const MS_Material *materials;   // [0] = "default"
     int materialCount;
 
-    const char *const *groups;      // group names
+    const char *const *groups;      // group names, one per `group` statement (MS_Ref.group; a name may repeat)
     int groupCount;
+    const MS_Group *groupRecords;   // the groups: one per name, in the order of their first statements
+    int groupRecordCount;           //   (MS_FindGroup, MS_FindGroupById)
+    const int *groupRecordOf;       // per `group` statement (groups[] index): its record
+    const int *groupEntityList;     // MS_Group.entityFirst / entityCount index this
 
     const MS_LightDef *lights;
     int lightCount;
@@ -307,8 +369,17 @@ typedef struct {
     const int *lightEntities;
     const int *barrierEntities;
     const int *shapeEntities;
+    const MS_Pivot *entityPivots;   // per entity: the pivot of its line's copy (written or the default)
+    const int *entityMovables;      // per entity: the movable unit that moves it, -1 = none
 
-    MS_Private *priv;               // GPU resources, caches, parsed data
+    // Movable units (MS_Movable): those of `movable` lines (made at load), then those of groups in
+    // the order they were made. The array may move when a group's unit is made (MS_MakeGroupMovable,
+    // MS_SetGroupPose on a group without one): read these fields again after such a call.
+    const MS_Movable *movables;
+    int movableCount;
+    const int *movableEntityList;   // MS_Movable.entityFirst / entityCount index this
+
+    MS_Private *priv;              // GPU resources, caches, parsed data
 } MS_Scene;
 
 // ======================================================================================
@@ -326,6 +397,7 @@ typedef struct {
 //    when it reloads nothing. The editor's own functions report through it too (MS_SetError)
 //    and set it only when they fail.
 #endif
+//  - MS_MakeGroupMovable and MS_SetGroupPose set it when they refuse a group.
 //  - No other runtime function changes it.
 //  - The pointer MS_LastError returns stays valid until the next MS_* call on the same thread:
 //    copy the text (MS_StrDup) to keep it longer.
@@ -825,6 +897,67 @@ int MS_ObjectEntity(const MS_Scene *scene, MS_ObjRef obj);
 int MS_ShapeTriangles(const MS_Scene *scene, int shape);
 // The entity with this id in the loaded map, -1 if there is none (a hash lookup)
 int MS_FindEntity(const MS_Scene *scene, MS_EntityId id);
+
+// ======================================================================================
+// Groups and movable objects (monolith's docs/movable-objects.md)
+// ======================================================================================
+// Game code moves and turns objects through movable units (MS_Movable). Every group can be turned:
+// a group stays in the static draws and caches until it is first turned, when its unit is made (a
+// one-time stall that allocates and is logged with its time; call MS_MakeGroupMovable at a level
+// start or a loading screen to take it then). A `movable` line's copies have their units from the
+// load. A pose is relative to where the map places the objects: turned by `rotation` about the unit's
+// pivot, then moved by `translation`. Drawing, shadows (cast dynamically, every frame), colliders
+// (MS_Collides, MS_FirstCollision), MS_Raycast, picking, the objects' bounds and entity transforms,
+// and the lights of a group follow the pose; scene->bounds keeps the rest pose. A pose call allocates
+// nothing once the unit exists.
+
+// The group with this name / this id (MS_Group.id), -1 if there is none
+int MS_FindGroup(const MS_Scene *scene, const char *name);
+int MS_FindGroupById(const MS_Scene *scene, int id);
+// A group's entities (map order), *count of them; NULL with *count 0 when out of range
+const int *MS_GroupEntities(const MS_Scene *scene, int group, int *count);
+// A group's pivot at rest (MS_Group.pivot.point); 0 0 0 when out of range
+Vector3 MS_GroupPivot(const MS_Scene *scene, int group);
+
+// The movable unit that moves this entity, -1 for none (an object of a group that was never turned
+// has none)
+int MS_FindMovable(const MS_Scene *scene, int entity);
+// The unit of a group, -1 while it has none
+int MS_GroupMovable(const MS_Scene *scene, int group);
+// Makes a group's unit now (its objects leave the static draws and caches: the stall described
+// above) and returns it; returns the unit it has when it has one. -1 when refused, the reason in
+// MS_LastError(): out of range, a group holding a `movable` line (units don't nest), out of memory.
+// Call it between frames (outside R3D_Begin .. R3D_End, as MS_Load): it replaces static meshes.
+int MS_MakeGroupMovable(MS_Scene *scene, int group);
+
+// Poses unit `m`: turned by `rotation` (normalised by the call) about its pivot, then moved by
+// `translation`, relative to its rest pose (identity, 0 0 0: back at rest). False when out of range
+// (or a translation that isn't finite). The records and queries follow at once; the next frame draws
+// the unit there, also into the shadow maps its old and new places reach (MS_GetCacheStats).
+bool MS_SetMovablePose(MS_Scene *scene, int m, Quaternion rotation, Vector3 translation);
+// Its current pose (identity and 0 0 0 when out of range)
+void MS_GetMovablePose(const MS_Scene *scene, int m, Quaternion *rotation, Vector3 *translation);
+// Its objects' world AABB at the current pose (a zero box when out of range)
+BoundingBox MS_MovableBounds(const MS_Scene *scene, int m);
+
+// MS_SetMovablePose on a group's unit, made first when it has none (MS_MakeGroupMovable). False when
+// refused (the reason in MS_LastError(), as MS_MakeGroupMovable).
+bool MS_SetGroupPose(MS_Scene *scene, int group, Quaternion rotation, Vector3 translation);
+// A group's current pose: identity and 0 0 0 for a group never turned (or out of range)
+void MS_GetGroupPose(const MS_Scene *scene, int group, Quaternion *rotation, Vector3 *translation);
+
+// What the static caches and the movable units' dynamic shadows have drawn since the load (counts
+// only grow; a reload starts again at 0): a pose change must not draw a static cache again
+typedef struct {
+    int sunTileRenders;         // sun shadow tiles drawn from the static casters
+    int lightShadowRenders;     // point / spot light shadow maps drawn from the static casters
+    int fogCacheBakes, aoBakes; // fog cache / occlusion volume bakes (whole or part)
+    int movableShadowDraws;     // shadow maps the movable units were drawn into (sun tiles and lights,
+                                // summed over frames)
+    int movableUnitsMade;       // units made after the load (groups turned for the first time)
+    double movableMakeMs;       // the time those took (the stalls), summed
+} MS_CacheStats;
+MS_CacheStats MS_GetCacheStats(const MS_Scene *scene);
 
 #ifdef MONOLITH_EDITOR
 // ======================================================================================

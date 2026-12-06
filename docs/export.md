@@ -52,4 +52,21 @@ monolith --map maps/<name> --export game/src --export-only runtime --export-over
 
 The exported `viewer.c` is the complete example. Ship the package folder with your program: `MS_Load` on the folder opens its `<name>.mapb` (the `.map` can stay behind; after changing it, compile again with `monolith --map <name> --compile <name>/<name>.mapb`). The call order: `InitWindow`; `R3D_Init`; `MS_InitRenderer`; `MS_Load`; `MS_ApplyEnvironment` (+ `MS_ApplyQuality` for a quality preset) + `MS_ApplyRenderResolution`; per frame `MS_Draw` (or `MS_PushLights` + `MS_DrawGeometry` inside your own `R3D_Begin` … `R3D_End`); `MS_Unload` before `R3D_Close`, `MS_ClearError` at exit. A failed `MS_Load` returns NULL with the reason in `MS_LastError()` (`file: message`, no length limit; valid until the next `MS_*` call). Collision and picking: `MS_Collides`, `MS_Raycast`. `scene->colliders` are world AABBs: for a box written with `rot` (a turned box, listed in `scene->turnedBoxes`, found through `scene->boxTurned[i]`, which is NULL when no box is turned) the entry is its bounds, and `MS_Collides` / `MS_Raycast` test its turned shape; `MS_ColliderTop` / `MS_ColliderBottom` give a collider's surface over a footprint (standing on a slope). The API is documented in `monolith_scene.h`; the examples in `examples/` (in this repo) show a minimal program, adding a scene to an existing project, and live editing.
 
+**Turning a door** (doors, gates, lids, platforms: `docs/movable-objects.md`; `examples/06_doors`). The map says where an object turns (`pivot edge -x -z`, its hinge) and which single lines move on their own (`movable`); every group can be turned. Find the object by the id the map gives it and pose it relative to where the map places it, turned about its pivot, then moved:
+
+```c
+// a `movable` line (`id 21 block ... pivot edge -x -z movable`): its unit exists from the load
+int door = MS_FindMovable(scene, MS_FindEntity(scene, (MS_EntityId){ 21, 0 }));
+// a group by its id (`id 40 group "door: east" pivot 5.5 0 -4`): its unit is made when it is first turned,
+// a one-time stall (a few ms on a large map); take it at a level start with MS_MakeGroupMovable
+int gate = MS_FindGroupById(scene, 40);
+MS_MakeGroupMovable(scene, gate);
+// every frame, outside R3D_Begin .. R3D_End (as MS_Load):
+Quaternion q = QuaternionFromAxisAngle((Vector3){ 0, 1, 0 }, -openDeg * DEG2RAD);
+MS_SetMovablePose(scene, door, q, (Vector3){ 0 });
+MS_SetGroupPose(scene, gate, q, (Vector3){ 0 });
+```
+
+Drawing, shadows, `MS_Collides` / `MS_FirstCollision`, `MS_Raycast`, the objects' records (`boxes[]`, `turnedBoxes`, `models[]`, `lights[]`, `entityTransforms`) and a group's lights follow the pose; a pose allocates nothing. `scene->movables` may move when a group's unit is made (read it again after `MS_MakeGroupMovable`). While a unit moves, the shadow maps it reaches draw it again each frame over their cached static depth (`MS_GetCacheStats` counts them; one more shadow layer per map a unit reaches); a unit that stays where it is costs nothing.
+
 GL errors: the runtime logs the window framebuffer's sample count and any GL error after `MS_InitRenderer` and after the first frames of each load; `MS_LogGLErrors` checks at any other point and `MS_BeginGLDebugOutput(glfwGetProcAddress)` puts the driver's GL debug messages into the log (opt-in; [code/monolith_scene.md](code/monolith_scene.md), "GL errors and debug output"). The exported viewer opens a single-sampled window: a 4x multisampled window is presented black on some drivers (Intel HD Graphics Gen11 on Windows, 2026-11-21), and R3D anti-aliases its own image (FXAA), so MSAA on the window would only smooth the text drawn on top. Your own program on the runtime should do the same (no `FLAG_MSAA_4X_HINT`). The viewer has window switches for a GPU or driver that misbehaves (`--msaa` for the 4x multisampled window, `--no-msaa`, `--vsync`, `--fps <n>`, `--finish`, `--gl-debug`: the top of `viewer.c`, [troubleshooting.md](troubleshooting.md)).

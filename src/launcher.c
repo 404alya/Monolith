@@ -1249,6 +1249,29 @@ static void MdFence(FILE *f, const char *text, const char *info)
 
 static void MdVec(FILE *f, Vector3 v) { fprintf(f, "(%.3f, %.3f, %.3f)", v.x, v.y, v.z); }
 
+// A written pivot as the map writes it (`pivot edge -x -z`, `pivot 5.5 0 -4`; docs/movable-objects.md 1)
+static void MdPivot(FILE *f, const MS_Pivot *p)
+{
+    if (p->form == MS_PIVOT_POINT) { fprintf(f, "`pivot %g %g %g`", p->point.x, p->point.y, p->point.z); return; }
+    fprintf(f, "`pivot %s", MsgNameOr(MS_PivotFormName((MS_PivotForm)p->form)));
+    for (int a = 0; a < 3; a++)
+        if (p->sign[a]) fprintf(f, " %c%c", p->sign[a] < 0 ? '-' : '+', 'x' + a);
+    fprintf(f, "`");
+}
+
+// After a group's name: " (id 40, pivot 5.5 0 -4)" when its group (statement g's record) has an id or a
+// written pivot, nothing otherwise (docs/movable-objects.md 1.3)
+static void MdGroupKeys(FILE *f, int g)
+{
+    int rec = g >= 0 && g < scene->groupCount && scene->groupRecordOf ? scene->groupRecordOf[g] : -1;
+    if (rec < 0 || (!scene->groupRecords[rec].id && !scene->groupRecords[rec].pivot.written)) return;
+    const MS_Group *G = &scene->groupRecords[rec];
+    fprintf(f, " (");
+    if (G->id) fprintf(f, "id %d%s", G->id, G->pivot.written ? ", " : "");
+    if (G->pivot.written) MdPivot(f, &G->pivot);
+    fprintf(f, ")");
+}
+
 // Map line `line` (a LineKey) as a heap string (free it), NULL if there is none
 static char *LineDup(long long line)
 {
@@ -1907,8 +1930,9 @@ static void WriteRequestMdBody(FILE *f, const Bundle *B)
         const char *kind = ObjKindName(first);      // (box, model, barrier or shape: one kind per line)
         fprintf(f, "### Line ");
         PutLine(f, sl->line);
-        fprintf(f, ", group \"%s\", material \"%s\", %d %s%s\n\n", GroupName(ObjGroup(first)),
-                DesignerMaterialLabel(first), sl->count, kind,
+        fprintf(f, ", group \"%s\"", GroupName(ObjGroup(first)));
+        MdGroupKeys(f, ObjGroup(first));
+        fprintf(f, ", material \"%s\", %d %s%s\n\n", DesignerMaterialLabel(first), sl->count, kind,
                 sl->count == 1 ? "" : first.kind == MS_OBJ_BOX ? "es" : "s");
         MdLine(f, sl->line);
         fprintf(f, "*copy* = the object's index among the line's objects (0-based) of their total");
@@ -1965,6 +1989,23 @@ static void WriteRequestMdBody(FILE *f, const Bundle *B)
             fprintf(f, " |\n");
         }
         fprintf(f, "\n");
+        // The written pivots of its selected objects, one line each (docs/movable-objects.md 1: the point
+        // the object turns about; a world point, or a point of its own box that follows it)
+        int pivots = 0;
+        for (int i = sl->first; i < sl->first + sl->count && scene->entityPivots; i++) {
+            MS_ObjRef o = B->selOrder[i];
+            int e = MS_ObjectEntity(scene, o);
+            if (e < 0 || !scene->entityPivots[e].written) continue;
+            fprintf(f, "- %s #%d (copy ", ObjKindName(o), o.index);
+            MdCopy(f, o);
+            fprintf(f, "): ");
+            MdPivot(f, &scene->entityPivots[e]);
+            fprintf(f, ", at ");
+            MdVec(f, scene->entityPivots[e].point);
+            fprintf(f, "\n");
+            pivots++;
+        }
+        if (pivots) fprintf(f, "\n");
     }
 
     WriteRegionsMd(f, B);

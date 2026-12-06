@@ -526,6 +526,58 @@ static char *Unescape(const char *in)
 // One --sketch: its kind, colour (0-based) and points (sketchPoints[first .. first + count))
 typedef struct { SketchKind kind; int color, first, count; } SketchArg;
 
+// One --pose: a group ("<name>", or "<prefix>*": every group whose name starts with it) or a movable
+// line's copy ("<key>:<index>", the entity id), turned about its pivot by yawDeg about the vertical
+typedef struct { const char *target; float yawDeg; } PoseArg;
+
+// The --pose arguments on a loaded scene (shots, dumps and benches of movable objects): a group is made
+// movable (MS_MakeGroupMovable) and turned, an entity's unit is turned. False, with the reason printed,
+// when one names nothing or is refused.
+static bool ApplyPoses(MS_Scene *s, const PoseArg *poses, int count)
+{
+    for (int k = 0; k < count; k++) {
+        const char *t = poses[k].target;
+        Quaternion q = QuaternionFromAxisAngle((Vector3){ 0, 1, 0 }, poses[k].yawDeg * DEG2RAD);
+        unsigned int key;
+        int index, used = 0, hits = 0;
+        if (sscanf(t, "%u:%d%n", &key, &index, &used) == 2 && t[used] == 0) {
+            int m = MS_FindMovable(s, MS_FindEntity(s, (MS_EntityId){ key, index }));
+            if (m < 0) {
+                fprintf(stderr, "monolith: --pose %s: no movable object has that entity id\n", t);
+                return false;
+            }
+            MS_SetMovablePose(s, m, q, Vector3Zero());
+            continue;
+        }
+        size_t n = strlen(t);
+        bool prefix = n > 0 && t[n - 1] == '*';
+        for (int g = 0; g < s->groupRecordCount; g++) {
+            const char *name = s->groupRecords[g].name;
+            if (prefix ? strncmp(name, t, n - 1) != 0 : strcmp(name, t) != 0) continue;
+            hits++;
+            if (!MS_SetGroupPose(s, g, q, Vector3Zero())) {
+                fprintf(stderr, "monolith: --pose %s: %s\n", t, MS_LastError());
+                return false;
+            }
+        }
+        if (hits == 0) {
+            fprintf(stderr, "monolith: --pose %s: no group of that name\n", t);
+            return false;
+        }
+    }
+    return true;
+}
+
+// --swing: every movable unit swings back and forth between 0 and 90 degrees about the vertical through
+// its pivot at degPerSecond, from the frame count (60 per second, so a run is the same on any machine)
+static void SwingUnits(MS_Scene *s, int frame, float degPerSecond)
+{
+    float phase = fmodf(degPerSecond * (float)frame / 60.0f, 180.0f);
+    float deg = phase < 90.0f ? phase : 180.0f - phase;
+    Quaternion q = QuaternionFromAxisAngle((Vector3){ 0, 1, 0 }, deg * DEG2RAD);
+    for (int m = 0; m < s->movableCount; m++) MS_SetMovablePose(s, m, q, Vector3Zero());
+}
+
 // Heap memory of main() that lives until it returns (freed by main for every return path):
 // the repeatable command-line arguments (sized by argc) and the --bench tables
 static struct {
@@ -542,6 +594,7 @@ static struct {
     Vector2 *pickAt;            // --pick-at x y
     double *benchTimes;         // [view * benchFrames + frame]
     int *benchShadowUpdates;    // per view
+    PoseArg *poses;             // --pose
     ExportTarget *exports;      // --export <dir> [--export-only <parts>] [--export-overwrite], in order
     int exportCount, exportCap;
 } mainHeap;
@@ -562,6 +615,7 @@ static void FreeMainHeap(void)
     free(mainHeap.benchTimes);
     free(mainHeap.exports);
     free(mainHeap.benchShadowUpdates);
+    free(mainHeap.poses);
     memset(&mainHeap, 0, sizeof(mainHeap));
 }
 
@@ -808,9 +862,10 @@ static int Run(int argc, char **argv)
     mainHeap.pickAt = malloc(sizeof(Vector2) * argc);
     mainHeap.settingsSet = malloc(sizeof(const char *) * argc);
     mainHeap.settingsChange = malloc(sizeof(const char *) * argc);
+    mainHeap.poses = malloc(sizeof(PoseArg) * argc);
     if (!mainHeap.fx || !mainHeap.selectLines || !mainHeap.selectFiles || !mainHeap.regions || !mainHeap.volumes || !mainHeap.volumeSnips || !mainHeap.sketches ||
         !mainHeap.sketchPoints || !mainHeap.pickAt || !mainHeap.settingsSet ||
-        !mainHeap.settingsChange) {
+        !mainHeap.settingsChange || !mainHeap.poses) {
         fprintf(stderr, "monolith: out of memory\n");
         return 1;
     }
@@ -830,6 +885,9 @@ static int Run(int argc, char **argv)
     bool workPlaneArgSet = false;
     const char **settingsSets = mainHeap.settingsSet, **settingsChanges = mainHeap.settingsChange;
     int settingsSetCount = 0, settingsChangeCount = 0;
+    PoseArg *poseArgs = mainHeap.poses;     // --pose <target> <yawDeg>
+    int poseArgCount = 0;
+    float swingSpeed = 0.0f;                // --swing <degPerSecond>: 0 = off
     // Every flag is checked here, before anything else happens: an unknown flag, a missing
     // value, a value that is another flag (`--pos 1 --shot x.png` must not eat --shot) or a
     // number that doesn't parse stops the program with a message and status 1. Safety rule:
@@ -1017,6 +1075,14 @@ static int Run(int argc, char **argv)
             bake.face = f[0] == 't' ? BAKE_FACE_TOP : BAKE_FACE_SIDE;
         }
         else if (strcmp(a, "--reload-test") == 0) { NEED(1); reloadTestPath = argv[++i]; }
+        else if (strcmp(a, "--pose") == 0) {
+            NEED(2);
+            poseArgs[poseArgCount].target = argv[i + 1];
+            NUM(2, -36000.0, 36000.0, poseArgs[poseArgCount].yawDeg);
+            poseArgCount++;
+            i += 2;
+        }
+        else if (strcmp(a, "--swing") == 0) { NEED(1); NUM(1, 0.0, 36000.0, swingSpeed); i++; }
         else if (strcmp(a, "--edit-script") == 0) { NEED(1); editScriptPath = argv[++i]; }
         else if (strcmp(a, "--paint-script") == 0) { NEED(1); paintScriptPath = argv[++i]; }
         else if (strcmp(a, "--draw-mode") == 0) drawModeFlag = true;
@@ -1393,6 +1459,10 @@ static int Run(int argc, char **argv)
         }
         TraceLog(LOG_INFO, "monolith: %s: %d boxes, %d groups (format %d)", peek->path, peek->boxCount,
                  peek->groupCount, peek->formatVersion);
+        if (!ApplyPoses(peek, poseArgs, poseArgCount)) {
+            MS_Unload(peek);
+            return 1;
+        }
         if (dumpEntitiesPath && !editScriptPath) {
             bool ok = DumpEntities(peek, dumpEntitiesPath);
             fprintf(ok ? stdout : stderr, ok ? "monolith: wrote %d entities to %s\n" : "monolith: cannot write %d entities to %s\n",
@@ -1541,6 +1611,12 @@ static int Run(int argc, char **argv)
         scene = MS_Load(mapPath, &loadOpt);
         if (!scene) {
             fprintf(stderr, "monolith: cannot load the map\n%s\n", MS_LastError());
+            R3D_Close();
+            CloseWindow();
+            return 1;
+        }
+        if (!ApplyPoses(scene, poseArgs, poseArgCount)) {
+            MS_Unload(scene);
             R3D_Close();
             CloseWindow();
             return 1;
@@ -1844,10 +1920,12 @@ static int Run(int argc, char **argv)
 
     // (a scripted run: the shot waits until 10 frames after the script's last step)
     if (scripted && pickerShotFrame < 10 + InputScriptFrames() + 10) pickerShotFrame = 10 + InputScriptFrames() + 10;
+    int swingFrame = 0;     // (--swing: frames since the loop started)
     while (!benchBadViews && !WindowShouldClose())
     {
         InputFrame(frame);      // (--input-script: this frame's keys and mouse)
         float dt = fminf(GetFrameTime(), 1.0f / 20.0f);
+        if (swingSpeed > 0.0f) SwingUnits(scene, swingFrame++, swingSpeed);
 
         if (IsWindowResized()) MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
 

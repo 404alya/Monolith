@@ -175,21 +175,24 @@ An **area** is the text before `": "` in a group's name (`"plain: house"` → ar
 | `EDIT_GROUP_DELETE` | `group-delete "<name>"` | every object line of the group (every block of that name), every `group "<name>"` line, and comment lines directly above a deleted line inside the block; `use` lines whose scope holds no other object any more (the move-to-file rule); the paint entries of deleted entities. `material`, `env`, `import`, `paint` (of other entities), `spawn`, `viewpoint`, `fogzone` lines stay. No empty `group` line is left |
 | `EDIT_GROUP_NEW` | `group-new "<name>"` | the selection's whole lines (a `repeat` copy split out first, as move-to-file) into a new block `group "<name>"` at the end of the file that holds them (with the `use` each line had, as move-to-file); `group` / `use` lines left without objects go. Refused: lines of several files, an existing name |
 | `EDIT_GROUP_MOVE` | `group-move "<name>"` | the selection's whole lines to the end of that group's last block (in its file; with the `group` / `use` scope of move-to-file, also across files). Refused: lines of several files in one call |
-| `EDIT_GROUP_DUPLICATE` | `group-duplicate "<name>" "<new>" <dx> <dy> <dz>` | a copy of every object line of the group, shifted, in a new block `group "<new>"` right after the group's last block (before the next `group` line, with the `use` each source line had); each copy a new id |
+| `EDIT_GROUP_DUPLICATE` | `group-duplicate "<name>" "<new>" <dx> <dy> <dz>` | a copy of every object line of the group, shifted, in a new block `group "<new>"` right after the group's last block (before the next `group` line, with the `use` each source line had); each copy a new id. The new `group` line gets the next free id when the source group has one, and its pivot shifted (a relative one as written) |
+| `EDIT_GROUP_PIVOT` | `group-pivot "<name>" <x y z>\|center\|face …\|edge …\|corner …\|remove` | the pivot on the group's first statement, every other statement's removed; a pivot set on a group without an id gives it the next free id ([movable-objects.md](movable-objects.md) §8) |
+| `EDIT_GROUP_ID` | `group-id "<name>" [<n>\|remove]` | the id on the group's first statement (no `n`: the next free one), every other statement's removed; group and line ids are one number space |
 
 - Each is one step (one undo), live, its self-check as move-to-file's where lines move (the entity set the same except the groups: for rename the group name, for new / move the moved objects' group).
-- `group-rename` and `group-delete` change nothing but those lines; the selection follows (delete: empty).
-- Moving, turning and scaling a whole group are the existing `move`, `turn … pivot`, `scale … pivot` on `select group "<name>"`.
+- `group-rename` and `group-delete` change nothing but those lines; the selection follows (delete: empty). A rename keeps the `group` lines' `id` and `pivot` (only the name's bytes change), so game code that finds the group by id keeps finding it.
+- Moving, turning and scaling a whole group are the existing `move`, `turn … pivot`, `scale … pivot` on `select group "<name>"`; the group's written pivot moves with them ([movable-objects.md](movable-objects.md) §8), and `turn` without `pivot` turns a group that writes one about it.
 
 ### 3.3 Keys on a whole-group selection (§3.1)
 
-- **G / Alt+R / S / the gizmo**: already about the selection's centre; unchanged.
-- **R / Shift+R**: turn ±90° about the vertical through the selection's centre (one `EDIT_ROTATE` with `hasPivot`), so the house turns as one; on any other selection as today (each object about its own centre).
+- **G / Alt+R / S / the gizmo**: about the selection's centre; Alt+R and the gizmo about the group's written pivot when one whole group writing one is selected.
+- **R / Shift+R**: turn ±90° about the vertical through the group's written pivot (one whole group writing one), else the selection's centre (one `EDIT_ROTATE` with `hasPivot`), so the house turns as one; on any other selection as today (each object about its own centre, or its line's written pivot).
+- **J / Shift+J**: the group's pivot at the point of its bounds nearest the cursor (relative: `group-pivot "<name>" edge -x -z`) / removed. **Ctrl+I**: the group's id (the id panel's number field). Both need the whole group by name (every statement of it); [movable-objects.md](movable-objects.md) §9.
 - **Ctrl+D**: one `EDIT_GROUP_DUPLICATE` per selected group, shifted one footprint of the whole selection to the right; the new group is named `"<name> 2"` (the next free number); the copies become the selection. On any other selection as today.
 
 ### 3.4 The groups panel (F6, `src/groupspanel.c`)
 
-In spectator mode, F6 opens the panel (the id panel is the model; `UiListDraw`, [ui-design.md](ui-design.md)). Rows: every group by name, sorted by area then name, under an area header row when the area has more than one group: name, object count, file(s), first–last line. Typing filters (name, area, file); ↑ / ↓ / PgUp / PgDn / Home / End select. Keys:
+In spectator mode, F6 opens the panel (the id panel is the model; `UiListDraw`, [ui-design.md](ui-design.md)). Rows: every group by name, sorted by area then name, under an area header row when the area has more than one group: name, object count, file(s), first–last line; in a map with group ids or pivots also the group's `id n` and `pivot`. Typing filters (name, area, file); ↑ / ↓ / PgUp / PgDn / Home / End select. Keys:
 
 | Key | Action |
 |---|---|

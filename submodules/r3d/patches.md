@@ -5299,3 +5299,79 @@ Files: `include/r3d/r3d_lighting.h`, `src/r3d_lighting.c`, `src/modules/r3d_ligh
 The runtime chooses the sizes (`OmniShadowSizes` in `runtime/monolith_scene.c`, under `MS_PATCHED_R3D`): full size while every shadowed point light's full cube fits in 512 MiB, else ~2 cm per texel at the light's reach (range, or the clip box's farthest corner), halving the largest while over the budget; a live edit keeps a light's map only when its size is unchanged.
 
 **Verification.** Against the build before it (machine B, `--shot` 1600 × 900): every viewpoint of every map in `maps/` (22 shots; the maps have at most 2 shadowed point lights, so all stay full size) and a `--reload-test` of the two maps with shadowed point lights: 0 pixels changed; `--dump-boxes` identical for all 4 maps. A scratch copy of `maps/hysteria` with `shadow on` on its 64 room lamps: 65 lights sized into 312 MiB; VRAM +1.15 GiB instead of +4.3 GiB with the old build; the house-door and house-inside shots differ from the old build's full-size cubes by 1–2 pixels (`compare -fuzz 2%`). `check_r3d_shaders.py` on forward, lighting, vfog_radiance and ambient: ok. `./build.sh` and `./build.sh examples` without warnings; the runtime without `MS_PATCHED_R3D` and without `MONOLITH_EDITOR` compiles without warnings; leakcheck OK. Not verified: `./build.sh --win` (no mingw-w64 on machine B); the forward pass's tier samplers with a blended material lit by a smaller-tier light (no map has one; the shader compiles and the binding path is the same as tier 0's). Known limit, unchanged: the arrays never shrink, and a hot reload holds old and new layers (new before old).
+
+## Patch 35: a moving caster redraws every static caster of the shadow maps it reaches (2026-12-05)
+
+**Symptom.** monolith's movable objects (a door turned by game code, `docs/movable-objects.md`) must cast shadows that follow them every frame, but every shadow map they reach is cached from the static scene (sun tiles drawn once per load, point / spot maps once). Without this patch the runtime had to draw those maps again in full on every frame a door moved: on machine A a copy of `maps/monolith` with 20 swinging door groups went from 6.75 to 16.19 ms a frame (+9.4 ms, full runs; shadow maps 7.2 ms + min/max 1.2 ms per frame).
+
+**Cause.** A shadow job always starts with `glClear(GL_DEPTH_BUFFER_BIT)` and draws every caster of its map's `cullMask` (`pass_scene_shadows`), and a light samples one map: there is no way to put a few dynamic casters on top of a cached static depth.
+
+**Change.** An overlay map: a shadow job may start from a copy of another layer of the same array (`r3d_light_shadow_job_t.baseLayer`, 1 + the layer; 0 = clear as before). `pass_scene_shadows` then blits that layer's depth (`r3d_light_copy_shadow_layer`: a second, depth-only read FBO per array, `copyFramebuffer`, `glReadBuffer(GL_NONE)`, `glBlitFramebuffer` NEAREST) instead of clearing, and draws the job's casters on top.
+- API: `R3D_PushLightShadowOver(light, map, base, baseViewProj, updateBase)` (`r3d_light_push_over`): the base's jobs are pushed first, without light data, only when it was never rendered or `updateBase` (from base's own `cullMask`; a directional light with `baseViewProj` as `R3D_PushLightFixedShadow`, NULL = R3D's fit), then the overlay's jobs every call (with `baseLayer`, map's `cullMask`, the base's matrix: directional lights get the base cache's `viewProj`, spot and omni lights compute the same one from the light), and the light data samples the overlay. A pair of other types, tiers or an invalid map falls back to `r3d_light_push` with the base. Implemented with two module flags read by the three per-type push functions (`pushJobsOnly`: jobs, no light data; `pushOverBase`: the jobs' `baseLayer`), so the push code itself is unchanged.
+- A directional array grows by one layer after its first growth (2 layers as before), so an overlay of an 8192 px sun costs one 128 MB layer, not two.
+
+Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_light.h`, `src/modules/r3d_light.c`. No shader changed.
+
+```diff
+--- src/modules/r3d_light.h   r3d_light_shadow_job_t / r3d_light_shadow_array_t
++    int           baseLayer;    // local patch 35: 1 + the layer whose depth this job starts from; 0 = clear
++    GLuint      copyFramebuffer;    // local patch 35: reads a base layer for an overlay job
++void r3d_light_push_over(const R3D_Light* light, const R3D_ShadowMap* map, const R3D_ShadowMap* base, bool updateBase, const Matrix* fixedViewProj);
++void r3d_light_copy_shadow_layer(R3D_LightType type, int tier, int srcLayer, int face);
+--- src/r3d_draw.c   pass_scene_shadows
+         r3d_light_bind_shadow_fbo(job->type, job->shadowTier, job->shadowLayer, job->layerFace);
+-        glClear(GL_DEPTH_BUFFER_BIT);
++        if (job->baseLayer > 0) r3d_light_copy_shadow_layer(job->type, job->shadowTier, job->baseLayer - 1, job->layerFace);
++        else glClear(GL_DEPTH_BUFFER_BIT);
++void R3D_PushLightShadowOver(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase)
++    r3d_light_push_over(&light, &map, &base, updateBase, baseViewProj);
+--- src/modules/r3d_light.c
++static bool pushJobsOnly;     (light_dir_push / light_spot_push / light_omni_push: no light data while set)
++static int pushOverBase;      (their jobs: .baseLayer = pushOverBase)
++void r3d_light_push_over(...)  base jobs (pushJobsOnly), then the overlay with the base's matrix (pushOverBase)
++void r3d_light_copy_shadow_layer(...)  glBlitFramebuffer(GL_DEPTH_BUFFER_BIT) from the base layer's face
+   shadow_array_acquire_layer: a directional array (hasMinMax) grows by 1 after its first growth
+```
+
+The runtime (`runtime/monolith_scene.c`, `SunPushUnits` / `LightPushUnits`, only with `MS_PATCHED_R3D`): with movable units the static maps take `cullMask = R3D_LAYER_01` and the units draw on `R3D_LAYER_02`; a map a unit stands in is pushed with this call (the overlay redrawn when a unit in it moved, the base was drawn or it was last drawn over another tile; else sampled as it is), every other map exactly as before. Overlay maps are loaded when a unit first reaches a map.
+
+**Verification** (machine A, RTX 4050 Laptop, driver 615.71.09). Correctness: `examples/06_doors` shots at 0 / 45 / 90 degrees are pixel-identical to the full-redraw build's (0 px each), the doors opened after 10 closed frames equal the doors open from the first frame (0 px: nothing left at the rest place), its `--check` passes at each angle with no static map drawn again after a pose (sun tiles 1 → 1, light shadows 1 → 1). Every map in `maps/` (no units, so the old path): full `refs.sh` shots and dumps ALL-IDENTICAL against the baseline; screening benches unchanged. Performance (full interleaved pair on the large-map copy with 20 swinging door groups, this session's clock state): full redraw 10.28 ms, overlay 10.06 ms (still: 4.12); one sun-only door: 7.69 → 6.81 ms (still 4.15). The overlay's own floor is a full-layer depth blit plus the full-layer min/max reduction (sun: shadow maps 1.35 + min/max 0.89 ms vs 2.71 + 0.35 for the redraw), and a lamp that moves with its door still needs its static map drawn again every frame, plus the overlay. VRAM: one 8192² DEPTH16 layer (128 MiB) for the sun overlay and one cube per reached shadowed point light (48 MiB at 2048 px); measured peak +405 MiB on the large-map copy (`nvidia-smi`, including the transient copy while the directional array grows from 2 to 3 layers). `./build.sh`, `--win`, the examples (and `--win`, `test`, `lsan`) without warnings. Not done: a scissored overlay (copying and drawing only the light-space rectangle the moved casters cover, and reducing only those min/max tiles), which is where the remaining cost is.
+
+### Patch 35, extension: a scissored overlay (2026-12-06)
+
+**Symptom.** With the overlay as above, a swinging door still cost nearly what a full redraw did (machine A, large-map copy, 20 swinging door groups: 10.06 ms vs 10.28, still 4.12): every overlay draw copied the whole 8192² layer and rebuilt all of its min/max tiles.
+
+**Cause.** The overlay job copied and redrew the whole layer, although only the texels under the casters that moved (where they were and where they are) change; the rest of the overlay still holds the other movable casters as they stand.
+
+**Change.**
+- `r3d_light_shadow_job_t.rect[4]` (texels x, y, w, h; w 0 = the whole layer). `R3D_PushLightShadowOverRect(light, map, base, baseViewProj, updateBase, rect)` (`r3d_light_push_over` with a `Rectangle *rect`, uv 0..1 of the map from its lower left corner): for a directional light whose base is not drawn this frame and whose overlay was drawn before, the overlay job gets that rect in texels (a texel of margin, clamped; an empty rect samples the overlay as it is, without a job); any other case, other light types and `R3D_PushLightShadowOver` keep w 0.
+- `pass_scene_shadows`: an overlay job with a rect blits only that rect (`r3d_light_copy_shadow_layer(…, rect)`) and draws its casters with the scissor test on that rect (off again after the job; the pass now turns the scissor test off at its start, which it already was in practice: `glClear` relies on it).
+- `pass_scene_shadow_minmax`: a layer whose jobs this frame are all rect overlay jobs rebuilds only the whole min/max tiles their rects touch (scissor on both passes: tiles in the second, 2 first-pass texels per tile and axis in the first; the shader is unchanged: each output texel reads only its own 8×8 / 2×2 inputs).
+
+Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_light.h`, `src/modules/r3d_light.c`. No shader changed.
+
+```diff
+--- src/modules/r3d_light.h
++    int           rect[4];      // overlay jobs: the texels x, y, w, h it redraws; w 0 = all
+-void r3d_light_push_over(..., const Matrix* fixedViewProj);
++void r3d_light_push_over(..., const Matrix* fixedViewProj, const Rectangle* rect);
+-void r3d_light_copy_shadow_layer(R3D_LightType type, int tier, int srcLayer, int face);
++void r3d_light_copy_shadow_layer(R3D_LightType type, int tier, int srcLayer, int face, const int rect[4]);
+--- src/modules/r3d_light.c   r3d_light_push_over
++  bool baseDrawn = (base jobs were added this call);
++  if (rect && light->type == R3D_LIGHT_DIR && !baseDrawn && over->rendered) {
++    texel rect = floor/ceil(rect * size) -/+ 1, clamped; empty: r3d_light_push(light, map, false, &baseViewProj); return;
++    pushOverRect = that rect;      (light_dir_push: .rect = pushOverRect)
++  }
+--- src/r3d_draw.c   pass_scene_shadows
++        bool scissor = job->baseLayer > 0 && job->rect[2] > 0;
++        if (scissor) { r3d_driver_enable(GL_SCISSOR_TEST); r3d_driver_set_scissor(rect); }
+         ... the job's casters ...
++        if (scissor) r3d_driver_disable(GL_SCISSOR_TEST);
+--- src/r3d_draw.c   pass_scene_shadow_minmax: per layer, the union of its rect jobs' rects in whole tiles, scissored
++R3DAPI void R3D_PushLightShadowOverRect(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase, Rectangle rect);
+```
+
+The runtime passes the light-space box of the units that moved since the last frame (bounds before and after, `UnitsMovedRect`) for the sun; point and spot overlays stay whole (a cube would need a rectangle per face; its layers are small). A lamp that moves with its own unit skips the overlay in the runtime (its map is drawn again anyway: once from every caster).
+
+**Verification** (machine A). The shots stay those of a full redraw: `examples/06_doors` at 0 / 45 / 90 degrees 0 px against the full-redraw build, `--rest 10` vs `--rest 0` 0 px, `--check` at each angle (no static map drawn again after a pose); doors swinging every frame (`monolith --swing 37`, the doors scene views 1 and 2 and the large-map copy views 1 and 2): 0 px against the full-redraw build and against the first overlay build; a scratch program in which a door group's shadowed lamp moves and then stands while another movable door swings in its range: 0 px against the full-redraw build. Every map in `maps/`: full `refs.sh` shots and dumps ALL-IDENTICAL. Benches (screening, 150 frames, interleaved): 20 swinging door groups 9.88 ms full redraw, 9.90 first overlay, **6.59** scissored (still 3.82); one sun-lit door 7.10 full redraw vs **3.91** (still 3.82); a door with a shadowed lamp 8.40 vs 5.19. Full pair on the final build: still 3.834, swinging 6.612 ms. `./build.sh`, `--win`, examples (and `--win`, `test`, `lsan`) without warnings.

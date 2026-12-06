@@ -2004,6 +2004,7 @@ static int BuildLinux(int argc, char **argv)
             {NULL, "examples/02_existing_project/after.c"},
             {"-DMONOLITH_EDITOR", "examples/03_live_editing/main.c"},
             {NULL, "examples/05_entities/main.c"},
+            {NULL, "examples/06_doors/main.c"},
         };
         for (size_t i = 0; i < NOB_ARRAY_LEN(examples); i++) {
             ENTRY_BEGIN();

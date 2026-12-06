@@ -41,6 +41,6 @@ A drag (moved more than 4 px) commits on release unless a value was typed; a cli
 
 ## Pivot and preview
 
-The pivot is the centre of the selection's world bounds (rounded to 0.1 mm), or one model's origin when it is the whole selection.
+The pivot is the centre of the selection's world bounds (rounded to 0.1 mm), or one model's origin when it is the whole selection. A rotate (ALT+R, the gizmo, its idle frame) turns about the selection's written pivot when it has one (`TurnPivot`: `MapEditSelectionPivot`, a whole group's or one line copy's `pivot`, [movable-objects.md](../movable-objects.md) §8); grab and scale keep the centre.
 
 Each frame the op is built as for the commit, and every object's transform comes from `MapEditPreviewTransform` (the same math `mapedit.c` writes with), so the preview shows what the commit writes. Objects that can't follow (stairs and waffles turned or scaled, turns `MapEditPreviewTransform` refuses, directional lights moved) keep their transform and are named in red in the HUD; lights ignore rotate and scale. Mouse values are rounded to what the HUD shows (mm, 0.01 degree, 0.001) before they are written.

@@ -814,6 +814,14 @@ int main(int argc, char **argv)
         "--shot-hud", "--groups-panel", "part", "--input-script", T("groups-input.txt"));
     RUN("compile-imports", 0, M, "--map", nob_temp_sprintf("%s/imports.map", T("imp-pkg")), "--compile", nob_temp_sprintf("%s/imports.mapb", T("imp-pkg")));
     RUN("dump-entities", 0, M, "--dump-entities", T("entities.txt"), "--map", "tests/models");
+    // Pivots, group ids and movable lines (docs/movable-objects.md): the dumps of tests/pivots (a GPU load with
+    // its units and group records), its compiled map, and a load of that compiled map
+    RUN("dump-pivots", 0, M, "--dump-scene", T("pivots-scene.txt"), "--map", "tests/pivots");
+    RUN("dump-pivots-entities", 0, M, "--dump-entities", T("pivots-entities.txt"), "--map", "tests/pivots");
+    CopyTree("tests/pivots", T("pivots-pkg"));
+    RUN("compile-pivots", 0, M, "--map", "tests/pivots", "--compile", nob_temp_sprintf("%s/pivots.mapb", T("pivots-pkg")));
+    RUN("dump-pivots-compiled", 0, M, "--dump-scene", T("pivots-compiled.txt"), "--map",
+        nob_temp_sprintf("%s/pivots.mapb", T("pivots-pkg")));
     RUN("edit-mode-hud", 0, M, "--shot", T("edit.png"), "--view", "1", "--map", "tests/models", "--shot-hud",
         "--edit-mode", "--select", "36");
     RUN("edit-id-panel", 0, M, "--shot", T("edit-id.png"), "--view", "1", "--map", "tests/models", "--shot-hud",
@@ -1492,6 +1500,10 @@ int main(int argc, char **argv)
         RUN("ex-03-live-editing", 0, nob_temp_sprintf("%s/03_live_editing/live_editing", exDir), "--shot", T("e3.png"));
         RUN("ex-05-entities", 0, nob_temp_sprintf("%s/05_entities/entities", exDir), "--shot", T("e5.png"), "--find",
             "a7d95ba7:0");
+        // 06: the doors swung about their hinges (a movable line's unit, a group's unit made on its first pose)
+        // with the self-check: poses, rays, collisions, the refused group, the static caches untouched
+        RUN("ex-06-doors", 0, nob_temp_sprintf("%s/06_doors/doors", exDir), "--shot", T("e6.png"), "--angle", "45",
+            "--check");
     }
 
     // ---------------------------------------------------------------------------------------------------------

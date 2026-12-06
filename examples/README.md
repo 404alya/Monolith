@@ -9,6 +9,7 @@ own project. Each one has its own README.
 | [`02_existing_project`](02_existing_project/) | A small existing game (own camera, player, objects, lights) before and after integrating a scene, drawn inside the game's own R3D frame, with `MS_Collides` for collision. |
 | [`03_live_editing`](03_live_editing/) | A game that hot-reloads the package monolith is editing, side by side with the editor. |
 | [`05_entities`](05_entities/) | The scene's entities and components (stable ids, transforms, source lines), and a game's own components and systems on top of them; built like an exported game (no hot reload). |
+| [`06_doors`](06_doors/) | Movable objects: a door line marked `movable` and a door group (found by its group id) swung about their hinges with `MS_SetMovablePose` / `MS_SetGroupPose`; shadows, collisions and rays follow. A self-check (`--check`); built like an exported game. |
 
 ## Build
 
@@ -28,7 +29,7 @@ committed.
 
 A game build of the runtime reads only compiled maps (`<name>.mapb`, [docs/compiled-map.md](../docs/compiled-map.md)):
 it has no text parser. So `./build.sh examples` copies `01_minimal/scene/` next to each game-style
-program and compiles its `courtyard.map` there with `build/linux/monolith --compile` (which is why
+program (`06_doors`: its own `scene/`, with the model of `tests/pivots/models`) and compiles its map there with `build/linux/monolith --compile` (which is why
 `./build.sh` comes first, also before `--win`). `03_live_editing` is an editor build and loads
 the text, which it hot-reloads. To open another package with a game-style example, compile it
 first: `build/linux/monolith --map <package> --compile <package>/<name>.mapb`.

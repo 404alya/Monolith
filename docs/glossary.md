@@ -32,6 +32,8 @@ Terms used across these pages, in alphabetical order.
 
 **Group:** a named set of boxes, models, lights and barriers in a map (`group "clearing: camp"`). Requests and the HUD refer to things by group; Ctrl+click selects one.
 
+**Group id:** a stable number for a group, written on its `group` line (`id 40 group "door: east"`): game code finds the group by it (`MS_FindGroupById`), so a rename never breaks the game. Group ids and line ids share one number space, so an id names exactly one line or group ([map-format.md](map-format.md) §2.3).
+
 **Group (in the editor):** the group tools (the groups panel, **F6**, the `group-*` edit-script commands, whole-group **R** / **Ctrl+D**) take a group by its **name**: every `group "<name>"` statement with that name, in any file of the map, is one group. An **area** is the part of a name before `": "` (`"plain: house"` is in area `plain`) ([user-guide.md](user-guide.md), [editor-tools.md](editor-tools.md) §3).
 
 **Hot reload:** the editor watches the map package's files and reloads the map when one changes, keeping the old version loaded while a new one has errors.
@@ -42,9 +44,13 @@ Terms used across these pages, in alphabetical order.
 
 **Map package:** a folder `maps/<name>/` with the `.map` file, `MAP.md`, `ASSETS.md` and the map's shaders, models and textures. Paths inside it are relative, so it can be copied or exported as a whole.
 
+**Movable object, movable line, movable unit:** objects game code moves and turns at run time about their pivot (`MS_SetMovablePose`, `MS_SetGroupPose`): each copy of a line marked `movable`, and any group once a game turns it. They stay out of the merged box meshes and the static caches and cast their shadows dynamically ([movable-objects.md](movable-objects.md)).
+
 **Paint atlas:** the image a material's paint lives in (`textures/paint/<material>.png`; a model part's own material: `textures/paint/<file>_s<N>.png`): each painted box face or model part has a rectangle there, named by a `paint` line of the map; drawn over the material by its paint stage ([painting.md](painting.md)).
 
 **Patch N:** a numbered local change to R3D. Each is described, with the reason and the diff, in `submodules/r3d/patches.md`; features marked "patch N" don't work with an unpatched R3D.
+
+**Pivot:** the point an object or a group turns about, written in the map as a world point (`pivot x y z`) or a point of the object's own box (`pivot edge -x -z`: a door's hinge edge, which follows the door when it is resized, moved or turned); without one, the object's centre (a model: its position) or the group's bounds centre ([map-format.md](map-format.md) §2.2).
 
 **R3D:** the renderer monolith uses, a deferred PBR renderer on top of raylib, vendored in `submodules/r3d`.
 

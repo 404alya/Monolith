@@ -19,6 +19,7 @@ The compiled file holds what the text parser produces, before anything that depe
 | spawn, viewpoints, the map format version (3) | |
 | paint entries (`paint` lines), each resolved to its box or model instance; a material's paint atlas, `paint_filter` and `paint_grid` (the map's `paint.grid` is an env key) | which entries draw (the atlas sizes, the model files' slots and UVs, a box face's grid cells: [painting.md](painting.md) §4.2, §17.2), the paint keys and their table (a face's extent on the grid), the paint shaders, the models' paint meshes |
 | one key per statement (its `id`, or the implicit key from its text) | |
+| each `group` statement's `id` and `pivot`; each copy of a line's `pivot` (as written) and `movable` flag | every pivot resolved to a world point, the group records (one per name), the units of `movable` lines ([movable-objects.md](movable-objects.md)) |
 | the dependency list (every file the map references, also the files model files name) | |
 | the source file's name, size and FNV-1a 64 hash; every map-text file the map was compiled from (the main file and each imported one: name, size, hash, the import line that reached it) | |
 
@@ -35,11 +36,11 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | Offset | Type | Field |
 |---|---|---|
 | 0 | `u8[8]` | magic `89 4D 41 50 42 0D 0A 1A` (`\x89MAPB\r\n\x1a`: not text, and catches a file mangled by newline conversion) |
-| 8 | `u32` | binary-format version, `MS_COMPILED_VERSION` (14; see *Versions* below). Separate from the map format version `MS_FORMAT_VERSION`; bumped whenever a record or section changes |
+| 8 | `u32` | binary-format version, `MS_COMPILED_VERSION` (16; see *Versions* below). Separate from the map format version `MS_FORMAT_VERSION`; bumped whenever a record or section changes |
 | 12 | `u32` | header size (64) |
 | 16 | `u32` | byte-order tag `0x01020304` (a big-endian reader sees `0x04030201` and refuses the file) |
 | 20 | `u32` | map format version of the source (`MS_FORMAT_VERSION`, 3) |
-| 24 | `u32` | section count (21) |
+| 24 | `u32` | section count (24) |
 | 28 | `u32` | offset of the section table |
 | 32 | `u64` | file size in bytes (a truncated file fails here) |
 | 40 | `u64` | FNV-1a 64 of the source `.map` bytes (the main file; `sources[0]` repeats it) |
@@ -75,17 +76,20 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | 20 | fog zones | `f32 min[3], max[3], fade; u32 set; f32 density, start, end, skyAffect; u8 color[4]`: one record per `fogzone` line in map order; `set` says which values the line gives (bit 0 `fog.density`, 1 `fog.color`, 2 `fog.start`, 3 `fog.end`, 4 `fog.skyAffect`; the other values 0), `color` sRGB RGBA. The reader checks them as the parser does (box within the coordinate limit, min ≤ max, `fade` ≥ 0, at least one known bit, each value in its `env` key's range) | 52 |
 | 21 | barriers | `f32 min[3], max[3], rotationDeg[3]; i32 line, file, prim, group, material, copy, part`: one record per `barrier` copy (after `repeat`) in map order, the box **as written** (corners ordered) and its rotation (0 0 0: not turned); the reader rebuilds the world AABB and the turned shape with the parser's code (bits as a text load) and checks finite ordered corners, a finite rotation, the reference (`material`: the `use` active at the line) and map order; barriers count toward the object cap | 64 |
 | 22 | shapes | `u32 kind; f32 min[3], max[3], rotationDeg[3]; i32 line, file, prim, group, material, copy, part`: one record per `shape` copy (after `repeat`) in map order: its kind (`MS_ShapeKind`, 0..5: cube sphere cylinder cone capsule plane), the box **as written** (the box a `block` with the line's numbers makes, corners ordered) and its rotation (0 0 0: not turned); the reader rebuilds the record (world AABB, turned shape, the collider's shape) with the parser's code (bits as a text load) and checks a known kind, finite ordered corners with x and z sizes > 0 and a y size > 0 (a plane: 0), a finite rotation, the reference (`material`: the `use` it is drawn with) and map order; shapes count toward the object cap. Stored as the box rather than the centre and size the design note sketched (64 bytes), so the rebuilt floats are the parser's bit for bit | 68 |
+| 23 | group info | `i32 id, line, file; u32 form; i8 sign[3]; u8 pad; f32 point[3]`: one record per `group` statement, parallel to section 3: its `id n` (0 = none; [movable-objects.md](movable-objects.md) §1.3), its line and file, its `pivot` as written (`form`: `MS_PivotForm`, 0 = none, 1 `pivot x y z`, 2 center, 3 face, 4 edge, 5 corner; `sign`: −1 / 0 / +1 per axis of a relative form; `point`: the point of `pivot x y z`, else 0 0 0; `pad` 0). The reader checks a valid pivot (as many signs as the form names axes, a finite point only for form 1), an id no statement key has, one id per name and one name per id, one pivot per name (statements of one name may repeat the same) | 32 |
+| 24 | pivots | `u32 stmt, copy, form; i8 sign[3]; u8 movable; f32 point[3]`: one record per copy (after `repeat`) of an object line that writes `pivot` or `movable`, sorted by statement, then copy, each at most once: the pivot as written (as in section 23; `point`: `pivot x y z` with the copy's `repeat` shift, the parser's float math), `movable` 0 or 1. Stored as written, not resolved: a model's relative pivot needs its file's bounds, which a compile (a `noGpu` load) doesn't have, so the load resolves every pivot (both inputs, the same code). The reader checks a statement in range that makes no light, the order, a valid pivot, `movable` 0 or 1, and at least one of the two | 28 |
 
 **Turned boxes:** for a box with a box turn record, its `boxes` record holds the box **as written** (the two corners before the turn, ordered), not its world AABB; the reader rebuilds the turned-box record (centre, size, axes) and the AABB with the parser's own code, so the bits match a text load. Every other box is stored as its corners.
 
-**Versions:** the reader reads exactly one binary-format version, 15, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
+**Versions:** the reader reads exactly one binary-format version, 16, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
 
-- another binary-format version: `compiled map version 14; this runtime reads compiled map version 15: compile the map again`;
+- another binary-format version: `compiled map version 15; this runtime reads compiled map version 16: compile the map again`;
 - compiled from an older map format (every file an earlier monolith wrote): `compiled map of map format 2; this runtime reads map format 3: compile the map again`;
 - compiled from a newer map format: `compiled map of map format 4 is newer than this runtime (3): update monolith`.
 
 **Version history** (the versions before 7 are in the git history of this file and of `CM_VERSION`):
 
+- 16 (2026-12-05, pivots, group ids and movable objects, [movable-objects.md](movable-objects.md)): the new sections 23, `group info` (each `group` statement's id, line and pivot), and 24, `pivots` (the copies of lines with `pivot` or `movable`). Every existing `.mapb` must be compiled again.
 - 15 (2026-11-27, shapes, [map-format.md](map-format.md) §2.1 *Shapes*): the new section 22, `shapes`, one record per `shape` copy; paint entries take kind 2 (a shape, `facesOrSlot` its part bits). Every existing `.mapb` must be compiled again.
 - 14 (2026-11-27, barriers, [map-format.md](map-format.md) §2.1 *Barriers*): the new section 21, `barriers`, one record per `barrier` copy. Every existing `.mapb` must be compiled again.
 - 13 (2026-11-25, fog zones, [map-format.md](map-format.md) §2.5): the new section 20, `fog zones`, one record per `fogzone` line. Every existing `.mapb` must be compiled again.

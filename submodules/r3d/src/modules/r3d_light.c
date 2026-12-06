@@ -88,6 +88,8 @@ static void shadow_array_destroy(r3d_light_shadow_array_t *arr) {
     glDeleteTextures(1, &arr->texture);
   if (arr->framebuffer != 0)
     glDeleteFramebuffers(1, &arr->framebuffer);
+  if (arr->copyFramebuffer != 0)
+    glDeleteFramebuffers(1, &arr->copyFramebuffer);
   if (arr->minMaxTexture != 0)
     glDeleteTextures(1, &arr->minMaxTexture);
   if (arr->minMaxFramebuffer != 0)
@@ -182,7 +184,13 @@ static bool shadow_array_expand(r3d_light_shadow_array_t *arr,
 
 static int shadow_array_acquire_layer(r3d_light_shadow_array_t *arr) {
   if (R3D_LIST_EMPTY(arr->freeList)) {
-    if (!shadow_array_expand(arr, (uint32_t)arr->growth)) {
+    // Local patch 35: a directional array grows by one layer after its first
+    // growth (an 8192 px layer is 128 MB; an overlay map adds one)
+    uint32_t growth = (arr->target == GL_TEXTURE_2D_ARRAY && arr->hasMinMax &&
+                       arr->layerCount > 0)
+                          ? 1u
+                          : (uint32_t)arr->growth;
+    if (!shadow_array_expand(arr, growth)) {
       return -1;
     }
   }
@@ -394,6 +402,13 @@ static bool light_volume_screen_ndc(const r3d_light_volume_t *volume,
   return true;
 }
 
+// Local patch 35 (r3d_light_push_over): pushJobsOnly: the push adds its shadow
+// jobs but no light data (the base map of an overlay); pushOverBase: 1 + the
+// base layer the jobs it adds start from instead of a clear (0: a plain push)
+static bool pushJobsOnly;
+static int pushOverBase;
+static int pushOverRect[4];   // and the texels its directional jobs redraw (w 0: all)
+
 static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
                            R3D_Camera camera, double aspect, bool updateShadow,
                            const Matrix *fixedViewProj) {
@@ -431,10 +446,15 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
           .cullMask = map->cullMask,
           .type = light->type,
           .shadowLayer = mapLayer,
+          .baseLayer = pushOverBase,
+          .rect = {pushOverRect[0], pushOverRect[1], pushOverRect[2],
+                   pushOverRect[3]},
       };
 
       R3D_LIST_PUSH(R3D_MOD_LIGHT.listShadowJobs, job);
     }
+    if (pushJobsOnly)
+      return;
 
     data.viewProj = cache->viewProj;
     data.shadowSoftness =
@@ -448,7 +468,8 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
     data.shadowLayer = -1;
   }
 
-  R3D_LIST_PUSH(R3D_MOD_LIGHT.listLightData, data);
+  if (!pushJobsOnly)
+    R3D_LIST_PUSH(R3D_MOD_LIGHT.listLightData, data);
 }
 
 static void light_spot_push(const R3D_Light *light, const R3D_ShadowMap *map,
@@ -483,10 +504,13 @@ static void light_spot_push(const R3D_Light *light, const R3D_ShadowMap *map,
         .cullMask = map->cullMask,
         .type = light->type,
         .shadowLayer = mapLayer,
+        .baseLayer = pushOverBase,
     };
 
     R3D_LIST_PUSH(R3D_MOD_LIGHT.listShadowJobs, job);
   }
+  if (pushJobsOnly)
+    return;
 
   if (R3D_FrustumIntersectsSphere(frustum, volume.center, volume.radius)) {
     Vector2 minNdc, maxNdc;
@@ -561,11 +585,14 @@ static void light_omni_push(const R3D_Light *light, const R3D_ShadowMap *map,
           .shadowLayer = mapLayer,
           .shadowTier = mapTier,
           .layerFace = i,
+          .baseLayer = pushOverBase,
       };
 
       R3D_LIST_PUSH(R3D_MOD_LIGHT.listShadowJobs, job);
     }
   }
+  if (pushJobsOnly)
+    return;
 
   if (R3D_FrustumIntersectsSphere(frustum, light->position, light->range)) {
     r3d_light_volume_t volume = {
@@ -774,6 +801,84 @@ void r3d_light_push(const R3D_Light *light, const R3D_ShadowMap *map,
       R3D_LIST_POP(R3D_MOD_LIGHT.listLightData, &culled);
     }
   }
+}
+
+void r3d_light_push_over(const R3D_Light *light, const R3D_ShadowMap *map,
+                         const R3D_ShadowMap *base, bool updateBase,
+                         const Matrix *fixedViewProj, const Rectangle *rect) {
+  bool ok = map && base && map->handle != base->handle &&
+            map->type == base->type &&
+            R3D_SHADOW_HANDLE_TIER(map->handle) ==
+                R3D_SHADOW_HANDLE_TIER(base->handle) &&
+            light_check_shadow_validity(light, map) &&
+            light_check_shadow_validity(light, base);
+  if (!ok) {
+    r3d_light_push(light, base, updateBase, fixedViewProj);
+    return;
+  }
+
+  // The base: its jobs only (when it is stale), from its own cull mask
+  size_t jobs = R3D_MOD_LIGHT.listShadowJobs->elemCount;
+  pushJobsOnly = true;
+  r3d_light_push(light, base, updateBase, fixedViewProj);
+  pushJobsOnly = false;
+  bool baseDrawn = R3D_MOD_LIGHT.listShadowJobs->elemCount > jobs;
+
+  // The overlay: every call, from a copy of the base's depth, with its matrix
+  // (spot and omni lights compute the same one from the light). A directional
+  // overlay redraws only `rect` (uv 0..1 of the map, a texel of margin) when
+  // the base and the overlay are both drawn already; else all of it
+  int tier = R3D_SHADOW_HANDLE_TIER(base->handle);
+  int layer = R3D_SHADOW_HANDLE_LAYER(base->handle);
+  Matrix baseViewProj = r3d_light_shadow_cache(base->type, tier, layer)->viewProj;
+  const r3d_light_shadow_cache_t *over = r3d_light_shadow_cache(
+      map->type, tier, R3D_SHADOW_HANDLE_LAYER(map->handle));
+  if (rect && light->type == R3D_LIGHT_DIR && !baseDrawn && over->rendered) {
+    int size = light_array(map->type, tier)->size;
+    int x0 = R3D_MAX((int)floorf(rect->x * size) - 1, 0);
+    int y0 = R3D_MAX((int)floorf(rect->y * size) - 1, 0);
+    int x1 = R3D_MIN((int)ceilf((rect->x + rect->width) * size) + 1, size);
+    int y1 = R3D_MIN((int)ceilf((rect->y + rect->height) * size) + 1, size);
+    if (x1 <= x0 || y1 <= y0) {
+      // nothing of the map changes: sample the overlay as it is
+      r3d_light_push(light, map, false, &baseViewProj);
+      return;
+    }
+    pushOverRect[0] = x0;
+    pushOverRect[1] = y0;
+    pushOverRect[2] = x1 - x0;
+    pushOverRect[3] = y1 - y0;
+  }
+  pushOverBase = layer + 1;
+  r3d_light_push(light, map, true,
+                 light->type == R3D_LIGHT_DIR ? &baseViewProj : fixedViewProj);
+  pushOverBase = 0;
+  memset(pushOverRect, 0, sizeof(pushOverRect));
+}
+
+void r3d_light_copy_shadow_layer(R3D_LightType type, int tier, int srcLayer,
+                                 int face, const int rect[4]) {
+  r3d_light_shadow_array_t *arr = light_array(type, tier);
+  int stride = (type == R3D_LIGHT_OMNI) ? 6 : 1;
+
+  if (arr->copyFramebuffer == 0) {
+    glGenFramebuffers(1, &arr->copyFramebuffer);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, arr->copyFramebuffer);
+    glReadBuffer(GL_NONE); // (depth only: complete as a read framebuffer)
+  }
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, arr->copyFramebuffer);
+  glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                            arr->texture, 0, srcLayer * stride + face);
+  int x = 0, y = 0, w = arr->size, h = arr->size;
+  if (rect && rect[2] > 0) {
+    x = rect[0];
+    y = rect[1];
+    w = rect[2];
+    h = rect[3];
+  }
+  glBlitFramebuffer(x, y, x + w, y + h, x, y, x + w, y + h, GL_DEPTH_BUFFER_BIT,
+                    GL_NEAREST);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, arr->framebuffer);
 }
 
 r3d_light_data_t *r3d_light_get(int lightIndex) {

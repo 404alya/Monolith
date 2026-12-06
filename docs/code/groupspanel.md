@@ -6,7 +6,7 @@ F6 in spectator mode, in or out of the edit mode ([editor-tools.md](../editor-to
 
 A group is its **name**: every `group "<name>"` statement with that name, in any file, is one row ([editor-tools.md](../editor-tools.md) 3.1). The rows are sorted by **area** (the text before the first `": "`: `"plain: house"` is in area `plain`; a name without one sorts by itself, before an area of the same text), then by name. An area with more than one group gets a **header row** (the area, its group count and objects) with its groups indented under it.
 
-A group's row: its name (`x9` after it when nine statements share the name), its objects (boxes, models, lights, barriers), the map-text file of its first object (`parts/plain.map`, the main file by its own name) and the first–last line of its objects in that file, or `9 files` when its objects are in several.
+A group's row: its name (`x9` after it when nine statements share the name), its objects (boxes, models, lights, barriers), the map-text file of its first object (`parts/plain.map`, the main file by its own name) and the first–last line of its objects in that file, or `9 files` when its objects are in several. A map with a group id or a group pivot ([movable-objects.md](../movable-objects.md) §1.3) gets one more column: `id 40` and `pivot` when the group writes them (the record by name, `MS_FindGroup`; a map without either keeps the layout it had).
 
 The list is the shared `UiList` widget (`ui.h`): UP / DOWN / PGUP / PGDN / HOME / END move, typing filters (a group's name, which holds its area, and its file; case-insensitive). A header row stays while one of its groups passes.
 

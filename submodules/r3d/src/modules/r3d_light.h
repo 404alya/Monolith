@@ -78,6 +78,10 @@ typedef struct {
     int           shadowLayer;
     int           shadowTier;   // omni size tier (local patch 34), 0 otherwise
     int           layerFace;
+    int           baseLayer;    // local patch 35: 1 + the layer (same array) whose depth this job starts
+                                // from instead of a clear (an overlay over a cached map); 0 = clear
+    int           rect[4];      // local patch 35, overlay jobs: the texels x, y, w, h it redraws (copy and
+                                // casters, scissored; the rest of the layer keeps its content); w 0 = all
 } r3d_light_shadow_job_t;
 
 typedef struct {
@@ -89,6 +93,7 @@ typedef struct {
 
 typedef struct {
     GLuint      framebuffer;
+    GLuint      copyFramebuffer;    // local patch 35: reads a base layer for an overlay job (0 until needed)
     GLuint      texture;        // GL_TEXTURE_2D_ARRAY or GL_TEXTURE_CUBE_MAP_ARRAY handle, 0 until first expand
     GLenum      target;         // GL_TEXTURE_2D_ARRAY (dir/spot) or GL_TEXTURE_CUBE_MAP_ARRAY (omni)
     r3d_list_t* freeList;       // list<int> of currently free layer indices
@@ -162,6 +167,21 @@ void r3d_light_quit(void);
 /* fixedViewProj: directional lights only, caller-fitted shadow matrix (local patch, see
  * patches.md), NULL = R3D's camera-fitted map */
 void r3d_light_push(const R3D_Light* light, const R3D_ShadowMap* map, bool updateShadow, const Matrix* fixedViewProj);
+
+/*
+ * Local patch 35: pushes the light with `map` as an overlay over `base` (same type and size tier):
+ * `base` is rendered first when it was never rendered or updateBase is true (from its own cullMask,
+ * with fixedViewProj for a directional light, else R3D's fit), then `map` every call: a copy of
+ * base's depth with the casters of map's cullMask drawn on top, with base's matrix. The light
+ * samples `map`. An invalid or mismatched pair falls back to r3d_light_push with `base`.
+ */
+void r3d_light_push_over(const R3D_Light* light, const R3D_ShadowMap* map, const R3D_ShadowMap* base, bool updateBase, const Matrix* fixedViewProj, const Rectangle* rect);
+
+/*
+ * Local patch 35: copies face `face` of layer srcLayer into the bound shadow FBO (r3d_light_bind_shadow_fbo
+ * of the same array): the start of an overlay job. rect (texels x, y, w, h; w 0 = the whole layer): only it.
+ */
+void r3d_light_copy_shadow_layer(R3D_LightType type, int tier, int srcLayer, int face, const int rect[4]);
 
 /**/
 r3d_light_data_t* r3d_light_get(int lightIndex);

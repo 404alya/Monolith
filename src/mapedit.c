@@ -138,6 +138,16 @@ typedef struct {
     int rotTok;             // model, box, block: the `rot` key, -1
     int scaleTok, scaleN;   // model: the `scale` key (-1) and its 1 or 3 numbers
     int zTok;               // model: the z of the position
+    // `pivot …` and `movable` (docs/movable-objects.md 1; object lines only): Analyze moves their
+    // tokens behind the line's other tokens (tok[] is then not in line order: every splice is by byte
+    // offset, so the rewrites don't mind), so the primitive's numbers and keys keep their indices
+    int pivotTok, pivotWords;   // the `pivot` key (-1 = none) and the words after it (3 for x y z)
+    unsigned char pivotForm;    // MS_PivotForm (MS_PIVOT_DEFAULT: none written)
+    signed char pivotSign[3];   // a relative form's signs per own axis
+    int pivotPos;               // `pivot x y z`: posTok index of its x (its numbers are positional, shifted
+                                // and split like a position), -1 otherwise
+    int movableTok;             // the `movable` flag, -1 = none
+    int lastEnd;                // the end of the line's last token in line order (where a key is appended)
 } Stmt;
 
 static bool TokIs(const Stmt *st, int i, const char *word)
@@ -224,6 +234,75 @@ static bool CornerPrim(const char *prim) { return strcmp(prim, "box") == 0 || st
 // the kind word, so kw + 1.. are the numbers as after `block`)
 static bool BlockPrim(const char *prim) { return strcmp(prim, "block") == 0 || strcmp(prim, "shape") == 0; }
 
+// The axis word of a relative pivot ("+x" .. "-z"): *axis 0..2, *sign -1 / +1 (the parser's PivotAxis)
+static bool PivotAxisWord(const char *s, int n, int *axis, int *sign)
+{
+    if (n != 2 || (s[0] != '+' && s[0] != '-') || s[1] < 'x' || s[1] > 'z') return false;
+    *axis = s[1] - 'x';
+    *sign = s[0] == '+' ? 1 : -1;
+    return true;
+}
+
+// The words after a `pivot` key at token k (as the parser reads them, docs/movable-objects.md 1.1):
+// `x y z`, `center`, `face ±a`, `edge ±a ±b`, `corner ±x ±y ±z`; *words: how many, *form and sign[] the
+// pivot. False: not a pivot the parser would take
+static bool PivotWordsAt(const Stmt *st, int k, int *words, unsigned char *form, signed char sign[3])
+{
+    sign[0] = sign[1] = sign[2] = 0;
+    if (TokNum(st, k + 1, NULL, NULL)) {
+        if (!TokNum(st, k + 2, NULL, NULL) || !TokNum(st, k + 3, NULL, NULL) || TokNum(st, k + 4, NULL, NULL)) return false;
+        *words = 3;
+        *form = MS_PIVOT_POINT;
+        return true;
+    }
+    static const char *const WORDS[] = { "center", "face", "edge", "corner" };
+    int w = 0;
+    while (w < 4 && !TokIs(st, k + 1, WORDS[w])) w++;
+    if (w == 4) return false;
+    for (int i = 0; i < w; i++) {
+        int a, s;
+        if (k + 2 + i >= st->n || st->tok[k + 2 + i].quoted ||
+            !PivotAxisWord(st->text + st->tok[k + 2 + i].s, st->tok[k + 2 + i].e - st->tok[k + 2 + i].s, &a, &s) || sign[a])
+            return false;
+        sign[a] = (signed char)s;
+    }
+    *words = 1 + w;
+    *form = (unsigned char)(MS_PIVOT_CENTER + w);
+    return true;
+}
+
+// Takes the `pivot …` key and the `movable` flag of an object line out of tok[from ..] (as the parser's
+// TakePivotKeys) and puts their tokens behind the others, so the primitive's numbers and keys keep their
+// indices. A run of them followed by a number (between a primitive's numbers or a key's) is refused.
+static bool TakePivotTokens(Stmt *st, int from, const char **why)
+{
+    LTok taken[8];
+    int nTaken = 0, o = from, pivotAt = -1, movableAt = -1;
+    for (int i = from; i < st->n; ) {
+        int run = 0;
+        if (TokIs(st, i, "pivot")) {
+            if (pivotAt >= 0 || !PivotWordsAt(st, i, &st->pivotWords, &st->pivotForm, st->pivotSign)) {
+                *why = "bad pivot (only one per line: pivot x y z | center | face .. | edge .. | corner ..)";
+                return false;
+            }
+            pivotAt = nTaken;
+            run = 1 + st->pivotWords;
+        } else if (TokIs(st, i, "movable")) {
+            if (movableAt >= 0) { *why = "movable is written twice"; return false; }
+            movableAt = nTaken;
+            run = 1;
+        }
+        if (run == 0) { st->tok[o++] = st->tok[i++]; continue; }
+        if (i + run < st->n && TokNum(st, i + run, NULL, NULL)) { *why = "unexpected line layout (a pivot or movable between numbers)"; return false; }
+        for (int k = 0; k < run; k++) taken[nTaken++] = st->tok[i + k];
+        i += run;
+    }
+    memcpy(st->tok + o, taken, sizeof(LTok) * (size_t)nTaken);
+    st->pivotTok = pivotAt >= 0 ? o + pivotAt : -1;
+    st->movableTok = movableAt >= 0 ? o + movableAt : -1;
+    return true;
+}
+
 static bool Analyze(Stmt *st, const char *text, int len, const char **why)
 {
     st->text = text;
@@ -231,9 +310,14 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
     st->idTok = st->rotTok = st->zTok = st->scaleTok = -1;
     st->scaleN = 0;
     st->reps = st->posCount = 0;
+    st->pivotTok = st->movableTok = st->pivotPos = -1;
+    st->pivotWords = 0;
+    st->pivotForm = MS_PIVOT_DEFAULT;
+    st->pivotSign[0] = st->pivotSign[1] = st->pivotSign[2] = 0;
     memset(st->repN, 0, sizeof(st->repN));
     memset(st->repFrom, 0, sizeof(st->repFrom));
     if (!Tokenize(st)) { *why = "cannot read the line"; return false; }
+    st->lastEnd = st->n > 0 ? st->tok[st->n - 1].e : 0;
     int t = 0;
     for (;;) {
         if (TokIs(st, t, "id")) {
@@ -258,6 +342,7 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
     }
     st->kw = t;
     if (t >= st->n || !TokCopy(st, t, st->prim, sizeof(st->prim))) { *why = "not an object line"; return false; }
+    if (!TokIs(st, t, "light") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
     if (TokIs(st, t, "light")) {
         st->kind = ST_LIGHT;
         int nPos = TokIs(st, t + 1, "dir") ? 0 : 3, nDir = TokIs(st, t + 1, "point") ? 0 : 3;
@@ -294,6 +379,11 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
                 if (!TokNum(st, t + 8 + a, NULL, NULL)) { *why = "bad rot"; return false; }
             st->rotTok = t + 7;
         }
+    }
+    // (a world pivot's numbers last: shifted by `repeat`, moved and split like a position)
+    if (st->pivotForm == MS_PIVOT_POINT) {
+        st->pivotPos = st->posCount;
+        for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = st->pivotTok + 1 + a; st->posAxis[st->posCount++] = a; }
     }
     for (int k = 0; k < st->posCount; k++)
         if (!TokNum(st, st->posTok[k], NULL, NULL)) { *why = "unexpected line layout"; return false; }
@@ -390,11 +480,22 @@ static void RwBuild(Rewrite *w, const Stmt *st, StrBuf *out)
     if (w->pool.oom) out->oom = true;
 }
 
-// Removes tokens [from, to) with the blanks after them (up to the next token)
+// Removes tokens [from, to) (next to each other in the line) with the blanks after them up to the next
+// token of the line, if one follows (by bytes: tok[] may hold a pivot's tokens out of line order)
 static void RwDropTokens(Rewrite *w, const Stmt *st, int from, int to)
 {
-    int e = to < st->n ? st->tok[to].s : st->tok[to - 1].e;
+    int e = st->tok[to - 1].e, p = e;
+    while (p < st->len && (st->text[p] == ' ' || st->text[p] == '\t')) p++;
+    if (p < st->comment && p < st->len) e = p;
     RwStr(w, st->tok[from].s, e, "");
+}
+
+// Removes tokens [from, to) (next to each other in the line) with the blanks before them
+static void RwDropTokensBefore(Rewrite *w, const Stmt *st, int from, int to)
+{
+    int s = st->tok[from].s;
+    while (s > 0 && (st->text[s - 1] == ' ' || st->text[s - 1] == '\t')) s--;
+    RwStr(w, s, st->tok[to - 1].e, "");
 }
 
 // Removes the comment with the blanks before it
@@ -552,6 +653,8 @@ typedef struct {
     int nextId;             // the next free `id`
     Rewrite rw;
     bool refused;           // a refusal was given (its reason is in MS_LastError())
+    int lineEntity;         // an entity of the line being rewritten (a model's relative pivot: LinePivot), -1
+    double turnAbout[3];    // the point the last RwTransform turned about (the op's pivot, the line's, or its centre)
 } Ctx;
 
 // A refusal: the reason goes straight to the last error (MS_SetError) and C->refused is set.
@@ -802,7 +905,7 @@ static void TurnYpr(const double ypr[3], const EditOp *op, const Mat3 *R, double
 static void RwRot(Rewrite *w, const Stmt *st, const double ypr[3], const double nv[3], bool drop, int after)
 {
     if (drop) {
-        if (st->rotTok >= 0) RwStr(w, st->tok[st->rotTok - 1].e, st->tok[st->rotTok + 3].e, "");
+        if (st->rotTok >= 0) RwDropTokensBefore(w, st, st->rotTok, st->rotTok + 4);
         return;
     }
     if (st->rotTok >= 0) {
@@ -884,6 +987,48 @@ static bool SignedPermutation(const Mat3 *m, int src[3])
     return true;
 }
 
+// The signs of a relative pivot after a turn by the signed permutation R (src[]: SignedPermutation's):
+// world axis i was own axis src[i], so the point on the turned box (or bounds) has the sign of that
+// axis times the entry's sign there
+static void PermutedSigns(const Mat3 *R, const int src[3], const signed char sign[3], signed char out[3])
+{
+    for (int i = 0; i < 3; i++) out[i] = (signed char)(R->m[i][src[i]] < 0 ? -sign[src[i]] : sign[src[i]]);
+}
+
+// The axis words of a relative pivot ("-x -z"; in x y z order) into out
+static void PivotAxesText(const signed char sign[3], char *out, int outSize)
+{
+    int p = 0;
+    out[0] = '\0';
+    for (int a = 0; a < 3 && p + 4 < outSize; a++)
+        if (sign[a]) p += snprintf(out + p, (size_t)(outSize - p), "%s%c%c", p ? " " : "", sign[a] < 0 ? '-' : '+', 'x' + a);
+}
+
+// The text of a pivot (`pivot edge -x -z`; a world point with up to 6 decimals, trailing zeros
+// dropped: `pivot 1.5 0 -2`), into out
+static void PivotText(unsigned char form, const signed char sign[3], const double p[3], char *out, int outSize)
+{
+    if (form == MS_PIVOT_POINT) {
+        char tri[3 * NUMBER_MAX];
+        FormatTriple(p, (const int[3]){ 6, 6, 6 }, false, tri, sizeof(tri));
+        snprintf(out, outSize, "pivot %s", tri);
+        return;
+    }
+    char axes[16];
+    PivotAxesText(sign, axes, sizeof(axes));
+    snprintf(out, outSize, "pivot %s%s%s", MsgNameOr(MS_PivotFormName((MS_PivotForm)form)), axes[0] ? " " : "", axes);
+}
+
+// A relative pivot's axis words become sign[] (only when they name other axes or signs)
+static void RwPivotAxes(Rewrite *w, const Stmt *st, const signed char sign[3])
+{
+    if (st->pivotTok < 0 || st->pivotWords < 2 ||
+        (sign[0] == st->pivotSign[0] && sign[1] == st->pivotSign[1] && sign[2] == st->pivotSign[2])) return;
+    char axes[16];
+    PivotAxesText(sign, axes, sizeof(axes));
+    RwStr(w, st->tok[st->pivotTok + 2].s, st->tok[st->pivotTok + st->pivotWords].e, axes);
+}
+
 // The written extents e[] (along the box's own axes: |x1 - x0|.. or a block's sizes) and centre
 // of a box / block line, from its positional numbers vals[]
 static void BoxShape(const Stmt *st, const double *vals, double e[3], double c[3])
@@ -958,12 +1103,53 @@ static void RwBoxTurn(Ctx *C, const Stmt *st, double *vals, const double P[3], b
         RwSteps(w, st, &M);
     }
     RwRot(w, st, ypr, nv, plain, st->kw + 6);
+    // A box written plain again has the world's axes as its own: a relative pivot's axis words follow
+    // its turn, so they name the same point of it (docs/code/mapedit.md "Pivots")
+    if (plain && st->pivotForm >= MS_PIVOT_FACE) {
+        Mat3 R = MatYpr(nv[0], nv[1], nv[2]);
+        signed char ns[3];
+        PermutedSigns(&R, src, st->pivotSign, ns);
+        RwPivotAxes(w, st, ns);
+    }
+}
+
+// The world point of the line's written pivot for the numbers vals[] (the line's own, or one copy's
+// world numbers): `pivot x y z` as they say; a relative one on the box / block / shape / barrier's own
+// box (its centre, extents and `rot`), on a model as the scene resolved it (its file's bounds) moved with
+// the model's position. False: none written (or a relative one on a stairs / waffle line, or a model
+// the scene has no entity of)
+static bool LinePivot(const Ctx *C, const Stmt *st, const double *vals, double out[3])
+{
+    if (st->pivotForm == MS_PIVOT_DEFAULT) return false;
+    if (st->pivotForm == MS_PIVOT_POINT) {
+        memcpy(out, vals + st->pivotPos, sizeof(double) * 3);
+        return true;
+    }
+    if (st->kind == ST_BOX && (CornerPrim(st->prim) || BlockPrim(st->prim))) {
+        double e[3], c[3], ypr[3];
+        BoxShape(st, vals, e, c);
+        Mat3 R = ModelRot(st, ypr);
+        for (int i = 0; i < 3; i++) {
+            out[i] = c[i];
+            for (int a = 0; a < 3; a++) out[i] += st->pivotSign[a] * e[a] * 0.5 * R.m[i][a];
+        }
+        return true;
+    }
+    int e = C->lineEntity;
+    if (st->kind != ST_MODEL || e < 0 || e >= scene->entityCount || scene->entityObjects[e].kind != MS_OBJ_MODEL) return false;
+    // (a model's pivot keeps its offset from the position: every copy is the same model, shifted)
+    const MS_ModelInstance *m = &scene->models[scene->entityObjects[e].index];
+    const Vector3 p = scene->entityPivots[e].point;
+    const double off[3] = { (double)p.x - (double)m->position.x, (double)p.y - (double)m->position.y, (double)p.z - (double)m->position.z };
+    for (int a = 0; a < 3; a++) out[a] = vals[a] + round(off[a] * 1e4) / 1e4;
+    return true;
 }
 
 // EDIT_ROTATE, EDIT_SET_ROTATION, EDIT_SCALE, EDIT_SIZE on a box / block / model line: vals[]
 // (positional numbers: the line's own (whole) or one copy's world numbers) become the new ones
 // (the caller writes them); everything else is spliced into C->rw. False with the refusal in MS_LastError().
-static bool RwTransform(Ctx *C, const Stmt *st, double *vals, bool whole)
+// A world pivot's numbers are left to RwTransform (PivotFollow).
+static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
 {
     const EditOp *op = C->op;
     Rewrite *w = &C->rw;
@@ -988,6 +1174,10 @@ static bool RwTransform(Ctx *C, const Stmt *st, double *vals, bool whole)
     else memcpy(own, vals, sizeof(own));
     double P[3];
     memcpy(P, op->hasPivot ? op->pivot : own, sizeof(P));
+    // (a global turn without a pivot: about the line's written pivot when it has one, docs/movable-objects.md 8;
+    // every copy about its own, so the `repeat` steps stay)
+    if (!op->hasPivot && op->kind == EDIT_ROTATE && !op->local) LinePivot(C, st, vals, P);
+    memcpy(C->turnAbout, P, sizeof(P));
     bool steps = whole && op->hasPivot && op->kind != EDIT_SET_ROTATION;  // the line's layout turns / scales with it
 
     if (turn) {
@@ -1085,6 +1275,76 @@ static bool RwTransform(Ctx *C, const Stmt *st, double *vals, bool whole)
             if (S[a] != TokValue(st, sz + a)) RwNumber(w, st, sz + a, S[a], NumDecimals(st, sz + a));
         }
     }
+    return true;
+}
+
+// R0 diag(f) R0^T v: v scaled by f[i] along the own axes of the rotation R0
+static void ScaleOwn(const Mat3 *R0, const double f[3], const double v[3], double out[3])
+{
+    double l[3];
+    for (int i = 0; i < 3; i++) l[i] = (R0->m[0][i] * v[0] + R0->m[1][i] * v[1] + R0->m[2][i] * v[2]) * f[i];
+    MatVec(R0, l, out);
+}
+
+// RwTransformObj, and a world pivot (`pivot x y z`, vals[pivotPos..]) goes where the object takes it
+// (docs/movable-objects.md 8): a turn orbits it as the object turns (the op's pivot, or the line's own:
+// then it stays; a local turn or a set rotation about the object's centre / origin), a scale or a
+// resize maps it as the object's own frame is scaled (about the scale's pivot, along the object's axes)
+static bool RwTransform(Ctx *C, const Stmt *st, double *vals, bool whole)
+{
+    const EditOp *op = C->op;
+    int pp = st->pivotPos;
+    double p0[3], c0[3], e0[3] = { 0, 0, 0 }, ypr0[3];
+    bool box = st->kind == ST_BOX && CornerPrim(st->prim), block = st->kind == ST_BOX && BlockPrim(st->prim);
+    if (pp >= 0) {
+        memcpy(p0, vals + pp, sizeof(p0));
+        if (box || block) BoxShape(st, vals, e0, c0);
+        else memcpy(c0, vals, sizeof(c0));     // (a model: its position)
+    }
+    Mat3 R0 = ModelRot(st, ypr0);
+    if (!RwTransformObj(C, st, vals, whole)) return false;
+    if (pp < 0) return true;
+
+    double p1[3], d[3] = { p0[0] - c0[0], p0[1] - c0[1], p0[2] - c0[2] };
+    if (op->kind == EDIT_ROTATE && !op->local) {
+        const double *P = C->turnAbout;
+        Mat3 M = OpRotation(op);
+        double q[3] = { p0[0] - P[0], p0[1] - P[1], p0[2] - P[2] };
+        MatVec(&M, q, q);
+        for (int a = 0; a < 3; a++) p1[a] = P[a] + q[a];
+    } else if (op->kind == EDIT_ROTATE || op->kind == EDIT_SET_ROTATION) {
+        // about the object's own centre / origin, by the world turn W = R1 R0^T it gets
+        double nv[3];
+        Mat3 M = OpRotation(op), R0t;
+        TurnYpr(ypr0, op, &M, nv);
+        Mat3 R1 = op->kind == EDIT_ROTATE ? MatMul(R0, M) : MatYpr(nv[0], nv[1], nv[2]);
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R0t.m[i][j] = R0.m[j][i];
+        Mat3 W = MatMul(R1, R0t);
+        MatVec(&W, d, d);
+        for (int a = 0; a < 3; a++) p1[a] = c0[a] + d[a];
+    } else {
+        // a scale (about the op's pivot, or each object's own centre / origin) or a resize (about the
+        // centre): the centre's new place, the factors along the object's own axes
+        double f[3] = { 1, 1, 1 }, c1[3];
+        memcpy(c1, c0, sizeof(c1));
+        if (op->kind == EDIT_SCALE) {
+            const double *F = op->factor;
+            bool about = st->kind == ST_BOX || !op->local;
+            if (about) {
+                const double *P = op->hasPivot ? op->pivot : c0;
+                for (int a = 0; a < 3; a++) c1[a] = P[a] + F[a] * (c0[a] - P[a]);
+            }
+            bool turned = ypr0[0] != 0.0 || ypr0[1] != 0.0 || ypr0[2] != 0.0;
+            if (st->kind == ST_MODEL || turned) ModelAxisFactors(ypr0, op, f);
+            else memcpy(f, F, sizeof(f));
+        } else
+            for (int a = 0; a < 3; a++)
+                if (op->size[a] != 0.0 && e0[a] != 0.0) f[a] = op->size[a] / e0[a];
+        double v[3];
+        ScaleOwn(&R0, f, d, v);
+        for (int a = 0; a < 3; a++) p1[a] = c1[a] + v[a];
+    }
+    memcpy(vals + pp, p1, sizeof(p1));
     return true;
 }
 
@@ -1409,6 +1669,7 @@ static bool EditStatement(Ctx *C, Patch *P, const StmtSel *S, const Stmt *st, Li
     EditOpKind k = C->op->kind;
     StrBuf *out = &o->text;
     bool all = S->selCopies == S->copies;
+    C->lineEntity = S->firstEntity;
     if (k == EDIT_DUPLICATE) {
         SbAdd(out, st->text, st->len);
         if (all) {
@@ -1637,6 +1898,92 @@ static bool IdRemoveLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt
         PatchWhat(P, "id %d removed from line %s%s%d (%d object%s, now implicit)%s", lastId, LINE_AT(lastFile, lastLine), lastCount,
                   lastCount == 1 ? "" : "s", kept);
     else PatchWhat(P, "ids removed from %d lines (%d objects, now implicit)%s", changed, objects, kept);
+    return true;
+}
+
+// The selected objects of a statement whose line stays as it is: in the selection after (their ids don't change)
+static void KeepSelection(Patch *P, const StmtSel *S)
+{
+    for (int i = 0; i < S->entityCount; i++) {
+        int e = S->firstEntity + i;
+        MS_EntityId *id = S->copySel[scene->entitySources[e].copy] ? MS_PUSH(P->sel, P->selCount, P->selCap) : NULL;
+        if (id) *id = scene->entityIds[e];
+    }
+}
+
+// EDIT_PIVOT / EDIT_MOVABLE on the selected statements (sorted by line): the `pivot` key added,
+// replaced or removed, or the `movable` flag added or removed, on each whole line (a `repeat` line is
+// not split: the key is the line's, each copy's pivot shifted with it), and an `id n` on a line without
+// one (its objects keep their identity). Lights take neither (docs/movable-objects.md 1.1)
+static bool PivotLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
+{
+    const EditOp *op = C->op;
+    bool pivot = op->kind == EDIT_PIVOT;
+    if (pivot && op->pivotForm >= MS_PIVOT_FORM_COUNT) return Refuse(C, "pivot: not a pivot");
+    if (pivot && op->pivotForm == MS_PIVOT_POINT)
+        for (int a = 0; a < 3; a++)
+            if (!isfinite(op->pivot[a]) || fabs(op->pivot[a]) > 1e6) return Refuse(C, "pivot: point out of range");
+    int changed = 0, objects = 0, lastLine = 0, lastFile = 0;
+    for (int k = 0; k < ssCount; k++) {
+        const StmtSel *S = &ss[k];
+        PFile *F = PatchFile(P, S->file);
+        if (!F || S->line < 1 || S->line > F->lineCount) return Refuse(C, "line %s%s%d is not in the file", LINE_AT(S->file, S->line));
+        const LineSpan *ls = &F->lines[S->line - 1];
+        const char *bad;
+        if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) return Refuse(C, "line %s%s%d: %s", LINE_AT(S->file, S->line), bad);
+        if (CopyCount(st) != S->copies) return Refuse(C, "line %s%s%d: the copies don't match the loaded map", LINE_AT(S->file, S->line));
+        if (st->kind == ST_LIGHT)
+            return Refuse(C, "line %s%s%d: a light turns with its group: it takes no pivot or movable", LINE_AT(S->file, S->line));
+        Rewrite *w = &C->rw;
+        RwReset(w);
+        if (pivot) {
+            // the point as the line writes it: copy 0's (a world point of a selected copy: its repeat shift off)
+            double p[3] = { op->pivot[0], op->pivot[1], op->pivot[2] };
+            if (op->pivotForm == MS_PIVOT_POINT && op->pivotOfCopy && st->reps > 0) {
+                int c = 0, g[3];
+                while (c < S->copies - 1 && !S->copySel[c]) c++;
+                CopyIndices(st, c, g);
+                for (int r = 0; r < st->reps; r++)
+                    for (int a = 0; a < 3; a++) p[a] -= g[r] * st->repD[r][a];
+                for (int a = 0; a < 3; a++) p[a] = Written(p[a]);
+            }
+            char text[4 * NUMBER_MAX + 32];
+            PivotText(op->pivotForm, op->pivotSign, p, text + 1, sizeof(text) - 1);
+            text[0] = ' ';
+            // (the line has that pivot already: the same form and signs, or the same numbers as written)
+            bool same = st->pivotForm == op->pivotForm && memcmp(st->pivotSign, op->pivotSign, 3) == 0;
+            for (int a = 0; same && op->pivotForm == MS_PIVOT_POINT && a < 3; a++)
+                same = SameNumber(TokValue(st, st->pivotTok + 1 + a), p[a], 6);
+            if (same) { KeepSelection(P, S); continue; }
+            if (op->pivotForm == MS_PIVOT_DEFAULT) RwDropTokensBefore(w, st, st->pivotTok, st->pivotTok + 1 + st->pivotWords);
+            else if (st->pivotTok >= 0) RwStr(w, st->tok[st->pivotTok].s, st->tok[st->pivotTok + st->pivotWords].e, text + 1);
+            else RwStr(w, st->lastEnd, st->lastEnd, text);
+        } else {
+            if ((st->movableTok >= 0) == op->movable) { KeepSelection(P, S); continue; }
+            if (op->movable) RwStr(w, st->lastEnd, st->lastEnd, " movable");
+            else RwDropTokensBefore(w, st, st->movableTok, st->movableTok + 1);
+        }
+        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        if (st->idTok < 0) RwId(w, st, id);
+        for (int i = 0; i < S->entityCount; i++)
+            if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
+        LineOut *o = OutFor(F, S->line);
+        if (!o) return Refuse(C, "out of memory");
+        RwBuild(w, st, &o->text);
+        if (w->oom || o->text.oom) return Refuse(C, "out of memory");
+        changed++;
+        objects += S->entityCount;
+        lastLine = S->line;
+        lastFile = S->file;
+    }
+    if (changed == 0)
+        return Refuse(C, pivot ? "pivot: every selected line has that pivot already" : op->movable ? "movable: every selected line is movable already"
+                                                                                                : "movable: no selected line is movable");
+    char text[4 * NUMBER_MAX + 32] = "";
+    if (pivot) PivotText(op->pivotForm, op->pivotSign, op->pivot, text, sizeof(text));
+    const char *what = pivot ? (op->pivotForm == MS_PIVOT_DEFAULT ? "pivot removed" : text) : op->movable ? "movable" : "movable removed";
+    if (changed == 1) PatchWhat(P, "%s on line %s%s%d (%d object%s)", what, LINE_AT(lastFile, lastLine), objects, objects == 1 ? "" : "s");
+    else PatchWhat(P, "%s on %d lines (%d objects)", what, changed, objects);
     return true;
 }
 
@@ -2513,20 +2860,64 @@ static bool SpanEq(Span a, Span b)
     return a.n == b.n && memcmp(a.s, b.s, (size_t)a.n) == 0;
 }
 
-// Line l (0-based) of F as a scope statement: 1 `group "name"`, 2 `use "name"` (`use "default"`: the
-// name none), 0 anything else; *name the quoted name
+// A `group` statement's tokens, `[id n] group "name" [pivot …]` (docs/movable-objects.md 1.3): its id
+// (idTok -1: none), the quoted name's token, its pivot (pivotTok -1: none; its form, signs and words)
+typedef struct {
+    int idTok, id, nameTok;
+    int pivotTok, pivotWords;
+    unsigned char form;
+    signed char sign[3];
+} GLine;
+
+// The tokenized line st as a `group` statement into *g; false when it is none
+static bool GroupLineAt(const Stmt *st, GLine *g)
+{
+    *g = (GLine){ .idTok = -1, .pivotTok = -1 };
+    int k = 0;
+    if (TokIs(st, 0, "id")) {
+        if (!TokInt(st, 1, &g->id)) return false;
+        g->idTok = 0;
+        k = 2;
+    }
+    if (!TokIs(st, k, "group") || k + 1 >= st->n || !st->tok[k + 1].quoted) return false;
+    g->nameTok = k + 1;
+    if (k + 2 == st->n) return true;
+    if (!TokIs(st, k + 2, "pivot") || !PivotWordsAt(st, k + 2, &g->pivotWords, &g->form, g->sign) ||
+        k + 3 + g->pivotWords != st->n) return false;
+    g->pivotTok = k + 2;
+    return true;
+}
+
+// Line l (0-based) of F as a `group` statement (tokenized into st): true with *g filled
+static bool GroupLineOf(const PFile *F, int l, Stmt *st, GLine *g)
+{
+    const char *s = F->text + F->lines[l].start;
+    int len = F->lines[l].contentEnd - F->lines[l].start, i = 0;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (len - i < 5 || (memcmp(s + i, "group", 5) != 0 && memcmp(s + i, "id", 2) != 0)) return false;
+    st->text = s;
+    st->len = len;
+    return Tokenize(st) && GroupLineAt(st, g);
+}
+
+// Line l (0-based) of F as a scope statement: 1 `[id n] group "name" [pivot …]`, 2 `use "name"` (`use
+// "default"`: the name none), 0 anything else; *name the quoted name
 static int ScopeLine(const PFile *F, int l, Stmt *st, Span *name)
 {
     const char *s = F->text + F->lines[l].start;
     int len = F->lines[l].contentEnd - F->lines[l].start, i = 0;
     while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
-    if (len - i < 4 || (memcmp(s + i, "group", 5) != 0 && memcmp(s + i, "use", 3) != 0)) return 0;
+    if (len - i < 4 || (memcmp(s + i, "group", 5) != 0 && memcmp(s + i, "use", 3) != 0 && memcmp(s + i, "id", 2) != 0)) return 0;
     st->text = s;
     st->len = len;
-    if (!Tokenize(st) || st->n != 2 || !st->tok[1].quoted) return 0;
+    if (!Tokenize(st)) return 0;
+    GLine g;
+    if (GroupLineAt(st, &g)) {
+        *name = (Span){ s + st->tok[g.nameTok].s + 1, st->tok[g.nameTok].e - st->tok[g.nameTok].s - 2 };
+        return 1;
+    }
+    if (st->n != 2 || !st->tok[1].quoted || !TokIs(st, 0, "use")) return 0;
     *name = (Span){ s + st->tok[1].s + 1, st->tok[1].e - st->tok[1].s - 2 };
-    if (TokIs(st, 0, "group")) return 1;
-    if (!TokIs(st, 0, "use")) return 0;
     if (name->n == 7 && memcmp(name->s, "default", 7) == 0) name->n = -1;
     return 2;
 }
@@ -2625,9 +3016,32 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         if (kind == 1) tg = name;
         else if (kind == 2) tu = name;
     }
-    // The source in order: the scope at each moved line (written before it where the target's differs),
-    // and per scope line the moved and the other objects in its scope
+    // Per scope line of the source: the moved and the other objects in its scope (the object lines
+    // from the scene)
     int curGroup = -1, curUse = -1, firstMoved = -1, movedLines = 0, objects = 0;
+    {
+        bool *objLine = calloc((size_t)F->lineCount + 1, sizeof(bool));
+        if (!objLine) { Refuse(C, "out of memory"); goto done; }
+        for (int e = 0; e < scene->entityCount; e++) {
+            const MS_Source *s = &scene->entitySources[e];
+            if (s->file == src && s->line >= 1 && s->line <= F->lineCount) objLine[s->line - 1] = true;
+        }
+        for (int l = 0; l < F->lineCount; l++) {
+            int kind = ScopeLine(F, l, st, &name);
+            if (kind == 1) curGroup = l;
+            else if (kind == 2) curUse = l;
+            if (!objLine[l]) continue;
+            int *counter = moved[l] ? movedIn : otherIn;
+            if (curGroup >= 0) counter[curGroup]++;
+            if (curUse >= 0) counter[curUse]++;
+        }
+        free(objLine);
+    }
+    // The source in order: the scope at each moved line, written before it where the target's differs. A
+    // `group` statement that goes (no other object in its scope) and writes an id or a pivot is written
+    // whole, so the group keeps them (docs/movable-objects.md 1.3)
+    curGroup = curUse = -1;
+    int keysWritten = -1;       // (the statement written whole last)
     for (int l = 0; l < F->lineCount; l++) {
         int kind = ScopeLine(F, l, st, &name);
         if (kind == 1) { g = name; curGroup = l; }
@@ -2635,15 +3049,24 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         if (!moved[l]) continue;
         if (firstMoved < 0) firstMoved = l;
         movedLines++;
-        if (!SpanEq(g, tg)) {
+        GLine gl;
+        bool keys = curGroup >= 0 && curGroup != keysWritten && movedIn[curGroup] > 0 && otherIn[curGroup] == 0 &&
+                    GroupLineOf(F, curGroup, st, &gl) && (gl.idTok >= 0 || gl.pivotTok >= 0);
+        if (!SpanEq(g, tg) || keys) {
             if (g.n < 0) {
                 Refuse(C, "move-to-file: line %s%s%d is in no group, but the end of %s is in group \"%.*s\" (a line can't "
                           "leave a group there)", LINE_AT(src, l + 1), target, tg.n, tg.s);
                 goto done;
             }
-            SbStr(&body, "group \"");
-            SbAdd(&body, g.s, g.n);
-            SbStr(&body, "\"\n");
+            if (keys) {
+                SbAdd(&body, F->text + F->lines[curGroup].start, F->lines[curGroup].contentEnd - F->lines[curGroup].start);
+                SbStr(&body, "\n");
+                keysWritten = curGroup;
+            } else {
+                SbStr(&body, "group \"");
+                SbAdd(&body, g.s, g.n);
+                SbStr(&body, "\"\n");
+            }
             tg = g;
         }
         if (!SpanEq(u, tu)) {
@@ -2657,26 +3080,6 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         SbStr(&body, "\n");
     }
     for (int k = 0; k < ssCount; k++) objects += ss[k].entityCount;
-    // (objects per scope line: a second walk, the object lines from the scene)
-    {
-        bool *objLine = calloc((size_t)F->lineCount + 1, sizeof(bool));
-        if (!objLine) { Refuse(C, "out of memory"); goto done; }
-        for (int e = 0; e < scene->entityCount; e++) {
-            const MS_Source *s = &scene->entitySources[e];
-            if (s->file == src && s->line >= 1 && s->line <= F->lineCount) objLine[s->line - 1] = true;
-        }
-        curGroup = curUse = -1;
-        for (int l = 0; l < F->lineCount; l++) {
-            int kind = ScopeLine(F, l, st, &name);
-            if (kind == 1) curGroup = l;
-            else if (kind == 2) curUse = l;
-            if (!objLine[l]) continue;
-            int *counter = moved[l] ? movedIn : otherIn;
-            if (curGroup >= 0) counter[curGroup]++;
-            if (curUse >= 0) counter[curUse]++;
-        }
-        free(objLine);
-    }
     if (body.oom) { Refuse(C, "out of memory"); goto done; }
     if (body.len > 0) body.s[--body.len] = '\0';        // (the last line's break: the hunks add it)
 
@@ -2873,7 +3276,8 @@ static bool ShapeAdd(Ctx *C, Patch *P)
 static bool IsGroupOp(const EditOp *op)
 {
     return op->kind == EDIT_GROUP_RENAME || op->kind == EDIT_GROUP_DELETE || op->kind == EDIT_GROUP_NEW ||
-           op->kind == EDIT_GROUP_MOVE || op->kind == EDIT_GROUP_DUPLICATE;
+           op->kind == EDIT_GROUP_MOVE || op->kind == EDIT_GROUP_DUPLICATE || op->kind == EDIT_GROUP_PIVOT ||
+           op->kind == EDIT_GROUP_ID;
 }
 
 // A name a `group` line can hold: not empty, no '"', no control character
@@ -3021,6 +3425,295 @@ static int BlockInsertLine(const PFile *F, int file, int g, const bool *skip, St
         if (s->file == file && s->line - 1 > at && s->line - 1 < end && !(skip && skip[s->line - 1])) at = s->line - 1;
     }
     return at;
+}
+
+// --- Group ids and pivots (docs/movable-objects.md 1.3, 8) --------------------------------------------
+
+// The group statement gl (tokenized in st) is one of group `name`
+static bool GroupLineIs(const Stmt *st, const GLine *gl, const char *name)
+{
+    int n = st->tok[gl->nameTok].e - st->tok[gl->nameTok].s - 2;
+    return (int)strlen(name) == n && memcmp(st->text + st->tok[gl->nameTok].s + 1, name, (size_t)n) == 0;
+}
+
+// The pivot written on a statement of group `name` as the text a copy of the group shifted by delta[]
+// gets (`pivot 7 0 -4`: the point shifted; a relative one as written), "" when none writes one
+static void GroupPivotSource(const Patch *P, const char *name, Stmt *st, const double delta[3], char *out, int outSize)
+{
+    out[0] = '\0';
+    GLine gl;
+    for (int f = 0; f < P->fileCount; f++) {
+        const PFile *F = &P->files[f];
+        if (F->create) continue;
+        for (int l = 0; l < F->lineCount; l++) {
+            if (!GroupLineOf(F, l, st, &gl) || gl.pivotTok < 0 || !GroupLineIs(st, &gl, name)) continue;
+            if (gl.form != MS_PIVOT_POINT) { PivotText(gl.form, gl.sign, NULL, out, outSize); return; }
+            char v[3][NUMBER_MAX];
+            for (int a = 0; a < 3; a++) {
+                int k = gl.pivotTok + 1 + a;
+                FormatNum(TokValue(st, k) + delta[a], NumDecimals(st, k), v[a], sizeof(v[a]));
+            }
+            snprintf(out, outSize, "pivot %s %s %s", v[0], v[1], v[2]);
+            return;
+        }
+    }
+}
+
+// Per group record (scene->groupRecords): every object of it is in sel[] (its lights count only when it
+// has nothing else: they can't be selected in the editor). Heap (at least one entry); NULL: out of memory
+static bool *WholeGroupRecords(const MS_ObjRef *sel, int selCount)
+{
+    int n = scene->groupRecordCount, ec = scene->entityCount;
+    bool *whole = calloc((size_t)(n > 0 ? n : 1), sizeof(bool)), *in = calloc((size_t)(ec > 0 ? ec : 1), sizeof(bool));
+    if (!whole || !in) { free(whole); free(in); return NULL; }
+    for (int i = 0; i < selCount; i++) {
+        int e = MS_ObjectEntity(scene, sel[i]);
+        if (e >= 0) in[e] = true;
+    }
+    for (int g = 0; g < n; g++) {
+        const MS_Group *G = &scene->groupRecords[g];
+        int others = 0, othersIn = 0, all = 0, allIn = 0;
+        for (int k = 0; k < G->entityCount; k++) {
+            int e = scene->groupEntityList[G->entityFirst + k];
+            bool light = scene->entityObjects[e].kind == MS_OBJ_LIGHT;
+            all++;
+            allIn += in[e];
+            others += !light;
+            othersIn += !light && in[e];
+        }
+        whole[g] = others > 0 ? othersIn == others : all > 0 && allIn == all;
+    }
+    free(in);
+    return whole;
+}
+
+// The written pivot of the selection, when it has one (docs/movable-objects.md 8): the selection's
+// objects are every object of one group (WholeGroupRecords) with a written pivot (*group: it), or all of
+// one copy of a line with a written pivot (*group -1). False: none (the callers use their own default)
+int MapEditWholeGroup(const MS_ObjRef *sel, int selCount)
+{
+    if (selCount <= 0 || !scene->groupRecordOf) return -1;
+    // (every selected object in one group, and as many of its objects selected as it has: a selection
+    // holds each object once; lights count only when the group has nothing else. Nothing allocated: the
+    // edit mode asks every frame)
+    int g = -1, selected = 0, selLights = 0;
+    for (int i = 0; i < selCount; i++) {
+        const MS_Ref *r = MS_ObjectEntity(scene, sel[i]) >= 0 ? MS_ObjectRef(scene, sel[i]) : NULL;
+        int rec = r && r->group >= 0 && r->group < scene->groupCount ? scene->groupRecordOf[r->group] : -1;
+        if (rec < 0 || (g >= 0 && rec != g)) return -1;
+        g = rec;
+        if (sel[i].kind == MS_OBJ_LIGHT) selLights++;
+        else selected++;
+    }
+    const MS_Group *G = &scene->groupRecords[g];
+    int others = 0;
+    for (int k = 0; k < G->entityCount; k++) others += scene->entityObjects[scene->groupEntityList[G->entityFirst + k]].kind != MS_OBJ_LIGHT;
+    bool whole = others > 0 ? selected == others : selLights == G->entityCount;
+    return whole ? g : -1;
+}
+
+static bool SelectionWrittenPivot(const MS_ObjRef *sel, int selCount, double out[3], int *group)
+{
+    *group = -1;
+    if (selCount <= 0 || !scene->entityPivots) return false;
+    int found = MapEditWholeGroup(sel, selCount);
+    if (found >= 0 && scene->groupRecords[found].pivot.written) {
+        Vector3 p = scene->groupRecords[found].pivot.point;
+        out[0] = round((double)p.x * 1e6) / 1e6;
+        out[1] = round((double)p.y * 1e6) / 1e6;
+        out[2] = round((double)p.z * 1e6) / 1e6;
+        *group = found;
+        return true;
+    }
+    int e0 = MS_ObjectEntity(scene, sel[0]);
+    if (e0 < 0 || !scene->entityPivots[e0].written) return false;
+    for (int i = 1; i < selCount; i++) {
+        int e = MS_ObjectEntity(scene, sel[i]);
+        if (e < 0 || scene->entitySources[e].prim != scene->entitySources[e0].prim ||
+            scene->entitySources[e].copy != scene->entitySources[e0].copy) return false;
+    }
+    Vector3 p = scene->entityPivots[e0].point;
+    out[0] = round((double)p.x * 1e4) / 1e4;
+    out[1] = round((double)p.y * 1e4) / 1e4;
+    out[2] = round((double)p.z * 1e4) / 1e4;
+    return true;
+}
+
+bool MapEditSelectionPivot(const MS_ObjRef *sel, int selCount, double out[3], int *group)
+{
+    int g;
+    bool has = SelectionWrittenPivot(sel, selCount, out, &g);
+    if (group) *group = g;
+    return has;
+}
+
+// After a move, a turn about a pivot or a scale about one (op) of the selection's lines: the pivot of every
+// group the selection holds whole goes with it (docs/movable-objects.md 8). A world point is rewritten as
+// the objects' numbers are (moved, orbited, scaled about the pivot); a relative one stays, but a turn in
+// 90 degree steps permutes its axis words (the same point of the turned bounds) and any other turn
+// writes it as the world point it turned to (*converted counts those). Other ops leave groups' pivots.
+static bool GroupPivotsFollow(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount, Stmt *st, int *converted)
+{
+    const EditOp *op = C->op;
+    *converted = 0;
+    bool move = op->kind == EDIT_MOVE, turn = op->kind == EDIT_ROTATE && op->hasPivot && !op->local;
+    bool scale = op->kind == EDIT_SCALE && op->hasPivot && !op->local;
+    if ((!move && !turn && !scale) || scene->groupRecordCount == 0) return true;
+    bool *whole = WholeGroupRecords(sel, selCount);
+    if (!whole) return Refuse(C, "out of memory");
+    bool any = false;
+    for (int g = 0; g < scene->groupRecordCount; g++) any = any || (whole[g] && scene->groupRecords[g].pivot.written);
+    Mat3 M = OpRotation(op);
+    int src[3];
+    bool steps = turn && SignedPermutation(&M, src);
+    const double *Pv = op->pivot;
+    GLine gl;
+    for (int f = 0; any && f < P->fileCount; f++) {
+        PFile *F = &P->files[f];
+        if (F->create) continue;
+        for (int l = 0; l < F->lineCount; l++) {
+            if (!GroupLineOf(F, l, st, &gl) || gl.pivotTok < 0) continue;
+            int g = 0;
+            while (g < scene->groupRecordCount && !GroupLineIs(st, &gl, scene->groupRecords[g].name)) g++;
+            if (g == scene->groupRecordCount || !whole[g]) continue;
+            RwReset(&C->rw);
+            if (gl.form == MS_PIVOT_POINT) {
+                for (int a = 0; a < 3; a++) {
+                    int k = gl.pivotTok + 1 + a;
+                    double v = TokValue(st, k);
+                    if (move) v += op->delta[a];
+                    else if (scale) v = Pv[a] + op->factor[a] * (v - Pv[a]);
+                    else {
+                        double q[3] = { TokValue(st, gl.pivotTok + 1) - Pv[0], TokValue(st, gl.pivotTok + 2) - Pv[1],
+                                        TokValue(st, gl.pivotTok + 3) - Pv[2] };
+                        MatVec(&M, q, q);
+                        v = Pv[a] + q[a];
+                    }
+                    if (!SameNumber(v, TokValue(st, k), NumDecimals(st, k))) RwNumber(&C->rw, st, k, v, NumDecimals(st, k));
+                }
+            } else if (turn && steps) {
+                signed char ns[3];
+                PermutedSigns(&M, src, gl.sign, ns);
+                if (gl.pivotWords >= 2 && (ns[0] != gl.sign[0] || ns[1] != gl.sign[1] || ns[2] != gl.sign[2])) {
+                    char axes[16];
+                    PivotAxesText(ns, axes, sizeof(axes));
+                    RwStr(&C->rw, st->tok[gl.pivotTok + 2].s, st->tok[gl.pivotTok + gl.pivotWords].e, axes);
+                }
+            } else if (turn) {
+                // (its bounds change shape: the point it named, turned, as a world point)
+                Vector3 p = scene->groupRecords[g].pivot.point;
+                double q[3] = { (double)p.x - Pv[0], (double)p.y - Pv[1], (double)p.z - Pv[2] }, w[3];
+                MatVec(&M, q, q);
+                for (int a = 0; a < 3; a++) w[a] = Written(Pv[a] + q[a]);
+                char text[3 * NUMBER_MAX + 16];
+                PivotText(MS_PIVOT_POINT, NULL, w, text, sizeof(text));
+                RwStr(&C->rw, st->tok[gl.pivotTok].s, st->tok[gl.pivotTok + gl.pivotWords].e, text);
+                (*converted)++;
+            }
+            if (C->rw.n == 0) continue;
+            LineOut *o = OutFor(F, l + 1);
+            if (!o) { free(whole); return Refuse(C, "out of memory"); }
+            RwBuild(&C->rw, st, &o->text);
+            if (C->rw.oom || o->text.oom) { free(whole); return Refuse(C, "out of memory"); }
+        }
+    }
+    free(whole);
+    return true;
+}
+
+// A `group` statement (gl, tokenized in st) with its id set (id > 0), removed (id < 0) or kept (0), and its
+// pivot set (form, sign[], p[]), removed (setPivot with form MS_PIVOT_DEFAULT) or kept (!setPivot): its
+// new text into F's outs. Only the keys change; false: out of memory (Refuse)
+static bool RewriteGroupLine(Ctx *C, PFile *F, int l, Stmt *st, const GLine *gl, int id, bool setPivot,
+                             unsigned char form, const signed char sign[3], const double p[3])
+{
+    Rewrite *w = &C->rw;
+    RwReset(w);
+    if (id > 0 && gl->idTok >= 0 && gl->id != id) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d", id);
+        RwStr(w, st->tok[1].s, st->tok[1].e, buf);
+    } else if (id > 0 && gl->idTok < 0) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "id %d ", id);
+        RwStr(w, st->tok[0].s, st->tok[0].s, buf);
+    } else if (id < 0 && gl->idTok >= 0) RwDropTokens(w, st, 0, 2);
+    if (setPivot && form == MS_PIVOT_DEFAULT && gl->pivotTok >= 0) RwDropTokensBefore(w, st, gl->pivotTok, gl->pivotTok + 1 + gl->pivotWords);
+    else if (setPivot && form != MS_PIVOT_DEFAULT) {
+        char text[4 * NUMBER_MAX + 32];
+        PivotText(form, sign, p, text + 1, sizeof(text) - 1);
+        text[0] = ' ';
+        if (gl->pivotTok >= 0) RwStr(w, st->tok[gl->pivotTok].s, st->tok[gl->pivotTok + gl->pivotWords].e, text + 1);
+        else RwStr(w, st->tok[gl->nameTok].e, st->tok[gl->nameTok].e, text);
+    }
+    if (w->n == 0) return true;
+    LineOut *o = OutFor(F, l + 1);
+    if (!o) return Refuse(C, "out of memory");
+    RwBuild(w, st, &o->text);
+    if (w->oom || o->text.oom) return Refuse(C, "out of memory");
+    return true;
+}
+
+// EDIT_GROUP_PIVOT and EDIT_GROUP_ID: the keys of group groupName's statements. The first statement
+// (MS_Group.line / file, the map's text with every import pasted in) gets the pivot (or the id); the
+// others lose theirs. A pivot set on a group without an id gives it the next free one (on the first
+// statement); an id (EDIT_GROUP_ID with id > 0) another line or group has is refused.
+static bool GroupKeys(Ctx *C, Patch *P, Stmt *st)
+{
+    const EditOp *op = C->op;
+    bool isPivot = op->kind == EDIT_GROUP_PIVOT;
+    const char *verb = isPivot ? "group-pivot" : "group-id", *name = op->groupName ? op->groupName : "";
+    int g = MS_FindGroup(scene, name);
+    if (g < 0) return Refuse(C, "%s: the map has no group \"%s\"", verb, name);
+    const MS_Group *G = &scene->groupRecords[g];
+    if (isPivot && op->pivotForm >= MS_PIVOT_FORM_COUNT) return Refuse(C, "group-pivot: not a pivot");
+    if (isPivot && op->pivotForm == MS_PIVOT_POINT)
+        for (int a = 0; a < 3; a++)
+            if (!isfinite(op->pivot[a]) || fabs(op->pivot[a]) > 1e6) return Refuse(C, "group-pivot: point out of range");
+    // The id the first statement gets (0: kept, -1: removed from every statement)
+    int id = 0;
+    if (!isPivot) {
+        if (op->id < -1) return Refuse(C, "group-id: an id is a number from 1 to 2147483647");
+        if (op->id == -1 && G->id == 0) return Refuse(C, "group-id: group \"%s\" has no id", name);
+        if (op->id == 0 && G->id > 0) return Refuse(C, "group-id: group \"%s\" has id %d already", name, G->id);
+        if (op->id > 0) {
+            int otherFile = 0, other = IdLine(P, op->id, &otherFile);
+            GLine ol;
+            const PFile *OF = other ? PatchFile(P, otherFile) : NULL;
+            if (other && !(OF && GroupLineOf(OF, other - 1, st, &ol) && GroupLineIs(st, &ol, name)))
+                return Refuse(C, "group-id: id %d is used on line %s%s%d already", op->id, LINE_AT(otherFile, other));
+        }
+        id = op->id > 0 ? op->id : op->id == 0 ? C->nextId++ : -1;
+    } else if (op->pivotForm != MS_PIVOT_DEFAULT && G->id == 0) id = C->nextId++;
+    else if (op->pivotForm == MS_PIVOT_DEFAULT && !G->pivot.written) return Refuse(C, "group-pivot: group \"%s\" has no pivot", name);
+
+    // Every statement: the first gets the keys, the others lose them
+    int lines = 0;
+    GLine gl;
+    for (int f = 0; f < P->fileCount; f++) {
+        PFile *F = &P->files[f];
+        if (F->create) continue;
+        for (int l = 0; l < F->lineCount; l++) {
+            if (!GroupLineOf(F, l, st, &gl) || !GroupLineIs(st, &gl, name)) continue;
+            bool first = F->scene == G->file && l + 1 == G->line;
+            // (group-pivot: the ids stay, but a new one goes on the first statement; group-id: the
+            // first statement's id set, every other one removed)
+            int lineId = isPivot ? (first ? id : 0) : id < 0 ? -1 : first ? id : -1;
+            unsigned char form = first ? op->pivotForm : MS_PIVOT_DEFAULT;
+            int before = F->outCount;
+            if (!RewriteGroupLine(C, F, l, st, &gl, lineId, isPivot, form, op->pivotSign, op->pivot)) return false;
+            lines += F->outCount > before;
+        }
+    }
+    if (lines == 0) return Refuse(C, "%s: nothing changes (group \"%s\" has that already)", verb, name);
+    if (isPivot && op->pivotForm == MS_PIVOT_DEFAULT) PatchWhat(P, "group \"%s\": pivot removed", name);
+    else if (isPivot) {
+        char text[4 * NUMBER_MAX + 32];
+        PivotText(op->pivotForm, op->pivotSign, op->pivot, text, sizeof(text));
+        PatchWhat(P, "group \"%s\": %s%s", name, text, id > 0 ? TextFormat(" (and id %d: a group with a pivot gets an id)", id) : "");
+    } else if (id < 0) PatchWhat(P, "group \"%s\": id %d removed", name, G->id);
+    else PatchWhat(P, "group \"%s\": id %d%s", name, id, G->id ? TextFormat(" (was %d)", G->id) : "");
+    return true;
 }
 
 // EDIT_GROUP_RENAME: the quoted name of every `group "<old>"` line in every file; nothing else
@@ -3206,9 +3899,19 @@ static bool GroupDuplicate(Ctx *C, Patch *P, Stmt *st)
     int lines = 0, objects = 0, scopeFile = -1;
     if (!mask || !FileScopes(T, st, &tgAt, &tuAt)) { Refuse(C, "out of memory"); goto done; }
     Span cur = tuAt[at], back = tuAt[at];
-    SbStr(&body, "\n\ngroup \"");
+    // The new group line: the next free id when the source has one, its pivot shifted (a relative one as
+    // it is: docs/movable-objects.md 8)
+    int rec = MS_FindGroup(scene, name);
+    SbStr(&body, "\n\n");
+    if (rec >= 0 && scene->groupRecords[rec].id > 0) SbFmt(&body, "id %d ", C->nextId++);
+    SbStr(&body, "group \"");
     SbStr(&body, nw);
     SbStr(&body, "\"");
+    if (rec >= 0 && scene->groupRecords[rec].pivot.written) {
+        char text[4 * NUMBER_MAX + 32] = "";
+        GroupPivotSource(P, name, st, op->delta, text, sizeof(text));
+        if (text[0]) SbFmt(&body, " %s", text);
+    }
     // The group's lines in map order (entities are; one statement's entities are contiguous)
     for (int e = 0; e < scene->entityCount; ) {
         int prim = scene->entitySources[e].prim, end = e + 1;
@@ -3428,6 +4131,16 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
            : op->kind == EDIT_GROUP_DELETE ? GroupDelete(C, P, &st) : GroupDuplicate(C, P, &st);
         goto done;
     }
+    if (op->kind == EDIT_GROUP_PIVOT || op->kind == EDIT_GROUP_ID) {
+        ok = GroupKeys(C, P, &st);
+        // (the objects' lines don't change: the selection stays)
+        for (int i = 0; ok && i < selCount; i++) {
+            int e = MS_ObjectEntity(scene, sel[i]);
+            MS_EntityId *id = e >= 0 ? MS_PUSH(P->sel, P->selCount, P->selCap) : NULL;
+            if (id) *id = scene->entityIds[e];
+        }
+        goto done;
+    }
     if (op->kind == EDIT_ADD) {
         // (in the anchor's file, after its line: its group; the file's own `use` lines decide the wrap)
         const MS_Ref *r = MS_ObjectRef(scene, op->anchor);
@@ -3472,8 +4185,12 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         Refuse(C, "lights can't be turned (edit a spot light's direction on its line; turned about a pivot they orbit it)");
         goto doneSel;
     }
-    bool plain = IsPlainTurn(op);
-    if (plain && models == 0 && turnedBoxes == 0 && fmod(fabs(op->degrees), 180.0) == 0.0) {
+    bool plain = IsPlainTurn(op), pivots = false;      // (a line's written pivot: turned about it, it moves)
+    for (int i = 0; plain && i < selCount && !pivots; i++) {
+        int e = MS_ObjectEntity(scene, sel[i]);
+        pivots = e >= 0 && scene->entityPivots && scene->entityPivots[e].written && scene->entityPivots[e].form != MS_PIVOT_CENTER;
+    }
+    if (plain && !pivots && models == 0 && turnedBoxes == 0 && fmod(fabs(op->degrees), 180.0) == 0.0) {
         Refuse(C, "a box turned by 180 degrees is the same box");
         goto doneSel;
     }
@@ -3497,6 +4214,10 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
     }
     if (op->kind == EDIT_ID_REMOVE) {
         ok = IdRemoveLines(C, P, ss, ssCount, &st);
+        goto doneSel;
+    }
+    if (op->kind == EDIT_PIVOT || op->kind == EDIT_MOVABLE) {
+        ok = PivotLines(C, P, ss, ssCount, &st);
         goto doneSel;
     }
 
@@ -3529,6 +4250,9 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         if (S->selCopies < S->copies && op->kind != EDIT_DUPLICATE) splits++;
         extraLines += lines - 1;
     }
+    // (the pivots of the groups the selection holds whole go with them)
+    int converted = 0;
+    if (!GroupPivotsFollow(C, P, sel, selCount, &st, &converted)) goto doneSel;
     {
         int objs = 0;
         for (int k = 0; k < ssCount; k++) objs += ss[k].selCopies;
@@ -3547,10 +4271,12 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         } else if (IsTransform(op)) {
             AmountText(op, amount, sizeof(amount));
         }
-        PatchWhat(P, "%s %d object%s%s (%s%s%s%d%s%s)", verb, objs, objs == 1 ? "" : "s", amount,
+        PatchWhat(P, "%s %d object%s%s (%s%s%s%d%s%s)%s", verb, objs, objs == 1 ? "" : "s", amount,
                   ssCount == 1 ? "line " : TextFormat("%d lines from line ", ssCount), LINE_AT(ss[0].file, ss[0].line),
                   splits ? ", split" : "", extraLines > 0 ? TextFormat(", +%d line%s", extraLines, extraLines == 1 ? "" : "s")
-                  : extraLines < 0 ? TextFormat(", %d line%s", extraLines, extraLines == -1 ? "" : "s") : "");
+                  : extraLines < 0 ? TextFormat(", %d line%s", extraLines, extraLines == -1 ? "" : "s") : "",
+                  converted ? TextFormat("; %d group%s relative pivot written as the world point it turned to (not a 90 degree "
+                                         "step: its bounds change shape)", converted, converted == 1 ? "'s" : "s'") : "");
     }
     ok = true;
     goto doneSel;
@@ -3950,8 +4676,21 @@ typedef struct {
     MS_EntityId id;
     int kind;
     unsigned long long geom, look, group;
+    unsigned long long pivot;   // its pivot (written or not, form, signs, point) and whether its line is `movable`
     bool dropped;
 } SnapEntity;
+
+// One group (record) as the self-check compares it: its name, id and written pivot (the point only for
+// `pivot x y z`: a relative one's point follows the bounds). idAny: expected to get a new id (any one no
+// group had); isNew: expected in the map after only (group-new, group-duplicate); dropped: expected gone
+typedef struct {
+    unsigned long long name;
+    int id;
+    unsigned char form;
+    signed char sign[3];
+    Vector3 point;
+    bool idAny, isNew, dropped;
+} SnapGroup;
 
 typedef struct {
     SnapEntity *v;
@@ -3960,6 +4699,8 @@ typedef struct {
     int paintCount;
     unsigned long long newGroup;    // entities only the map after has are expected in this group (group-duplicate;
     bool allowNew;                  // SnapExpect)
+    SnapGroup *g;                   // the groups (one per name), and the ones SnapExpect expects new
+    int gn, gCap;
 } Snapshot;
 
 static unsigned long long HashBytes(unsigned long long h, const void *p, size_t n)
@@ -4040,8 +4781,31 @@ static bool TakeSnapshot(Snapshot *S, const char *dropGroup)
         }
         l = HashName(l, r ? MaterialName(r->material) : NULL);
         const char *group = r && r->group >= 0 && r->group < scene->groupCount ? scene->groups[r->group] : NULL;
-        S->v[e] = (SnapEntity){ scene->entityIds[e], (int)o.kind, g, l, HashName(FNV_OFFSET, group),
+        // (the pivot field by field: the struct's padding is not compared)
+        unsigned long long pv = FNV_OFFSET;
+        if (scene->entityPivots) {
+            const MS_Pivot *q = &scene->entityPivots[e];
+            int m = scene->entityMovables[e];
+            bool movable = m >= 0 && m < scene->movableCount && scene->movables[m].group < 0;
+            pv = HashBytes(pv, &q->point, sizeof(Vector3));
+            pv = HashBytes(pv, &q->written, sizeof(q->written));
+            pv = HashBytes(pv, &q->form, sizeof(q->form));
+            pv = HashBytes(pv, q->sign, sizeof(q->sign));
+            pv = HashBytes(pv, &movable, sizeof(movable));
+        }
+        S->v[e] = (SnapEntity){ scene->entityIds[e], (int)o.kind, g, l, HashName(FNV_OFFSET, group), pv,
                                 dropGroup && group && strcmp(group, dropGroup) == 0 };
+    }
+    // The groups: name, id, written pivot
+    S->gn = 0;
+    for (int k = 0; k < scene->groupRecordCount; k++) {
+        const MS_Group *G = &scene->groupRecords[k];
+        SnapGroup *sg = MS_PUSH(S->g, S->gn, S->gCap);
+        if (!sg) return MS_SetError("out of memory");
+        *sg = (SnapGroup){ .name = HashName(FNV_OFFSET, G->name), .id = G->id, .form = G->pivot.form,
+                           .sign = { G->pivot.sign[0], G->pivot.sign[1], G->pivot.sign[2] },
+                           .point = G->pivot.form == MS_PIVOT_POINT ? G->pivot.point : (Vector3){ 0 },
+                           .dropped = dropGroup && strcmp(G->name, dropGroup) == 0 };
     }
     if (S->n > 1) qsort(S->v, (size_t)S->n, sizeof(SnapEntity), CompareSnap);
     unsigned long long p = FNV_OFFSET;
@@ -4094,10 +4858,37 @@ static const char *SnapshotDiff(const Snapshot *a, const Snapshot *b)
         if (a->v[i].geom != b->v[j].geom) return TextFormat("entity %s (%s) would change its shape or place", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
         if (a->v[i].look != b->v[j].look || a->v[i].group != b->v[j].group)
             return TextFormat("entity %s (%s) would get another material or group", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
+        if (a->v[i].pivot != b->v[j].pivot)
+            return TextFormat("entity %s (%s) would get another pivot or movable", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
         i++;
         j++;
     }
     if (a->paintCount != b->paintCount || a->paint != b->paint) return "the paint entries would change";
+    // The groups: each one there before (by its name, after a rename its new one) keeps its id and pivot,
+    // or has the ones expected; one may be gone only when it had no object left (the entities above
+    // say where they went); a group only the map after has must be the one expected new
+    for (int k = 0; k < a->gn; k++) {
+        const SnapGroup *x = &a->g[k];
+        const SnapGroup *y = NULL;
+        for (int m = 0; m < b->gn && !y; m++) if (b->g[m].name == x->name) y = &b->g[m];
+        if (x->dropped || x->isNew) {
+            if (x->dropped && y) return "a deleted group would still be there";
+            if (x->isNew && !y) return "the new group would not be there";
+            if (!x->isNew) continue;
+        }
+        if (!y) continue;
+        bool idOk = x->idAny ? y->id > 0 : y->id == x->id;
+        for (int m = 0; idOk && x->idAny && m < a->gn; m++) idOk = a->g[m].isNew || a->g[m].id != y->id;
+        if (!idOk) return "a group would lose or change its id (the group line that would go holds it: remove it first with group-id \"<name>\" remove)";
+        if (y->form != x->form || memcmp(y->sign, x->sign, 3) != 0 || fabsf(y->point.x - x->point.x) > 1e-4f ||
+            fabsf(y->point.y - x->point.y) > 1e-4f || fabsf(y->point.z - x->point.z) > 1e-4f)
+            return "a group would lose or change its pivot (the group line that would go holds it: remove it first with group-pivot \"<name>\" remove)";
+    }
+    for (int m = 0; m < b->gn; m++) {
+        bool known = false;
+        for (int k = 0; k < a->gn && !known; k++) known = a->g[k].name == b->g[m].name;
+        if (!known) return "a group would be new";
+    }
     return NULL;
 }
 
@@ -4109,6 +4900,38 @@ static void SnapExpect(Snapshot *a, const EditOp *op, MS_EntityId *moved, int mo
 {
     if (!IsGroupOp(op)) return;
     unsigned long long from = HashName(FNV_OFFSET, op->groupName), to = HashName(FNV_OFFSET, op->groupNew);
+    // The groups' ids and pivots: a rename keeps them under the new name; group-pivot / group-id set them;
+    // group-new makes a group without either; group-duplicate one with the source's pivot shifted and, when
+    // the source has an id, a new one (docs/movable-objects.md 8)
+    SnapGroup *src = NULL;
+    for (int k = 0; k < a->gn; k++) {
+        SnapGroup *g = &a->g[k];
+        if (g->name != from) continue;
+        src = g;
+        if (op->kind == EDIT_GROUP_RENAME) g->name = to;
+        else if (op->kind == EDIT_GROUP_ID) {
+            g->id = op->id > 0 ? op->id : op->id < 0 ? 0 : g->id;
+            g->idAny = op->id == 0;
+        } else if (op->kind == EDIT_GROUP_PIVOT) {
+            g->idAny = g->id == 0 && op->pivotForm != MS_PIVOT_DEFAULT;
+            g->form = op->pivotForm;
+            memcpy(g->sign, op->pivotSign, 3);
+            g->point = op->pivotForm == MS_PIVOT_POINT ? (Vector3){ (float)op->pivot[0], (float)op->pivot[1], (float)op->pivot[2] }
+                                                         : (Vector3){ 0 };
+        }
+    }
+    if (op->kind == EDIT_GROUP_NEW || (op->kind == EDIT_GROUP_DUPLICATE && src)) {
+        SnapGroup n = { .name = to, .isNew = true };
+        if (op->kind == EDIT_GROUP_DUPLICATE) {
+            n.idAny = src->id > 0;
+            n.form = src->form;
+            memcpy(n.sign, src->sign, 3);
+            if (n.form == MS_PIVOT_POINT)
+                n.point = (Vector3){ src->point.x + (float)op->delta[0], src->point.y + (float)op->delta[1], src->point.z + (float)op->delta[2] };
+        }
+        SnapGroup *slot = MS_PUSH(a->g, a->gn, a->gCap);
+        if (slot) *slot = n;    // (out of memory: the check then names the new group)
+    }
     if (op->kind == EDIT_GROUP_RENAME)
         for (int i = 0; i < a->n; i++) { if (a->v[i].group == from) a->v[i].group = to; }
     else if (op->kind == EDIT_GROUP_NEW || op->kind == EDIT_GROUP_MOVE) {
@@ -4124,6 +4947,35 @@ static void SnapExpect(Snapshot *a, const EditOp *op, MS_EntityId *moved, int mo
         a->allowNew = true;
         a->newGroup = to;
     }
+}
+
+// The self-check of EDIT_PIVOT / EDIT_MOVABLE, with the edited text loaded: every object of the patch's
+// selection (the edited lines' objects, by their ids) has the pivot form and signs (or the `movable`
+// flag) the op wrote. Other ops pass. On a difference the texts before go back (live: set0; written:
+// set1 -> set0) and false is returned with the reason in MS_LastError()
+static bool PivotSelfCheck(const EditOp *op, const Patch *P, const FSet *set0, const FSet *set1)
+{
+    if (op->kind != EDIT_PIVOT && op->kind != EDIT_MOVABLE) return true;
+    const char *bad = NULL;
+    for (int i = 0; i < P->selCount && !bad; i++) {
+        int e = MS_FindEntity(scene, P->sel[i]);
+        if (e < 0 || !scene->entityPivots || !scene->entityMovables) { bad = "an edited object is gone"; break; }
+        const MS_Pivot *pv = &scene->entityPivots[e];
+        int m = scene->entityMovables[e];
+        bool movable = m >= 0 && m < scene->movableCount && scene->movables[m].group < 0;
+        if (op->kind == EDIT_PIVOT && (pv->form != op->pivotForm || memcmp(pv->sign, op->pivotSign, 3) != 0))
+            bad = TextFormat("entity %s would get another pivot (%s)", IdText(P->sel[i]), MsgNameOr(MS_PivotFormName((MS_PivotForm)pv->form)));
+        else if (op->kind == EDIT_MOVABLE && movable != op->movable)
+            bad = TextFormat("entity %s would %sbe movable", IdText(P->sel[i]), movable ? "" : "not ");
+    }
+    if (!bad) return true;
+    char *why = MS_StrDup(bad);
+    MS_EditStats stats;
+    if (set1 ? !FSetWriteAndReload(set1, set0) : FSetLive(set0, &stats) != MS_RELOADED)
+        TraceLog(LOG_WARNING, "monolith: %s: the map could not be put back: %s", op->kind == EDIT_PIVOT ? "pivot" : "movable", MS_LastError());
+    MS_SetError("%s refused (self-check): %s", op->kind == EDIT_PIVOT ? "pivot" : "movable", why ? why : "out of memory");
+    free(why);
+    return false;
 }
 
 // #endregion
@@ -4327,6 +5179,17 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
         return 1;
     }
     if (op->kind == EDIT_MOVE_TO_FILE || IsGroupOp(op)) return MoveStep(E, sel, selCount, op, outSel, outSelCount);
+    // A global turn without a pivot of a whole group with a written pivot turns it about that (its lights
+    // orbit it; docs/movable-objects.md 8); the step keeps the op with the pivot
+    EditOp about;
+    double groupPivot[3];
+    int pg;
+    if (op->kind == EDIT_ROTATE && !op->hasPivot && !op->local && SelectionWrittenPivot(sel, selCount, groupPivot, &pg) && pg >= 0) {
+        about = *op;
+        about.hasPivot = true;
+        memcpy(about.pivot, groupPivot, sizeof(groupPivot));
+        op = &about;
+    }
     FSet set0 = { 0 }, set1 = { 0 };
     Ctx C = { .op = op };
     Patch P = { 0 };
@@ -4354,10 +5217,11 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
             MS_SetError("the edit would break the map, not applied: %s", MS_LastError());
             goto done;
         }
+        if (!PivotSelfCheck(op, &P, &set0, NULL)) goto done;
         // (out of memory taking the texts: the scene shows them, the working copy can't: drop the history)
         if (!CommitWork(E, &set1)) { MapEditBegin(E); MS_SetError("out of memory"); goto done; }
         E->workHash = scene->hash;
-    } else if (!FSetWriteAndReload(&set0, &set1)) goto done;
+    } else if (!FSetWriteAndReload(&set0, &set1) || !PivotSelfCheck(op, &P, &set0, &set1)) goto done;
     step.hashAfter = scene->hash;
     if (P.selByStmt) {
         // (the keys the edited lines got are the runtime's: read them from the scene now)
@@ -4399,7 +5263,8 @@ static unsigned char MoveStep(MapEditor *E, const MS_ObjRef *sel, int selCount, 
     bool live = MapEditHasWork(E);
     const char *opName = op->kind == EDIT_GROUP_RENAME ? "group-rename" : op->kind == EDIT_GROUP_DELETE ? "group-delete"
                        : op->kind == EDIT_GROUP_NEW ? "group-new" : op->kind == EDIT_GROUP_MOVE ? "group-move"
-                       : op->kind == EDIT_GROUP_DUPLICATE ? "group-duplicate" : "move-to-file";
+                       : op->kind == EDIT_GROUP_DUPLICATE ? "group-duplicate" : op->kind == EDIT_GROUP_PIVOT ? "group-pivot"
+                       : op->kind == EDIT_GROUP_ID ? "group-id" : "move-to-file";
     // (the ops by name take no lines of the selection: it only rides along as the step's selection)
     bool byLines = op->kind == EDIT_MOVE_TO_FILE || op->kind == EDIT_GROUP_NEW || op->kind == EDIT_GROUP_MOVE;
     MS_ObjRef *own = NULL;      // group-move: the selection without the objects in the target group already
@@ -4540,6 +5405,8 @@ done:
     free(objs);
     free(S1.v);
     free(S2.v);
+    free(S1.g);
+    free(S2.g);
     FreeStep(E, &split);
     FreeStep(E, &move);
     FreeStep(E, &step);
@@ -4884,7 +5751,8 @@ unsigned char MapEditRebase(MapEditor *E, MS_EntityId **outSel, int *outSelCount
         bool bad = false;
         char *why = NULL;       // why the step can't be applied again (heap; NULL with bad: out of memory)
         // (a group op by name doesn't need its selection: objects of it that are gone are left out)
-        bool byName = st->op.kind == EDIT_GROUP_RENAME || st->op.kind == EDIT_GROUP_DELETE || st->op.kind == EDIT_GROUP_DUPLICATE;
+        bool byName = st->op.kind == EDIT_GROUP_RENAME || st->op.kind == EDIT_GROUP_DELETE || st->op.kind == EDIT_GROUP_DUPLICATE ||
+                      st->op.kind == EDIT_GROUP_PIVOT || st->op.kind == EDIT_GROUP_ID;
         for (int k = 0; k < st->selBeforeCount && !bad; k++) {
             MS_EntityId orig = st->selBefore[k], id = MapId(map, mapCount, orig);
             int e = id.stmt ? MS_FindEntity(scene, id) : -1;
@@ -5204,6 +6072,30 @@ static bool ScriptLine(const char *s, int *file, long *line)
     return true;
 }
 
+// The pivot words of a script line, w[from .. n): `<x> <y> <z>`, `center`, `face <±a>`, `edge <±a> <±b>`,
+// `corner <±x> <±y> <±z>` or `remove`, into op's pivotForm / pivotSign / pivot. False: not one
+static bool ScriptPivot(char **w, int from, int n, EditOp *op)
+{
+    int k = n - from;
+    op->pivotForm = MS_PIVOT_DEFAULT;
+    if (k == 1 && strcmp(w[from], "remove") == 0) return true;
+    if (k == 3 && ScriptNum(w[from], &op->pivot[0]) && ScriptNum(w[from + 1], &op->pivot[1]) && ScriptNum(w[from + 2], &op->pivot[2])) {
+        op->pivotForm = MS_PIVOT_POINT;
+        return true;
+    }
+    static const char *const WORDS[] = { "center", "face", "edge", "corner" };
+    int f = 0;
+    while (f < 4 && (k < 1 || strcmp(w[from], WORDS[f]) != 0)) f++;
+    if (f == 4 || k != 1 + f) return false;
+    for (int i = 0; i < f; i++) {
+        int a, s;
+        if (!PivotAxisWord(w[from + 1 + i], (int)strlen(w[from + 1 + i]), &a, &s) || op->pivotSign[a]) return false;
+        op->pivotSign[a] = (signed char)s;
+    }
+    op->pivotForm = (unsigned char)(MS_PIVOT_CENTER + f);
+    return true;
+}
+
 // One frame's worth of preview: the selection shifted by delta (boxes, models, lights), or
 // transformed by op as the transform modal previews it (op != NULL: MapEditPreviewTransform),
 // from their transforms when the preview began (the script's `preview move / turn / scale`)
@@ -5451,11 +6343,34 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             op.filePath = n == 2 ? w[1] : "";
             isEdit = n == 2 && w[1][0];
             if (!isEdit) MsgSetStatic(&msg, "move-to-file \"<path>.map\" (a part of the map, or a new one; relative to the package)");
+        } else if (strcmp(w[0], "pivot") == 0) {
+            // pivot <x> <y> <z> | center | face <±a> | edge <±a> <±b> | corner <±x> <±y> <±z> | remove
+            op.kind = EDIT_PIVOT;
+            isEdit = ScriptPivot(w, 1, n, &op);
+            if (!isEdit) MsgSetStatic(&msg, "pivot <x> <y> <z> | center | face <+-a> | edge <+-a> <+-b> | corner <+-x> <+-y> <+-z> | remove");
+        } else if (strcmp(w[0], "movable") == 0) {
+            op.kind = EDIT_MOVABLE;
+            isEdit = n == 2 && (strcmp(w[1], "on") == 0 || strcmp(w[1], "off") == 0);
+            op.movable = isEdit && w[1][1] == 'n';
+            if (!isEdit) MsgSetStatic(&msg, "movable on|off");
         } else if (strncmp(w[0], "group-", 6) == 0) {
             // Groups as units (docs/editor-tools.md 3.2): group-rename "<old>" "<new>", group-delete "<name>",
-            // group-new "<name>", group-move "<name>", group-duplicate "<name>" "<new>" <dx> <dy> <dz>
+            // group-new "<name>", group-move "<name>", group-duplicate "<name>" "<new>" <dx> <dy> <dz>,
+            // group-pivot "<name>" <pivot words>|remove, group-id "<name>" [<n>|remove]
             const char *g = w[0] + 6;
-            if (strcmp(g, "rename") == 0) {
+            if (strcmp(g, "pivot") == 0) {
+                op.kind = EDIT_GROUP_PIVOT;
+                isEdit = n >= 3 && ScriptPivot(w, 2, n, &op);
+                if (isEdit) op.groupName = w[1];
+                else MsgSetStatic(&msg, "group-pivot \"<name>\" <x> <y> <z> | center | face <+-a> | edge <+-a> <+-b> | corner <+-x> <+-y> <+-z> | remove");
+            } else if (strcmp(g, "id") == 0) {
+                long v = 0;
+                op.kind = EDIT_GROUP_ID;
+                isEdit = n == 2 || (n == 3 && (strcmp(w[2], "remove") == 0 || (ScriptInt(w[2], &v) && v >= 1 && v <= 2147483647)));
+                op.id = n == 3 && strcmp(w[2], "remove") == 0 ? -1 : (int)v;
+                if (isEdit) op.groupName = w[1];
+                else MsgSetStatic(&msg, "group-id \"<name>\" [<n> | remove] (1..2147483647; without n: the next free id)");
+            } else if (strcmp(g, "rename") == 0) {
                 op.kind = EDIT_GROUP_RENAME;
                 isEdit = n == 3;
                 if (isEdit) { op.groupName = w[1]; op.groupNew = w[2]; }
@@ -5475,7 +6390,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                 isEdit = n == 6 && ScriptNum(w[3], &op.delta[0]) && ScriptNum(w[4], &op.delta[1]) && ScriptNum(w[5], &op.delta[2]);
                 if (isEdit) { op.groupName = w[1]; op.groupNew = w[2]; }
                 else MsgSetStatic(&msg, "group-duplicate \"<name>\" \"<new>\" <dx> <dy> <dz>");
-            } else MsgSetf(&msg, "unknown command '%s' (group-rename group-delete group-new group-move group-duplicate)", w[0]);
+            } else MsgSetf(&msg, "unknown command '%s' (group-rename group-delete group-new group-move group-duplicate group-pivot group-id)", w[0]);
         } else if (strcmp(w[0], "id") == 0 && n == 2 && strcmp(w[1], "remove") == 0) {
             op.kind = EDIT_ID_REMOVE;
             isEdit = true;
@@ -5551,7 +6466,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                  ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom);
             MsgSetf(&msg, ok ? "preview: %d object%s shifted" : "preview move <dx> <dy> <dz> (needs a selection; refused?)",
                     sel.n, sel.n == 1 ? "" : "s");
-        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate undo redo print%s)", w[0],
+        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id undo redo print%s)", w[0],
                        live ? " save disk preview" : "");
 
         if (isEdit && previewOp) {

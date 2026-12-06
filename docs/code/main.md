@@ -149,7 +149,7 @@ The edit mode (`editmode.c`, [editmode.md](editmode.md)) makes manual edits of t
 - boxes follow the turns the edits accept, the others are named in red; a turn that changes nothing (a square box by 90 deg) is named in red and writes nothing;
 - stairs / waffles can't turn or scale.
 
-**R / SHIFT+R** turn the selection 90 / -90 deg about the vertical, each object about its own centre / origin (one edit, no modal). **ALT+SHIFT+R** resets its rotation.
+**R / SHIFT+R** turn the selection 90 / -90 deg about the vertical, each object about its own centre / origin or its line's written pivot (one edit, no modal; whole groups about the group's pivot when it has one). **ALT+SHIFT+R** resets its rotation. **J / SHIFT+J** set the selection's pivot at the snap point nearest the cursor (a whole group: the group's) / remove it; **T** toggles `movable` on the selected lines ([editmode.md](editmode.md), [movable-objects.md](../movable-objects.md) §9).
 
 **The rotate gizmo** (with a box, block or model selected, no modal, RMB not held): X / Y / Z rings (red / green / blue, their front halves), a white view ring and a grey trackball disc at the pivot, 120 px.
 
@@ -166,7 +166,7 @@ The edit mode (`editmode.c`, [editmode.md](editmode.md)) makes manual edits of t
 | DELETE | remove it |
 | CTRL+D | duplicate it |
 | I | the model picker (`modelpicker.c`, [modelpicker.md](modelpicker.md)): the package's models listed in `ASSETS.md` with thumbnails, triangles, size and licence; type to filter, UP / DOWN select, ENTER places the model at the point under the cursor as one live edit and selects it, so G moves it; ESC, or I with nothing typed, closes; it takes every key while open |
-| CTRL+I | give the selection's line an id (one line: a panel to type it, ENTER sets, ESC cancels; several lines: the next free ids) |
+| CTRL+I | give the selection's line an id (one line: a panel to type it, ENTER sets, ESC cancels; several lines: the next free ids; a whole group: the group's id) |
 | G | the grab (in the mode, G is not "move the player here") |
 | M / ESC (and V, C) | leave; with unsaved edits the first M / ESC only says so |
 
@@ -302,6 +302,8 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 |---|---|
 | `--map <path>` | load this map package (folder) or `.map` file instead of `maps/monolith/` (see below) |
 | `--reload-test <path>` | with `--shot`: after 10 frames, load this map (package or file) through the hot-reload path (as if the map had changed), then render the remaining frames. The shot must equal a plain `--shot --map <path>` (proves that every static cache is rebuilt on reload) |
+| `--pose <target> <yawDeg>` | with `--shot`, `--bench --headless` or a `--dump-*`: right after the load, turn a movable object about its pivot by `yawDeg` about the vertical (repeatable; [movable-objects.md](../movable-objects.md)). `<target>`: `<key>:<index>` (an entity id as `--dump-entities` prints it, decimal key: the unit of a `movable` line's copy, e.g. `21:0`), a group name (`"door: east"`: the group is made movable, `MS_MakeGroupMovable`, and turned), or a name prefix ending in `*` (every group whose name starts with it, e.g. `"door*"`). Exit 1 when it names nothing or the group is refused (it holds a `movable` line). For shots, dumps and benches of movable objects |
+| `--swing <degPerSecond>` | with `--shot` or `--bench --headless`: every movable unit (the `movable` lines' and the groups `--pose` made movable) swings about the vertical through its pivot between 0 and 90 degrees, a new pose every frame (from the frame count at 60 per second, so a bench is the same on any machine): the swinging-door case of the movable objects' benches (`.claude/skills/benchmarking/measurements.md`) |
 | `--dump-boxes <file>` | load the map, write every box as hex floats (`%a`) to `<file>` and exit without opening a window (see below) |
 | `--dump-scene <file>` | like `--dump-boxes`, plus model files, model instances (transform and world bounds as hex floats), model colliders, materials and lights (format: `src/dumpscene.c`). Maps with models load them in a hidden window |
 | `--dump-scene-diff <file>` | the same without object indices and map lines, references by name (group, material, model file): diff two of these to see only the objects an edit changed, even after inserted lines (`src/dumpscene.c`) |

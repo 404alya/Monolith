@@ -20,10 +20,11 @@ typedef struct {
     float warnTime;
     int ackCount, ackNewest;    // the open requests the developer chose to edit beside
     float leaveWarnTime;    // M / ESC with unsaved edits warned: again within this leaves
-    // The id panel (CTRL+I with objects of one line selected): the number being typed
+    // The id panel (CTRL+I with objects of one line selected, or a whole group): the number being typed
     bool idOpen;
     char idText[12];
     int idLine, idFile, idHas, idNext; // the line and its map-text file, its id (0 = implicit), the next free id
+    char *idGroup;          // a whole group's panel: its name (heap; NULL: a line's), idHas its id (0: none)
     TransformModal modal;   // G / ALT+R / S and the rotate gizmo (transform.c)
 } EditMode;
 
@@ -39,7 +40,9 @@ typedef enum {
 // frozen camera), arrows / PGUP / PGDN move the selection (snap: N; SHIFT+N the angle snap), R /
 // SHIFT+R turn it 90 / -90 degrees, ALT+SHIFT+R resets its rotation, L switches the gizmo's axes
 // (global / local), DELETE removes it, CTRL+D
-// duplicates it, CTRL+I gives the selection's line an id (the id panel); plain I is the model
+// duplicates it, CTRL+I gives the selection's line an id (the id panel; a whole group: the group's id),
+// J sets the selection's pivot at the snap point nearest the cursor (a whole group: the group's), SHIFT+J
+// removes it, T toggles `movable` on the selected lines (docs/movable-objects.md 9); plain I is the model
 // picker's (modelpicker.c: main.c opens it). CTRL+Z / CTRL+SHIFT+Z
 // (CTRL+Y) undo / redo, CTRL+S saves and CTRL+SHIFT+DELETE clears the list of edits a rebase
 // could not apply, in spectator mode, in the mode or not. Every edit, undo and redo goes live
@@ -60,7 +63,8 @@ bool EditModeOpenModal(EditMode *m, Designer *d, Camera3D cam, const char *spec,
 // false when the cursor isn't the mode's, a panel has it or RMB flies). True: an LMB press there is
 // the gizmo's (don't let it select)
 bool EditModeGizmoHover(EditMode *m, Designer *d, Camera3D cam, Vector2 px, bool enabled);
-// The gizmo (2D, after R3D_End, on top of the scene)
+// The gizmo and the pivot markers of the selection (2D, after R3D_End, on top of the scene): each
+// selected line copy's pivot, or a whole group's, solid when the map writes it, hollow for the default
 void EditModeDrawGizmo(EditMode *m, Designer *d, Camera3D cam);
 EditModeResult EditModeFinishModal(EditMode *m, Designer *d, bool commit);
 // The modal's axis guides (3D, after R3D_End, like DesignerDrawOverlay)

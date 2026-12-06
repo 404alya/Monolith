@@ -1101,6 +1101,7 @@ int main(int argc, char **argv)
                                editor, true);
     const char *entities = Example("05_entities", "entities", nob_temp_sprintf("%s/05_entities/main.c", gHere), none,
                                    true);
+    const char *doors = Example("06_doors", "doors", nob_temp_sprintf("%s/06_doors/main.c", gHere), none, true);
     Build();
 
     Say("built: %s", RelativeToRoot(minimal));
@@ -1118,6 +1119,12 @@ int main(int argc, char **argv)
     Say("built: %s", RelativeToRoot(entities));
     Data("05_entities", "01_minimal/scene", "scene");
     Compiled("05_entities", "scene");
+
+    // (the doors' map and, from tests/pivots, the model its door group uses: one copy of the file in the repo)
+    Say("built: %s", RelativeToRoot(doors));
+    Data("06_doors", "06_doors/scene", "scene");
+    Data("06_doors", "../tests/pivots/models", "scene/models");
+    Compiled("06_doors", "scene");
 
     PrintSummary();
     return 0;

@@ -27,6 +27,45 @@ static void GroupRef(FILE *f, const MS_Scene *s, bool diff, int g)
     else fprintf(f, " group \"%s\"", g >= 0 && g < s->groupCount ? s->groups[g] : "");
 }
 
+// Whether the map has pivot data (a written pivot, `movable`, a group id or pivot): only then do the
+// dumps print pivots, groups' records and units, so every other map's dumps stay as they were
+static bool PivotData(const MS_Scene *s)
+{
+    if (s->movableCount > 0) return true;
+    for (int g = 0; g < s->groupRecordCount; g++)
+        if (s->groupRecords[g].id || s->groupRecords[g].pivot.written) return true;
+    for (int e = 0; e < s->entityCount; e++)
+        if (s->entityPivots[e].written) return true;
+    return false;
+}
+
+// " <form words> <x y z>": how the pivot is written (`point` for `pivot x y z`, `default` when not)
+// and its resolved world point
+static void Pivot(FILE *f, const MS_Pivot *p)
+{
+    fprintf(f, " %s", MsgNameOr(MS_PivotFormName((MS_PivotForm)p->form)));
+    if (p->form >= MS_PIVOT_FACE)
+        for (int a = 0; a < 3; a++)
+            if (p->sign[a]) fprintf(f, " %c%c", p->sign[a] > 0 ? '+' : '-', 'x' + a);
+    Hex3(f, p->point);
+}
+
+// " pivot …" / " movable <m>" after an object of the scene dump whose line writes them (entity e)
+static void ObjectPivot(FILE *f, const MS_Scene *s, bool diff, int e)
+{
+    if (e < 0) return;
+    const MS_Pivot *p = &s->entityPivots[e];
+    if (p->written) {
+        fprintf(f, " pivot");
+        Pivot(f, p);
+    }
+    int m = s->entityMovables[e];
+    if (m >= 0 && s->movables[m].group < 0) {
+        if (diff) fprintf(f, " movable");
+        else fprintf(f, " movable %d", m);
+    }
+}
+
 static void MaterialRef(FILE *f, const MS_Scene *s, bool diff, const char *key, int m)
 {
     if (!diff) fprintf(f, " %s %d", key, m);
@@ -42,11 +81,13 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
     static const char *const COLLIDE[] = { "aabb", "none", "box" };
     static const char *const LIGHT[] = { "dir", "spot", "point" };
     fprintf(f, "monolith-scene-dump 1%s\nmap \"%s\" format %d\n", diff ? " diff" : "", s->path, s->formatVersion);
+    bool pv = PivotData(s);
     fprintf(f, "counts boxes %d models %d modelFiles %d materials %d lights %d groups %d colliders %d", s->boxCount,
             s->modelCount, s->modelFileCount, s->materialCount, s->lightCount, s->groupCount, s->colliderCount);
     if (s->turnedBoxCount > 0) fprintf(f, " turned %d", s->turnedBoxCount);    // (only when the map has turned boxes)
     if (s->barrierCount > 0) fprintf(f, " barriers %d", s->barrierCount);      // (only when it has barriers)
     if (s->shapeCount > 0) fprintf(f, " shapes %d", s->shapeCount);            // (only when it has shapes)
+    if (pv) fprintf(f, " grouprecs %d movables %d", s->groupRecordCount, s->movableCount);   // (only with pivot data)
     fprintf(f, "\n");
     for (int i = 0; i < s->groupCount; i++) {
         fprintf(f, "group");
@@ -69,6 +110,7 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
             fprintf(f, " size");
             Hex3(f, t->size);
         }
+        if (pv) ObjectPivot(f, s, diff, s->boxEntities[i]);
         fprintf(f, "\n");
     }
     for (int i = 0; i < s->modelFileCount; i++) {
@@ -107,6 +149,7 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
                 fprintf(f, "%s%d=\"%s\"", k ? "," : " ", sl->slot, s->materials[sl->material].name);
             else fprintf(f, "%s%d=%d", k ? "," : " ", sl->slot, sl->material);
         }
+        if (pv) ObjectPivot(f, s, diff, s->modelEntities[i]);
         fprintf(f, "  # %s at %.3f %.3f %.3f, bounds %.3f %.3f %.3f .. %.3f %.3f %.3f\n", s->modelFiles[M->file].path,
                 M->translation.x, M->translation.y, M->translation.z, M->bounds.min.x, M->bounds.min.y, M->bounds.min.z,
                 M->bounds.max.x, M->bounds.max.y, M->bounds.max.z);
@@ -183,6 +226,7 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
             fprintf(f, " size");
             Hex3(f, b->shape.size);
         }
+        if (pv) ObjectPivot(f, s, diff, s->barrierEntities[i]);
         fprintf(f, "\n");
     }
     // The `shape` lines' copies: kind, centre, size, a turned one's rotation, world AABB (= its
@@ -204,6 +248,40 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff)
         Line(f, s, diff, sh->ref.file, sh->ref.line);
         GroupRef(f, s, diff, sh->ref.group);
         MaterialRef(f, s, diff, "material", sh->ref.material);
+        if (pv) ObjectPivot(f, s, diff, s->shapeEntities[i]);
+        fprintf(f, "\n");
+    }
+    // The groups (one record per name) and the movable units, only with pivot data
+    for (int g = 0; pv && g < s->groupRecordCount; g++) {
+        const MS_Group *G = &s->groupRecords[g];
+        fprintf(f, "grouprec");
+        Index(f, diff, g);
+        fprintf(f, " \"%s\"", G->name);
+        if (G->id) fprintf(f, " id %d", G->id);
+        else fprintf(f, " id -");
+        fprintf(f, " pivot");
+        Pivot(f, &G->pivot);
+        fprintf(f, " bounds");
+        HexBox(f, G->bounds);
+        fprintf(f, " entities %d\n", G->entityCount);
+    }
+    for (int m = 0; pv && m < s->movableCount; m++) {
+        const MS_Movable *M = &s->movables[m];
+        fprintf(f, "movable");
+        Index(f, diff, m);
+        if (M->group < 0) fprintf(f, " group -");
+        else if (diff) fprintf(f, " group \"%s\"", s->groupRecords[M->group].name);
+        else fprintf(f, " group %d", M->group);
+        fprintf(f, " pivot");
+        Hex3(f, M->pivot);
+        fprintf(f, " bounds");
+        HexBox(f, M->restBounds);
+        fprintf(f, " entities %d", M->entityCount);
+        if (!diff) {
+            const MS_Source *src = &s->entitySources[s->movableEntityList[M->entityFirst]];
+            Line(f, s, diff, src->file, src->line);
+            fprintf(f, " copy %d", src->copy);
+        }
         fprintf(f, "\n");
     }
     return fclose(f) == 0;
@@ -215,6 +293,7 @@ bool DumpEntities(const MS_Scene *s, const char *path)
     if (!f) return false;
     static const char *const KIND[] = { "none", "box", "model", "light", "barrier", "shape" };
     fprintf(f, "monolith-entity-dump 1\nmap \"%s\" entities %d\n", s->path, s->entityCount);
+    bool pv = PivotData(s);
     for (int e = 0; e < s->entityCount; e++) {
         MS_EntityId id = s->entityIds[e];
         const MS_Source *src = &s->entitySources[e];
@@ -226,7 +305,27 @@ bool DumpEntities(const MS_Scene *s, const char *path)
         Hex3(f, t->position);
         fprintf(f, " rotationDeg"); Hex3(f, t->rotationDeg);
         fprintf(f, " scale"); Hex3(f, t->scale);
-        fprintf(f, " model %d\n", s->entityModels[e]);
+        fprintf(f, " model %d", s->entityModels[e]);
+        if (pv) {       // (only with pivot data: every entity's pivot, written or the default, and its unit)
+            fprintf(f, " pivot");
+            Pivot(f, &s->entityPivots[e]);
+            if (s->entityMovables[e] >= 0) fprintf(f, " movable %d", s->entityMovables[e]);
+        }
+        fprintf(f, "\n");
+    }
+    // The groups by name with their ids (and the group MS_FindGroupById finds for the id), pivots
+    // and entities, only with pivot data
+    for (int g = 0; pv && g < s->groupRecordCount; g++) {
+        const MS_Group *G = &s->groupRecords[g];
+        fprintf(f, "group %d \"%s\"", g, G->name);
+        if (G->id) fprintf(f, " id %d byid %d", G->id, MS_FindGroupById(s, G->id));
+        else fprintf(f, " id -");
+        fprintf(f, " pivot");
+        Pivot(f, &G->pivot);
+        fprintf(f, " entities");
+        if (G->entityCount == 0) fprintf(f, " -");
+        for (int k = 0; k < G->entityCount; k++) fprintf(f, "%s%d", k ? "," : " ", s->groupEntityList[G->entityFirst + k]);
+        fprintf(f, "\n");
     }
     return fclose(f) == 0;
 }

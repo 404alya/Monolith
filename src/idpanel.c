@@ -1,6 +1,6 @@
 // The id panel (docs/live-editing.md 8.1): F5 in spectator mode, in or out of the edit mode.
 //
-// Lists every explicit `id N` line of the map; ENTER flies there and selects, DELETE /
+// Lists every explicit `id N` line of the map, then every group id; ENTER flies there and selects, DELETE /
 // SHIFT+DELETE / CTRL+I edit through the edit mode (live, undoable). The rows are rebuilt when
 // scene->version changes, only while the panel is open; drawing allocates nothing.
 // Reference: docs/code/idpanel.md
@@ -84,7 +84,26 @@ static void Rebuild(IdPanel *p)
         }
         e = end;
     }
+    // Group ids (docs/movable-objects.md 1.3: one number space with the lines'), after the lines: a row
+    // per group with an id, its first statement's line; stmt -1 - its record (GroupOf), its objects
+    // through groupEntityList
+    for (int g = 0; g < scene->groupRecordCount; g++) {
+        const MS_Group *G = &scene->groupRecords[g];
+        if (G->id == 0) continue;
+        IdEntry *it = MS_PUSH(p->items, p->itemCount, p->itemCap);
+        if (!it) break;
+        *it = (IdEntry){ .id = G->id, .line = G->line, .file = G->file, .stmt = -1 - g, .firstEntity = -1,
+                         .objects = G->entityCount, .what = G->name, .bounds = G->bounds };
+        snprintf(it->kind, sizeof(it->kind), "group");
+    }
     p->list.dirty = true;
+}
+
+// A row of a group id: its record (groupRecords), else -1
+static int GroupOf(const IdEntry *it)
+{
+    int g = -1 - it->stmt;
+    return it->stmt < 0 && g < scene->groupRecordCount ? g : -1;
 }
 
 // Case-insensitive substring
@@ -150,7 +169,9 @@ bool IdPanelCapturesInput(const IdPanel *p) { return p->open || p->freezeFrames 
 static int EntryObjects(IdPanel *p, const IdEntry *it)
 {
     if (!MS_RESERVE(p->objs, p->objCap, it->objects > 0 ? it->objects : 1)) return 0;
-    for (int k = 0; k < it->objects; k++) p->objs[k] = scene->entityObjects[it->firstEntity + k];
+    int g = GroupOf(it);
+    for (int k = 0; k < it->objects; k++)
+        p->objs[k] = scene->entityObjects[g >= 0 ? scene->groupEntityList[scene->groupRecords[g].entityFirst + k] : it->firstEntity + k];
     return it->objects;
 }
 
@@ -202,6 +223,16 @@ EditModeResult IdPanelUpdate(IdPanel *p, EditMode *m, Designer *d, Spectator *sp
                           it->objects == 1 ? "" : "s");
         IdPanelClose(p);
         return EDITMODE_NONE;
+    }
+    if (IsKeyPressed(KEY_DELETE) && GroupOf(it) >= 0) {
+        // (a group's row: DELETE removes its id; the group itself goes in the groups panel, F6)
+        if (shift) { DesignerMessageStatic(d, true, "SHIFT+DELETE on a group: delete the group in the groups panel (F6)"); return EDITMODE_NONE; }
+        char *name = MS_StrDup(it->what);      // (the edit gives the scene new names)
+        if (!name) return EDITMODE_NONE;
+        EditOp op = { .kind = EDIT_GROUP_ID, .groupName = name, .id = -1 };
+        EditModeResult r = EditModeApplyTo(m, d, KEY_DELETE, p->objs, 0, &op);
+        free(name);
+        return r;
     }
     if (IsKeyPressed(KEY_DELETE)) {
         int n = EntryObjects(p, it);

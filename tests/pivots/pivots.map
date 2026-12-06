@@ -1,0 +1,177 @@
+monolith 3
+# pivots.map -- the test package of pivots, group ids and movable objects (docs/movable-objects.md):
+# a movable box door hinged at its edge, a door group (a box, a handle model and a light) with a group
+# id and a world pivot, a turned movable door, a repeated row of movable doors, and a pivot on each
+# kind of object line (shape, barrier, stairs, model) and on a group in two statements. Used by the
+# engine verification of pivots: dumps from text and compiled, edit scripts, the doors example. Brief: MAP.md.
+
+# --- Materials
+material "default" albedo 180 180 180 roughness 0.9 metalness 0
+material "stone" albedo 150 140 125 roughness 0.85
+material "post" albedo 90 150 110 roughness 0.8
+material "door" albedo 120 80 50 roughness 0.7
+material "frame" albedo 70 70 75 roughness 0.6
+
+# --- Environment: the built-in defaults, every key written out
+# Sky (sky.sunDirection follows sun.direction unless it is set)
+env sky.mode procedural
+env sky.size 1024
+env sky.skyTopColor 120 132 145
+env sky.skyHorizonColor 200 196 186
+env sky.skyHorizonCurve 0.15
+env sky.skyEnergy 1
+env sky.groundBottomColor 48 46 44
+env sky.groundHorizonColor 190 186 178
+env sky.groundHorizonCurve 0.02
+env sky.groundEnergy 1
+env sky.sunColor 255 236 205
+env sky.sunSizeDeg 2.5
+env sky.sunCurve 0.15
+env sky.sunEnergy 2
+# Ambient light (IBL): a copy of the sky with these keys changed
+env ambientSky.mode procedural
+env ambientSky.size 256
+env ambientSky.groundBottomColor 120 116 108
+env ambientSky.groundHorizonCurve 0.1
+# Sun: the shadowed directional light (static shadow tiles)
+env sun.enabled on
+env sun.direction 0.55 -0.78 0.3
+env sun.color 255 238 214
+env sun.energy 2
+env sun.specular 1
+env sun.fogEnergy 4
+env sun.range 100
+env sun.shadow on
+env sun.softness 2
+env sun.depthBias 0.0001
+env sun.slopeBias 0.0015
+env shadow.size 8192
+# R3D environment
+env background.color 130 130 130
+env background.energy 1
+env background.skyBlur 0
+env background.rotation 0 0 0 1
+env ambient.color 0 0 0
+env ambient.energy 0.9
+env ssao.enabled on
+env ssao.sampleCount 16
+env ssao.intensity 1.2
+env ssao.power 1
+env ssao.radius 1.2
+env ssao.bias 0.03
+env ssil.enabled on
+env ssil.sampleCount 16
+env ssil.giIntensity 1.2
+env ssil.aoIntensity 1
+env ssil.aoPower 1
+env ssil.radius 5
+env ssil.bias 0.03
+env ssgi.enabled off
+env ssgi.sliceCount 4
+env ssgi.edgeFade 0.1
+env ssgi.distanceFalloff 1
+env ssgi.normalRejection 0
+env ssgi.intensity 1
+env ssgi.denoiseSteps 4
+env ssr.enabled off
+env ssr.maxIterations 64
+env ssr.thickness 0.5
+env ssr.edgeFade 0.25
+env fog.mode exp2
+env fog.color 150 148 143
+env fog.start 1
+env fog.end 50
+env fog.density 0.0085
+env fog.skyAffect 0.7
+env volumetricFog.enabled on
+env volumetricFog.scatteringDensity 0.012
+env volumetricFog.absortionDensity 0.001
+env volumetricFog.scatteringColor 255 244 228
+env volumetricFog.anisotropy 0.4
+env volumetricFog.emissionColor 150 148 143
+env volumetricFog.emissionEnergy 0.12
+env volumetricFog.skyAffect 0.5
+env volumetricFog.length 90
+env volumetricFog.stepSize 0.75
+env dof.mode disabled
+env dof.focusPoint 10
+env dof.focusScale 1
+env dof.nearScale 1
+env dof.maxBlurSize 20
+env bloom.mode mix
+env bloom.levels 0.5
+env bloom.intensity 0.04
+env bloom.threshold 0
+env bloom.softThreshold 0.5
+env bloom.filterRadius 1
+env autoExposure.enabled off
+env autoExposure.minEV -1
+env autoExposure.maxEV 1
+env autoExposure.exposureCompensation 0
+env autoExposure.adaptationToBright 0.5
+env autoExposure.adaptationToDark 1
+env tonemap.mode agx
+env tonemap.exposure 0.9
+env tonemap.white 1
+env color.brightness 1
+env color.contrast 1.05
+env color.saturation 0.8
+# Quality presets: exposure factor when a preset turns bloom off (keeps the mean brightness)
+env bloom.offExposure 1.19
+
+# --- Player start (feet, yaw) and spectator viewpoints (eye, target)
+spawn 0 0 8 180
+viewpoint "Doors" 0 4 9 0 1 -4
+viewpoint "Group door" 6 2.5 3 6 1 -4
+viewpoint "Row" -7 3 4 -7 1 -6
+
+# --- Geometry
+group "ground"
+box -30 -1 -30 30 0 30
+
+# The wall with the doorways (z -4.1 .. -3.9)
+group "walls"
+use "stone"
+box -12 0 -4.1 -0.5 3 -3.9
+box 0.5 0 -4.1 5.5 3 -3.9
+box 6.5 0 -4.1 12 3 -3.9
+box -0.5 2.2 -4.1 0.5 3 -3.9
+box 5.5 2.2 -4.1 6.5 3 -3.9
+
+# A single-line door: a 1 m panel in the doorway at x -0.5 .. 0.5, hinged at its -x -z edge
+group "doors: single"
+use "door"
+id 21 block 0 0 -4 1 2.2 0.1 pivot edge -x -z movable
+# a turned door, hinged at its own -x -z edge (the edge turns with it)
+id 23 block -4 0 -2 1 2.2 0.1 rot 30 0 0 pivot edge -x -z movable
+
+# A door group: a panel, a frame post, a handle model and a lamp, turned as one about the hinge
+id 40 group "door: east" pivot 5.5 0 -4
+use "door"
+id 41 box 5.5 0 -4.05 6.5 2.2 -3.95
+use "frame"
+id 42 box 5.4 0 -4.2 5.5 2.3 -3.8
+id 43 model "models/rock_largeA.glb" 6.35 1.0 -3.88 scale 0.08 origin center
+id 44 light point 6 2.5 -3.2 color 255 200 150 energy 3 range 5 shadow on
+
+# A row of three movable doors (a world pivot, shifted by repeat like a position)
+group "doors: row"
+use "door"
+id 50 repeat 3 1.5 0 0 block -9 0 -7 1 2.2 0.1 pivot -9.5 0 -7 movable
+
+# A pivot on each kind of line
+group "pivots: kinds"
+use "post"
+id 60 shape cylinder 10 0 2 0.6 1.5 0.6 pivot face -y
+id 61 barrier 8 0 4 9 1 4.2 pivot center
+id 62 stairs 3 0 6 2 3 0.3 0.5 pivot edge +y -z
+id 63 model "models/rock_largeA.glb" -6 0 3 rot 45 0 0 scale 0.5 origin bottom pivot corner -x -y +z
+use "default"
+
+# A group in two statements: the id and a relative pivot on the first, the id repeated on the second
+id 70 group "gate: north" pivot edge -x -z
+use "frame"
+box -2 0 -12 -1 2 -11.9
+id 70 group "gate: north"
+box -1 0 -12 0 2 -11.9
+use "default"

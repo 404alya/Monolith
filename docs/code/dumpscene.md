@@ -25,7 +25,11 @@ sun direction <3 hex> energy <hex> range <hex> shadow <on|off>
 fogzone <i> <6 hex: min, max> fade <hex> [fog.density <hex>] [fog.color r g b a] [fog.start <hex>] [fog.end <hex>] [fog.skyAffect <hex>]
 barrier <i> <6 hex: min, max> line <[path:]l> group <g> [rot <3 hex> center <3 hex> size <3 hex>]
 shape <i> <kind> center <3 hex> size <3 hex> [rot <3 hex>] bounds <6 hex: min, max> line <[path:]l> group <g> material <m>
+grouprec <g> "<name>" id <n|-> pivot <form> [<axes>] <3 hex> bounds <6 hex> entities <n>
+movable <m> group <g|-> pivot <3 hex> bounds <6 hex> entities <n> line <[path:]l> copy <c>
 ```
+
+**Pivots, group ids, movable units** ([movable-objects.md](../movable-objects.md) §7), only for a map with pivot data (a line's `pivot` or `movable`, a group's `id` or `pivot`), so every other map dumps as before: `counts` adds `grouprecs <n> movables <n>`; a `box`, `model`, `barrier` or `shape` whose line writes a pivot adds ` pivot <form> [<axes>] <3 hex>` (the form as written: `point` for `pivot x y z`, `center`, `face -x`, `edge -x -z`, `corner -x +y -z`; then the resolved world point at rest), and one in a `movable` line's unit ` movable <m>`; then a `grouprec` line per group (one per name, in the order of their first statements: id, pivot written or `default`, rest bounds, entity count) and a `movable` line per unit (the units of `movable` lines, then those groups have when the dump is written: pivot, rest bounds, entity count, the line and copy of its first object). A model line's ` pivot` goes before its `  #` comment.
 
 **Lines of imported files.** `line <l>` is a line of the main map file. A line in a file the map imports (`docs/map-format.md` §2.10) prints `line <path>:<l>`, with the file's package-relative path (`line parts/lake.map:41`). So the dumps of a map without imports are byte for byte what they were before imports existed. The same holds for the `line` field of `--dump-entities`.
 
@@ -45,7 +49,11 @@ monolith-entity-dump 1
 map "<path>" entities <n>
 entity <e> id <stmt as 8 hex digits>:<index> <explicit|implicit> <box|model|light|barrier|shape> <object index>
        line <[path:]l> copy <c> part <p> position <3 hex> rotationDeg <3 hex> scale <3 hex> model <file|-1>
+       [pivot <form> [<axes>] <3 hex> [movable <m>]]
+[group <g> "<name>" id <n> byid <g'>|id - pivot <form> [<axes>] <3 hex> entities <e,e,...|->]
 ```
+
+Only for a map with pivot data (as above), every entity adds its pivot (the form as written, or `default`, and the resolved world point) and, in a unit, ` movable <m>`; then a `group` line per group (one per name) with its id and `byid`, the group `MS_FindGroupById` finds for that id (it must be `<g>`), its pivot and its entities. The entity dump is a `noGpu` load: a model's relative pivot resolves to its position there (its file isn't loaded), and a group holding a model has other bounds and so another default pivot; `--dump-scene` (a GPU load) shows both on the model's bounds.
 
 ## --dump-scene-diff
 
@@ -53,6 +61,7 @@ Writes the same items as `--dump-scene` without anything that shifts when lines 
 
 - References are by name instead: `group "<name>"`, `material "<name>"` or `-`, `file "<path>"`, `slots N="<name>"`.
 - A model lists only its collider count.
+- `grouprec` and `movable` lines have no index; a unit names its group by name, and a line's ` movable` has no unit index.
 - The first line is `monolith-scene-dump 1 diff`.
 
 So the diff of two such dumps shows only the objects that really changed: an inserted model is one added line, not a renumbering of every later row.
