@@ -2098,15 +2098,17 @@ void r3d_shader_bind_uniform_block(r3d_shader_block_t block)
 // draw order, and with it coplanar faces and blending, vary between identical runs
 static uint32_t r3d_shader_custom_serial = 0;
 
-r3d_shader_custom_t* r3d_shader_custom_alloc(void)
+r3d_shader_custom_t* r3d_shader_custom_alloc(r3d_shader_custom_kind_t kind)
 {
     size_t programOffset = (sizeof(r3d_shader_custom_t) + alignof(r3d_shader_custom_program_t) - 1) & ~(alignof(r3d_shader_custom_program_t) - 1);
     size_t size = programOffset + sizeof(r3d_shader_custom_program_t);
 
     r3d_shader_custom_t* shader = r3d_zalloc(size);
+    if (shader == NULL) return NULL;
     uintptr_t programAddress = (uintptr_t)shader + programOffset;
 
     shader->program = (r3d_shader_custom_program_t*)programAddress;
+    shader->kind = kind;                // (local patch 37)
     shader->programOwner = true;
     shader->serial = ++r3d_shader_custom_serial;
     shader->sortKey = shader->serial;   // (local patch 27)
@@ -2119,6 +2121,7 @@ r3d_shader_custom_t* r3d_shader_custom_clone(r3d_shader_custom_t* custom)
     r3d_shader_custom_t* clone = r3d_zalloc(sizeof(r3d_shader_custom_t));
 
     clone->program = custom->program;
+    clone->kind = custom->kind;         // (local patch 37)
     clone->programOwner = false;
     clone->serial = ++r3d_shader_custom_serial;
     clone->sortKey = clone->serial;     // (local patch 27)
@@ -2153,19 +2156,32 @@ void r3d_shader_custom_free(r3d_shader_custom_t* custom)
         glDeleteBuffers(1, &custom->data.uniforms.bufferId);
     }
 
+    // Local patch 37: only the union view of this shader's kind. Every view has an id at
+    // offset 0, so deleting through all of them deleted that program three times
+    // (GL_INVALID_VALUE twice); a smaller view's other bytes are uniform locations
+    // under the larger view's fields, never ids to delete
     if (custom->programOwner)
     {
-        DELETE_PROGRAM(custom->program->prepare.cubemapCustomSky.id);
-        DELETE_PROGRAM(custom->program->scene.geometry.id);
-        DELETE_PROGRAM(custom->program->scene.geometryPrepass.id);
-        DELETE_PROGRAM(custom->program->scene.forward.id);
-        DELETE_PROGRAM(custom->program->scene.unlit.id);
-        DELETE_PROGRAM(custom->program->scene.depth.id);
-        DELETE_PROGRAM(custom->program->scene.depthCube.id);
-        DELETE_PROGRAM(custom->program->scene.probeForward.id);
-        DELETE_PROGRAM(custom->program->scene.probeUnlit.id);
-        DELETE_PROGRAM(custom->program->scene.decal.id);
-        DELETE_PROGRAM(custom->program->post.screen.id);
+        switch (custom->kind)
+        {
+        case R3D_SHADER_CUSTOM_SURFACE:
+            DELETE_PROGRAM(custom->program->scene.geometry.id);
+            DELETE_PROGRAM(custom->program->scene.geometryPrepass.id);
+            DELETE_PROGRAM(custom->program->scene.forward.id);
+            DELETE_PROGRAM(custom->program->scene.unlit.id);
+            DELETE_PROGRAM(custom->program->scene.depth.id);
+            DELETE_PROGRAM(custom->program->scene.depthCube.id);
+            DELETE_PROGRAM(custom->program->scene.probeForward.id);
+            DELETE_PROGRAM(custom->program->scene.probeUnlit.id);
+            DELETE_PROGRAM(custom->program->scene.decal.id);
+            break;
+        case R3D_SHADER_CUSTOM_SKY:
+            DELETE_PROGRAM(custom->program->prepare.cubemapCustomSky.id);
+            break;
+        case R3D_SHADER_CUSTOM_SCREEN:
+            DELETE_PROGRAM(custom->program->post.screen.id);
+            break;
+        }
     }
 
     r3d_free(custom);

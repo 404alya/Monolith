@@ -33,3 +33,19 @@ Task prompt: `/tmp/monolith-task-prompts/2026-12-06_editor-only-notes.md`. Plan:
 | **Total** | **~7 h** | **~40 min** (plus the developer's answer to 4 questions) | |
 
 Why it was off: the estimate was intuition at a person's pace and padded for failures that didn't come (every check passed the first or second time); the real wall time was mostly tool waits, several of them in the background while the next phase was written.
+
+## 2026-12-09: R3D shadow-sampler fallbacks and custom shader free (patches 36, 37)
+
+Task prompt: `/tmp/monolith-task-prompts/2026-12-09_r3d-shadow-samplers-and-shader-free.md`. Plan: the lead alone, no verifier agent.
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Reading the code, the estimate | (not estimated) | ~5 min (to ~11:56) | — |
+| Phase 0: worktree, baseline build, 2 regressions, 2 harness exports with `--gl-debug` | 15–18 min | ~3 min (11:56–11:59) | build ~0.5 min; regression (5 maps + `tests/models`, 83 shots with `xargs -P4`, 6 dumps) **26 s** each; two exports + harness builds 16 s |
+| Phase 1 + 2 code (written together, Phase 2 held back as a patch for the Phase 1 checks) | 14–18 min | ~4 min | — |
+| Phase 1 checks (R3D rebuild, regression, exports) | 7–8 min | ~1 min (12:00–12:01) | build 2 s (incremental R3D) |
+| Phase 2 checks + unit test (sky/screen, written, fixed once, shown to fail on the old R3D) | 15–18 min | ~4 min (12:01–12:08 with the layout probe) | each test run ~3 s |
+| Finish: `--win` + examples, leak check, docs, TODOs | 17–20 min | ~11 min (12:04–12:15: docs written while the leak check ran) | `--win` + examples 17 s; leak check 8 min 11 s |
+| **Total** | **65–75 min** | **~25 min** | |
+
+Why it was off: the regression and export rows were scaled from larger rounds (11 packages, export `./build.sh`), but here 6 packages rendered 4 at a time in 26 s, and a harness build against `prebuilt/` takes seconds. The leak check (8 min) was a third of the total, and the docs were written while it ran.

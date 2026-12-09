@@ -1285,6 +1285,17 @@ static const UnitTest UNIT_TESTS[] = {
         .prepare = PreparePaintunwrap,
     },
     {
+        // R3D's custom shader free (tests/unit/r3d_shader_free_test.c; submodules/r3d/patches.md, patch 37):
+        // unloading a surface, sky or screen shader deletes exactly its own GL programs, each once, and an
+        // alias's unload deletes none. Only R3D's public API and GL, in a hidden window; no map uses a sky
+        // or screen shader, so this is their free path's only check. The driver's own allocations at
+        // context creation are suppressed by tools/lsan.supp
+        .name = "r3d_shader_free",
+        .sources = (const char *[]){"tests/unit/r3d_shader_free_test.c", NULL},
+        .r3d = true,
+        .env = (const char *[]){"LSAN_OPTIONS=suppressions={root}/tools/lsan.supp", NULL},
+    },
+    {
         // the draw mode's kept state (src/drawsettings.c, tests/unit/drawsettings_test.c; docs/painting.md 18.6):
         // defaults, a round trip of every key, bad values and unknown keys, clamping, a long palette, the
         // atomic write. Links raylib (TraceLog: the test counts the warnings) and the runtime (MS_RESERVE);

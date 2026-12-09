@@ -57,7 +57,7 @@ R3D_ScreenShader* R3D_LoadScreenShaderFromMemory(const char* code)
         return NULL;
     }
 
-    R3D_ScreenShader* shader = r3d_shader_custom_alloc();
+    R3D_ScreenShader* shader = r3d_shader_custom_alloc(R3D_SHADER_CUSTOM_SCREEN); // local patch 37: its kind
     if (!shader)
     {
         R3D_TRACELOG(LOG_ERROR, "Bad alloc during screen shader loading");

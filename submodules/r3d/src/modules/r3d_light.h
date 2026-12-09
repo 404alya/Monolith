@@ -152,6 +152,8 @@ extern struct r3d_light {
     r3d_list_t* listShadowJobs;
     r3d_list_t* listLightData;
     r3d_light_fog_sunvol_t fogSunVol;   // local patch, see patches.md
+    GLuint fallback2DArray;             // local patch 36: 1x1x1 depth array, bound while an array has no texture
+    GLuint fallbackCubeArray;           // local patch 36: 1-layer depth cube array, likewise
 } R3D_MOD_LIGHT;
 
 // ========================================
@@ -210,7 +212,8 @@ bool r3d_light_shadow_layer_is_valid(R3D_LightType type, int tier, int layer);
 /* Get the shadow map dimensions */
 int r3d_light_shadow_map_size(R3D_LightType type);
 
-/* Get a shadow map array texture ID */
+/* Get a shadow map array texture ID to bind: never 0 (local patch 36: an array with no
+ * layers yet gives a 1x1 depth fallback of its target, so a shadow sampler never sees texture 0) */
 GLuint r3d_light_shadow_map(R3D_LightType type);
 
 /*
@@ -229,7 +232,8 @@ bool r3d_light_shadow_minmax_take_stale(void);
 /**/
 r3d_light_shadow_cache_t* r3d_light_shadow_cache(R3D_LightType type, int tier, int layer);
 
-/* Local patch 34: the omni size tier whose cubes are closest to 'size' px, and its size and texture */
+/* Local patch 34: the omni size tier whose cubes are closest to 'size' px, and its size and texture
+ * (the texture never 0: local patch 36's fallback while the tier has no layers) */
 int r3d_light_omni_tier_for_size(int size);
 int r3d_light_omni_tier_size(int tier);
 GLuint r3d_light_omni_tier_map(int tier);

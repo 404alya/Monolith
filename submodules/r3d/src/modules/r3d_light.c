@@ -68,6 +68,38 @@ static void shadow_array_allocate_texture(GLuint texture, GLenum target,
   glBindTexture(target, 0);
 }
 
+// Local patch 36: a 1x1 depth texture of a shadow array's target (one 2D layer, or one
+// cube = 6 faces), with the arrays' parameters and compare mode, cleared to the far
+// plane (1.0: lit). It is bound in place of an array that has no texture yet, so a
+// sampler2DArrayShadow / samplerCubeArrayShadow never sees texture 0 (undefined
+// behaviour in GL: NVIDIA debug id 131222). Shaders don't sample it without a light.
+static GLuint shadow_fallback_create(GLenum target) {
+  // 6 layers of one texel; each 2-byte row is padded to GL_UNPACK_ALIGNMENT (at most
+  // 8), so the source spans up to 6 * 8 bytes: 24 values, all at the far plane
+  GLushort farDepth[24];
+  for (int i = 0; i < 24; i++)
+    farDepth[i] = 0xFFFF;
+  GLuint texture = 0;
+  glGenTextures(1, &texture);
+  shadow_array_allocate_texture(texture, target, 1, 1);
+  glBindTexture(target, texture);
+  glTexSubImage3D(target, 0, 0, 0, 0, 1, 1,
+                  (target == GL_TEXTURE_CUBE_MAP_ARRAY) ? 6 : 1,
+                  GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, farDepth);
+  glBindTexture(target, 0);
+  return texture;
+}
+
+// Local patch 36: the texture to bind for a shadow array: its own, or the fallback of
+// its target while it has none
+static GLuint shadow_array_sample_texture(const r3d_light_shadow_array_t *arr) {
+  if (arr->texture != 0)
+    return arr->texture;
+  return (arr->target == GL_TEXTURE_CUBE_MAP_ARRAY)
+             ? R3D_MOD_LIGHT.fallbackCubeArray
+             : R3D_MOD_LIGHT.fallback2DArray;
+}
+
 static r3d_light_shadow_array_t shadow_array_create(GLenum target, int size,
                                                     int growth) {
   r3d_light_shadow_array_t arr = {0};
@@ -688,6 +720,11 @@ bool r3d_light_init(void) {
         GL_TEXTURE_CUBE_MAP_ARRAY, size, SHADOW_OMNI_LAYER_GROWTH);
   }
 
+  // Local patch 36: what the shadow samplers see while an array has no layers
+  R3D_MOD_LIGHT.fallback2DArray = shadow_fallback_create(GL_TEXTURE_2D_ARRAY);
+  R3D_MOD_LIGHT.fallbackCubeArray =
+      shadow_fallback_create(GL_TEXTURE_CUBE_MAP_ARRAY);
+
   R3D_MOD_LIGHT.listShadowJobs = R3D_LIST_CREATE(r3d_light_shadow_job_t, 32);
   R3D_MOD_LIGHT.listLightData = R3D_LIST_CREATE(r3d_light_data_t, 256);
 
@@ -701,6 +738,9 @@ void r3d_light_quit(void) {
   for (int t = 0; t < R3D_SHADOW_OMNI_TIERS - 1; t++) {
     shadow_array_destroy(&R3D_MOD_LIGHT.omniTiers[t]);
   }
+
+  glDeleteTextures(1, &R3D_MOD_LIGHT.fallback2DArray); // local patch 36
+  glDeleteTextures(1, &R3D_MOD_LIGHT.fallbackCubeArray);
 
   r3d_light_fog_sunvol_t *vol = &R3D_MOD_LIGHT.fogSunVol;
   if (vol->texture != 0)
@@ -960,7 +1000,8 @@ int r3d_light_shadow_map_size(R3D_LightType type) {
 }
 
 GLuint r3d_light_shadow_map(R3D_LightType type) {
-  return R3D_MOD_LIGHT.shadowArrays[type].texture;
+  return shadow_array_sample_texture(
+      &R3D_MOD_LIGHT.shadowArrays[type]); // local patch 36: never 0
 }
 
 GLuint r3d_light_shadow_minmax_map(void) {
@@ -1034,9 +1075,9 @@ int r3d_light_omni_tier_size(int tier) {
 }
 
 GLuint r3d_light_omni_tier_map(int tier) {
-  return light_array(R3D_LIGHT_OMNI,
-                     R3D_CLAMP(tier, 0, R3D_SHADOW_OMNI_TIERS - 1))
-      ->texture;
+  return shadow_array_sample_texture(light_array(
+      R3D_LIGHT_OMNI,
+      R3D_CLAMP(tier, 0, R3D_SHADOW_OMNI_TIERS - 1))); // local patch 36: never 0
 }
 
 // ========================================

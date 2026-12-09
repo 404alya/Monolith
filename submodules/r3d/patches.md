@@ -5375,3 +5375,71 @@ Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_light.h`, `s
 The runtime passes the light-space box of the units that moved since the last frame (bounds before and after, `UnitsMovedRect`) for the sun; point and spot overlays stay whole (a cube would need a rectangle per face; its layers are small). A lamp that moves with its own unit skips the overlay in the runtime (its map is drawn again anyway: once from every caster).
 
 **Verification** (machine A). The shots stay those of a full redraw: `examples/06_doors` at 0 / 45 / 90 degrees 0 px against the full-redraw build, `--rest 10` vs `--rest 0` 0 px, `--check` at each angle (no static map drawn again after a pose); doors swinging every frame (`monolith --swing 37`, the doors scene views 1 and 2 and the large-map copy views 1 and 2): 0 px against the full-redraw build and against the first overlay build; a scratch program in which a door group's shadowed lamp moves and then stands while another movable door swings in its range: 0 px against the full-redraw build. Every map in `maps/`: full `refs.sh` shots and dumps ALL-IDENTICAL. Benches (screening, 150 frames, interleaved): 20 swinging door groups 9.88 ms full redraw, 9.90 first overlay, **6.59** scissored (still 3.82); one sun-lit door 7.10 full redraw vs **3.91** (still 3.82); a door with a shadowed lamp 8.40 vs 5.19. Full pair on the final build: still 3.834, swinging 6.612 ms. `./build.sh`, `--win`, examples (and `--win`, `test`, `lsan`) without warnings.
+
+## Patch 36: unused shadow samplers are bound to texture 0 (2026-12-09)
+
+**Symptom.** On a map without spot or point lights, every frame draws with texture 0 on the spot and omni shadow samplers (`sampler2DArrayShadow` / `samplerCubeArrayShadow`), and on the samplers of the smaller omni cube tiers of patch 34 while no light uses them; a map without a sun has the same problem on the directional one. That is undefined behaviour in GL. NVIDIA reports it with `--gl-debug` (id 131222: "The current GL state uses a sampler (0) that has depth comparisons disabled, with a texture object (0) with a non-depth format, by a shader that samples it with a shadow sampler. This will result in undefined behavior."). A stricter driver (Intel / Mesa) may render it wrong or slowly. Nothing samples these units without a light of that type, so the image itself is not wrong on NVIDIA.
+
+**Cause.** A shadow array creates its texture only when its first layer is acquired (`shadow_array_expand`), and until then `r3d_light_shadow_map()` / `r3d_light_omni_tier_map()` return 0. `R3D_End` binds what they return on every shadow sampler unit (`r3d_draw.c`, after the shadow passes), and so does `upload_light_block_done` (the omni unit).
+
+**Change.** The light module keeps one 1×1 depth fallback texture per shadow target, made in `r3d_light_init` and freed in `r3d_light_quit`: a 1-layer `GL_TEXTURE_2D_ARRAY` and a 1-cube (6-face) `GL_TEXTURE_CUBE_MAP_ARRAY`, `GL_DEPTH_COMPONENT16` at 1.0 (the far plane: lit), with the arrays' own parameters and compare mode (`shadow_array_allocate_texture`). `r3d_light_shadow_map()` and `r3d_light_omni_tier_map()` return the array's texture, or the fallback of its target while it has none (`shadow_array_sample_texture`). Every bind site of a shadow array goes through these two functions, so none had to change; the min/max pass still returns early on `r3d_light_shadow_minmax_map() == 0` (a plain `sampler2DArray`, which is defined on texture 0), and the passes that change the directional array's compare mode run only when it has layers. Cost: two textures of 2 and 12 bytes.
+
+Files: `src/modules/r3d_light.h`, `src/modules/r3d_light.c`. No shader changed, no API changed.
+
+```diff
+--- src/modules/r3d_light.h   struct r3d_light
++    GLuint fallback2DArray;             // local patch 36: 1x1x1 depth array, bound while an array has no texture
++    GLuint fallbackCubeArray;           // local patch 36: 1-layer depth cube array, likewise
+--- src/modules/r3d_light.c
++static GLuint shadow_fallback_create(GLenum target)   glGenTextures + shadow_array_allocate_texture(tex, target, 1, 1)
++                                                     + glTexSubImage3D of 1 or 6 texels at 0xFFFF
++static GLuint shadow_array_sample_texture(const r3d_light_shadow_array_t *arr)
++  return arr->texture != 0 ? arr->texture : (cube array ? fallbackCubeArray : fallback2DArray);
+   r3d_light_init:  fallback2DArray = shadow_fallback_create(GL_TEXTURE_2D_ARRAY);
+                    fallbackCubeArray = shadow_fallback_create(GL_TEXTURE_CUBE_MAP_ARRAY);
+   r3d_light_quit:  glDeleteTextures(1, &fallback2DArray); glDeleteTextures(1, &fallbackCubeArray);
+ GLuint r3d_light_shadow_map(R3D_LightType type) {
+-  return R3D_MOD_LIGHT.shadowArrays[type].texture;
++  return shadow_array_sample_texture(&R3D_MOD_LIGHT.shadowArrays[type]);
+ GLuint r3d_light_omni_tier_map(int tier) {
+-  return light_array(R3D_LIGHT_OMNI, R3D_CLAMP(tier, 0, R3D_SHADOW_OMNI_TIERS - 1))->texture;
++  return shadow_array_sample_texture(light_array(R3D_LIGHT_OMNI, R3D_CLAMP(tier, 0, R3D_SHADOW_OMNI_TIERS - 1)));
+```
+
+**Verification** (machine A, RTX 4050 Laptop, driver 615.71.09). The exports of `maps/hysteria` (no point or spot lights in the map) and `maps/voxel-test` (point lights, no spots), with `viewer.c` built with `tests/examples/harness.h` and run with `--shot … --gl-debug`: id 131222 three times each (the log's limit per id) before, none after. Every map in `maps/` and `tests/models` (every viewpoint, yaw sweeps 0/60/…/300 at viewpoint 1's eye, at 1.6 / 60 / 100 m on `maps/monolith`, its steep view, a `--reload-test`), against a fresh build of the starting tree: 83 shots and 6 box lists ALL-IDENTICAL. `./build.sh`, `--win`, `examples` without warnings; `build/tools/leakcheck` clean.
+
+## Patch 37: a custom shader's program is deleted three times (2026-12-09)
+
+**Symptom.** With `--gl-debug`, every unload of a surface shader (`MS_Unload`, a reload) logs two `GL_INVALID_VALUE` "Handle does not refer to a shader or program object." Without debug output a `--reload-test` of every map with surface shaders logged `GL error in the load and the first frames: GL_INVALID_VALUE` (the old map's shaders are freed during the reload).
+
+**Cause.** `r3d_shader_custom_program_t` holds a union of three views: `prepare.cubemapCustomSky` (sky shaders), `scene.*` (surface shaders: geometry, prepass, forward, … decal) and `post.screen` (screen shaders). `r3d_shader_custom_free` deleted the id of every member of every view. The three views all start with an id at offset 0 (`prepare.cubemapCustomSky.id`, `scene.geometry.id`, `post.screen.id`), so that program was deleted three times, which is two errors. Sky and screen shaders hit the same problem. **Foreign ids: no.** A sky shader's struct is 140 bytes and a screen shader's 16, both inside `scene.geometry` (288 bytes), and every other `scene.*.id` is at offset 288 or above (`offsetof` on this tree: 288, 576, 916, 1136, 1416, 1720, 2272, 2696). The shader is zero-allocated, so those fields hold 0 and are skipped; the uniform locations of the smaller views lie only under `scene.geometry`'s own non-id fields. Between the three deletes nothing creates a program, so the repeated name cannot belong to another one. `tests/unit/r3d_shader_free_test.c` confirms it on a live context: before this patch, each kind's unload raises `GL_INVALID_VALUE` but removes exactly its own programs, and no program of the other shaders dies.
+
+**Change.** `r3d_shader_custom_t.kind` (`r3d_shader_custom_kind_t`: `R3D_SHADER_CUSTOM_SURFACE` / `_SKY` / `_SCREEN`) records which view the shader fills. `r3d_shader_custom_alloc(kind)` takes it (the three loaders pass theirs), the clone copies it, and the free deletes only that view's programs, each once (the existing `DELETE_PROGRAM` skips ids that are 0). Aliases (`programOwner == false`) still delete nothing. The alloc also returns NULL before it writes to a failed allocation (the loaders already check for NULL).
+
+Files: `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `src/r3d_surface_shader.c`, `src/r3d_sky_shader.c`, `src/r3d_screen_shader.c`. No shader changed, no API changed.
+
+```diff
+--- src/modules/r3d_shader.h
++typedef enum { R3D_SHADER_CUSTOM_SURFACE = 1, R3D_SHADER_CUSTOM_SKY, R3D_SHADER_CUSTOM_SCREEN } r3d_shader_custom_kind_t;
+ typedef struct R3D_ShaderCustom {
+   r3d_shader_custom_program_t *program;
+   r3d_shader_custom_data_t data;
++  r3d_shader_custom_kind_t kind; // local patch 37
+-r3d_shader_custom_t *r3d_shader_custom_alloc(void);
++r3d_shader_custom_t *r3d_shader_custom_alloc(r3d_shader_custom_kind_t kind);
+--- src/modules/r3d_shader.c
+   r3d_shader_custom_alloc:  if (shader == NULL) return NULL;  shader->kind = kind;
+   r3d_shader_custom_clone:  clone->kind = custom->kind;
+   r3d_shader_custom_free (programOwner):
+-        DELETE_PROGRAM(prepare.cubemapCustomSky.id); DELETE_PROGRAM(scene.geometry.id); … DELETE_PROGRAM(post.screen.id);
++        switch (custom->kind) {
++        case R3D_SHADER_CUSTOM_SURFACE: DELETE_PROGRAM(scene.geometry.id) … DELETE_PROGRAM(scene.decal.id); break;
++        case R3D_SHADER_CUSTOM_SKY:     DELETE_PROGRAM(prepare.cubemapCustomSky.id); break;
++        case R3D_SHADER_CUSTOM_SCREEN:  DELETE_PROGRAM(post.screen.id); break;
++        }
+--- src/r3d_surface_shader.c / r3d_sky_shader.c / r3d_screen_shader.c
+-    … = r3d_shader_custom_alloc();
++    … = r3d_shader_custom_alloc(R3D_SHADER_CUSTOM_SURFACE / _SKY / _SCREEN);
+```
+
+**Verification** (machine A). The same two harness-built exports with `--gl-debug`: `GL_INVALID_VALUE` (id 1281) at unload three times (the per-id limit) on `maps/hysteria` and twice on `maps/voxel-test` before, none after. The `--reload-test` shots of the five maps with surface shaders no longer log `GL_INVALID_VALUE`. `./build.sh test r3d_shader_free` (no map uses a sky or screen shader): a surface, a sky and a screen shader, each with an alias and with one shader of every kind alive as witnesses; it checks the set of live program names (`glIsProgram`, with no program current) and `glGetError`. It passes after the patch and fails on the tree before it with `GL_INVALID_VALUE` for all three kinds. Every map in `maps/` and `tests/models`: 83 shots and 6 box lists ALL-IDENTICAL against the starting tree. `./build.sh`, `--win`, `examples` without warnings; `build/tools/leakcheck` clean.

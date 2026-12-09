@@ -1346,9 +1346,19 @@ typedef struct {
   r3d_rshade_uniform_buffer_t uniforms;
 } r3d_shader_custom_data_t;
 
+// Local patch 37: which view of r3d_shader_custom_program_t's union a custom shader
+// fills (set by its loader through r3d_shader_custom_alloc), so the free deletes only
+// that view's programs: the views overlap, and every one has an id at offset 0
+typedef enum {
+  R3D_SHADER_CUSTOM_SURFACE = 1, //< scene.*
+  R3D_SHADER_CUSTOM_SKY,         //< prepare.cubemapCustomSky
+  R3D_SHADER_CUSTOM_SCREEN,      //< post.screen
+} r3d_shader_custom_kind_t;
+
 typedef struct R3D_ShaderCustom {
   r3d_shader_custom_program_t *program;
   r3d_shader_custom_data_t data;
+  r3d_shader_custom_kind_t kind; // local patch 37
   bool programOwner;
   uint32_t serial;  // creation order (1, 2, ...): the draw sort key instead of
                     // the address (local patch 17)
@@ -1773,11 +1783,11 @@ void r3d_shader_set_uniform_block(r3d_shader_block_t block, const void *data,
 void r3d_shader_bind_uniform_block(r3d_shader_block_t block);
 
 /*
- * Allocates a new custom shader with its program in a single contiguous block.
+ * Allocates a new custom shader of a kind with its program in a single contiguous block.
  * The shader is marked as the program owner and is responsible for freeing it.
  * Returns NULL on allocation failure.
  */
-r3d_shader_custom_t *r3d_shader_custom_alloc(void);
+r3d_shader_custom_t *r3d_shader_custom_alloc(r3d_shader_custom_kind_t kind);
 
 /*
  * Creates a shallow clone of an existing custom shader.
@@ -1792,7 +1802,8 @@ r3d_shader_custom_t *r3d_shader_custom_clone(r3d_shader_custom_t *custom);
 /*
  * Releases the GPU and CPU resources of a custom shader.
  * Always frees the uniform buffer if present.
- * Only deletes the GL programs if the shader owns them.
+ * Only deletes the GL programs if the shader owns them, and only those of its kind,
+ * each once (local patch 37).
  * Safe to call with NULL.
  */
 void r3d_shader_custom_free(r3d_shader_custom_t *custom);

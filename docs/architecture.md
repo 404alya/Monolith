@@ -78,7 +78,8 @@ monolith/
 │                                #   parse_error_test.c: the parser's messages, long and cut (ASan + UBSan);
 │                                #   export_strip_test.c: the exported runtime has no text parser;
 │                                #   paintunwrap_test.c: the paint unwrap (xatlas) on synthetic meshes and every model (ASan + UBSan);
-│                                #   library_test.c: the model catalog tool with the stub embedder (ASan + UBSan)
+│                                #   library_test.c: the model catalog tool with the stub embedder (ASan + UBSan);
+│                                #   r3d_shader_free_test.c: R3D frees a surface / sky / screen shader's programs once each (R3D patch 37)
 ├── tests/library/               # catalog.jsonl: an invented catalog fixture, three rows per source (library_test, leakcheck)
 ├── tests/profile/               # perf.txt + bench.md: a cut-down real profile and bench report (leakcheck runs tools/profile.c on them)
 ├── export/, requests/, benchmark/   # gitignored: F9 exports, request bundles, --bench reports
