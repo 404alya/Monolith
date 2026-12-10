@@ -158,6 +158,8 @@ static const Row ROWS[] = {
       V_ENUM, OFF(editSave), .names = NAMES("manual", "auto") },
     { GFX_GROUP_EDITOR, 0, "Barrier overlay", "barrier_overlay", "spectator mode shows the invisible barriers (O toggles it)",
       V_BOOL, OFF(barrierOverlay) },
+    { GFX_GROUP_EDITOR, 0, "Variation overlay", "variation_overlay",
+      "spectator and edit mode tint what the map's variations change (SHIFT+O toggles it)", V_BOOL, OFF(variationOverlay) },
     { GFX_GROUP_EDITOR, 0, "Notes overlay", "notes_overlay", "spectator and edit mode show the map's notes (U toggles it)",
       V_BOOL, OFF(notesOverlay) },
 };

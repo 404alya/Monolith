@@ -8,7 +8,8 @@
 // A package with turned boxes (box turns, section 17) gets the box-turn cases; one without them
 // the cases that need tests/models' uniforms, lights and model paths; one with two or more barriers
 // (section 21, tests/barrier) the barrier cases; one with two or more shapes (section 22, tests/shapes)
-// the shape cases, their paint entries among them.
+// the shape cases, their paint entries among them. tests/variations (sections 25-39) gets the
+// truncations, flips and random damage over its variations' records.
 #include "monolith_scene.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,7 +21,9 @@ static char dir[1024], fuzzPath[1100];
 // The header and section table fields this test changes (docs/compiled-map.md, section 2)
 enum { H_VERSION = 8, H_SIZE = 12, H_ORDER = 16, H_FORMAT = 20, H_COUNT = 24, H_TABLE = 28, H_FILESIZE = 32 };
 enum { S_STRINGS = 1, S_BOXES = 2, S_MATERIALS = 4, S_LIGHTS = 7, S_MODEL_FILES = 9, S_STATEMENTS = 13, S_ENV = 14,
-       S_BOX_TURNS = 17, S_PAINT = 18, S_SOURCES = 19, S_FOG_ZONES = 20, S_BARRIERS = 21, S_SHAPES = 22, S_SECTIONS = 22 };
+       S_BOX_TURNS = 17, S_PAINT = 18, S_SOURCES = 19, S_FOG_ZONES = 20, S_BARRIERS = 21, S_SHAPES = 22,
+       S_VARIATIONS = 25, S_VAR_LISTS = 26, S_VAR_ENV = 27, S_VAR_MATERIALS = 28, S_VAR_SWAPS = 29, S_VAR_GROUP_KEYS = 30,
+       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SECTIONS = 39 };
 // A material record and its line files, face layout, filter and padding bytes, its paint atlas path,
 // paint filter and padding, noPrepass, drawDistance, paintGrid, the paint key's line and file, noShadow
 enum { MAT_SIZE = 216, MAT_FILE = 48, MAT_SHADER_FILE = 52, MAT_MAP_FILE = 56, MAT_UV_SCALE = 104, MAT_CULL = 124,
@@ -236,6 +239,7 @@ int main(int argc, char **argv)
     }
     printf("ok   2000 random damages (%d loaded as valid scenes)\n", accepted - before);
 
+
     // Targeted damage that must be refused
     unsigned char *c;
     #define CASE(what, change) do { c = Copy(orig, size); change; ExpectRefused(what, c, size); free(c); } while (0)
@@ -286,6 +290,43 @@ int main(int argc, char **argv)
     Section(orig, 1, &e0);
     Section(orig, 2, &e1);
     CASE("section id twice", Wr32(c, e1, Rd32(c, e0)));
+
+    // A map with variations (tests/variations): the parser's guarantees on the variations' sections,
+    // then done (the package-specific cases below are other packages')
+    uint32_t varE, vars = Section(orig, S_VARIATIONS, &varE), varCount = Rd32(orig, varE + 8);
+    if (varCount > 0) {
+        #define VCASE(what, change) do { c = Copy(orig, size); change; ExpectRefused(what, c, size); free(c); } while (0)
+        uint32_t lists = Section(orig, S_VAR_LISTS, NULL), pres = Section(orig, S_VAR_PRESENCE, NULL);
+        uint32_t stmts = Section(orig, S_VAR_STMTS, NULL), env = Section(orig, S_VAR_ENV, NULL);
+        uint32_t mats = Section(orig, S_VAR_MATERIALS, NULL), swaps = Section(orig, S_VAR_SWAPS, NULL);
+        uint32_t keys = Section(orig, S_VAR_GROUP_KEYS, NULL);
+        VCASE("variation 0 with a parent", Wr32(c, vars + 4, 0));
+        VCASE("variation 1 its own parent", Wr32(c, vars + 16 + 4, 1));
+        VCASE("variation 1 named as 0", Wr32(c, vars + 16, Rd32(c, vars)));
+        VCASE("variation 1 without a line", Wr32(c, vars + 16 + 8, 0));
+        VCASE("only variation 0", Wr32(c, varE + 8, 1));
+        VCASE("list: variation out of range", Wr32(c, lists, varCount));
+        VCASE("presence kind 3", Wr32(c, pres + 8, 3));
+        VCASE("presence of statement out of range", Wr32(c, pres + 4, 0x7FFFFFFFu));
+        VCASE("presence list empty", Wr32(c, pres + 16, 0));
+        VCASE("variant of variation 0", Wr32(c, stmts, 0));
+        VCASE("variant making another box count", Wr32(c, stmts + 32, Rd32(c, stmts + 32) + 1));
+        VCASE("variant keys out of range", Wr32(c, stmts + 56, 4096));
+        VCASE("variation env of variation 0", Wr32(c, env, 0));
+        VCASE("variation material out of range", Wr32(c, mats + 4, 0x7FFFFFFFu));
+        VCASE("variation material of variation 0", Wr32(c, mats, 0));
+        VCASE("swap to itself", Wr32(c, swaps + 12, Rd32(c, swaps + 8)));
+        VCASE("swap of variation 0", Wr32(c, swaps, 0));
+        VCASE("group key without a key", Wr32(c, keys + 8, 0));
+        VCASE("group key of variation 0", Wr32(c, keys, 0));
+        #undef VCASE
+        printf("ok   %u variations in the file\n", varCount);
+        printf("%s: %d loads, %d valid scenes, %d failures\n", fails ? "FAILED" : "PASSED", loads, accepted, fails);
+        free(orig);
+        remove(fuzzPath);
+        MS_ClearError();
+        return fails ? 1 : 0;
+    }
 
     uint32_t strE, strings = Section(orig, S_STRINGS, &strE), strCount = Rd32(orig, strE + 8);
     uint32_t mats = Section(orig, S_MATERIALS, NULL), boxes = Section(orig, S_BOXES, NULL);

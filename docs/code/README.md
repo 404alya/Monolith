@@ -17,12 +17,14 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [modelpicker.md](modelpicker.md) | `src/modelpicker.c`: the model picker's list and thumbnails |
 | [idpanel.md](idpanel.md) | `src/idpanel.c`: the id panel (F5) |
 | [groupspanel.md](groupspanel.md) | `src/groupspanel.c`: the groups panel (F6) |
+| [varview.md](varview.md) | `src/varview.c`: the editor's view of a map's variations (Y, ALT+Y, SHIFT+O, the HUD line, the overlay) |
 | [classifier.md](classifier.md) | `src/classifier.c`: the AI classifier that picks a request's model |
 | [input.md](input.md) | `src/input.c`: the keyboard / mouse shim and input scripts |
 | [ui.md](ui.md) | `src/ui.c`: fonts, the atlas, shapes and text layout of the editor UI |
 | [export.md](export.md) | `src/export.c`: what `--export` writes, its parts (`--export-only`), several exports and overwrite, the runtime without its editor parts |
 | [bake.md](bake.md) | `src/bake.c`: `--bake-surface`, baking a surface shader into a tile |
-| [dumpscene.md](dumpscene.md) | `src/dumpscene.c`: `--dump-scene`, `--dump-entities`, `--dump-scene-diff` |
+| [dumpscene.md](dumpscene.md) | `src/dumpscene.c`: `--dump-scene`, `--dump-entities`, `--dump-scene-diff`, `--dump-boxes`, `--dump-collision` |
+| [flatten.md](flatten.md) | `src/flatten.c`: `--flatten-variation`, a map's text with one variation written into it |
 
 ## Runtime and builds
 

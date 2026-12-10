@@ -5,6 +5,7 @@
 // editor keys are frozen and the cursor is free (like the prompt box).
 #include "settingspanel.h"
 #include "ui.h"
+#include "varview.h"
 #include <r3d/r3d_profiler.h>
 
 #define ROW_H       24
@@ -22,13 +23,18 @@ typedef struct {
     Rectangle row[64];          // per settings row (GfxRowCount() <= 64)
     int header[GFX_GROUP_COUNT];    // y of each group header
     int headerX[GFX_GROUP_COUNT];
+    Rectangle variation;        // the Variation row (maps with variations: VarItem)
     Rectangle reset, close;
     int colW;
 } Layout;
 
-static int ItemCount(void) { return GfxRowCount() + 2; }    // rows, Reset, Close
-static int ResetItem(void) { return GfxRowCount(); }
-static int CloseItem(void) { return GfxRowCount() + 1; }
+// A map with variations has one more row after the settings: the variation on screen (a view setting of
+// the editor, varview.c: no GfxSettings field, never in the file)
+static int VarRows(void) { return VarViewHas() ? 1 : 0; }
+static int VarItem(void) { return VarRows() ? GfxRowCount() : -1; }
+static int ItemCount(void) { return GfxRowCount() + VarRows() + 2; }    // rows, Variation, Reset, Close
+static int ResetItem(void) { return GfxRowCount() + VarRows(); }
+static int CloseItem(void) { return GfxRowCount() + VarRows() + 1; }
 
 // Groups 0-2 in the left column, 3-5 in the right; rows in table order
 static Layout MakeLayout(int w, int h)
@@ -43,6 +49,7 @@ static Layout MakeLayout(int w, int h)
         if (g != last) { colH[c] += HEADER_H; last = g; }
         colH[c] += ROW_H;
     }
+    colH[1] += VarRows() * ROW_H;   // (the Variation row: under the Editor rows, right column)
     int bodyH = colH[0] > colH[1] ? colH[0] : colH[1];
     int pw = w - 40 < 1080 ? w - 40 : 1080;
     int ph = TITLE_H + bodyH + FOOTER_H;
@@ -66,6 +73,7 @@ static Layout MakeLayout(int w, int h)
         L.row[r] = (Rectangle){ (float)x, (float)y[c], (float)L.colW, (float)ROW_H };
         y[c] += ROW_H;
     }
+    if (VarRows()) L.variation = (Rectangle){ L.panel.x + PAD + L.colW + COL_GAP, (float)y[1], (float)L.colW, (float)ROW_H };
     float by = L.panel.y + L.panel.height - 40;
     L.close = (Rectangle){ L.panel.x + L.panel.width - PAD - 110, by, 110, 28 };
     L.reset = (Rectangle){ L.close.x - 16 - 170, by, 170, 28 };
@@ -149,24 +157,30 @@ int PanelUpdate(SettingsPanel *p, GfxSettings *s, float dt, int w, int h)
         lastMouse = m;
         int hover = -1;
         for (int r = 0; r < GfxRowCount() && r < 64; r++) if (CheckCollisionPointRec(m, L.row[r])) hover = r;
+        if (VarRows() && CheckCollisionPointRec(m, L.variation)) hover = VarItem();
         if (CheckCollisionPointRec(m, L.reset)) hover = ResetItem();
         if (CheckCollisionPointRec(m, L.close)) hover = CloseItem();
         if (hover >= 0 && moved) p->sel = hover;
         if (hover >= 0 && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             p->sel = hover;
-            if (hover >= GfxRowCount()) press = true;
+            if (hover >= GfxRowCount() && hover != VarItem()) press = true;
             else {
-                Rectangle v = ValueRect(L.row[hover]);
+                Rectangle v = ValueRect(hover == VarItem() ? L.variation : L.row[hover]);
                 if (CheckCollisionPointRec(m, v)) dir = m.x < v.x + v.width / 2 ? -1 : 1;
                 else dir = 1;
             }
         }
         float wheel = GetMouseWheelMove();
-        if (hover >= 0 && hover < GfxRowCount() && wheel != 0.0f) { p->sel = hover; dir = wheel > 0 ? 1 : -1; }
+        if (hover >= 0 && (hover < GfxRowCount() || hover == VarItem()) && wheel != 0.0f) { p->sel = hover; dir = wheel > 0 ? 1 : -1; }
     }
 
     if (p->sel == CloseItem() && press) { PanelClose(p); return -1; }
     if (p->sel == ResetItem() && press) return PANEL_RESET;
+    if (p->sel == VarItem()) {
+        if (press && !dir) dir = 1;
+        if (dir) { p->variationStep = dir; return PANEL_VARIATION; }
+        return -1;
+    }
     if (p->sel < GfxRowCount()) {
         if (press && !dir) dir = 1;
         if (dir && GfxRowStep(s, p->sel, dir)) return p->sel;
@@ -237,10 +251,31 @@ void PanelDraw(const SettingsPanel *p, const GfxSettings *s, int w, int h, bool 
         UiText(v, vx, ty2, FONT, GfxRowKindOf(r) == GFX_ROW_PRESET || sel ? UI_HOT : differs ? UI_CHANGED : UI_INK);
     }
 
+    // The Variation row (maps with variations): the one on screen, by its path (map data: plain text)
+    if (VarRows()) {
+        Rectangle row = L.variation;
+        bool sel = p->sel == VarItem();
+        if (sel) {
+            DrawRectangleRec((Rectangle){ row.x - 6, row.y, row.width + 12, row.height }, UI_ROW);
+            DrawRectangle((int)row.x - 6, (int)row.y, 2, (int)row.height, UI_HOT);
+        }
+        int ty2 = (int)(row.y + (row.height - UiLineHeight(FONT)) / 2);
+        UiText("Variation", (int)row.x + 10, ty2, FONT, sel ? UI_HOT : UI_BODY);
+        Rectangle vr = ValueRect(row);
+        Color arrow = sel ? UI_HOT : UI_FAINT;
+        UiText("<", (int)vr.x + 4, ty2, FONT, arrow);
+        UiText(">", (int)(vr.x + vr.width) - ARROW_W + 6, ty2, FONT, arrow);
+        const char *v = VarViewPath(MS_GetVariation(scene));
+        int room = (int)vr.width - 2 * ARROW_W - 4, vw = UiMeasure(v, FONT);
+        if (vw > room) { v = MsgNameOr(MS_VariationName(scene, MS_GetVariation(scene))); vw = UiMeasure(v, FONT); }
+        UiText(v, (int)(vr.x + (vr.width - vw) / 2), ty2, FONT, sel ? UI_HOT : UI_INK);
+    }
+
     // Footer: the selected row's hint, status, buttons
     int fy = (int)(L.panel.y + L.panel.height) - FOOTER_H + 6;
     DrawRectangle((int)L.panel.x + PAD, fy, (int)L.panel.width - 2 * PAD, 1, UI_LINE);
     const char *hint = p->sel < GfxRowCount() ? GfxRowHint(p->sel)
+                     : p->sel == VarItem() ? "the map's variation on screen (Y / SHIFT+Y, ALT+Y a list); a view setting, never written to the map"
                      : p->sel == ResetItem() ? TextFormat("every setting back to the %s preset", MsgNameOr(MS_QualityName(s->base)))
                      : "close the panel (F2 / ESC)";
     UiText(hint, tx, fy + 10, UI_S, UI_TEXT);

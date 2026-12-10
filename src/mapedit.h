@@ -79,6 +79,25 @@ typedef enum {
     EDIT_NOTE_REMOVE,       // the note's line is deleted
     EDIT_NOTE_ID,           // the note's line gets `id N` (id > 0: that one, 0: the next free one); refused
                             // when it has one
+    // Variations (docs/variations.md 8.3; docs/code/mapedit.md "Variations"). varName is a variation's
+    // name; varText the rest of the command as written (numbers, keys, values)
+    EDIT_VARIANT,           // the selected lines' `variant "<varName>"`: varText's numbers / keys replace or
+                            // join the variant's (`no <key>` too), `-<key>` / `-numbers` drop one; varRemove:
+                            // the whole variant goes (a shared one loses only the name)
+    EDIT_PRESENCE,          // the selected lines' `only` / `except` prefix: presenceKind 1 only, 2 except with
+                            // the names in varText ("winter" "night"), 0 removed
+    EDIT_VARIATION_ADD,     // a line `variation <id> "<varName>" [parent "<varNew>"]` after the last
+                            // `variation` line of the main file (else after its format line)
+    EDIT_VARIATION_RENAME,  // every line naming variation varName (variation, parent, in, only, except,
+                            // variant) names varNew, in every file
+    EDIT_VARIATION_REMOVE,  // variation varName's `variation` line goes (refused while a line names it)
+    EDIT_IN_ENV,            // `in "<varName>" env <key> <values>` (varText: "<key> <values>"; varRemove: the
+                            // key's line goes): the line replaced, or added after the variation's last `in`
+                            // line of the main file (else after its `variation` line)
+    EDIT_IN_SWAP,           // `in "<varName>" [group "<groupName>"] swap "<matName>" "<varNew>"`: the swap of
+                            // matName in that scope replaced, added, or (varRemove) removed
+    EDIT_IN_MATERIAL,       // `in "<varName>" material "<matName>" <keys>` (varText; "-key" removes one; as
+                            // material-set on those lines), or (varRemove) every such line goes
 } EditOpKind;
 
 // Faces of a paint entry (bits of EditOp.paint.faces): +x -x +y -y +z -z
@@ -131,8 +150,19 @@ typedef struct {
     int noteSize;           // EDIT_NOTE_ADD: `size` (0: not written)
     int noteColor[3];       // EDIT_NOTE_ADD: `color R G B` when noteHasColor
     bool noteHasColor;
-    const char *matName;    // EDIT_MATERIAL_SET: the material
+    const char *matName;    // EDIT_MATERIAL_SET: the material (EDIT_IN_SWAP: the material swapped; EDIT_IN_MATERIAL)
     const char *matKeys;    // its keys as written, e.g. "paint_filter nearest" ("-key" removes one)
+    // The variation on screen (docs/variations.md 8.3): an edit of a value this variation (or a parent of it)
+    // writes in a `variant` goes into that variant; a value it doesn't override is edited on the base line
+    // (the step's note says so). 0: the map as written (every op as before). The editor sets it from
+    // MS_GetVariation(scene), the edit script with `variation <n|name>`
+    int variation;
+    const char *varName;    // EDIT_VARIANT .. EDIT_IN_MATERIAL: the variation by name
+    const char *varNew;     // EDIT_VARIATION_RENAME: the new name; EDIT_VARIATION_ADD: the parent (NULL: none);
+                            // EDIT_IN_SWAP: the material it becomes
+    const char *varText;    // EDIT_VARIANT, EDIT_PRESENCE, EDIT_IN_ENV, EDIT_IN_MATERIAL: the words as written
+    bool varRemove;         // EDIT_VARIANT, EDIT_IN_ENV, EDIT_IN_SWAP, EDIT_IN_MATERIAL: remove instead
+    int presenceKind;       // EDIT_PRESENCE: 1 only, 2 except, 0 remove the prefix
     struct {                // EDIT_PAINT_ADD / SET / REMOVE
         const char *material;   // the material's name; NULL: the model slot's own material
         const char *atlas;      // EDIT_PAINT_ADD: the atlas path the material gets if it has no paint key
@@ -181,6 +211,8 @@ typedef struct {
     char *paintMaterial, *paintAtlas;   // EDIT_PAINT_*: op.paint.material / atlas point here
     char *groupName, *groupNew;         // EDIT_GROUP_*: op.groupName / groupNew point here
     char *noteText, *noteWas;           // EDIT_NOTE_*: op.noteText / noteWas point here
+    char *varName, *varNew, *varText;   // EDIT_VARIANT .. EDIT_IN_MATERIAL: op.varName / varNew / varText point
+                                        // here (EDIT_IN_SWAP, EDIT_IN_MATERIAL: op.matName is matName)
     PaintStep *paint;       // NULL for text edits; strokes (no hunks), or a first stroke (hunks + paint)
     // More paint ops amended onto this step (MapEditAmendPaint: a stroke that went on onto a new face,
     // the panel's face groups): its hunks are the text of all of them, a rebase applies op then these
@@ -249,6 +281,8 @@ typedef struct {
     int droppedUnsaved;     // ... of them the file doesn't have (they count as unsaved until a save)
     int noteFile, noteLine; // after an EDIT_NOTE_* edit: the map-text file (MS_MapFileAt) and line of its
                             // note (the selection to show), line 0: none (removed; any other call)
+    int baseNoted;          // the variation in which an edit last said it edited the base line (0: none), so
+                            // the note says it once per variation (docs/variations.md 8.3)
     MonoMsg note;           // what the last call did when it did not fail (MapEditNote); failures
                             // are in MS_LastError() (docs/architecture.md "Errors and reports")
 } MapEditor;
@@ -405,7 +439,8 @@ bool MapEditPreviewTransform(const EditOp *op, int cls, const MS_Transform *in, 
 
 // --apply-edits <script>: runs an edit script against the loaded scene (a noGpu load of
 // --map), writing the map-text files each edit changes after it. Returns the exit status (0 = every line
-// worked). Format: docs/code/mapedit.md#edit-script.
+// worked). Format: docs/code/mapedit.md#edit-script. Its `variation <v>` may load the map again: the
+// global scene is then another one (the caller takes it from `scene`).
 int MapEditRunScript(const char *scriptPath);
 // --edit-script <script>: the same language applied live to the loaded GPU scene (working copy,
 // MS_EditSetText; nothing written unless the script says `save`), before --shot / --dump-* run.

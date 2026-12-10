@@ -19,6 +19,7 @@
 #include "inspect.h"
 #include "bake.h"
 #include "dumpscene.h"
+#include "flatten.h"
 #include "trireport.h"
 #include "mapedit.h"
 #include "editmode.h"
@@ -31,6 +32,7 @@
 #include "keyspanel.h"
 #include "modelpicker.h"
 #include "drawpanel.h"
+#include "varview.h"
 #include "ui.h"
 #include "png.h"
 #include <errno.h>
@@ -108,23 +110,6 @@ static bool SaveScreenshot(char *path, size_t size)
     UnloadImage(img);
     if (!ok) path[0] = '\0';
     return ok;
-}
-
-static bool DumpBoxes(const MS_Scene *s, const char *path)
-{
-    FILE *f = fopen(path, "w");
-    if (!f) return false;
-    for (int i = 0; i < s->boxCount; i++) {
-        BoundingBox b = s->boxes[i];
-        fprintf(f, "%a %a %a %a %a %a", b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
-        if (s->boxTurned && s->boxTurned[i] >= 0) {     // a turned box: its AABB, then its rotation and shape
-            const MS_TurnedBox *t = &s->turnedBoxes[s->boxTurned[i]];
-            fprintf(f, " rot %a %a %a center %a %a %a size %a %a %a", t->rotationDeg.x, t->rotationDeg.y, t->rotationDeg.z,
-                    t->center.x, t->center.y, t->center.z, t->size.x, t->size.y, t->size.z);
-        }
-        fputc('\n', f);
-    }
-    return fclose(f) == 0;
 }
 
 // Renders the scene into `target` (zero = the window), so the main view and the request
@@ -259,6 +244,8 @@ typedef struct {
     int outputMode;             // the render inspector's buffer view (R3D_SetOutputMode, F4)
     unsigned int filterGeneration;  // and its draw filter (+1 on every hide / show / isolate)
     unsigned int textureGeneration; // painted texels (MS_TextureUpdate: no new scene version)
+    int variation;                  // the map's variation on screen (MS_GetVariation; varview.c)
+    unsigned int variationGeneration;   // +1 on every map or group variation switch that took (VarView)
 } FrameKey;
 
 typedef struct {
@@ -271,7 +258,7 @@ typedef struct {
 } FrameReuse;
 
 // Fills every byte of the key (padding included), so memcmp is meaningful
-static void MakeFrameKey(FrameKey *k, Camera3D camera, const GfxSettings *gfx, const Inspector *in)
+static void MakeFrameKey(FrameKey *k, Camera3D camera, const GfxSettings *gfx, const Inspector *in, const VarView *vv)
 {
     memset(k, 0, sizeof(*k));
     memcpy(&k->camera, &camera, sizeof(camera));
@@ -286,6 +273,8 @@ static void MakeFrameKey(FrameKey *k, Camera3D camera, const GfxSettings *gfx, c
     k->outputMode = (int)R3D_GetOutputMode();
     k->filterGeneration = in->filterGeneration;
     k->textureGeneration = MS_TextureGeneration(scene);
+    k->variation = MS_GetVariation(scene);
+    k->variationGeneration = vv->generation;
 }
 
 // --pick / --pick-at: where on the surface the ray hits (MS_RaycastSurface: the face or the model
@@ -530,6 +519,51 @@ typedef struct { SketchKind kind; int color, first, count; } SketchArg;
 // line's copy ("<key>:<index>", the entity id), turned about its pivot by yawDeg about the vertical
 typedef struct { const char *target; float yawDeg; } PoseArg;
 
+// --switch-variation <v>[@frame], --group-variation "<g>" <v>, --entity-variation <key>:<i> <v>: a change
+// of the variation shown (kind 0 the map's, 1 a group's, 2 an entity's), right after the load (frame -1)
+// or, in a --shot run, at that frame
+typedef struct { int kind; const char *target, *variation; int frame; } VarArg;
+
+// A variation by number or name (-1 for none: a message printed); "follow" is MS_VARIATION_FOLLOW
+static int VarArgNumber(const MS_Scene *s, const char *what, const char *v)
+{
+    if (strcmp(v, "follow") == 0) return MS_VARIATION_FOLLOW;
+    char *end;
+    long n = strtol(v, &end, 10);
+    int r = end != v && *end == '\0' && n >= 0 && n < MS_VariationCount(s) ? (int)n : MS_FindVariation(s, v);
+    if (r < 0) fprintf(stderr, "monolith: %s %s: the map has no such variation\n", what, v);
+    return r;
+}
+
+// Applies the variation changes of `frame` (-1: right after the load) in their order. False, with the
+// reason printed, when one names nothing or is refused.
+static bool ApplyVariationArgs(MS_Scene *s, const VarArg *args, int count, int frame)
+{
+    for (int k = 0; k < count; k++) {
+        const VarArg *a = &args[k];
+        if (a->frame != frame) continue;
+        static const char *const FLAG[] = { "--switch-variation", "--group-variation", "--entity-variation" };
+        int v = VarArgNumber(s, FLAG[a->kind], a->variation);
+        if (v == -1 && strcmp(a->variation, "follow") != 0) return false;
+        bool ok;
+        if (a->kind == 0) ok = v >= 0 && MS_SetVariation(s, v);
+        else if (a->kind == 1) {
+            int g = MS_FindGroup(s, a->target);
+            if (g < 0) { fprintf(stderr, "monolith: --group-variation %s: no group of that name\n", a->target); return false; }
+            ok = MS_SetGroupVariation(s, g, v);
+        } else {
+            unsigned int key;
+            int index, used = 0;
+            int e = sscanf(a->target, "%u:%d%n", &key, &index, &used) == 2 && a->target[used] == 0
+                  ? MS_FindEntity(s, (MS_EntityId){ key, index }) : -1;
+            if (e < 0) { fprintf(stderr, "monolith: --entity-variation %s: no entity has that id\n", a->target); return false; }
+            ok = MS_SetEntityVariation(s, e, v);
+        }
+        if (!ok) { fprintf(stderr, "monolith: %s %s: %s\n", FLAG[a->kind], a->variation, MS_LastError()); return false; }
+    }
+    return true;
+}
+
 // The --pose arguments on a loaded scene (shots, dumps and benches of movable objects): a group is made
 // movable (MS_MakeGroupMovable) and turned, an entity's unit is turned. False, with the reason printed,
 // when one names nothing or is refused.
@@ -595,6 +629,7 @@ static struct {
     double *benchTimes;         // [view * benchFrames + frame]
     int *benchShadowUpdates;    // per view
     PoseArg *poses;             // --pose
+    VarArg *varArgs;            // --switch-variation, --group-variation, --entity-variation
     ExportTarget *exports;      // --export <dir> [--export-only <parts>] [--export-overwrite], in order
     int exportCount, exportCap;
 } mainHeap;
@@ -612,6 +647,7 @@ static void FreeMainHeap(void)
     free(mainHeap.sketches);
     free(mainHeap.sketchPoints);
     free(mainHeap.pickAt);
+    free(mainHeap.varArgs);
     free(mainHeap.benchTimes);
     free(mainHeap.exports);
     free(mainHeap.benchShadowUpdates);
@@ -821,6 +857,10 @@ static int Run(int argc, char **argv)
     const char *dumpScenePath = NULL;   // --dump-scene, --dump-scene-diff
     const char *triReportPath = NULL;   // --tri-report
     const char *dumpEntitiesPath = NULL;    // --dump-entities
+    const char *dumpCollisionPath = NULL;   // --dump-collision (docs/variations.md 6.1)
+    const char *variationArg = NULL;        // --variation <n|name>: the map's variation to load
+    const char *flattenArg = NULL;          // --flatten-variation <n|name> (with --map and --out)
+    const char *flattenOut = NULL;          // --out <file.map>
     const char *applyEditsPath = NULL;      // --apply-edits
     const char *editScriptPath = NULL;      // --edit-script
     const char *paintScriptPath = NULL;     // --paint-script (docs/painting.md 14)
@@ -838,6 +878,7 @@ static int Run(int argc, char **argv)
     bool pickFlag = false, shotHud = false;
     bool showBarriersFlag = false;          // --show-barriers: the barrier overlay in a --shot
     bool showNotesFlag = false;             // --show-notes: the notes overlay in a --shot
+    bool showVariationsFlag = false;        // --show-variations: the variation overlay (SHIFT+O) in a --shot
     bool editModeFlag = false;          // --edit-mode
     const char *editIdText = NULL;      // --edit-id
     const char *editModalSpec = NULL;   // --edit-modal
@@ -864,9 +905,10 @@ static int Run(int argc, char **argv)
     mainHeap.settingsSet = malloc(sizeof(const char *) * argc);
     mainHeap.settingsChange = malloc(sizeof(const char *) * argc);
     mainHeap.poses = malloc(sizeof(PoseArg) * argc);
+    mainHeap.varArgs = malloc(sizeof(VarArg) * argc);
     if (!mainHeap.fx || !mainHeap.selectLines || !mainHeap.selectFiles || !mainHeap.regions || !mainHeap.volumes || !mainHeap.volumeSnips || !mainHeap.sketches ||
         !mainHeap.sketchPoints || !mainHeap.pickAt || !mainHeap.settingsSet ||
-        !mainHeap.settingsChange || !mainHeap.poses) {
+        !mainHeap.settingsChange || !mainHeap.poses || !mainHeap.varArgs) {
         fprintf(stderr, "monolith: out of memory\n");
         return 1;
     }
@@ -887,6 +929,11 @@ static int Run(int argc, char **argv)
     const char **settingsSets = mainHeap.settingsSet, **settingsChanges = mainHeap.settingsChange;
     int settingsSetCount = 0, settingsChangeCount = 0;
     PoseArg *poseArgs = mainHeap.poses;     // --pose <target> <yawDeg>
+    VarArg *varArgs = mainHeap.varArgs;     // --switch-variation, --group-variation, --entity-variation
+    int varArgCount = 0;
+    int variationBuild = -1, variationCaches = -1;  // --variation-build, --variation-caches
+    int switchEvery = 0;                    // --switch-every <frames> (benches)
+    const char *flattenGroup = NULL, *flattenGroupVar = NULL, *flattenEntity = NULL, *flattenEntityVar = NULL;
     int poseArgCount = 0;
     float swingSpeed = 0.0f;                // --swing <degPerSecond>: 0 = off
     // Every flag is checked here, before anything else happens: an unknown flag, a missing
@@ -1051,6 +1098,47 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--dump-scene-diff") == 0) { NEED(1); dumpScenePath = argv[++i]; dumpSceneDiff = true; }
         else if (strcmp(a, "--tri-report") == 0) { NEED(1); triReportPath = argv[++i]; }
         else if (strcmp(a, "--dump-entities") == 0) { NEED(1); dumpEntitiesPath = argv[++i]; }
+        else if (strcmp(a, "--dump-collision") == 0) { NEED(1); dumpCollisionPath = argv[++i]; }
+        else if (strcmp(a, "--variation") == 0) { NEED(1); variationArg = argv[++i]; }
+        else if (strcmp(a, "--flatten-variation") == 0) { NEED(1); flattenArg = argv[++i]; }
+        else if (strcmp(a, "--out") == 0) { NEED(1); flattenOut = argv[++i]; }
+        else if (strcmp(a, "--switch-variation") == 0) {
+            NEED(1);
+            char *v = argv[++i], *at = strrchr(v, '@');
+            int frame = -1;
+            if (at) {
+                char *end;
+                long f = strtol(at + 1, &end, 10);
+                if (end == at + 1 || *end || f < 1 || f > 1000) {
+                    fprintf(stderr, "monolith: --switch-variation %s: the frame after @ is 1..1000\n", v);
+                    return 1;
+                }
+                frame = (int)f;
+                *at = '\0';     // (the variation is the text before the @)
+            }
+            varArgs[varArgCount++] = (VarArg){ 0, NULL, v, frame };
+        }
+        else if (strcmp(a, "--group-variation") == 0 || strcmp(a, "--entity-variation") == 0) {
+            NEED(2);
+            varArgs[varArgCount++] = (VarArg){ a[2] == 'g' ? 1 : 2, argv[i + 1], argv[i + 2], -1 };
+            i += 2;
+        }
+        else if (strcmp(a, "--variation-build") == 0 || strcmp(a, "--variation-caches") == 0) {
+            NEED(1);
+            const char *v = argv[++i];
+            bool build = a[12] == 'b';
+            int value = build ? (strcmp(v, "prebuild") == 0 ? 0 : strcmp(v, "on-switch") == 0 ? 1 : -1)
+                              : (strcmp(v, "kept") == 0 ? 0 : strcmp(v, "redraw") == 0 ? 1 : -1);
+            if (value < 0) {
+                fprintf(stderr, "monolith: %s takes %s, not '%s'\n", a, build ? "prebuild or on-switch" : "kept or redraw", v);
+                return 1;
+            }
+            if (build) variationBuild = value;
+            else variationCaches = value;
+        }
+        else if (strcmp(a, "--switch-every") == 0) { NEED(1); INT(1, switchEvery); switchEvery = switchEvery < 1 ? 1 : switchEvery; i++; }
+        else if (strcmp(a, "--flatten-group") == 0) { NEED(2); flattenGroup = argv[i + 1]; flattenGroupVar = argv[i + 2]; i += 2; }
+        else if (strcmp(a, "--flatten-entity") == 0) { NEED(2); flattenEntity = argv[i + 1]; flattenEntityVar = argv[i + 2]; i += 2; }
         else if (strcmp(a, "--apply-edits") == 0) { NEED(1); applyEditsPath = argv[++i]; }
         else if (strcmp(a, "--inspect-model") == 0) { NEED(1); inspectPath = argv[++i]; }
         else if (strcmp(a, "--bake-surface") == 0) { NEED(2); bake.material = argv[i + 1]; bake.outPrefix = argv[i + 2]; i += 2; }
@@ -1118,6 +1206,7 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--shot-hud") == 0) shotHud = true;
         else if (strcmp(a, "--show-barriers") == 0) showBarriersFlag = true;
         else if (strcmp(a, "--show-notes") == 0) showNotesFlag = true;
+        else if (strcmp(a, "--show-variations") == 0) showVariationsFlag = true;
         else if (strcmp(a, "--edit-mode") == 0) editModeFlag = true;
         else if (strcmp(a, "--edit-id") == 0) { NEED(1); editIdText = argv[++i]; }
         else if (strcmp(a, "--edit-modal") == 0) { NEED(1); editModalSpec = argv[++i]; }
@@ -1318,7 +1407,19 @@ static int Run(int argc, char **argv)
     // may not (a mistyped or forgotten flag would put the editor on the developer's screen).
     // (--edit-script is no mode of its own: it runs before --shot or a --dump-* flag, see below)
     bool windowless = shotPath || (bench && headless) || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
-                      mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath;
+                      mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath ||
+                      dumpCollisionPath || flattenArg;
+    // --flatten-variation writes a text (flatten.c): it needs the map and the file to write, and loads nothing else
+    if ((flattenArg != NULL) != (flattenOut != NULL) || (flattenArg && !mapPath)) {
+        fprintf(stderr, "monolith: --flatten-variation <n|name> goes with --map <package or .map file> and --out <file.map>\n");
+        return 1;
+    }
+    if ((flattenGroup || flattenEntity) && !flattenArg) {
+        fprintf(stderr, "monolith: --flatten-group / --flatten-entity go with --flatten-variation\n");
+        return 1;
+    }
+    if (flattenArg)
+        return FlattenVariation(mapPath, flattenArg, flattenOut, flattenGroup, flattenGroupVar, flattenEntity, flattenEntityVar) == 0 ? 0 : 1;
     bool editDump = editScriptPath && (dumpPath || dumpScenePath || dumpEntitiesPath);
     if (editScriptPath && !shotPath && !editDump) {
         fprintf(stderr, "monolith: --edit-script runs before --shot or --dump-boxes / --dump-scene(-diff) / --dump-entities: give one of them\n");
@@ -1361,8 +1462,9 @@ static int Run(int argc, char **argv)
     if (inputScriptPath && !InputScriptLoad(inputScriptPath, 10, shotW, shotH)) return 1;
     if (!windowless && AgentShell()) {
         fprintf(stderr, "monolith: refusing to open the editor window from an AI agent's shell (CLAUDECODE / AI_AGENT is set).\n"
-                        "  Use --shot, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --apply-edits, --inspect-model, --new-map,\n"
-                        "  --export, --compile, --classify, --bake-surface or --bench --headless; a person who wants the window from this shell sets\n"
+                        "  Use --shot, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --dump-collision, --apply-edits,\n"
+                        "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface or --bench --headless; a\n"
+                        "  person who wants the window from this shell sets\n"
                         "  MONOLITH_ALLOW_WINDOW=1.\n");
         return 1;
     }
@@ -1375,7 +1477,7 @@ static int Run(int argc, char **argv)
     // --quality, then the single flags: they apply to this run and are never saved.
     // Last --settings-set: a change "as if made in the panel" (applies, and is saved).
     bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
-                     compilePath || classifyText || bake.material || triReportPath;
+                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath;
     const char *settingsFile = noSettings ? NULL : settingsPath ? settingsPath : automated ? NULL : GfxDefaultPath();
     GfxSettings gfx = GfxDefaults();
     if (settingsFile) {
@@ -1452,6 +1554,12 @@ static int Run(int argc, char **argv)
     }
     // (shadow size: an init hint, so a load option; the range is applied by MS_ApplyQuality)
     MS_LoadOptions loadOpt = { .noGpu = true, .shadowSizeOverride = gfx.q.shadowSize };
+    // Variations: the editor builds a variation's set at its first switch (docs/variations.md 7); every
+    // other run prebuilds, unless --variation-build says otherwise
+    loadOpt.variationBuild = variationBuild >= 0 ? (MS_VariationBuild)variationBuild
+                           : automated ? MS_VARIATIONS_PREBUILD : MS_VARIATIONS_ON_SWITCH;
+    if (variationCaches >= 0) loadOpt.variationCaches = (MS_VariationCaches)variationCaches;
+    bool variationDump = variationArg || varArgCount > 0;   // (dumps list the scene as its flattened text would)
     MS_Scene *peek;     // parsed only (no GPU); gives the R3D init hints once a GL context exists
     {
         peek = MS_Load(mapPath, &loadOpt);
@@ -1459,14 +1567,39 @@ static int Run(int argc, char **argv)
             fprintf(stderr, "monolith: cannot load the map\n%s\n", MS_LastError());
             return 1;
         }
+        // --variation: a number, or a name of the map's variations; the map loaded again in it
+        if (variationArg) {
+            int v = -1;
+            char *end;
+            long n = strtol(variationArg, &end, 10);
+            if (end != variationArg && *end == '\0' && n >= 0 && n < 1000000) v = (int)n;
+            else v = MS_FindVariation(peek, variationArg);
+            if (v < 0) {
+                fprintf(stderr, "monolith: --variation %s: the map has no variation of that name (it has:", variationArg);
+                for (int k = 0; k < MS_VariationCount(peek); k++) fprintf(stderr, " %d \"%s\"", k, MS_VariationName(peek, k));
+                fprintf(stderr, ")\n");
+                MS_Unload(peek);
+                return 1;
+            }
+            loadOpt.variation = v;
+            if (v != 0) {
+                MS_Unload(peek);
+                if (!(peek = MS_Load(mapPath, &loadOpt))) {
+                    fprintf(stderr, "monolith: cannot load the map\n%s\n", MS_LastError());
+                    return 1;
+                }
+            }
+        }
         TraceLog(LOG_INFO, "monolith: %s: %d boxes, %d groups (format %d)", peek->path, peek->boxCount,
                  peek->groupCount, peek->formatVersion);
-        if (!ApplyPoses(peek, poseArgs, poseArgCount)) {
+        // (a run without a window: every change at once, in order)
+        for (int k = 0; k < varArgCount; k++) varArgs[k].frame = shotPath || bench ? varArgs[k].frame : -1;
+        if (!ApplyPoses(peek, poseArgs, poseArgCount) || !ApplyVariationArgs(peek, varArgs, varArgCount, -1)) {
             MS_Unload(peek);
             return 1;
         }
         if (dumpEntitiesPath && !editScriptPath) {
-            bool ok = DumpEntities(peek, dumpEntitiesPath);
+            bool ok = DumpEntities(peek, dumpEntitiesPath, variationDump);
             fprintf(ok ? stdout : stderr, ok ? "monolith: wrote %d entities to %s\n" : "monolith: cannot write %d entities to %s\n",
                     peek->entityCount, dumpEntitiesPath);
             MS_Unload(peek);
@@ -1482,6 +1615,7 @@ static int Run(int argc, char **argv)
             // after every edit like the editor's
             scene = peek;
             signed char status = (signed char)MapEditRunScript(applyEditsPath);
+            peek = scene;       // (the script's `variation` may have loaded the map again)
             scene = NULL;
             if (status != 0 || !paintScriptPath) {
                 MS_Unload(peek);
@@ -1538,9 +1672,9 @@ static int Run(int argc, char **argv)
             MS_Unload(peek);
             return r == 0 ? 0 : 1;      // 0: exported
         }
-        if (dumpScenePath && peek->modelCount == 0 && !editScriptPath) {
+        if (dumpScenePath && peek->modelCount == 0 && !editScriptPath && !dumpCollisionPath) {
             // Without models nothing needs the GPU: no window at all
-            bool ok = DumpScene(peek, dumpScenePath, dumpSceneDiff);
+            bool ok = DumpScene(peek, dumpScenePath, dumpSceneDiff, variationDump);
             fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
             MS_Unload(peek);
             return ok ? 0 : 1;
@@ -1566,7 +1700,8 @@ static int Run(int argc, char **argv)
     // --dump-scene of a map with models: model files load through R3D, which needs GL
     // --edit-script with a dump: the edits go live on the GPU scene first (a hidden window)
     // --tri-report: the hidden faces are found by the GPU upload
-    bool hidden = shotPath || (bench && headless) || dumpScenePath || editDump || paintApply || triReportPath;
+    // --dump-collision: the model files' triangles (ray hits) and bounds need the GPU load
+    bool hidden = shotPath || (bench && headless) || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath;
     windowFlags |= hidden ? FLAG_WINDOW_HIDDEN : FLAG_WINDOW_RESIZABLE;
     if (!hidden && gfx.vsync) windowFlags |= FLAG_VSYNC_HINT;     // (settings: Performance)
     SetConfigFlags(windowFlags);
@@ -1576,7 +1711,8 @@ static int Run(int argc, char **argv)
     // their numbers line up with the visible runs.
     bool headlessBench = bench && headless;
     InitWindow(headlessBench ? 1920 : shotPath ? shotW : 1600, headlessBench ? 1006 : shotPath ? shotH : 900,
-               bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath) ? "monolith-shot" : "monolith");
+               bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath)
+                     ? "monolith-shot" : "monolith");
     SetTargetFPS(hidden || bench ? 0 : FpsTarget(gfx.fpsCap));
     // Esc closes the prompt box, snip mode, the panel and request-close prompts; it no longer
     // quits (the window's close button ends WindowShouldClose()). Raylib's default Esc exit
@@ -1617,7 +1753,7 @@ static int Run(int argc, char **argv)
             CloseWindow();
             return 1;
         }
-        if (!ApplyPoses(scene, poseArgs, poseArgCount)) {
+        if (!ApplyPoses(scene, poseArgs, poseArgCount) || !ApplyVariationArgs(scene, varArgs, varArgCount, -1)) {
             MS_Unload(scene);
             R3D_Close();
             CloseWindow();
@@ -1674,13 +1810,13 @@ static int Run(int argc, char **argv)
                 ok = ok && w;
             }
             if (dumpEntitiesPath) {
-                bool w = DumpEntities(scene, dumpEntitiesPath);
+                bool w = DumpEntities(scene, dumpEntitiesPath, variationDump);
                 fprintf(w ? stdout : stderr, w ? "monolith: wrote %d entities to %s\n" : "monolith: cannot write %d entities to %s\n",
                         scene->entityCount, dumpEntitiesPath);
                 ok = ok && w;
             }
             if (dumpScenePath) {
-                bool w = DumpScene(scene, dumpScenePath, dumpSceneDiff);
+                bool w = DumpScene(scene, dumpScenePath, dumpSceneDiff, variationDump);
                 fprintf(w ? stdout : stderr, w ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
                 ok = ok && w;
             }
@@ -1689,9 +1825,15 @@ static int Run(int argc, char **argv)
             CloseWindow();
             return ok && status == 0 ? 0 : 1;
         }
-        if (dumpScenePath) {
-            bool ok = DumpScene(scene, dumpScenePath, dumpSceneDiff);
-            fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
+        if (dumpScenePath || dumpCollisionPath) {
+            bool ok = !dumpScenePath || DumpScene(scene, dumpScenePath, dumpSceneDiff, variationDump);
+            if (dumpScenePath)
+                fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
+            if (ok && dumpCollisionPath) {
+                ok = DumpCollision(scene, dumpCollisionPath);
+                fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the collision dump to %s\n" : "monolith: cannot write %s\n",
+                        dumpCollisionPath);
+            }
             MS_Unload(scene);
             R3D_Close();
             CloseWindow();
@@ -1776,6 +1918,12 @@ static int Run(int argc, char **argv)
     static GroupsPanel groupsPanel;
     groupsPanel.interactive = !hidden || scripted;
     if (groupsPanelFlag && shotPath) GroupsPanelOpen(&groupsPanel, groupsPanelFilter);
+    // The map's variations (varview.c): Y / SHIFT+Y / ALT+Y switch the one on screen (it starts as
+    // --variation loaded it), SHIFT+O the overlay; a --shot's overlay is --show-variations (SHIFT+O in an
+    // --input-script toggles it)
+    static VarView varView;
+    varView.interactive = !hidden || scripted;
+    bool varOverlayShot = showVariationsFlag;
     // The keybindings panel (ESC menu, keyspanel.c); --keys-panel opens it for a --shot-hud image
     static KeysPanel keys;
     keys.interactive = !hidden || scripted;
@@ -1927,11 +2075,24 @@ static int Run(int argc, char **argv)
     // (a scripted run: the shot waits until 10 frames after the script's last step)
     if (scripted && pickerShotFrame < 10 + InputScriptFrames() + 10) pickerShotFrame = 10 + InputScriptFrames() + 10;
     int swingFrame = 0;     // (--swing: frames since the loop started)
+    int switchFrames = 0;   // (--switch-every: frames since the loop started)
     while (!benchBadViews && !WindowShouldClose())
     {
         InputFrame(frame);      // (--input-script: this frame's keys and mouse)
         float dt = fminf(GetFrameTime(), 1.0f / 20.0f);
         if (swingSpeed > 0.0f) SwingUnits(scene, swingFrame++, swingSpeed);
+        // --switch-variation <v>@<frame> (a --shot run): the change, then the environment of the new variation
+        bool switchNow = false;
+        for (int k = 0; shotPath && k < varArgCount; k++) switchNow = switchNow || varArgs[k].frame == frame;
+        if (switchNow) {
+            if (!ApplyVariationArgs(scene, varArgs, varArgCount, frame)) break;
+            ApplyEnvironment(&effects);
+        }
+        // --switch-every <frames> (a bench): the next variation of the map every that many frames
+        if (bench && switchEvery > 0 && scene->variationCount > 1 && ++switchFrames % switchEvery == 0) {
+            if (MS_SetVariation(scene, (MS_GetVariation(scene) + 1) % scene->variationCount)) ApplyEnvironment(&effects);
+            else TraceLog(LOG_WARNING, "monolith: --switch-every: %s", MS_LastError());
+        }
 
         if (IsWindowResized()) MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
 
@@ -1939,7 +2100,7 @@ static int Run(int argc, char **argv)
         // editor key and the camera are frozen: the keys are text now
         bool typing = DesignerCapturesInput(&designer) || EditModeCapturesInput(&edit) || EditModeModalRunning(&edit) ||
                       InspectorCapturesInput(&inspector) || IdPanelCapturesInput(&idPanel) || GroupsPanelCapturesInput(&groupsPanel) ||
-                      ModelPickerCapturesInput(&picker) ||
+                      ModelPickerCapturesInput(&picker) || VarViewCapturesInput(&varView) ||
                       (drawMode.active && drawPanel.typing);     // (the draw panel: a field has the keys)
         // ESC with nothing else to close: the menu with the keybindings button (keyspanel.c);
         // while it or the panel is open every editor key and the camera are frozen
@@ -1965,6 +2126,16 @@ static int Run(int argc, char **argv)
         if (!bench) {
             bool wasOpen = panel.open;
             int changed = PanelUpdate(&panel, &gfx, GetFrameTime(), GetScreenWidth(), GetScreenHeight());
+            if (changed == PANEL_VARIATION) {
+                // The Variation row: the map's variation on screen (a view setting, varview.c: no
+                // GfxSettings field, nothing saved); a refusal shows in the footer and on the HUD line
+                changed = -1;
+                unsigned char r = VarViewStep(&varView, panel.variationStep);
+                if (r == 0) {
+                    ApplyEnvironment(&effects);
+                    DesignerAdoptVersion(&designer);       // (object indices are the same in every variation)
+                } else if (r == 1) PanelStatusf(&panel, 5.0f, "%s", MsgText(&varView.error));
+            }
             if (changed == PANEL_RESET) {
                 GfxSetPreset(&gfx, gfx.base);
                 GfxSetPreset(&gfxSaved, gfx.base);
@@ -1996,6 +2167,7 @@ static int Run(int argc, char **argv)
             bool restartTried = false;      // (then the restart's result is the panel's status)
             if (gfx.q.shadowSize != appliedShadowSize) {
                 restartTried = true;
+                loadOpt.variation = MS_GetVariation(scene);    // (the variation on screen: a view setting)
                 unsigned char r = RestartRenderer(&loadOpt, gfx.q.shadowSize);
                 if (r == 2) {               // R3D closed, the map failed to load: quit
                     fprintf(stderr, "monolith: renderer restart failed: %s\n", MS_LastError());
@@ -2062,7 +2234,7 @@ static int Run(int argc, char **argv)
         bool groupsKeys = !shotPath || scripted;
         if (spec.active && groupsKeys && !bench && !typing && IsKeyPressed(KEY_F6)) GroupsPanelOpen(&groupsPanel, NULL);
         else if (groupsKeys && !bench && GroupsPanelCapturesInput(&groupsPanel) &&
-                 GroupsPanelUpdate(&groupsPanel, &edit, &designer, &spec, dt) == EDITMODE_RELOADED) {
+                 GroupsPanelUpdate(&groupsPanel, &edit, &designer, &spec, &varView, dt) == EDITMODE_RELOADED) {
             ApplyEnvironment(&effects);
             mapMessageError = false;
         }
@@ -2127,7 +2299,8 @@ static int Run(int argc, char **argv)
         R3D_Environment *env = R3D_GetEnvironment();
         if (!typing && IsKeyPressed(KEY_F1))    hud = !hud;
         // O (spectator mode): the barrier overlay on / off, kept in the settings file (barrier_overlay)
-        if (spec.active && !typing && IsKeyPressed(KEY_O)) {
+        bool shiftDown = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        if (spec.active && !typing && !shiftDown && IsKeyPressed(KEY_O)) {
             gfx.barrierOverlay = gfxSaved.barrierOverlay = !gfx.barrierOverlay;
             MsgSetStatic(&mapMessage, gfx.barrierOverlay ? "barriers shown (O hides them)" : "barriers hidden (O shows them)");
             mapMessageError = false;
@@ -2135,6 +2308,39 @@ static int Run(int argc, char **argv)
             if (settingsSaveFile && !GfxSave(&gfxSaved, settingsSaveFile))
                 TraceLog(LOG_WARNING, "monolith: settings could not be saved to %s", settingsSaveFile);
         }
+        // SHIFT+O (spectator and edit mode): the variation overlay on / off, kept in the settings file
+        // (variation_overlay); a --shot's is its own (--show-variations)
+        if (spec.active && !typing && shiftDown && IsKeyPressed(KEY_O)) {
+            bool on;
+            if (shotPath) on = varOverlayShot = !varOverlayShot;
+            else on = gfx.variationOverlay = gfxSaved.variationOverlay = !gfx.variationOverlay;
+            MsgSetStatic(&mapMessage, !VarViewHas() ? "the map has no variations (SHIFT+O: the variation overlay)"
+                                    : on ? "variation overlay on (SHIFT+O hides it)" : "variation overlay off (SHIFT+O shows it)");
+            mapMessageError = false;
+            mapMessageTime = 3.0f;
+            if (!shotPath && settingsSaveFile && !GfxSave(&gfxSaved, settingsSaveFile))
+                TraceLog(LOG_WARNING, "monolith: settings could not be saved to %s", settingsSaveFile);
+        }
+        // Y / SHIFT+Y (spectator and edit mode, not in draw mode): the next / previous variation on screen;
+        // ALT+Y the list to pick one by name (it takes the keys while open). A switch re-applies the
+        // environment as a reload does; a refusal shows on the HUD line (varview.c)
+        bool varKeys = (!shotPath || scripted) && !bench;
+        if (varKeys && VarViewCapturesInput(&varView)) {
+            unsigned char picked = VarViewListUpdate(&varView, dt);
+            if (picked == 1) ApplyEnvironment(&effects);
+            // (object indices are the same in every variation: the selection keeps them, as after a preview step)
+            if (picked == 1 || picked == 3) DesignerAdoptVersion(&designer);
+        } else if (varKeys && spec.active && !typing && !drawMode.active && IsKeyPressed(KEY_Y) &&
+                   !IsKeyDown(KEY_LEFT_CONTROL) && !IsKeyDown(KEY_RIGHT_CONTROL)) {
+            bool alt = IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+            if (!VarViewHas()) SpectatorMessageStatic(&spec, "the map has no variations");
+            else if (alt) VarViewOpenList(&varView, designer.selected, designer.selectedCount);
+            else if (VarViewStep(&varView, shiftDown ? -1 : 1) == 0) {
+                ApplyEnvironment(&effects);
+                DesignerAdoptVersion(&designer);
+            }
+        }
+        typing = typing || VarViewCapturesInput(&varView);
         // U (spectator and edit mode): the notes overlay on / off, kept in the settings file (notes_overlay)
         if (spec.active && !typing && !drawMode.active && !IsKeyDown(KEY_LEFT_SHIFT) && !IsKeyDown(KEY_RIGHT_SHIFT) && IsKeyPressed(KEY_U)) {
             gfx.notesOverlay = gfxSaved.notesOverlay = !gfx.notesOverlay;
@@ -2321,7 +2527,7 @@ static int Run(int argc, char **argv)
                 if (editKeys && !typing && GetTime() - rmbDownTime < 0.25 && rmbMoved < 4.0f) DesignerClearSelection(&designer);
             }
             if (drawKeys && !PanelCapturesInput(&panel) && !InspectorCapturesInput(&inspector) && !IdPanelCapturesInput(&idPanel) &&
-                !GroupsPanelCapturesInput(&groupsPanel) &&
+                !GroupsPanelCapturesInput(&groupsPanel) && !VarViewCapturesInput(&varView) &&
                 !KeysCapturesInput(&keys)) {
                 // The draw panel first: while the cursor is over it, LMB is its and nothing is painted
                 DrawPanelAction act = DRAWPANEL_ACT_NONE;
@@ -2342,7 +2548,7 @@ static int Run(int argc, char **argv)
                 if (spec.active && !typing && !KeysCapturesInput(&keys) && !PanelCapturesInput(&panel) && IsKeyPressed(KEY_B))
                     DrawModeOpen(&drawMode, &edit, &designer);
             } else if (spec.active && !PanelCapturesInput(&panel) && !InspectorCapturesInput(&inspector) && !IdPanelCapturesInput(&idPanel) &&
-                !GroupsPanelCapturesInput(&groupsPanel) &&
+                !GroupsPanelCapturesInput(&groupsPanel) && !VarViewCapturesInput(&varView) &&
                 !KeysCapturesInput(&keys) && ModelPickerCapturesInput(&picker)) {
                 // The model picker takes every key while open (ENTER places a model: a live edit)
                 if (ModelPickerUpdate(&picker, &edit, &designer) == EDITMODE_RELOADED) {
@@ -2351,7 +2557,7 @@ static int Run(int argc, char **argv)
                 }
                 typing = true;
             } else if (spec.active && !PanelCapturesInput(&panel) && !InspectorCapturesInput(&inspector) && !IdPanelCapturesInput(&idPanel) &&
-                !GroupsPanelCapturesInput(&groupsPanel) &&
+                !GroupsPanelCapturesInput(&groupsPanel) && !VarViewCapturesInput(&varView) &&
                        !KeysCapturesInput(&keys)) {
                 // The edit mode's id panel and the transform modal take every key while they run
                 bool idPanel = EditModeCapturesInput(&edit), modal = EditModeModalRunning(&edit);
@@ -2401,7 +2607,7 @@ static int Run(int argc, char **argv)
             // panel own it (they show and hide it themselves)
             if (!hidden || scripted) {
                 int want = !(spec.active && (edit.active || drawMode.active)) || designer.promptOpen || designer.snipping || panel.open || idPanel.open || groupsPanel.open ||
-                           keys.open || keys.menu ? 0
+                           keys.open || keys.menu || varView.listOpen ? 0
                          : EditModeModalRunning(&edit) || (edit.active && IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) ? 2 : 1;
                 if (want != editCursor) {
                     if (want == 1 && IsCursorHidden()) {
@@ -2411,7 +2617,7 @@ static int Run(int argc, char **argv)
                         editCursorAt = GetMousePosition();
                         DisableCursor();
                     } else if (want == 0 && editCursor != 0 && !IsCursorHidden() && !designer.promptOpen && !designer.snipping && !panel.open &&
-                               !idPanel.open && !groupsPanel.open)
+                               !idPanel.open && !groupsPanel.open && !varView.listOpen)
                         DisableCursor();
                     editCursor = want;
                 }
@@ -2456,6 +2662,10 @@ static int Run(int argc, char **argv)
         // --shot only with --show-notes
         bool notesShown = shotPath ? showNotesFlag : spec.active && gfx.notesOverlay && (!bench || emulateWindow);
         DesignerShowNotes(&designer, notesShown, camera);
+        // The variation overlay (SHIFT+O, the setting variation_overlay): spectator and edit mode, never
+        // walking; a --shot only with --show-variations. While it is on the pick sees absent objects too
+        bool varShown = VarViewHas() && (shotPath ? varOverlayShot : spec.active && gfx.variationOverlay && (!bench || emulateWindow));
+        DesignerShowAbsent(&designer, varShown);
         if (cursorPick) DesignerPickCursor(&designer, camera, GetScreenWidth(), GetScreenHeight(), GetMousePosition());
         else if (spec.active || shotPath) DesignerPickCamera(&designer, camera);
         InspectorApply(&inspector);     // buffer view and draw filter (nothing while it is off)
@@ -2477,7 +2687,7 @@ static int Run(int argc, char **argv)
         bool unchanged = false;
         if (reuse.enabled) {
             FrameKey key;
-            MakeFrameKey(&key, camera, &gfx, &inspector);
+            MakeFrameKey(&key, camera, &gfx, &inspector, &varView);
             unchanged = reuse.keyValid && memcmp(&key, &reuse.key, sizeof(key)) == 0;
             reuse.key = key;
             reuse.keyValid = true;
@@ -2495,7 +2705,7 @@ static int Run(int argc, char **argv)
             // Inspector outlines: with the HUD, and in every --inspect shot (labels: --shot-hud)
             // Another panel open (settings, id panel, model picker, keybindings): the inspector steps
             // aside (its panel closes, its outlines, labels and HUD line wait until that panel closes)
-            bool otherPanel = panel.open || idPanel.open || groupsPanel.open || picker.open || keys.open || keys.menu;
+            bool otherPanel = panel.open || idPanel.open || groupsPanel.open || picker.open || keys.open || keys.menu || varView.listOpen;
             if (otherPanel) inspector.panelOpen = false;
             bool inspectUi = inspector.mode != INSPECT_OFF && designerUi && (shotPath || (drawUi && hud)) && !otherPanel;
 
@@ -2520,7 +2730,7 @@ static int Run(int argc, char **argv)
                 DrawSceneCache(&reuse);
                 if (shotTarget.id) EndTextureMode();
             } else {
-                shadowUpdated = DrawScene(camera, shotTarget, (drawUi && designerUi) || inspectUi || barriersShown);   // overlays depth-test
+                shadowUpdated = DrawScene(camera, shotTarget, (drawUi && designerUi) || inspectUi || barriersShown || varShown);   // overlays depth-test
             }
             if (bench && shadowUpdated && benchFrame >= 0 && benchFrame < benchFrames) benchShadowUpdates[benchView]++;
             // The screen eyedropper (docs/painting.md 18.8): the scene is in its target and nothing is
@@ -2547,6 +2757,12 @@ static int Run(int argc, char **argv)
                 DesignerDrawNotes(&designer, camera, GetScreenWidth(), GetScreenHeight());
                 if (shotTarget.id) EndTextureMode();
             }
+            // The variation overlay: tints over the scene and the barriers, its hover label beside the hit
+            if (varShown && (shotPath || (drawUi && hud))) {
+                if (shotTarget.id) BeginTextureMode(shotTarget);
+                VarViewDrawOverlay(&varView, camera);
+                if (shotTarget.id) EndTextureMode();
+            }
             bool uiToTarget = (drawUi && shotPath) || emulateWindow;
             if (uiToTarget) BeginTextureMode(shotTarget);
             if (inspectUi) {
@@ -2567,6 +2783,9 @@ static int Run(int argc, char **argv)
                 // (no crosshair while the edit mode's cursor is free or the modal runs)
                 if (!cursorPick && !(spec.active && drawMode.active) && !(EditModeModalRunning(&edit) && (!hidden || scripted)))
                     DesignerDrawCrosshair(GetScreenWidth(), GetScreenHeight());
+                // (the variation overlay's label: over the gizmo and the crosshair)
+                if (varShown && !drawing)
+                    VarViewDrawLabel(&varView, camera, designer.hit.obj, designer.hit.point, GetScreenWidth(), GetScreenHeight());
             }
             // Snip mode (screen regions) shows even with the HUD off, like the prompt box
             if (drawUi && designerUi) DesignerDrawRegions(&designer, GetScreenWidth(), GetScreenHeight(), false);
@@ -2590,6 +2809,7 @@ static int Run(int argc, char **argv)
                 if (spec.active) {
                     // (no key lists here: ESC opens the keybindings, keyspanel.c)
                     int y = 10 + UI_HUD_LINE + 8;
+                    y += VarViewDrawHud(&varView, 12, y, varShown, GetFrameTime());     // (maps with variations)
                     if (!drawing) y += DesignerDrawHud(&designer, 12, y);
                     y += DrawModeDrawHud(&drawMode, &edit, 12, y);
                     // (draw mode: the DRAW line has the unsaved count; the edit mode's lines only
@@ -2632,6 +2852,7 @@ static int Run(int argc, char **argv)
             if (drawUi && designerUi) IdPanelDraw(&idPanel, GetScreenWidth(), GetScreenHeight());
             if (drawUi && designerUi) GroupsPanelDraw(&groupsPanel, &designer, GetScreenWidth(), GetScreenHeight());
             if (drawUi && designerUi) ModelPickerDraw(&picker, GetScreenWidth(), GetScreenHeight());
+            if (drawUi && designerUi) VarViewDrawList(&varView, GetScreenWidth(), GetScreenHeight());
             if (drawUi) KeysDraw(&keys, GetScreenWidth(), GetScreenHeight());     // (on top of everything)
             if (uiToTarget) EndTextureMode();
         EndDrawing();
@@ -2769,6 +2990,7 @@ static int Run(int argc, char **argv)
     InspectorFree(&inspector);
     IdPanelFree(&idPanel);
     GroupsPanelFree(&groupsPanel);
+    VarViewFree(&varView);
     KeysFree(&keys);
     if (emulateWindow) WindowEmuUnload(&windowEmu);
     else if (hidden) UnloadRenderTexture(shotTarget);

@@ -243,6 +243,9 @@ typedef struct {
     // the active volume turned into one (volume mode, H), waits in barrierBox until the edit mode
     // writes it (DesignerTakeBarrier, EDIT_BARRIER_ADD)
     bool showBarriers;
+    // The variation overlay (SHIFT+O; varview.c) is on (DesignerShowAbsent): the pick also sees the
+    // objects the variation on screen leaves out (`only` / `except`), by their bounds, nearer than the hit
+    bool showAbsent;
     bool barrierPlace, barrierPending;
     BoundingBox barrierBox;
 
@@ -398,6 +401,8 @@ void DesignerVolumeModeEnd(Designer *d);
 void DesignerVolumeModeBegin(Designer *d);
 // The barrier overlay on / off (the pick follows: it sees barriers only while they are shown)
 void DesignerShowBarriers(Designer *d, bool on);
+// The variation overlay on / off: the pick sees absent objects (by their bounds) only while it is on
+void DesignerShowAbsent(Designer *d, bool on);
 // Edit mode's H: the volume mode's three clicks (first corner, opposite footprint corner, height)
 // make a barrier instead of a volume; RMB / ESC cancel it
 void DesignerBarrierPlaceBegin(Designer *d);
@@ -423,6 +428,10 @@ void DesignerDrawNotes(const Designer *d, Camera3D cam, int w, int h);
 // brush cursor uses the same as the selection outlines); End restores what 2D drawing expects
 void DesignerBeginOverlay3D(Camera3D cam);
 void DesignerEndOverlay3D(void);
+// Inside DesignerBeginOverlay3D: an object's outline (a box's AABB, a turned box's, shape's or model's
+// oriented box, pushed out a little) and its translucent faces, as the selection draws them
+void DesignerDrawObjWires(MS_ObjRef o, Vector3 eye, Color c);
+void DesignerDrawObjTint(MS_ObjRef o, Vector3 eye, Color c);
 
 // After LauncherSubmit: closes the box (and clears the text) on success, keeps it on failure;
 // msg is copied

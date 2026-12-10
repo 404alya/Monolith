@@ -52,6 +52,8 @@ Freehand lines, arrows and circles drawn over the frozen view in snip mode (**C*
 A rectangle dragged over the screen (**C**) to point at an area instead of an object. See [editor tools](editor-tools.md).
 ### Spectator mode
 **Tab** from walk mode: a free camera for pointing, selecting, editing and sending requests. Press **Tab** again to walk. See [user guide](user-guide.md).
+### Variation
+Another look of the same map (winter, night), written in the same `.map` file and switched while the game runs, for the whole map, one group or one object. See [variations](variations.md).
 ### View-only build
 The build on systems other than Linux (such as `monolith.exe` on Windows): it opens a map to look at, benchmark and debug, with no editing or requests. See [user guide](user-guide.md).
 ### Viewpoint

@@ -1,0 +1,21 @@
+# variant "<v>" on the selected lines: a key added to and replaced in an existing variant, a key dropped, a
+# variant left empty goes, `no <key>`, numbers added, a shared variant split for one of its names, a whole
+# variant removed (and one name of a shared one), a new variant on a repeat line (not split)
+select line 77
+variant "winter" rot 0 15 0
+select line 78
+variant "winter" -rot
+select line 86
+variant "winter" scale 4
+select line 86
+variant "night" -shadow
+select line 111
+variant "winter" shadow on no depthBias
+select line 101
+variant "thaw" remove
+select line 102
+variant "winter" 2.5 0 -13 1.5 0.5 1.5 material "snow"
+select line parts/camp.map:7
+variant "thaw" remove
+select line 109
+variant "night" -numbers color 250 160 80

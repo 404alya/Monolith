@@ -104,3 +104,50 @@ a little lonely, safe near the fire.
 
 Viewpoints (`--view 1..5`): Forest path (= spawn), Campfire clearing, Ridge lookout, Meadow
 edge, Above the canopy.
+
+## Variations
+
+The map holds two other looks of the same forest (`docs/map-format.md` §2.12). Their numbers are
+fixed: game code may hard-code them (`MS_LoadOptions.variation`, `MS_SetVariation`).
+
+| # | Name | Parent | What it is |
+|---|---|---|---|
+| 0 | `base` | | the dusk forest described above (the lines as written) |
+| 1 | `winter` | | the same forest snowed in, on a clear, cold afternoon |
+| 2 | `blizzard` | `winter` | the winter in a white-out |
+
+- **Where:** `variation 1 "winter"` is line 5 (before the light lines that name it); everything else
+  is the block at the end of `pine_forest.map`, so the lines above keep their numbers. The winter
+  ground material `snow` is defined at line 27, before the ground box it is swapped onto (a swap's
+  target must be defined before the lines it is drawn on, or the flattened text doesn't load).
+- **winter, materials:** the ground is swapped to `snow` (212 218 230, rough, the forest floor's
+  normal map at 0.3 for a little relief, same 2.1 m tile); the needles turn snowy (`needles`
+  176 190 196, `needles_dark` 116 136 138, `needles_blue` 146 168 182: three tones kept, so the
+  crowns still read as separate trees, the dark tone least snowy); `moss` caps become snow
+  (218 223 232) and `rock` a little frosted (104 106 116). Bark, wood, canvas and the props keep
+  their colours: dark trunks against the snow carry the composition.
+- **winter, light:** a cold, low sun (`sun.direction 0.62 -0.2 0.76`, ~11.5 degrees up, from the
+  same side as the dusk sun; colour 215 225 255, energy 2.4) with softer, longer shadows
+  (`softness 5`), weaker shafts (`fogEnergy 0.8`); a blue sky (top 60 84 140, horizon
+  176 190 214, the ground horizon the same so there is no line where the forest ends); ambient
+  from a brighter, bluer sky copy (`ambientSky.*`, ground 150 160 185: the snow's bounce) at
+  energy 1, so shaded snow is blue, never black; blue-grey fog 140 156 190 at density 0.012
+  (thinner than the dusk's 0.022: snow makes the air read clear); exposure 0.8 (the snow is bright),
+  contrast stays 1. A different sun direction costs the variation its own sun shadow tiles.
+- **winter, lights:** the campfire burns warmer and brighter (`variant "winter"`: 255 112 36,
+  energy 7, range 20, fogEnergy 1): the one warm spot in a cold scene; the three path lanterns
+  1.5 instead of 1.2. No light is newly shadowed (a lantern's light sits inside its model, whose
+  base then casts a square shadow on the snow: tried and dropped).
+- **winter, objects (`only "winter"`):** group `winter: snow drifts`: nine low drifts (flattened
+  spheres, material `snow drift`) beside the path, the camp and the ridge, and snow caps (0.12 m
+  boxes) on the three terrace tops; they collide and cast shadows. Group `winter: firewood`: two
+  logs stacked behind the tent. The seat log at the fire is moved 0.9 m closer to it
+  (`variant "winter"` on its line).
+- **blizzard** (winter plus): dense white fog (196 204 220, density 0.045, volumetric emission 0.3
+  so the haze isn't a dark curtain), a weak sun (energy 1), a grey sky, ambient 1.15. Trees fade
+  out from ~20 m. It keeps winter's sun direction, softness and casters, so it shares winter's
+  shadow maps: any other sun shadow key (`sun.softness` too) would give it its own sun tiles (~310 MiB).
+- **New content for a variation** goes into the block at the end (an `only` line, an `in` line) or
+  as a `variant` on the line it changes; a change for every variation goes on the line itself
+  (the `map-editing` skill, *Variations*). Check every variation with `--variation <n>` shots and
+  the flatten proof.

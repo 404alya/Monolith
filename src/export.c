@@ -632,7 +632,8 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "libxcursor libxi mesa`). `--win` needs the `x86_64-w64-mingw32-gcc` / `-g++` cross-compilers (Debian / Ubuntu: "
         "`mingw-w64`; Arch: `mingw-w64-gcc`).\n\n"
         "In the viewer: hold the right mouse button to look around, `W` `A` `S` `D` to move, `E` / `Q` up and down, "
-        "`SHIFT` faster, `LEFT` / `RIGHT` for the map's viewpoints (their names are shown at the top).\n\n", name,
+        "`SHIFT` faster, `LEFT` / `RIGHT` for the map's viewpoints (their names are shown at the top; `--view <n>` "
+        "starts at viewpoint n).\n\n", name,
         prebuilt[0] || prebuilt[1]
             ? TextFormat("Prebuilt R3D, raylib and assimp libraries are included for %s (`prebuilt/`, built by monolith "
                          "from `r3d/`), so `./build.sh` only compiles the viewer and the scene runtime and links them: "
@@ -644,6 +645,21 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
                          prebuilt[0] && prebuilt[1] ? "Linux x86_64 and Windows x86_64" : prebuilt[0] ? "Linux x86_64" : "Windows x86_64")
             : "The first build compiles R3D, raylib and assimp from `r3d/` as static libraries (a few minutes), later "
               "builds only what changed.\n\n");
+
+    if (MS_VariationCount(s) > 1) {     // a map with variations: the viewer's key and the calls
+        fprintf(f, "**Variations.** The map has %d variations, other looks of the same level, all in the compiled map:",
+                MS_VariationCount(s));
+        for (int v = 0; v < MS_VariationCount(s); v++)
+            fprintf(f, "%s %d `%s`%s", v ? "," : "", v, MS_VariationName(s, v), v ? "" : " (the map as written)");
+        fprintf(f, ". `V` in the viewer shows the next one (its name is shown at the top), `--variation <n|name>` "
+                   "starts in one (the viewer builds a variation at its first switch: a short pause the first time). In your own "
+                   "program: `MS_LoadOptions.variation` to start in one (by default every variation is built at the "
+                   "load, so every switch is instant; `.variationBuild = MS_VARIATIONS_ON_SWITCH` saves the memory), `MS_SetVariation(scene, v)` between frames, then `MS_ApplyEnvironment(scene)` "
+                   "(and your quality preset and overrides) as after the load; `MS_SetGroupVariation` / "
+                   "`MS_SetEntityVariation` show one group or object in another variation, `MS_EntityPresent` says "
+                   "whether an object is there in the variation it is shown in. Collision and ray queries follow the "
+                   "variation shown. The calls are documented in `monolith_scene.h` (\"Variations\").\n\n");
+    }
 
     fprintf(f,
         "## The compiled map\n\n"

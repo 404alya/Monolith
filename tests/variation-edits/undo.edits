@@ -1,0 +1,25 @@
+# args: --variation winter
+# Every kind of variation edit, then undone: the files come back byte for byte (an empty diff)
+variation winter
+select line 77
+move 0 0 1
+select line 101 copy 2
+move 0 1 0
+select line 77
+variant "winter" rot 0 15 0
+select line 102
+presence except "night"
+variation-add 4 "spring"
+variation-rename "night" "dusk"
+in-env "winter" sun.color 210 220 255
+in-swap "winter" "camp" "wood" "stone"
+in-material "winter" "needles" roughness 0.3
+undo
+undo
+undo
+undo
+undo
+undo
+undo
+undo
+undo

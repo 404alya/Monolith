@@ -1,0 +1,12 @@
+monolith 3
+# The camp (imported by variations.map): wood that freezes in winter (the group's swap), a tent box that
+# grows a snow roof in winter, a stool that only stands in summer, a lamp post moved at night
+group "camp"
+use "wood"
+box 8 0 0 11 0.4 3
+id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
+except "winter" block 12 0 1 0.6 0.5 0.6
+only "winter" box 8 2 0 11 2.3 3 material "snow"
+use "post"
+box 13 0 -1 13.2 3 -0.8 variant "night" 13 0 -2 13.2 3 -1.8 material "glass"
+light point 13.1 3.2 -0.9 energy 2 range 6 variant "night" 13.1 3.2 -1.9

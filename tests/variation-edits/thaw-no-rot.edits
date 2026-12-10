@@ -1,0 +1,6 @@
+# args: --variation thaw
+# fails: "thaw"'s variant removes its rot (no rot)
+# A turn in "thaw" of the block whose thaw variant removes its rot is refused (the rot would land on the line)
+variation thaw
+select line 79
+turn 15

@@ -1,0 +1,14 @@
+file variations.map
++13 variation 4 "spring"
+-33 in "winter" env sun.color 200 215 255
++34 in "winter" env sun.color 210 220 255
+-38 in "night" env sun.shadow off
+-41 in "winter" material "needles" albedo 205 215 220
++41 in "winter" material "needles" roughness 0.3
+-43 in "night" material "glass" emission 255 220 160 emission_energy 2
+-46 in "winter" swap "grass" "snow"
+-48 in "winter" group "camp" swap "wood" "frozen wood"
++46 in "winter" group "camp" swap "wood" "stone"
++49 in "spring" env sun.energy 3
++50 in "spring" swap "grass" "path"
++51 in "spring" material "needles" albedo 100 150 90

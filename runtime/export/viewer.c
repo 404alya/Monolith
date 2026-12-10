@@ -1,9 +1,12 @@
 // viewer -- fly through a monolith map with raylib + R3D and the scene runtime
 //
-//   viewer [package] [switches]
+//   viewer [package] [--view <n>] [--variation <n|name>] [switches]
 //                        package: a map package folder or its compiled map, <name>.mapb
 //                        (default: the package this folder was exported with, next to the
 //                        program or in the current folder)
+//     --view <n>         start at the map's viewpoint n (1-based; default 1)
+//     --variation <v>    start in the map's variation v: its number (0 is the map as written)
+//                        or its name. Only for a map with `variation` lines
 //
 //   The window is single-sampled: a 4x multisampled window is presented black on some drivers
 //   (Intel HD Graphics Gen11 on Windows, 2026-11-21), and R3D anti-aliases its own image (FXAA),
@@ -21,6 +24,8 @@
 //   mouse (right button held)   look around        W A S D   move
 //   E / Q                       up / down          SHIFT     faster
 //   LEFT / RIGHT                previous / next viewpoint of the map
+//   V                           the map's next variation (a map with variations: its name
+//                               is shown at the top)
 //
 // The scene runtime (monolith_scene.h/.c) owns everything about the map: loading, the
 // environment, lights, shadows and drawing. Everything else here (window, camera, input)
@@ -85,10 +90,27 @@ typedef struct {
     int fps;
 } WindowOptions;
 
+// The variation --variation names in the package (read without the GPU): its number, or -1 with a
+// message when the map has no such variation
+static int ResolveVariation(const MS_Scene *peek, const char *arg)
+{
+    int count = MS_VariationCount(peek);
+    char *end = NULL;
+    long n = strtol(arg, &end, 10);
+    int v = end != arg && *end == 0 ? (n >= 0 && n < count ? (int)n : -1) : MS_FindVariation(peek, arg);
+    if (v < 0) {
+        fprintf(stderr, "--variation %s: the map has no such variation (by number 0 to %d, or by name:", arg, count - 1);
+        for (int i = 0; i < count; i++) fprintf(stderr, " \"%s\"", MS_VariationName(peek, i));
+        fprintf(stderr, ")\n");
+    }
+    return v;
+}
+
 int main(int argc, char **argv)
 {
     WindowOptions opt = { .msaa = false, .fps = 144 };    // single-sampled: see the top comment
-    const char *packageArg = NULL;
+    const char *packageArg = NULL, *variationArg = NULL;
+    int view = 0;                       // the viewpoint the camera starts at (--view, 1-based)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--msaa") == 0) opt.msaa = true;
         else if (strcmp(argv[i], "--no-msaa") == 0) opt.msaa = false;
@@ -96,9 +118,11 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--finish") == 0) opt.finish = true;
         else if (strcmp(argv[i], "--gl-debug") == 0) opt.glDebug = true;
         else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) opt.fps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--view") == 0 && i + 1 < argc) view = atoi(argv[++i]) - 1;
+        else if (strcmp(argv[i], "--variation") == 0 && i + 1 < argc) variationArg = argv[++i];
         else if (argv[i][0] == '-' || packageArg) {
-            fprintf(stderr, "usage: %s [package] [--msaa | --no-msaa] [--vsync] [--fps <n>] [--finish] [--gl-debug]\n",
-                    argv[0]);
+            fprintf(stderr, "usage: %s [package] [--view <n>] [--variation <n|name>] [--msaa | --no-msaa] [--vsync] "
+                    "[--fps <n>] [--finish] [--gl-debug]\n", argv[0]);
             return 1;
         }
         else packageArg = argv[i];
@@ -115,6 +139,12 @@ int main(int argc, char **argv)
     // shadow map size (an R3D init hint) is set before R3D_Init
     MS_Scene *peek = MS_Load(package, &(MS_LoadOptions){ .noGpu = true });
     if (!peek) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }
+    int variation = variationArg ? ResolveVariation(peek, variationArg) : 0;
+    if (view < 0 || view >= peek->viewpointCount) {
+        fprintf(stderr, "--view %d: the map has viewpoints 1 to %d\n", view + 1, peek->viewpointCount);
+        variation = -1;
+    }
+    if (variation < 0) { MS_Unload(peek); MS_ClearError(); return 1; }
 
     SetConfigFlags((opt.msaa ? FLAG_MSAA_4X_HINT : 0) | (opt.vsync ? FLAG_VSYNC_HINT : 0) | FLAG_WINDOW_RESIZABLE);
     InitWindow(1600, 900, MAP_NAME);
@@ -130,7 +160,11 @@ int main(int argc, char **argv)
     R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);
     MS_InitRenderer();                  // depth clamp for the sun's shadow (see monolith_scene.h)
 
-    MS_Scene *scene = MS_Load(package, NULL);
+    // Only the starting variation is built at the load (less memory, a shorter load); each other one is
+    // built at its first switch (V: a short pause the first time), then kept, so later switches only show it.
+    // A game that wants every switch instant leaves .variationBuild at its default, MS_VARIATIONS_PREBUILD.
+    MS_Scene *scene = MS_Load(package, &(MS_LoadOptions){ .variation = variation,
+                                                          .variationBuild = MS_VARIATIONS_ON_SWITCH });
     if (!scene) {
         fprintf(stderr, "%s\n", MS_LastError());
         MS_ClearError();
@@ -141,7 +175,6 @@ int main(int argc, char **argv)
     }
     MS_ApplyEnvironment(scene);         // sky, ambient light, fog, SSAO, bloom, tonemap ...
 
-    int view = 0;                       // the map always has at least one viewpoint
     FlyCamera cam = FromViewpoint(&scene->viewpoints[view]);
     double checkAt = GetTime() + 10.0;  // --gl-debug: the next GL error check
     int frames = 0;
@@ -153,6 +186,11 @@ int main(int argc, char **argv)
             cam = FromViewpoint(&scene->viewpoints[view]);
         }
         Fly(&cam, GetFrameTime());
+        if (IsKeyPressed(KEY_V) && MS_VariationCount(scene) > 1) {
+            // The map's next variation, then its environment (sky, fog, sun, exposure ...), as after the load
+            if (MS_SetVariation(scene, (MS_GetVariation(scene) + 1) % MS_VariationCount(scene))) MS_ApplyEnvironment(scene);
+            else TraceLog(LOG_WARNING, "viewer: %s", MS_LastError());
+        }
 
         BeginDrawing();
             ClearBackground(BLACK);
@@ -161,6 +199,10 @@ int main(int argc, char **argv)
                      12, 10, 20, RAYWHITE);
             DrawText(TextFormat("%d fps  |  LEFT/RIGHT viewpoints, right mouse look, WASD + E/Q move, SHIFT fast",
                                 GetFPS()), 12, 36, 16, LIGHTGRAY);
+            if (MS_VariationCount(scene) > 1)
+                DrawText(TextFormat("variation %d (0-%d): %s  |  V next", MS_GetVariation(scene),
+                                    MS_VariationCount(scene) - 1, MS_VariationName(scene, MS_GetVariation(scene))),
+                         12, 58, 20, RAYWHITE);
             if (opt.finish) {
                 rlDrawRenderBatchActive();      // the text, then wait for the GPU before the swap
                 glFinish();

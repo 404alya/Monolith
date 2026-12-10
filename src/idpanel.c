@@ -5,6 +5,7 @@
 // scene->version changes, only while the panel is open; drawing allocates nothing.
 // Reference: docs/code/idpanel.md
 #include "idpanel.h"
+#include "varview.h"
 #include <ctype.h>
 #include <math.h>
 
@@ -256,6 +257,8 @@ EditModeResult IdPanelUpdate(IdPanel *p, EditMode *m, Designer *d, Spectator *sp
 #define HINTS "{UP}/{DOWN} select|{ENTER} fly to, select|type to filter|{ESC} close"
 #endif
 
+#define VAR_W 300       // the variations column (maps with variations: varview.c)
+
 // Text cut by characters until it fits in room px ("..." added); drawn at x
 static void FitText(const char *s, int x, int y, int room, int size, Color c)
 {
@@ -291,6 +294,12 @@ static void DrawItemRow(int item, Rectangle row, bool selected, void *user)
     const char *count = TextFormat("%d obj", it->objects);
     UiText(count, x + 52 - UiMeasure(count, UI_S), sy, UI_S, UI_DIM);
     x += 66;
+    // A map with variations: on the right, which of them change the line and how (map data: plain text)
+    if (VarViewHas()) {
+        const char *vt = GroupOf(it) < 0 ? VarViewVariesText(it->firstEntity, "") : NULL;     // (a group's row: its lines differ)
+        if (vt) FitText(vt, right - VAR_W + 8, sy, VAR_W - 8, UI_S, UI_DIM);
+        right -= VAR_W;
+    }
     // the group on the right (at most a third of what is left), the file or material before it
     int room = right - x;
     int gw = 0;
@@ -309,7 +318,7 @@ void IdPanelDraw(IdPanel *p, int screenW, int screenH)
     Refresh(p);
     // On the right like the inspector panel, wide enough for the hints; the bottom above the help
     // bars and toasts
-    float w = fminf(fmaxf(760.0f, (float)UiHintsWidth(HINTS, UI_XS) + 40.0f), (float)screenW - 40.0f);
+    float w = fminf(fmaxf(VarViewHas() ? 760.0f + VAR_W : 760.0f, (float)UiHintsWidth(HINTS, UI_XS) + 40.0f), (float)screenW - 40.0f);
     float h = fminf(640.0f, (float)screenH - 260.0f);
     if (h < 200.0f) h = fminf(200.0f, (float)screenH - 20.0f);
     float y = (float)screenH - 90.0f - h;

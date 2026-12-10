@@ -1,0 +1,7 @@
+file variations.map
+-77 box -12 0 -6 -8 3 -5 variant "winter" -12 0 -7 -7 4 -5
++77 id 42 box -12 0 -6 -8 3 -5 variant "winter" -11.5 0 -7 -6.5 4 -5
+-79 block -1 0 -5.5 2 2.5 1 rot 30 0 0 variant "thaw" no rot
+-80 stairs -10 0 -2 2 4 0.3 0.5 variant "thaw" -10 0 -2 2.5 4 0.35 0.5 variant "winter" material "snow"
++79 id 44 block 0 0 -5.5 2 2.5 1 rot 30 0 0 variant "thaw" no rot
++80 id 43 stairs -10 0 -2 2 4 0.3 0.5 variant "thaw" -10 0 -1 2.5 4 0.35 0.5 variant "winter" material "snow"

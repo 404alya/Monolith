@@ -44,6 +44,9 @@ static const KeyRow ROWS[] = {
     { 1, "G", "move the player here" },
     { 1, "O", "show / hide the barriers (invisible walls; never in walk mode)" },
     { 1, "U", "show / hide the map's notes (editor-only text; never in walk mode)" },
+    { 1, "Y / SHIFT+Y", "a map with variations: the next / previous variation on screen (also edit mode; never saved)" },
+    { 1, "ALT+Y", "the list of the map's variations (with objects selected: theirs, or follow); type to filter, ENTER, ESC" },
+    { 1, "SHIFT+O", "the variation overlay: tint what the variations change, absent objects as outlines (selectable)" },
     { 1, "R", "fly back to where the last finished request was made", EDITING },
     { 1, "TAB", "back to walking" },
 
@@ -159,6 +162,7 @@ static const KeyRow ROWS[] = {
     { 8, "F5", "id panel: type to filter, ENTER fly there and select", VIEWING },
     { 8, "F6", "groups panel: ENTER fly there, CTRL+R rename, DELETE twice delete, CTRL+D duplicate", EDITING },
     { 8, "F6 (groups panel)", "CTRL+N a new group from the selection, CTRL+G the selection into the group", EDITING },
+    { 8, "F6 (groups panel)", "CTRL+Y / CTRL+SHIFT+Y: show the group in the next / previous variation (a map with variations)" },
     { 8, "F6", "groups panel: type to filter, ENTER fly there and select the group", VIEWING },
     { 8, "I (edit mode)", "model picker (shapes, models): type to filter, ENTER place at the cursor (ALT: the work plane), ESC close", EDITING },
     { 8, "in a list panel", "type to filter, UP / DOWN / PGUP / PGDN / HOME / END select" },

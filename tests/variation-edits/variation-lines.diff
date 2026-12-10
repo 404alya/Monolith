@@ -1,0 +1,57 @@
+file variations.map
+-10 variation 1 "winter"
+-11 variation 2 "thaw" parent "winter"
++10 variation 1 "deep winter"
++11 variation 2 "thaw" parent "deep winter"
++13 variation 4 "spring"
+-32 in "winter" env sun.direction 0.35 -0.4 0.8
+-33 in "winter" env sun.color 200 215 255
+-34 in "winter" env fog.color 200 210 230
+-35 in "winter" env sky.skyTopColor 120 140 180
++33 in "deep winter" env sun.direction 0.35 -0.4 0.8
++34 in "deep winter" env sun.color 200 215 255
++35 in "deep winter" env fog.color 200 210 230
++36 in "deep winter" env sky.skyTopColor 120 140 180
+-41 in "winter" material "needles" albedo 205 215 220
++42 in "deep winter" material "needles" albedo 205 215 220
+-44 in "winter" material "stone" shadow off
++45 in "deep winter" material "stone" shadow off
+-46 in "winter" swap "grass" "snow"
++47 in "deep winter" swap "grass" "snow"
+-48 in "winter" group "camp" swap "wood" "frozen wood"
++49 in "deep winter" group "camp" swap "wood" "frozen wood"
+-50 in "winter" group "path" material "snow"
++51 in "deep winter" group "path" material "snow"
+-77 box -12 0 -6 -8 3 -5 variant "winter" -12 0 -7 -7 4 -5
+-78 box -6 0 -6 -3 2 -5 variant "winter" rot 20 0 0
++78 box -12 0 -6 -8 3 -5 variant "deep winter" -12 0 -7 -7 4 -5
++79 box -6 0 -6 -3 2 -5 variant "deep winter" rot 20 0 0
+-80 stairs -10 0 -2 2 4 0.3 0.5 variant "thaw" -10 0 -2 2.5 4 0.35 0.5 variant "winter" material "snow"
++81 stairs -10 0 -2 2 4 0.3 0.5 variant "thaw" -10 0 -2 2.5 4 0.35 0.5 variant "deep winter" material "snow"
+-85 model "models/tree_pineTallC.glb" -4 0 4 scale 3 origin bottom material.0 "needles" material.1 "bark" variant "winter" model "models/tree_pineRoundC.glb" scale 3.5
+-86 model "models/tree_pineTallC.glb" -7 0 6 rot 40 0 0 scale 2.5 origin bottom material.0 "needles" material.1 "bark" variant "winter" "night" shadow off
+-87 except "winter" model "models/rock_largeA.glb" -2 0 8 scale 0.6 origin bottom
+-88 model "models/rock_largeA.glb" 3 0 7 scale 1.2 origin bottom collide aabb variant "winter" collide none
+-89 only "winter" shape sphere 1 -0.4 5 3 0.8 2 material "snow"
++86 model "models/tree_pineTallC.glb" -4 0 4 scale 3 origin bottom material.0 "needles" material.1 "bark" variant "deep winter" model "models/tree_pineRoundC.glb" scale 3.5
++87 model "models/tree_pineTallC.glb" -7 0 6 rot 40 0 0 scale 2.5 origin bottom material.0 "needles" material.1 "bark" variant "deep winter" "night" shadow off
++88 except "deep winter" model "models/rock_largeA.glb" -2 0 8 scale 0.6 origin bottom
++89 model "models/rock_largeA.glb" 3 0 7 scale 1.2 origin bottom collide aabb variant "deep winter" collide none
++90 only "deep winter" shape sphere 1 -0.4 5 3 0.8 2 material "snow"
+-94 box -4 -0.05 -16 0 0.05 -12 material "water" variant "winter" material "ice"
+-95 only "winter" fogzone -6 -1 -18 2 4 -10 fade 4 fog.density 0.03 fog.color 220 230 240
+-96 barrier -4 0 -16 0 1 -12 variant "winter" -4 0 -16 0 0.1 -12
++95 box -4 -0.05 -16 0 0.05 -12 material "water" variant "deep winter" material "ice"
++96 only "deep winter" fogzone -6 -1 -18 2 4 -10 fade 4 fog.density 0.03 fog.color 220 230 240
++97 barrier -4 0 -16 0 1 -12 variant "deep winter" -4 0 -16 0 0.1 -12
+-111 light point 6 2 -3 color 255 220 180 energy 2 range 6 shadow on depthBias 0.02 variant "winter" shadow off variant "thaw" no depthBias
++112 light point 6 2 -3 color 255 220 180 energy 2 range 6 shadow on depthBias 0.02 variant "deep winter" shadow off variant "thaw" no depthBias
+-119 id 21 block 6 0 -6 1 2.2 0.1 pivot edge -x -z movable variant "winter" material "frozen wood"
++120 id 21 block 6 0 -6 1 2.2 0.1 pivot edge -x -z movable variant "deep winter" material "frozen wood"
+file parts/camp.map
+-7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
+-8 except "winter" block 12 0 1 0.6 0.5 0.6
+-9 only "winter" box 8 2 0 11 2.3 3 material "snow"
++7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "deep winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
++8 except "deep winter" block 12 0 1 0.6 0.5 0.6
++9 only "deep winter" box 8 2 0 11 2.3 3 material "snow"

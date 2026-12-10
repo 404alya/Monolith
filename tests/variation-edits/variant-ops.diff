@@ -1,0 +1,18 @@
+file variations.map
+-77 box -12 0 -6 -8 3 -5 variant "winter" -12 0 -7 -7 4 -5
+-78 box -6 0 -6 -3 2 -5 variant "winter" rot 20 0 0
++77 id 42 box -12 0 -6 -8 3 -5 variant "winter" -12 0 -7 -7 4 -5 rot 0 15 0
++78 id 43 box -6 0 -6 -3 2 -5
+-86 model "models/tree_pineTallC.glb" -7 0 6 rot 40 0 0 scale 2.5 origin bottom material.0 "needles" material.1 "bark" variant "winter" "night" shadow off
++86 id 44 model "models/tree_pineTallC.glb" -7 0 6 rot 40 0 0 scale 2.5 origin bottom material.0 "needles" material.1 "bark" variant "winter" shadow off scale 4
+-101 repeat 4 0 0 -2 box 2 0 -6 3 0.05 -5 variant "thaw" 2 0 -6 3.5 0.08 -5
+-102 shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0
++101 id 46 repeat 4 0 0 -2 box 2 0 -6 3 0.05 -5
++102 id 47 shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0 variant "winter" 2.5 0 -13 1.5 0.5 1.5 material "snow"
+-109 light point -2 1.2 2 color 255 190 120 energy 3 range 8 variant "night" energy 6 color 255 170 90
++109 id 48 light point -2 1.2 2 color 255 190 120 energy 3 range 8 variant "night" energy 6 color 250 160 80
+-111 light point 6 2 -3 color 255 220 180 energy 2 range 6 shadow on depthBias 0.02 variant "winter" shadow off variant "thaw" no depthBias
++111 id 45 light point 6 2 -3 color 255 220 180 energy 2 range 6 shadow on depthBias 0.02 variant "winter" shadow on no depthBias variant "thaw" no depthBias
+file parts/camp.map
+-7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
++7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "winter" 8.2 0.4 0.2 10.8 2.4 2.8

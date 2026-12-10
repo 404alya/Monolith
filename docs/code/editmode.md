@@ -6,6 +6,8 @@ M in spectator mode: move, turn, remove, duplicate and add objects by hand.
 
 The edits act on the designer's selection (LMB, SHIFT+LMB, CTRL+LMB for a group, under the cursor: in the mode the camera flies only while RMB is held, `main.c`). Each one is a minimal text edit (`mapedit.c`, [mapedit.md](mapedit.md)) of the working copy, the map text the scene shows, and goes live at once (`MS_EditSetText`: only what changed is rebuilt, nothing is read from disk). The selection follows the edited objects through their entity ids.
 
+**In a variation** (the variation on screen, a view setting of the spectator: [variations.md](../variations.md) §8): `ApplyTo` gives every edit the scene's variation (`EditOp.variation = MS_GetVariation(scene)`), so a value the variation writes in a `variant` is edited there and any other on the line itself; the HUD note says so the first time in a variation (`edited the base line: every variation without its own value follows`; [mapedit.md](mapedit.md#variations)).
+
 CTRL+S writes the working copy to the map's files (only those that differ from disk: the main file, or the parts the edits changed; [mapedit.md](mapedit.md#several-files)); in auto save mode (settings: Editor, `edit_save = auto`) every edit, undo and redo is written at once. The HUD shows "N unsaved edits" in every spectator mode.
 
 When the file changes on disk meanwhile (a request finished, another editor), the unsaved edits are applied again on top of it (`EditModeSync`); those that no longer apply are listed in red until CTRL+SHIFT+DELETE. No request is made.

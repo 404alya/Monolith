@@ -1,0 +1,5 @@
+file variations.map
+-87 except "winter" model "models/rock_largeA.glb" -2 0 8 scale 0.6 origin bottom
++87 id 43 except "winter" "night" model "models/rock_largeA.glb" -2 0 8 scale 0.6 origin bottom
+-102 shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0
++102 id 42 except "thaw" shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0

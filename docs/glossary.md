@@ -88,6 +88,8 @@ Terms used across these pages, in alphabetical order.
 
 **Turned box:** a `box` or `block` line with `rot yaw pitch roll`: the box turned about its own centre. It draws, collides and is picked as its turned shape; the runtime keeps its world AABB in `boxes[]` and the shape in `turnedBoxes` ([map-format.md](map-format.md) §2).
 
+**Variation:** another look of the same map (a winter version, night), declared with `variation <n> "<name>" [parent "<p>"]` in the map and made of `in "<v>" …` lines (environment, materials, swaps, group keys), `variant "<v>" …` keys on object lines and `only` / `except` prefixes. Variation 0 is the map as written. A game picks one at load (`MS_LoadOptions.variation`) and switches the map's, a group's or an entity's at run time; the scene in a variation is what the map's text with it written in (`--flatten-variation`) would load ([variations.md](variations.md)).
+
 **Volumes, volume mode:** axis-aligned boxes marked in world space (key V in spectator mode, or Shift+V from the selection) to point at a space rather than at what the screen shows: a room behind a wall, an empty spot to fill. Sent with requests as V1, V2, ...; never saved into the map.
 
 **Volumetric fog:** fog that is lit by the sun and lights, so light shafts show through gaps. Distance fog is the plain haze that fades far geometry.

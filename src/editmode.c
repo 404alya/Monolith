@@ -182,7 +182,10 @@ static EditModeResult ApplyTo(EditMode *m, Designer *d, int key, const MS_ObjRef
     EnsureWork(m);      // (a compiled map has none: MapEditApply says why)
     MS_EntityId *ids;
     int count;
-    unsigned char r = MapEditApply(&m->ed, sel, selCount, op, &ids, &count);
+    // (in the variation on screen: a value it overrides is edited in its variant, docs/variations.md 8.3)
+    EditOp inView = *op;
+    inView.variation = MS_GetVariation(scene);
+    unsigned char r = MapEditApply(&m->ed, sel, selCount, &inView, &ids, &count);
     return Done(m, d, r, ids, count);
 }
 

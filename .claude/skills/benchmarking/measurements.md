@@ -609,3 +609,27 @@ Same machine and setup, one session, interleaved; three builds of the same tree:
 - **Large-map copy, 20 door groups swinging** (3 interleaved triples): full redraw 9.77 / 10.15 / 9.73, first overlay 9.87 / 9.96 / 9.86, scissored 6.55 / 6.63 / 6.59; still 3.83 / 3.82 / 3.82. GPU (run 1): shadow maps 4.51 / 4.07 / 1.98 ms, min/max 0.49 / 1.01 / 0.04 ms. **Full pair, scissored build:** still 3.834 ms, swinging 6.612 ms (+2.78 ms, +72 %); the earlier +9.4 ms (2026-12-05, other clock state) and +6.1 / +6.2 ms (full redraw / first overlay, 2026-12-05 later) are this case.
 - **Per door** (2 pairs each): one sun-lit door 7.02 / 7.17 full redraw vs **3.91 / 3.92** scissored (still 3.84 / 3.81): +0.09 ms; three sun-lit doors 7.07 / 7.10 vs 3.95 / 3.96: each further door ~+0.02 ms; a door whose group carries a shadowed lamp 8.33 / 8.48 vs 5.18 / 5.19: +1.36 ms (the lamp moves, so its 2048 px cube is drawn again from every caster each frame). The 20-door case's remaining +2.8 ms is its two shadowed lamps.
 - **VRAM:** as the first overlay (one 128 MiB sun layer, one cube per shadowed point light a unit reaches, loaded when a unit first reaches the map).
+
+## Map variations (2026-12-09, machine A)
+
+The variations round (`docs/variations.md`). Machine A: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, Linux 7.2.5-1-cachyos, on AC power; `--bench --headless`, full runs (600 frames), 1920 × 1006, ultra, `__GL_SYNC_TO_VBLANK=0`; interleaved A/B pairs, 4 each (6 for the campfire recheck). Base: a worktree of `d33495f` with the maps as before the round.
+
+| A/B | A mean | B mean | Paired B − A |
+|---|---:|---:|---:|
+| hysteria: base / this build | 3.125 | 3.119 | −0.2 % (−0.054 … +0.053) |
+| hysteria-whitespace: base / this build | 1.841 | 1.807 | −1.8 % (−0.075 … +0.018) |
+| voxel-test: base / this build | 5.872 | 5.730 | −2.4 % (−1.090 … +0.583: this map swings ±1 ms run to run) |
+| pine_forest variation 0: base (no variations) / this build (winter, blizzard prebuilt) | 3.581 | 3.478 | −2.9 % (−0.254 … +0.001) |
+| monolith variation 0: base / this build (night prebuilt) | 3.551 | 3.529 | −0.6 % (−0.088 … +0.036) |
+| pine_forest winter: flattened text / `--variation winter` | 3.261 | 3.383 | +3.7 % (−0.007 … +0.469) |
+| pine_forest blizzard: flattened text / `--variation blizzard` | 3.529 | 3.617 | +2.5 % (+0.054 … +0.162): all of it in view 2's SSIL and fog compose (images 0 px apart) |
+| … view 2 alone, 6 pairs: flattened / prebuilt | 4.472 | 4.401 | −1.6 % (−0.303 … +0.190): the +2.5 % was noise |
+| … view 2 alone, 6 pairs: flattened / `--variation-build on-switch` | 4.719 | 4.564 | −3.3 % (−0.424 … +0.262) |
+| monolith night: flattened text / `--variation night` | 4.094 | 4.111 | +0.4 % (−0.005 … +0.046) |
+| pine_forest: variation 0 / winter | 3.712 | 3.612 | −2.7 % |
+| pine_forest: variation 0 / blizzard | 3.566 | 3.572 | +0.2 % |
+| monolith: variation 0 / night | 3.979 | 3.898 | −2.0 % (fewer lit sky pixels, the same draws) |
+| pine_forest: no switching / `--switch-every 60` | 3.296 | 3.293 | −0.1 % |
+| monolith: no switching / `--switch-every 60` | 3.734 | 3.721 | −0.3 % |
+
+Loads (median of 3 `--shot --view 1`): pine_forest prebuild 96 ms + first frames 883 ms (the shader warm-up frame of the winter set) with 412 MiB GPU of the variations' own (winter 358: its own 8192 px sun tiles, sky, the campfire's cube; blizzard 54: its sky), on-switch 93 ms + 27 ms and the first switch to winter 164 ms; monolith prebuild 774 ms + 273 ms with 151 MiB (night: sky and two light maps; all 351 meshes and the sun tiles shared), on-switch 788 ms + 41 ms and the first switch to night 100 ms. A switch to a prebuilt variation logs 0.00 ms.

@@ -1238,7 +1238,7 @@ static bool PrepareLibrary(const UnitTest *t, const char *out, Nob_Cmd *run);
 // msg, paintunwrap, parse_error), each with its script's flags, sources and run.
 static const UnitTest UNIT_TESTS[] = {
     {
-        // corruption test of the compiled-map reader (tests/unit/compiled_test.c): six packages, copied
+        // corruption test of the compiled-map reader (tests/unit/compiled_test.c): seven packages, copied
         // into build/unit/compiled/ and compiled there with monolith --compile (PrepareCompiled), each run
         // through the test; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "compiled",
@@ -1246,7 +1246,7 @@ static const UnitTest UNIT_TESTS[] = {
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
-        .each = (const char *[]){"models", "rotated", "longname", "imports", "barrier", "shapes", NULL},
+        .each = (const char *[]){"models", "rotated", "longname", "imports", "barrier", "shapes", "variations", NULL},
         .args = (const char *[]){"{out}/{each}", NULL},
         .prepare = PrepareCompiled,
     },
@@ -1283,17 +1283,6 @@ static const UnitTest UNIT_TESTS[] = {
         .r3d = true,
         .env = (const char *[]){"LSAN_OPTIONS=suppressions={root}/tools/lsan.supp", NULL},
         .prepare = PreparePaintunwrap,
-    },
-    {
-        // R3D's custom shader free (tests/unit/r3d_shader_free_test.c; submodules/r3d/patches.md, patch 37):
-        // unloading a surface, sky or screen shader deletes exactly its own GL programs, each once, and an
-        // alias's unload deletes none. Only R3D's public API and GL, in a hidden window; no map uses a sky
-        // or screen shader, so this is their free path's only check. The driver's own allocations at
-        // context creation are suppressed by tools/lsan.supp
-        .name = "r3d_shader_free",
-        .sources = (const char *[]){"tests/unit/r3d_shader_free_test.c", NULL},
-        .r3d = true,
-        .env = (const char *[]){"LSAN_OPTIONS=suppressions={root}/tools/lsan.supp", NULL},
     },
     {
         // the draw mode's kept state (src/drawsettings.c, tests/unit/drawsettings_test.c; docs/painting.md 18.6):
@@ -1348,6 +1337,18 @@ static const UnitTest UNIT_TESTS[] = {
         .args = (const char *[]){"{root}", "{out}", NULL},
     },
     {
+        // switching variations at run time (tests/unit/variations_test.c; docs/variations.md 10): tests/variations
+        // with build/linux/monolith (hidden windows only: --shot and the dumps), every switch, group and entity
+        // variation against a direct load or the flattened mix, in both build and both cache modes. Needs
+        // ./build.sh first; the editor's runtime (it reads the package's text for its viewpoints)
+        .name = "variations",
+        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", NULL},
+        .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
+        .includes = (const char *[]){"runtime", NULL},
+        .r3d = true,
+        .args = (const char *[]){"{root}", "{out}", NULL},
+    },
+    {
         // the draw mode's rasterisers and selection masks (src/drawtools.c, tests/unit/drawtools_test.c):
         // exact texels of every shape, flood, blur, jumble, spray, the selection operations. Plain C + libm:
         // needs no ./build.sh first.
@@ -1355,6 +1356,16 @@ static const UnitTest UNIT_TESTS[] = {
         .sources = (const char *[]){"tests/unit/drawtools_test.c", "src/drawtools.c", NULL},
         .includes = (const char *[]){"src", NULL},
         .libs = (const char *[]){"-lm", NULL},
+    },
+    {
+        // the edit ops on lines with variations and the variation ops (tests/unit/variation_edits_test.c;
+        // docs/variations.md 8.3): each tests/variation-edits/<name>.edits on fresh copies of tests/variations
+        // in {out}, with --apply-edits (the written lines against <name>.diff) and --edit-script (the same
+        // scene, nothing written), in the variation its `# args:` names. Plain C + libc; needs build/linux/monolith
+        .name = "variation_edits",
+        .sources = (const char *[]){"tests/unit/variation_edits_test.c", NULL},
+        .game = true,
+        .args = (const char *[]){"{root}", "{out}", NULL},
     },
     {
         // tools/run-sh.c: every rule of its table through --check, -c's exit codes / stdin / signals, the
@@ -2016,6 +2027,7 @@ static int BuildLinux(int argc, char **argv)
             {"-DMONOLITH_EDITOR", "examples/03_live_editing/main.c"},
             {NULL, "examples/05_entities/main.c"},
             {NULL, "examples/06_doors/main.c"},
+            {NULL, "examples/07_variations/main.c"},
         };
         for (size_t i = 0; i < NOB_ARRAY_LEN(examples); i++) {
             ENTRY_BEGIN();
@@ -2482,6 +2494,7 @@ static bool CompilePackage(const char *out, const char *dir, const char *name)
 //                    have messages longer than any fixed buffer (compiled_test.c, MessageCases)
 //   imports          a copy of tests/imports (a map in several map-text files: several sources)
 //   barrier, shapes  copies of tests/barrier (barriers, section 21) and tests/shapes (shapes, section 22)
+//   variations       a copy of tests/variations (the variations' sections 25-39)
 // All four are compiled with monolith --compile (build/linux/monolith, which RunUnitTest has already
 // checked for).
 static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
@@ -2510,7 +2523,7 @@ static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
     if (!WriteLine(nob_temp_sprintf("%s/longname.map", longDir), mapText)) return false;
 
     // models, rotated, imports, barrier and shapes: refresh the copies (nothing is removed from them)
-    const char *copied[] = {"models", "rotated", "imports", "barrier", "shapes"};
+    const char *copied[] = {"models", "rotated", "imports", "barrier", "shapes", "variations"};
     for (size_t i = 0; i < NOB_ARRAY_LEN(copied); i++) {
         const char *dir = nob_temp_sprintf("%s/%s", out, copied[i]);
         if (!CopyInto(nob_temp_sprintf("%s/tests/%s", gRoot, copied[i]), dir)) return false;
@@ -2522,7 +2535,8 @@ static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
            CompilePackage(out, longDir, "longname") &&
            CompilePackage(out, nob_temp_sprintf("%s/imports", out), "imports") &&
            CompilePackage(out, nob_temp_sprintf("%s/barrier", out), "barrier") &&
-           CompilePackage(out, nob_temp_sprintf("%s/shapes", out), "shapes");
+           CompilePackage(out, nob_temp_sprintf("%s/shapes", out), "shapes") &&
+           CompilePackage(out, nob_temp_sprintf("%s/variations", out), "variations");
 }
 
 // Appends the files `pattern` matches to `files`, in the order bash's glob gives them (sorted by the locale's

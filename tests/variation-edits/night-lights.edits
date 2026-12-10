@@ -1,0 +1,17 @@
+# args: --variation night
+# In "night": the spot light's night numbers move and turn about a pivot (position and direction); the
+# light that exists only at night (with a clip box) moves on its line; the lantern light's night keys
+# leave its position to the line; a removal is of the line (every variation)
+variation night
+select line 113
+move 1 0 0
+select line 113
+turn 90 pivot 0 0 0
+select line 110
+move 0 1 0
+select line 109
+move 0.5 0 0
+select line parts/camp.map:11
+move 0 0 1
+select line parts/camp.map:12
+remove

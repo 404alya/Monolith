@@ -15,6 +15,9 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--dump-boxes <file>` | every box, and a full check of the map (exit 1 with `file:line: message` on an error) |
 | | `--dump-scene <file>`, `--dump-entities <file>` | models, lights, materials; every object with its id |
 | | `--inspect-model <file>` | bounds, meshes, materials of a model file |
+| | `--variation <n\|name>` | with `--shot`, the dumps or `--bench`: the map in that [variation](variations.md) (the editor starts in it too) |
+| | `--flatten-variation <n\|name> --out <file.map>` | write the `--map` text with that variation written into its lines (to check it) |
+| | `--dump-collision <file>` | collision and ray probes over the map, as text (compare two variations or builds) |
 | Edit, no window | `--apply-edits <script>` | run an edit script on the `--map` file (it rewrites the map) |
 | Export, compile | `--export <dir>` | write a self-contained folder ([export](export.md)); with `--export-only <parts>` and `--export-overwrite` |
 | | `--compile <out.mapb>` | compile the `--map` text into a compiled map |

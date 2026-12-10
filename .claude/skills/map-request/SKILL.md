@@ -75,6 +75,15 @@ Work through these sources in this order:
 6. **The images.** Look at `view-marked.png` (Read it as an image) to see what the user saw and what was marked. `view.png` shows the same frame without the marks.
 7. **If it is still ambiguous**, for example "this" when there is no hit and no selection, or two plausible targets, **ask the developer**. Don't guess. Under the coordinator: `question.md` + reply `QUESTION` (§2a); the coordinator asks in its terminal, which the developer watches, and resumes you with the answer. In per-request mode: ask in your terminal.
 
+## 3a. Requests on a map with variations
+
+A map may hold variations (`variation` lines: a winter, a night; `docs/variations.md`, `docs/map-format.md` §2.12). A request sent while one was on screen says so under the view in `request.md` (*Variation on screen: winter (1). …*) and in `request.json` `variation`; its images, hit, selection and regions show the map **in that variation**, and its reproduction command has `--variation <n>`.
+
+- **Decide where the change belongs.** The prompt decides when it says ("in winter only", "everywhere"). Otherwise a change plainly about the look on screen ("snow on this roof", "make this tree white" while winter is on screen) is for that variation: the line's `variant "winter" …` (or an `in "winter" …` line for something map-wide: `env`, a material's keys, a `swap`); a change about the level itself (a new wall, a wider path) goes onto the line itself (the base line), which every variation without its own value follows. When it is genuinely unclear, ask (§2a). In variation 0 (*the map as written*) an edit of a line changes every variation that doesn't write its own value for it.
+- **What already varies:** a value a variant of that variation (or of one it is inside: `variation 2 "thaw" parent "winter"` sees winter's) writes is that variation's; move or change it there. Objects only some variations have are `only` / `except "<v>"` lines: add one for "a snow drift in winter", remove one in winter only with `except "winter"` on its line (deleting the line removes it everywhere).
+- **How to edit and verify:** the `map-editing` skill, "Variations" (§2) and its verification additions (§3): shots with `--variation <n>`, the base variation unchanged when the request was for one variation only, the flatten proof.
+- **`result.md`** names the variation(s) the change is in ("in winter only: line 85's winter variant …" / "every variation: the line itself").
+
 ## 4. result.md
 
 Write it **last**, in one go. The editor picks it up as soon as it has a complete first line.

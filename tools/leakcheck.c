@@ -1504,6 +1504,10 @@ int main(int argc, char **argv)
         // with the self-check: poses, rays, collisions, the refused group, the static caches untouched
         RUN("ex-06-doors", 0, nob_temp_sprintf("%s/06_doors/doors", exDir), "--shot", T("e6.png"), "--angle", "45",
             "--check");
+        // 07: map variations: the self-check (every map variation, a group's and an entity's rebuild), then
+        // timed map switches while it draws
+        RUN("ex-07-variations", 0, nob_temp_sprintf("%s/07_variations/variations", exDir), "--shot", T("e7.png"),
+            "--check", "--cycle", "0.1", "--camp", "thaw");
     }
 
     // ---------------------------------------------------------------------------------------------------------

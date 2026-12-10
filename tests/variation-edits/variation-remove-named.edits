@@ -1,0 +1,3 @@
+# fails: names "night" (remove or rename what names it first)
+# variation-remove is refused while a line names the variation
+variation-remove "night"

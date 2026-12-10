@@ -604,7 +604,7 @@ static void MakeBundle(const char *id, const char *pkg)
     ToolMkdirP(dir);
     FILE *f = fopen(nob_temp_sprintf("%s/request.json", dir), "wb");
     if (f) {
-        fprintf(f, "{\n  \"format\": 9,\n  \"prompt\": \"test %s\",\n  \"package\": \"%s\",\n}\n", id, pkg);
+        fprintf(f, "{\n  \"format\": 10,\n  \"prompt\": \"test %s\",\n  \"package\": \"%s\",\n}\n", id, pkg);
         if (fclose(f) != 0) ToolErr("request.json: %s", strerror(errno));
     }
     f = fopen(nob_temp_sprintf("%s/state", dir), "wb");
@@ -633,7 +633,7 @@ static void MakeDoneBundle(const char *id, const char *slug, const char *map, in
     ToolMkdirP(dir);
     FILE *f = fopen(nob_temp_sprintf("%s/request.json", dir), "wb");
     if (f) {
-        fprintf(f, "{\n  \"format\": 9,\n  \"id\": \"%s\",\n  \"slug\": \"%s\",\n  \"prompt\": \"test %s\",\n"
+        fprintf(f, "{\n  \"format\": 10,\n  \"id\": \"%s\",\n  \"slug\": \"%s\",\n  \"prompt\": \"test %s\",\n"
                    "  \"camera\": {\n    \"eye\": [1.5000, 2.0000, -3.2500],\n    \"yawDeg\": 90.0000,\n    \"pitchDeg\": -10.0000\n  },\n"
                    "  \"map\": {\n    \"path\": \"%s/%s.map\",\n    \"package\": \"%s\"\n  }\n}\n",
                 id, slug, slug, map, strrchr(map, '/') ? strrchr(map, '/') + 1 : map, map);
@@ -1399,7 +1399,7 @@ int main(int argc, char **argv)
             char *E1 = Submit(A, "test classifier limit submit", waitE, 2);
             const char *json = nob_temp_sprintf("%s/%s/request.json", gR, E1 ? E1 : "");
             const char *md = nob_temp_sprintf("%s/%s/request.md", gR, E1 ? E1 : "");
-            if (FileHas(json, Contains, "\"classifierAccount\": \"fallback-config\"") && FileHas(json, Contains, "\"format\": 9") &&
+            if (FileHas(json, Contains, "\"classifierAccount\": \"fallback-config\"") && FileHas(json, Contains, "\"format\": 10") &&
                 FileHas(md, Contains, " on fallback-config in ") && FileHas(md, Contains, "(fast tier, chosen by the AI classifier")) {
                 Ok("submit: the bundle says the fallback classified it (request.json classifierAccount, request.md Model line)");
             } else {

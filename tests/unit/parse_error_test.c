@@ -267,7 +267,7 @@ int main(int argc, char **argv)
                 "map format 4 is newer than this monolith (3): update monolith");
     ExpectExact("format-3-at", "monolith 3\nrepeat 2 0 0 1 at 0 0 5 box 0 0 0 1 1 1\n", 2,
                 "unknown keyword 'at' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                "material, use, env, fogzone, paint, import, spawn, viewpoint, note, id or repeat)");
+                "material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or repeat)");
     ExpectFile("comments-only", "# nothing\n\n   # but comments\n", "map is empty (no boxes, models or shapes)");
 
     // Imports (docs/map-format.md 2.10): each file once (a second import names where it was first
@@ -457,6 +457,99 @@ int main(int argc, char **argv)
     WritePart("parts/note.map", "monolith 3\nid 40 note \"in a part\" 0 1 0\n");
     ExpectIn("import-note-id", "monolith 3\nimport \"parts/note.map\"\nid 40 box 0 0 0 1 1 1\n", "import-note-id.map", 3,
              "duplicate id 40 (also on line parts/note.map:2, a note)");
+
+    // Variations (docs/variations.md 1.7): every message once. V: three variations (thaw inside winter)
+    // and two materials on lines 1-6, the case's line is line 7
+#define V "monolith 3\nvariation 1 \"w\"\nvariation 2 \"t\" parent \"w\"\nvariation 3 \"n\"\nmaterial \"a\"\nmaterial \"b\"\n"
+#define B "box 0 0 0 1 1 1"
+    ExpectExact("var-unknown", V "only \"x\" " B "\n", 7,
+                "unknown variation \"x\" (declare it with a variation line before the lines that name it)");
+    ExpectExact("var-after-use", "monolith 3\nonly \"q\" " B "\nvariation 1 \"q\"\n", 2,
+                "unknown variation \"q\" (declare it with a variation line before the lines that name it)");
+    ExpectExact("var-twice-number", V "variation 1 \"z\"\n", 7, "variation 1 is declared twice (also on line 2)");
+    ExpectExact("var-twice-name", V "variation 4 \"w\"\n", 7, "the name \"w\" is variation 1's already (names are unique)");
+    ExpectExact("var-gap", "monolith 3\nvariation 2 \"w\"\n" B "\n", 2,
+                "variation 1 is missing (variations are numbered 1, 2, 3 ... without gaps)");
+    ExpectExact("var-usage", V "variation 4\n", 7, "variation takes a number and a name: variation 1 \"winter\" [parent \"<name>\"]");
+    WritePart("parts/var.map", "monolith 3\nvariation 1 \"w\"\n");
+    ExpectIn("var-import", "monolith 3\nimport \"parts/var.map\"\n" B "\n", "parts/var.map", 2,
+             "variation lines belong in the main map file (var-import.map)");
+    ExpectExact("var-parent-unknown", V "variation 4 \"x\" parent \"zz\"\n", 7,
+                "unknown parent \"zz\" (a parent is declared before its child)");
+    ExpectExact("var-parent-after", "monolith 3\nvariation 2 \"x\"\nvariation 1 \"y\" parent \"x\"\n" B "\n", 3,
+                "parent \"x\" is variation 2: a parent is declared before its child, with a lower number");
+    ExpectExact("var-parent-zero", V "variation 4 \"x\" parent \"base\"\n", 7,
+                "no parent means variation 0: leave out parent \"base\"");
+    ExpectExact("var-zero-parent", V "variation 0 \"s\" parent \"w\"\n", 7, "variation 0 is the map as written: it takes no parent");
+    ExpectExact("var-list-descendant", V "only \"w\" \"t\" " B "\n", 7,
+                "only names \"w\" and \"t\", one inside the other (a list takes in a variation's descendants already)");
+    ExpectExact("var-list-twice", V "except \"n\" \"n\" " B "\n", 7, "except names \"n\" twice");
+    ExpectExact("var-only-except", V "only \"w\" except \"n\" " B "\n", 7,
+                "a line takes one only or except (only and except on one line)");
+    ExpectExact("var-only-group", V "only \"w\" group \"g\"\n", 7,
+                "only and except are for object lines and fogzone lines (box, block, stairs, waffle, barrier, shape, model, "
+                "light, fogzone)");
+    ExpectExact("var-variant-use", V "use \"a\" variant \"w\"\n", 7,
+                "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light)");
+    ExpectExact("var-variant-base", V B " variant \"base\" rot 1 0 0\n", 7,
+                "variant names a variation, not \"base\": variation 0 is the line as written");
+    ExpectExact("var-variant-twice", V B " variant \"w\" rot 1 0 0 variant \"n\" \"w\" rot 2 0 0\n", 7,
+                "two variants of \"w\" on one line");
+    ExpectExact("var-variant-key", V B " variant \"w\" scale 2\n", 7,
+                "variant: 'scale' is not a key a box line can vary (rot material pivot)");
+    ExpectExact("var-variant-id", V B " variant \"w\" id 3\n", 7,
+                "variant: id can't vary (an object's id, repeat, group and movable are the same in every variation)");
+    ExpectExact("var-variant-movable", V B " movable variant \"w\" movable\n", 7,
+                "variant: movable can't vary (an object's id, repeat, group and movable are the same in every variation)");
+    ExpectExact("var-variant-keyword", V B " variant \"w\" model \"m.glb\"\n", 7,
+                "variant: a box line can't become a model (write two lines with only / except)");
+    ExpectExact("var-variant-count", V B " variant \"w\" 1 2 3\n", 7,
+                "variant \"w\": a box line has 6 numbers, the variant gives 3 (give all of them, or none)");
+    ExpectExact("var-variant-stairs", V "stairs 0 0 0 2 4 0.3 0.5 variant \"w\" 0 0 0 2 5 0.3 0.5\n", 7,
+                "variant \"w\" makes 5 boxes, the line 4 (a variant keeps the line's objects: a stairs its steps, a waffle "
+                "its fins and ledges)");
+    ExpectExact("var-variant-absent", V "only \"n\" " B " variant \"w\" rot 1 0 0\n", 7,
+                "variant \"w\": the line is not there in it (its only / except leaves it out)");
+    ExpectExact("var-variant-no-names", V B " variant rot 1 0 0\n", 7,
+                "variant takes the names of variations in double quotes: variant \"winter\" <numbers or keys>");
+    ExpectExact("var-in-base", V "in \"base\" env fog.density 0.01\n", 7,
+                "in names a variation, not \"base\": variation 0 is the map's own lines");
+    ExpectExact("var-in-unknown", V "in \"w\" fog\n", 7, "in: unknown change 'fog' (env, material, swap or group)");
+    ExpectExact("var-env-shadow-size", V "in \"w\" env shadow.size 2048\n", 7,
+                "shadow.size can't vary: it is read once, before the renderer starts");
+    ExpectExact("var-env-range", V "in \"w\" env sun.range -1\n", 7, "sun.range must be > 0");
+    ExpectExact("var-env-twice", V "in \"w\" env fog.density 0.01\nin \"w\" env fog.density 0.02\n", 8,
+                "in \"w\" env fog.density is given twice (also on line 7)");
+    WritePart("parts/varenv.map", "monolith 3\nin \"w\" env fog.density 0.01\n");
+    ExpectIn("var-env-import", V "import \"parts/varenv.map\"\n" B "\n", "parts/varenv.map", 2,
+             "in ... env lines belong in the main map file (var-env-import.map)");
+    ExpectExact("var-swap-unknown", V "in \"w\" swap \"a\" \"zz\"\n", 7,
+                "swap: unknown material \"zz\" (define it with 'material' before the line)");
+    ExpectExact("var-swap-twice", V "in \"w\" swap \"a\" \"b\"\nin \"w\" swap \"a\" \"default\"\n", 8,
+                "\"a\" is swapped twice in \"w\" (also on line 7)");
+    ExpectExact("var-swap-self", V "in \"w\" swap \"a\" \"a\"\n", 7, "swap \"a\" to itself");
+    ExpectExact("var-material-paint", V "in \"w\" material \"a\" paint \"x.png\"\n", 7,
+                "paint atlases don't vary: in ... material takes every material key but paint, paint_filter and paint_grid "
+                "(got paint)");
+    ExpectExact("var-material-key", V "in \"w\" material \"a\" glow 1\n", 7, "unknown material key 'glow'");
+    ExpectExact("var-group-none", V B "\nin \"w\" group \"g\" shadow on\n", 8, "in \"w\" group \"g\": no group has that name");
+    ExpectExact("var-group-shadow", V "group \"g\"\n" B "\nin \"w\" group \"g\" shadow on\n", 9,
+                "in \"w\" group \"g\" shadow: the group has no model or light line (boxes and shapes cast shadows by their "
+                "material: swap it, or change it with in ... material)");
+    ExpectExact("var-group-material", V "group \"g\"\nlight point 0 1 0\ngroup \"h\"\n" B "\nin \"w\" group \"g\" material \"a\"\n", 11,
+                "in \"w\" group \"g\" material: the group has no box, shape or model line");
+    ExpectExact("var-group-twice", V "group \"g\"\nlight point 0 1 0\n" B "\nin \"w\" group \"g\" shadow on\nin \"w\" group \"g\" shadow off\n", 11,
+                "in \"w\" group \"g\" shadow is given twice (also on line 10)");
+    ExpectExact("var-box-material", V B " material \"zz\"\n", 7, "unknown material \"zz\" (define it with 'material' before the line)");
+    // a material a swap or a group key gives a line is defined before the line (the flattened map names it there)
+    ExpectExact("var-swap-order", V B " material \"a\"\nmaterial \"c\"\nin \"w\" swap \"a\" \"c\"\n", 7,
+                "material \"c\" (in \"w\", by the swap on line 9) is defined after this line (on line 8): define it before the "
+                "first line it reaches");
+    ExpectExact("var-group-material-order", V "group \"g\"\n" B " material \"a\"\nmaterial \"c\"\nin \"t\" group \"g\" material \"c\"\n", 8,
+                "material \"c\" (in \"t\", by the group material key on line 10) is defined after this line (on line 9): define it "
+                "before the first line it reaches");
+#undef V
+#undef B
 
     LiveEditCases();
 

@@ -49,6 +49,13 @@ static float BoxDistance(Vector3 p, BoundingBox b)
     return Vector3Distance(p, Vector3Clamp(p, b.min, b.max));
 }
 
+// Whether object i of a kind is in the scene (a map with variations: `only` / `except` may leave it out:
+// it draws nothing and the report doesn't count it)
+static bool Present(const MS_Scene *s, const int *entities, int i)
+{
+    return !s->entityPresent || s->entityPresent[entities[i]];
+}
+
 bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
 {
     int nr = MS_DrawRangeCount(s);
@@ -81,8 +88,12 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
 
     // Per object into its group, material and line; per range its triangles and distance
     long long boxTris = 0, modelTris = 0, rangeTris = 0;
+    int boxCount = 0, modelCount = 0, shapeCount = 0, shapesPresent = 0;
+    for (int i = 0; i < s->shapeCount; i++) shapesPresent += Present(s, s->shapeEntities, i);
     for (int i = 0; ok && i < s->boxCount; i++) {
         const MS_Ref *R = &s->boxRefs[i];
+        if (!Present(s, s->boxEntities, i)) continue;
+        boxCount++;
         long long t = MS_BoxTriangles(s, i);
         int g = R->group >= 0 && R->group < s->groupCount ? R->group : s->groupCount;
         groups[g].tris += t; groups[g].boxes++;
@@ -93,6 +104,8 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
     }
     for (int i = 0; ok && i < s->modelCount; i++) {
         const MS_ModelInstance *M = &s->models[i];
+        if (!Present(s, s->modelEntities, i)) continue;
+        modelCount++;
         long long t = s->modelFiles[M->file].triangleCount;
         int g = M->ref.group >= 0 && M->ref.group < s->groupCount ? M->ref.group : s->groupCount;
         groups[g].tris += t; groups[g].models++;
@@ -117,23 +130,25 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
     if (ok) {
         fprintf(f, "monolith-tri-report 1\nmap \"%s\"\n", s->path);
         fprintf(f, "total boxes %d box_triangles %lld models %d model_triangles %lld triangles %lld ranges %d\n",
-                s->boxCount, boxTris, s->modelCount, modelTris, total, nr);
+                boxCount, boxTris, modelCount, modelTris, total, nr);
         // (the ranges' sum is the same count: a mismatch means this report is wrong)
         if (rangeTris != total) fprintf(f, "warning: the draw ranges hold %lld triangles\n", rangeTris);
         fprintf(f, "detail_distance %g factor %g\n", detailDistance, MS_DETAIL_FACTOR);
         // Shapes (their own instanced draws, not in the ranges): one row per (kind, material), kinds in
         // order, then materials (a map without shapes reports as before)
-        Count *shapeRows = s->shapeCount > 0 ? calloc((size_t)MS_SHAPE_KIND_COUNT * (size_t)s->materialCount, sizeof(Count)) : NULL;
-        ok = s->shapeCount == 0 || shapeRows;
-        if (ok && s->shapeCount > 0) {
+        Count *shapeRows = shapesPresent > 0 ? calloc((size_t)MS_SHAPE_KIND_COUNT * (size_t)s->materialCount, sizeof(Count)) : NULL;
+        ok = shapesPresent == 0 || shapeRows;
+        if (ok && shapesPresent > 0) {
             long long shapeTris = 0;
             for (int i = 0; i < s->shapeCount; i++) {
+                if (!Present(s, s->shapeEntities, i)) continue;
+                shapeCount++;
                 Count *C = &shapeRows[s->shapes[i].kind * s->materialCount + s->shapes[i].ref.material];
                 C->tris += MS_ShapeTriangles(s, i);
                 C->boxes++;
                 shapeTris += MS_ShapeTriangles(s, i);
             }
-            fprintf(f, "shapes %d shape_triangles %lld\n", s->shapeCount, shapeTris);
+            fprintf(f, "shapes %d shape_triangles %lld\n", shapeCount, shapeTris);
             for (int k = 0; k < MS_SHAPE_KIND_COUNT * s->materialCount; k++)
                 if (shapeRows[k].boxes > 0)
                     fprintf(f, "shape %s \"%s\" shapes %d triangles %lld\n", MsgNameOr(MS_ShapeKindName((MS_ShapeKind)(k / s->materialCount))),

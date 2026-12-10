@@ -1,0 +1,10 @@
+# presence on the selected lines: a prefix added (after the id), replaced, removed; a line without an id gets
+# one with its prefix in one insertion
+select line 102
+presence except "winter"
+select line 89
+presence remove
+select line 110
+presence only "night" "winter"
+select line parts/camp.map:6
+presence except "night"

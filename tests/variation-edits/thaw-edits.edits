@@ -1,0 +1,10 @@
+# args: --variation thaw
+# In "thaw" (inside winter): its chain is thaw, winter: winter's numbers are what thaw shows of line 77, its
+# own numbers of the stairs; the block's thaw `no rot` leaves its numbers to the line
+variation thaw
+select line 77
+move 0.5 0 0
+select line 80
+move 0 0 1
+select line 79
+move 1 0 0

@@ -6,6 +6,7 @@
 #include "settings.h"
 
 #define PANEL_RESET (-2)        // PanelUpdate: "Reset to preset" was pressed
+#define PANEL_VARIATION (-3)    // PanelUpdate: the Variation row stepped (SettingsPanel.variationStep: +1 / -1)
 
 typedef struct {
     bool open;
@@ -17,6 +18,7 @@ typedef struct {
     float msAvg;                // smoothed CPU frame time
     MonoMsg status;             // "applying ..." and other notes, drawn in the footer (PanelFree)
     float statusTime;
+    int variationStep;          // after PANEL_VARIATION: +1 next, -1 previous (main.c switches; varview.c)
 } SettingsPanel;
 
 void PanelOpen(SettingsPanel *p);
@@ -30,7 +32,9 @@ void PanelStatusf(SettingsPanel *p, float seconds, const char *fmt, ...) MSG_PRI
 void PanelFree(SettingsPanel *p);
 
 // Input while open (F2 toggling is main.c's): returns the row whose value changed in *s, or
-// PANEL_RESET, or -1. ESC / F2 / Close close it. Also reads the profiler and frame time.
+// PANEL_RESET, or PANEL_VARIATION (a map with variations has a Variation row after the Editor rows: the
+// variation on screen, a view setting that is no part of *s or the file), or -1. ESC / F2 / Close close
+// it. Also reads the profiler and frame time.
 int PanelUpdate(SettingsPanel *p, GfxSettings *s, float dt, int screenW, int screenH);
 void PanelDraw(const SettingsPanel *p, const GfxSettings *s, int screenW, int screenH, bool reused);
 

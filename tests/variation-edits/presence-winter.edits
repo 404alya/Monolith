@@ -1,0 +1,7 @@
+# args: --variation winter
+# presence in "winter": the self-check loads the result in winter (the shape still there, the rock gone)
+variation winter
+select line 102
+presence except "thaw"
+select line 87
+presence except "winter" "night"

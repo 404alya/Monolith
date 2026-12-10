@@ -1,6 +1,6 @@
 # `src/dumpscene.c`
 
-`--dump-scene`, `--dump-scene-diff` and `--dump-entities`: everything a map produces, one item per line, so map diffs stay checkable (diff two dumps).
+`--dump-scene`, `--dump-scene-diff`, `--dump-entities`, `--dump-boxes` and `--dump-collision`: everything a map produces, one item per line, so map diffs stay checkable (diff two dumps).
 
 Floats that come from geometry are C hex floats (`%a`, exact); a few human-readable values follow in decimal after a `#`.
 
@@ -42,6 +42,26 @@ movable <m> group <g|-> pivot <3 hex> bounds <6 hex> entities <n> line <[path:]l
 | `shape` | A `shape` line's copy (after the barriers): its kind, its box's centre and size (a plane's height 0), for a turned one its rotation as written, its world AABB (= its collider: a plane's reaches 0.01 m below it), source, group and material. A map without shapes has neither these lines nor `shapes` in `counts`. `--dump-boxes` never lists shapes. |
 | `note` | A `note` line (editor-only text, [map-format.md](../map-format.md) §2.11): its text, point, the `size` / `color` / `id` it writes, line and group (the diff form: no index or line, the group by name). Only a text load has them (a compiled map stores no notes); a map without notes dumps as before. Notes are no entities: `--dump-entities` and `--dump-boxes` never list them. |
 
+## Maps with variations
+
+([variations.md](../variations.md) §6.2, §6.3.) Maps without variation data dump byte for byte as before. A map with variations is dumped as the scene of the variation it is loaded in lists it, so a dump of `--variation v` equals the dump of the `--flatten-variation v` text loaded plainly:
+
+- **The present scene:** the objects `only` / `except` leave out (`MS_EntityPresent` false) are left out of every list (`box`, `model`, `light`, `barrier`, `shape`, entities, `--dump-boxes`), and every printed index is counted over the rest in map order: boxes, models, lights, barriers, shapes, entities, colliders (the present boxes, every model collider, the present shapes and barriers) and units (those with a present object). Model files are those the present models use, numbered in the order of their first use (`modelfile`, a model's `file`, an entity's `model`). The counts in `counts` (`turned`, `barriers`, `shapes`, `movables` too) are of the present scene, as is a group record's `entities`; pivot data is printed when the present scene has it.
+- **Without `--variation`** (variation 0) the dumps add the map's variation data: `counts` ends with ` variations <n>`, and after the objects (and the group records and units) come, from `MS_DumpVariations`:
+
+```
+variation <n> "<name>" parent <p> env <k> materials <k> swaps <k> groupkeys <k> variants <k> only <k> except <k> [line <l>]
+swap "<v>" [group "<g>"] "<from>" "<to>" line <l>
+groupkey "<v>" "<g>" [shadow on|off] [material "<m>"] line <l>
+varenv "<v>" <key> <value as the map writes it> line <l>
+varmaterial "<v>" "<material>" line <l>
+varies line <[path:]l> only|except "<v>"...          (a line's presence; a fog zone's: varies fogzone <i> ...)
+varies line <[path:]l> variant "<v>" <keys>          (per variant: numbers rot scale origin model shape collide material shadow look bias pivot)
+```
+
+  The counts are what a variation changes itself: its `in … env` values, the materials it gives keys (`materials`), its swap lines, group keys, lines with a variant of it, lines `only` / `except` name it. The variants are described by what they set (the same from a compiled map, which keeps no text). `--dump-scene-diff` leaves out the `line` fields. `--dump-entities` adds ` varies <bits>` to an entity whose line differs in some variation (the OR of `MS_EntityVaries` over the variations: 1 presence, 2 geometry, 4 look, 8 shadow, 16 material).
+- **With `--variation`** nothing of the variation data is printed, and `--dump-entities` writes the statement key of an implicit id as `~<8 hex>` when the entity's line differs in some variation (its text, and so its implicit key, differs in the flattened map): the comparison of the two dumps masks those keys. Explicit ids are printed as always and must be equal.
+
 ## --dump-entities
 
 Writes the entities (`runtime/monolith_scene.h`, "Entities"), in map order:
@@ -67,3 +87,24 @@ Writes the same items as `--dump-scene` without anything that shifts when lines 
 - The first line is `monolith-scene-dump 1 diff`.
 
 So the diff of two such dumps shows only the objects that really changed: an inserted model is one added line, not a renumbering of every later row.
+
+## --dump-collision
+
+Collision and picking of the loaded scene as text ([variations.md](../variations.md) §6.1: two loads of a map compared query by query). A GPU load in a hidden window (ray hits on models need their files' triangles).
+
+```
+monolith-collision-dump 1
+map "<path>"
+bounds <6 hex: the scene's bounds>
+grid 48
+probe <ix> <iz> <h> -|collider <c> <6 hex: its box> top <hex> walkable <0|1> bottom <hex>
+down <ix> <iz> -|entity <e> dist <hex> point <3 hex> normal <3 hex>
+across x|z <k> <h> -|entity <e> dist <hex> point <3 hex> normal <3 hex>
+```
+
+- The grid: 48 × 48 columns over the bounds' x z extent, column (ix, iz) at the centre of its cell.
+- `probe`: per column a 0.6 × 1.7 × 0.6 m box standing at 5 %, 35 % and 70 % (h 0, 1, 2) of the bounds' height: `MS_FirstCollision` (`-`: none), the collider's box, `MS_ColliderTop` (with `walkable`) and `MS_ColliderBottom` over the probe's footprint.
+- `down`: per column `MS_Raycast` straight down from 1 m above the bounds: the entity hit, the distance, the point and the normal.
+- `across`: per row (x) and column (z) of the grid a ray from 1 m outside the bounds along +x / +z at 10 % and 50 % (h 0, 1) of the height.
+- Colliders and entities are numbered over the present scene, as in the other dumps (a map with variations: what its variation leaves present).
+- In the order above: probes and downward rays per column (iz outer, ix inner), then the rays across.

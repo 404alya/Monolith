@@ -1,0 +1,10 @@
+file variations.map
+-89 only "winter" shape sphere 1 -0.4 5 3 0.8 2 material "snow"
++89 id 43 shape sphere 1 -0.4 5 3 0.8 2 material "snow"
+-102 shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0
++102 id 42 except "winter" shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0
+-110 id 30 only "night" light point 2 2.5 -3 color 196 222 255 energy 3 range 10 clip -2 0 -7 6 5 1
++110 id 30 only "night" "winter" light point 2 2.5 -3 color 196 222 255 energy 3 range 10 clip -2 0 -7 6 5 1
+file parts/camp.map
+-6 box 8 0 0 11 0.4 3
++6 id 44 except "night" box 8 0 0 11 0.4 3

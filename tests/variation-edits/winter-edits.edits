@@ -1,0 +1,21 @@
+# args: --variation winter
+# In "winter": a value winter writes in a variant is edited there (numbers, rot, scale, a shared variant of
+# winter and thaw), a value it doesn't is edited on the line itself; a repeat copy split out keeps its thaw
+# numbers; an `only "winter"` object is edited on its line
+variation winter
+select line 77
+move 0 0 1
+select line 78
+turn 10
+select line 79
+move 0 1 0
+select line 101 copy 2
+move 0 1 0
+select line 86
+turn 30
+select line 85
+scale 2
+select line 89
+move 1 0 0
+select line parts/camp.map:7
+move 0 0 0.5

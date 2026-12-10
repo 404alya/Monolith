@@ -342,7 +342,7 @@ static EditModeResult DeleteKey(GroupsPanel *p, EditMode *m, Designer *d, const 
     return res;
 }
 
-EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spectator *spec, float dt)
+EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spectator *spec, VarView *vv, float dt)
 {
     if (!p->open) {
         if (p->freezeFrames > 0) p->freezeFrames--;
@@ -358,6 +358,7 @@ EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spect
     if (p->list.dirty) UiListRefilter(&p->list, p->itemCount, MatchItem, p);
     bool rename = ctrl && IsKeyPressed(KEY_R), del = IsKeyPressed(KEY_DELETE), dup = ctrl && IsKeyPressed(KEY_D);
     bool make = ctrl && IsKeyPressed(KEY_N), into = ctrl && IsKeyPressed(KEY_G);
+    bool variation = ctrl && IsKeyPressed(KEY_Y) && VarViewHas();
     // The view-only build (common.h): the panel only finds and flies; its edits are refused
     if (!MONOLITH_EDITING && (rename || del || dup || make || into)) {
         DesignerMessageStatic(d, true, MSG_VIEW_ONLY);
@@ -381,6 +382,20 @@ EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spect
         else
             SpectatorMessagef(spec, "group \"%s\" (%d object%s)", it->name, it->objects, it->objects == 1 ? "" : "s");
         GroupsPanelClose(p);
+        return EDITMODE_NONE;
+    }
+    if (variation) {
+        // The group's variation for viewing: follow the map, then 0, 1, ... (SHIFT: backwards); a view
+        // setting like the map's (nothing is written)
+        if (it->header) { DesignerMessageStatic(d, true, "CTRL+Y shows a group in a variation: choose one of the area's rows"); return EDITMODE_NONE; }
+        int rec = MS_FindGroup(scene, it->name), n = MS_VariationCount(scene);
+        if (rec < 0) return EDITMODE_NONE;
+        int cur = MS_GetGroupVariation(scene, rec);     // (MS_VARIATION_FOLLOW = -1: the first of n + 1 states)
+        bool back = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        int next = ((cur + 1 + (back ? -1 : 1)) % (n + 1) + (n + 1)) % (n + 1) - 1;
+        if (VarViewSetGroup(vv, rec, next) == 0)
+            SpectatorMessagef(spec, "group \"%s\": %s", it->name, next < 0 ? "follows the map's variation"
+                              : TextFormat("variation %d (%s)", next, MsgNameOr(MS_VariationName(scene, next))));
         return EDITMODE_NONE;
     }
     if (rename) {
@@ -408,10 +423,14 @@ EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spect
 #if MONOLITH_EDITING
 #define HINTS "{ENTER} fly to, select|{CTRL+R} rename|{DEL} delete|{CTRL+D} duplicate|{CTRL+N} new from the selection|" \
               "{CTRL+G} selection into it|{ESC} close"
+#define HINTS_VAR "{ENTER} fly to, select|{CTRL+R} rename|{DEL} delete|{CTRL+D} duplicate|{CTRL+N} new from the selection|" \
+                  "{CTRL+G} selection into it|{CTRL+Y} its variation|{ESC} close"
 #else
 // (the view-only build: no edits from the panel)
 #define HINTS "{UP}/{DOWN} select|{ENTER} fly to, select|type to filter|{ESC} close"
+#define HINTS_VAR "{UP}/{DOWN} select|{ENTER} fly to, select|{CTRL+Y} its variation|type to filter|{ESC} close"
 #endif
+#define VAR_W 300           // the variations column (maps with variations)
 
 // The first n bytes of s, cut by characters until they fit in room px ("..." added); drawn at x
 static void FitText(const char *s, int n, int x, int y, int room, int size, Color c, bool bold)
@@ -427,8 +446,9 @@ static void FitText(const char *s, int n, int x, int y, int room, int size, Colo
     else UiText(cut, x, y, size, c);
 }
 
-// The rows show a column of group ids and pivots (some group has one: set by GroupsPanelDraw)
-static bool keysColumn;
+// The rows show a column of group ids and pivots (some group has one: set by GroupsPanelDraw), and on a
+// map with variations a column of what each variation does to the group (varColumn)
+static bool keysColumn, varColumn;
 
 static void DrawItemRow(int item, Rectangle row, bool selected, void *user)
 {
@@ -467,6 +487,14 @@ static void DrawItemRow(int item, Rectangle row, bool selected, void *user)
         UiText(keys, right - UiMeasure(keys, UI_S), sy, UI_S, UI_DIM);
     }
     if (keysColumn) right -= 120;
+    // What the variations do to it (its `in "<v>" group` lines), and the variation it is shown in when it
+    // doesn't follow the map (map data: plain text, cut to fit)
+    if (varColumn) {
+        int view = rec >= 0 || (rec = MS_FindGroup(scene, it->name)) >= 0 ? MS_GetGroupVariation(scene, rec) : MS_VARIATION_FOLLOW;
+        const char *vt = view >= 0 ? TextFormat("view: %s", VarViewPath(view)) : VarViewGroupText(it->name);
+        if (vt) FitText(vt, (int)strlen(vt), right - VAR_W + 6, sy, VAR_W - 12, UI_S, view >= 0 ? UI_TEXT : UI_DIM, false);
+        right -= VAR_W;
+    }
     // (a group whose name repeats: how many statements it has)
     int sw = 0;
     if (it->statements > 1) {
@@ -482,7 +510,9 @@ void GroupsPanelDraw(GroupsPanel *p, const Designer *d, int screenW, int screenH
     if (!p->open) return;
     Refresh(p);
     // On the right like the id panel, wide enough for the hints; the bottom above the help bars
-    float w = fminf(fmaxf(760.0f, (float)UiHintsWidth(HINTS, UI_XS) + 40.0f), (float)screenW - 40.0f);
+    varColumn = VarViewHas();
+    const char *hints = varColumn ? HINTS_VAR : HINTS;
+    float w = fminf(fmaxf(varColumn ? 760.0f + VAR_W : 760.0f, (float)UiHintsWidth(hints, UI_XS) + 40.0f), (float)screenW - 40.0f);
     float h = fminf(640.0f, (float)screenH - 360.0f);
     if (h < 200.0f) h = fminf(200.0f, (float)screenH - 20.0f);
     float y = (float)screenH - 90.0f - h;
@@ -490,7 +520,7 @@ void GroupsPanelDraw(GroupsPanel *p, const Designer *d, int screenW, int screenH
     keysColumn = false;
     for (int g = 0; g < scene->groupRecordCount && !keysColumn; g++)
         keysColumn = scene->groupRecords[g].id || scene->groupRecords[g].pivot.written;
-    p->visibleRows = UiListDraw(&p->list, r, "Groups of the map", 24, DrawItemRow, p, HINTS);
+    p->visibleRows = UiListDraw(&p->list, r, "Groups of the map", 24, DrawItemRow, p, hints);
 
     // Above it: the text field, or the armed DELETE
     int x = (int)r.x, top = (int)r.y - 100;

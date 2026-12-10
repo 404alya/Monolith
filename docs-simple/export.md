@@ -16,7 +16,7 @@ Before your first export, run `./build.sh` (and `./build.sh --win` for Windows) 
 |---|---|
 | `<name>/` | the map package: `<name>.mapb` (the compiled map the program loads), `<name>.map` (its source, never read by the program; its `note` lines stay in it, but never reach the `.mapb` or the program), `MAP.md`, `ASSETS.md`, every texture, model and shader it uses, with their licence files |
 | `monolith_scene.h`, `monolith_scene.c` | the scene runtime, without the map text parser: it reads only compiled maps |
-| `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen |
+| `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen; on a map with variations, V shows the next one (its name on screen; a short pause the first time each one is shown) and `--variation <n|name>` starts in one |
 | `build.sh`, `nob.c`, `nob.h`, `cmake/` | the one-step build |
 | `r3d/`, `prebuilt/` | the patched R3D the map was made with, and its libraries already built |
 | `LICENSES/`, `README.md` | licence texts, and a README with the build steps |
@@ -70,7 +70,7 @@ The export compiles for you. Compile again whenever the map text changes, and wh
 
 ## Using a map in your own program
 
-The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors). Copy `monolith_scene.h/.c` and the package folder into your project and call, in this order:
+The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c` and the package folder into your project and call, in this order:
 
 1. `InitWindow`, `R3D_Init`, then `MS_InitRenderer`.
 2. `MS_Load(path, NULL)` with the package folder (it opens the `.mapb`).

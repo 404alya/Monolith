@@ -1,0 +1,13 @@
+# in-env, in-swap, in-material: a key replaced, added (after the variation's last `in` line), removed; a
+# group's swap changed; a new `in` line for a new variation goes after the map's `in` lines (its materials
+# defined by then)
+variation-add 4 "spring"
+in-env "spring" sun.energy 3
+in-env "winter" sun.color 210 220 255
+in-env "night" sun.shadow remove
+in-swap "spring" "grass" "path"
+in-swap "winter" "camp" "wood" "stone"
+in-swap "winter" "grass" remove
+in-material "spring" "needles" albedo 100 150 90
+in-material "winter" "needles" roughness 0.3 -albedo
+in-material "night" "glass" remove

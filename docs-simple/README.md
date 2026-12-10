@@ -15,6 +15,7 @@ These are the short pages: what each feature does and how to use it. Each page e
 - [Painting](painting.md): paint on walls, floors and models in draw mode.
 - [Map format](map-format.md): the `.map` file and the `MAP.md` design brief, statement by statement.
 - [Movable objects](movable-objects.md): doors, gates and other parts your game turns about a hinge.
+- [Variations](variations.md): other looks of the same level (winter, night), switched while the game runs.
 - [Model library](model-library.md): finding a model in the catalog, adding it to a map, licences.
 
 ## Using a level in your game

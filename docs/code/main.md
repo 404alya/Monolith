@@ -51,7 +51,7 @@ The launcher (`launcher.c`) is not in that build.
 | F9 | export the open map as a self-contained folder (package, scene runtime, R3D, `build.sh`, README) into `export/<map>-<YYYY-MM-DD_HHMMSS>/` next to `requests/` (`export.c`, like `--export`) |
 | ESC | closes the prompt box / leaves snip or volume mode / closes the panel (no quit: close the window); with nothing to close: the menu (see below) |
 
-**F2, the graphics settings panel** (`settingspanel.c`): preset low/medium/high/ultra, then the Display, Shadows, Ambient occlusion, Fog, Post and Performance rows. UP/DOWN select, LEFT/RIGHT (or the mouse: arrows, wheel) change. Changes apply at once (a shadow map size restarts the renderer, ~1 s). ESC / F2 close; the settings are saved to the settings file on close. Camera and editor keys are frozen and the cursor is free while it is open.
+**F2, the graphics settings panel** (`settingspanel.c`): preset low/medium/high/ultra, then the Display, Shadows, Ambient occlusion, Fog, Post, Performance and Editor rows (on a map with variations a last *Variation* row: the one on screen, `PANEL_VARIATION`, never saved). UP/DOWN select, LEFT/RIGHT (or the mouse: arrows, wheel) change. Changes apply at once (a shadow map size restarts the renderer, ~1 s). ESC / F2 close; the settings are saved to the settings file on close. Camera and editor keys are frozen and the cursor is free while it is open.
 
 **"(cached)" after the fps:** nothing changed, and the frame reused the last R3D image.
 
@@ -59,9 +59,9 @@ The launcher (`launcher.c`) is not in that build.
 
 **SHIFT+F3, the inspector panel:** materials, then shaders (draws, triangles). Type to filter, UP/DOWN select, SPACE hide / show (shadows too), I isolate (again: all back; CTRL+I while a filter is typed), ESC close. It takes the keys while open.
 
-**F6, the groups panel** (spectator mode; `groupspanel.c`, [groupspanel.md](groupspanel.md)): every group by name (every `group` statement with that name, in any file), sorted by area with an area row for an area of several groups (name, objects, file, lines). Type to filter, UP/DOWN select, ENTER select the group (an area: its groups) and fly there, CTRL+R rename (a text field), DELETE twice within 3 s delete (an area: each of its groups), CTRL+D duplicate as a new group, CTRL+N a new group from the selection (a text field), CTRL+G the selection into the group, ESC / F6 close. Edits are live and undoable (CTRL+S saves). It takes the keys while open; a scripted shot (`--input-script`) drives it too.
+**F6, the groups panel** (spectator mode; `groupspanel.c`, [groupspanel.md](groupspanel.md)): every group by name (every `group` statement with that name, in any file), sorted by area with an area row for an area of several groups (name, objects, file, lines). Type to filter, UP/DOWN select, ENTER select the group (an area: its groups) and fly there, CTRL+R rename (a text field), DELETE twice within 3 s delete (an area: each of its groups), CTRL+D duplicate as a new group, CTRL+N a new group from the selection (a text field), CTRL+G the selection into the group, ESC / F6 close; on a map with variations a column of what each variation does to the group (its `in "<v>" group` swaps and keys; "view: <variation>" while the group is shown in one) and CTRL+Y / CTRL+SHIFT+Y the group's variation for viewing (`MS_SetGroupVariation`: follow the map, 0, 1, ...). Edits are live and undoable (CTRL+S saves). It takes the keys while open; a scripted shot (`--input-script`) drives it too.
 
-**F5, the id panel** (spectator mode; `idpanel.c`): every `id N` line of the map (id, line, kind, objects, file or material, group). Type to filter, UP/DOWN select, ENTER fly there and select, DELETE remove the id prefix (the objects stay), SHIFT+DELETE remove the objects, CTRL+I id for the selection's line, ESC / F5 close. Edits are live and undoable (CTRL+S saves). It takes the keys while open.
+**F5, the id panel** (spectator mode; `idpanel.c`): every `id N` line of the map (id, line, kind, objects, file or material, group; on a map with variations a column naming the variations that change the line and how). Type to filter, UP/DOWN select, ENTER fly there and select, DELETE remove the id prefix (the objects stay), SHIFT+DELETE remove the objects, CTRL+I id for the selection's line, ESC / F5 close. Edits are live and undoable (CTRL+S saves). It takes the keys while open.
 
 **ESC menu:** with nothing to close, ESC shows the menu with one "See keybindings" button. ENTER or a click opens the keybindings panel (`keyspanel.c`): one section per mode, LEFT / RIGHT or a tab change the section, typing searches all of them, ESC / F1 close. The HUD shows state only, no key lists.
 
@@ -80,6 +80,9 @@ The launcher (`launcher.c`) is not in that build.
 | G | move the player here |
 | O | the barrier overlay on / off (the map's invisible walls as red boxes; saved as `barrier_overlay`; never in walk mode) |
 | U | the notes overlay on / off (the map's `note` lines as labels; saved as `notes_overlay`; never in walk mode; Shift+U is the edit mode's note key) |
+| Y / SHIFT+Y | a map with variations: the next / previous variation on screen (`varview.c`, [varview.md](varview.md); also edit mode, not draw mode; CTRL+Y stays redo). `MS_SetVariation`, then `ApplyEnvironment` as after a reload; a refusal shows on the HUD's variation line |
+| ALT+Y | the list of the map's variations (`UiList`; type to filter, ENTER show it, ESC close; takes every key while open); with objects selected the list is for them (*follow*, then the variations: `MS_SetEntityVariations`, a view setting) |
+| SHIFT+O | the variation overlay on / off (saved as `variation_overlay`, default off; never in walk mode); O without SHIFT stays the barrier overlay |
 
 ## Map designer
 
@@ -133,6 +136,8 @@ SHIFT+V makes a volume from the selection's bounds (or the crosshair object's). 
 ### Barriers (O, H)
 
 The barrier overlay (`DesignerDrawBarriers`, drawn after the scene and before every other overlay): in spectator mode while `gfx.barrierOverlay` is on (O toggles it and saves the settings file at once; default on), never in walk mode, in a `--shot` only with `--show-barriers` (then `DrawScene` keeps its depth for it). While it is on the designer's pick (`PickShown`) takes the nearest barrier in front of the visible hit (`MS_RaycastBarriers`), so barriers are pointed at, selected and edited like boxes; when it is off the pick passes through them as `MS_Raycast` does. H in edit mode starts the volume mode's three clicks with a barrier as the target (`designer.barrierPlace`: the edit mode stays on, the draft is drawn in the overlay's colour, RMB / ESC cancel back to the edit mode); the finished box waits in `designer.barrierBox` and the edit mode's next update writes it (`EDIT_BARRIER_ADD`, one undo step) and selects the new barrier.
+
+The variation overlay (`varview.c`, [varview.md](varview.md)): spectator and edit mode while `gfx.variationOverlay` is on (SHIFT+O toggles it and saves the settings file; default off), never in walk mode, in a `--shot` only with `--show-variations` (SHIFT+O in an `--input-script` toggles the shot's own flag); only on a map with variations. `VarViewDrawOverlay` draws after the barrier and notes overlays (`DrawScene` keeps its depth for it); its hover label (`VarViewDrawLabel`) goes with the designer's overlay, over the gizmo and the crosshair. While it is on `DesignerShowAbsent` makes the designer's pick (`PickShown`) take the nearest absent object whose bounds the ray enters in front of the hit, so objects the variation on screen leaves out are selected and edited like others. The HUD's variation line (`VarViewDrawHud`) comes first under the status line on maps with variations; `FrameKey` holds `MS_GetVariation(scene)` and `VarView.generation` (+1 on every map or group switch that took).
 
 The notes overlay (`DesignerDrawNotes`, 2D, drawn after the barrier overlay and before every other overlay): in spectator and edit mode while `gfx.notesOverlay` is on (U toggles it and saves the settings file at once; default on), never in walk mode, in a `--shot` only with `--show-notes`. Each note of `scene->notes` is a mark at its point and a label (`UiText` at the nearest UI text size to its `size`) on a backdrop with a 2 px bar in its colour (`UI_NOTE` without one); a note behind the camera, beyond 60 m (`NOTE_FAR`) or behind what `DesignerPick` sees from the camera is not drawn. `DesignerShowNotes` hands the designer the frame's camera; in edit mode an LMB press on a mark or label (`DesignerNoteAt`, the topmost) selects that note (`designer.noteSelected`, never together with objects). The edit mode's note keys (`editmode.c` `NoteKeys`, G's grab `NoteGrabUpdate`, Shift+U `NoteTextKey`) write `EDIT_NOTE_*` edits; Shift+U opens the prompt box for a note's text (`designer.promptNote`), whose Enter returns `DESIGNER_NOTE_TEXT` and main calls `EditModeNoteText`.
 
@@ -244,6 +249,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--shot <file>` | render 30 frames offscreen (1600x900) in a hidden window (never mapped, so the window manager doesn't show it), save the image to `<file>` and exit. No hot reload or request polling during shots |
 | `--shot-size <w> <h>` | size of the `--shot` image (default 1600 900); request bundles pass their window size so the reproduction matches `view.png` exactly |
 | `--show-barriers` | with `--shot`: the barrier overlay in the shot (and barriers pickable); without it no shot shows barriers |
+| `--show-variations` | with `--shot`: the variation overlay (SHIFT+O; `varview.c`) in the shot, and absent objects pickable; its label and legend with `--shot-hud`. SHIFT+O in an `--input-script` toggles it. Nothing on a map without variations |
 | `--show-notes` | with `--shot`: the notes overlay in the shot (and notes clickable in edit mode); without it no shot shows notes |
 
 ### Graphics settings
@@ -271,7 +277,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 
 The flags `--ao`, `--ao-volume`, `--bloom`, `--shadow`, `--shadow-camera`/`-always`, `--fog-cache`, `--render-scale`, `--upscale`, `--window-msaa`, `--no-prepass` and `--(no-)frame-reuse` are graphics settings too: given, each overrides that one setting for this run (after `--quality`). None of them is saved.
 
-Only the interactive editor reads the default settings file: `--shot`, `--bench`, `--dump-*`, `--apply-edits`, `--export`, `--compile`, `--classify`, `--bake-surface` and `--tri-report` (the `automated` runs in `main()`) never read or save settings unless `--settings` names a file, so their images and numbers stay deterministic.
+Only the interactive editor reads the default settings file: `--shot`, `--bench`, `--dump-*` (`--dump-collision` too), `--apply-edits`, `--export`, `--compile`, `--classify`, `--bake-surface` and `--tri-report` (the `automated` runs in `main()`) never read or save settings unless `--settings` names a file, so their images and numbers stay deterministic.
 
 ### Panels and views in shots
 
@@ -313,6 +319,13 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--dump-scene-diff <file>` | the same without object indices and map lines, references by name (group, material, model file): diff two of these to see only the objects an edit changed, even after inserted lines (`src/dumpscene.c`) |
 | `--dump-entities <file>` | load the map (no window), write every entity (box, model, light, barrier) with its stable id, source line, copy and transform (`src/dumpscene.c`) and exit |
 | `--tri-report <file>` | the map's triangles as the runtime draws them (hidden faces left out), per viewpoint what the detail distance leaves out, then per group, material, map line and draw range (format: `src/trireport.c`); loads in a hidden window |
+| `--dump-collision <file>` | the map's collision and ray queries over a fixed 48 × 48 grid of its bounds (probe boxes through `MS_FirstCollision`, `MS_ColliderTop`, `MS_ColliderBottom`; rays down and across through `MS_Raycast`), numbered as the other dumps (`src/dumpscene.c`, [dumpscene.md](dumpscene.md)); loads in a hidden window (the model files' triangles) |
+| `--variation <n\|name>` | the map's variation to load (`MS_LoadOptions.variation`; [variations.md](../variations.md)): the peek load reads the map's names, then the map is loaded in it. For `--shot`, the dumps, `--tri-report` and `--bench --headless`; the dumps then list the scene as the flattened text's load does (`DumpScene` / `DumpEntities` get `variation` true). The interactive editor starts in it too: the variation on screen is a view setting (Y / SHIFT+Y / ALT+Y change it, a renderer restart reloads in the one on screen, hot reloads keep it in the runtime) |
+| `--flatten-variation <n\|name>` + `--out <file.map>` | with `--map`: write the map's text with that variation resolved, line for line (`src/flatten.c`, [flatten.md](flatten.md)); no window, nothing else loads. Refused without both `--map` and `--out` |
+| `--switch-variation <n\|name>[@frame]`, `--group-variation "<g>" <v>`, `--entity-variation <key>:<i> <v>` | variation changes (`VarArg`, `ApplyVariationArgs`): right after the load (and in the peek load), or at a frame of a `--shot` / bench run, each followed by `ApplyEnvironment`; runs without a window apply all of them after the load in order. The dumps then list the scene as the flattened text's load does |
+| `--variation-build prebuild\|on-switch`, `--variation-caches kept\|redraw` | the load options (`variationBuild`: automated runs prebuild, the interactive editor builds on switch) |
+| `--switch-every <frames>` | a bench run switches to the map's next variation every that many frames |
+| `--flatten-group "<g>" <v>`, `--flatten-entity <id>:0 <v>` | with `--flatten-variation`: a mix (`FlattenVariation`) |
 | `--inspect-model <file>` | print what a model file contains and exit, without a window (see below) |
 | `--new-map <name\|path>` | create a map package and exit without opening a window (see below) |
 | `--export <dir>` | write the map as a self-contained folder and exit without opening a window (see below); repeatable |
@@ -346,7 +359,7 @@ The material's shader gets `#define MS_BAKE 1`, `MS_BAKE_FACE`, `MS_BAKE_LEVEL`,
 
 | Flag | Meaning |
 |---|---|
-| `--apply-edits <script>` | run an edit script (select / also / move / turn / rotation / scale / size / remove / duplicate / add / barrier-add / shape-add / id / paint-add / paint-set / paint-remove / material-set / undo / redo / print; format: [mapedit.md](mapedit.md#edit-script)) against the map file of `--map`, which is required (the script rewrites that file), and exit without a window; exit 1 at the first failing command |
+| `--apply-edits <script>` | run an edit script (select / also / move / turn / rotation / scale / size / remove / duplicate / add / barrier-add / shape-add / id / paint-add / paint-set / paint-remove / material-set / the variation commands / undo / redo / print; format: [mapedit.md](mapedit.md#edit-script)) against the map file of `--map`, which is required (the script rewrites that file), and exit without a window; exit 1 at the first failing command. With `--variation` the map is loaded in that variation first; the script's `variation <v>` may load it again in another one (`MapEditRunScript` replaces the global `scene`: `main` takes `peek` back from it) |
 | `--edit-script <script>` | the same language applied live, as the edit mode does (see below) |
 | `--edit-save <manual\|auto>` | the edit save mode for this run (settings: `edit_save`) |
 | `--paint-script <script>` | strokes of the draw mode (see below) |

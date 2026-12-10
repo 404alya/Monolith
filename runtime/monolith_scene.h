@@ -301,6 +301,22 @@ typedef struct {
     int shadowSize;             // px (env shadow.size, or MS_LoadOptions.shadowSizeOverride)
 } MS_Sun;
 
+// A variation of the map (`variation <n> "<name>"`; monolith's docs/variations.md): another look of
+// the same level, chosen at load (MS_LoadOptions.variation) and switched at run time (MS_SetVariation).
+// Variation 0 is the map as written. Variations nest: a variation declared with `parent "<p>"` is its
+// parent plus its own changes (its own win). The counts say what the map changes in it itself (not
+// what it takes from its parent).
+typedef struct {
+    const char *name;           // "base" for an unnamed variation 0; unique in the map
+    int parent;                 // the variation it is declared in: 0 for a top-level one, -1 for 0 itself;
+                                // always lower than its own number
+    int line, file;             // its `variation` line (0 0 for an unnamed variation 0)
+    int envKeys, materialKeys;  // `in "<v>" env` lines, `in "<v>" material` keys
+    int swaps, groupKeys;       // `in "<v>" swap` lines (map-wide and per group), `in "<v>" group` keys
+    int variants;               // object lines with a `variant "<v>"`
+    int onlyLines, exceptLines; // lines present only in it / absent from it
+} MS_Variation;
+
 typedef struct MS_Private MS_Private;
 
 typedef struct {
@@ -396,6 +412,18 @@ typedef struct {
     int movableCount;
     const int *movableEntityList;   // MS_Movable.entityFirst / entityCount index this
 
+    // Variations (MS_Variation; docs/variations.md): [0] the map as written, then each declared one
+    // (variationCount 1 for a map without them). A switch publishes another variation's objects: the
+    // object records, materials, colliders (their count and indices may differ), lights, fog zones,
+    // bounds and entity transforms above are those of what is shown; entity, box, model, light,
+    // shape and barrier indices and modelFiles[] stay the same in every variation. Read the fields
+    // again after a switch.
+    const MS_Variation *variations;
+    int variationCount;
+    const bool *entityPresent;      // per entity: false while `only` / `except` leaves it out (no draw,
+                                    // shadow, collider or raycast hit; its records stay readable);
+                                    // NULL when every entity is present
+
     MS_Private *priv;              // GPU resources, caches, parsed data
 } MS_Scene;
 
@@ -452,6 +480,22 @@ bool MS_AppendError(const char *fmt, ...) MS_PRINTF_LIKE(1, 2);
 // Loading
 // ======================================================================================
 
+// Which variations a load builds (docs/variations.md 4)
+typedef enum {
+    MS_VARIATIONS_PREBUILD = 0,     // every variation at load (with the shader variants it draws): a
+                                    // switch of the map's variation only publishes the built one (the default)
+    MS_VARIATIONS_ON_SWITCH,        // only the starting one; each other one at its first switch (or
+                                    // MS_BuildVariation), then kept: for programs short of memory
+} MS_VariationBuild;
+
+// Whether each variation keeps its own shadow maps where they differ (docs/variations.md 4.2)
+typedef enum {
+    MS_VARIATION_CACHES_KEPT = 0,   // the sun's tiles and light maps a variation changes are its own:
+                                    // a switch draws nothing (the default; memory per variation)
+    MS_VARIATION_CACHES_REDRAW,     // one set of maps, drawn again after a switch where the variation's
+                                    // changes reach (no memory per variation)
+} MS_VariationCaches;
+
 typedef struct {
     bool noGpu;             // parse + geometry only, no R3D calls (e.g. a peek before R3D_Init).
                             // Model files are parsed on the CPU (assimp, no GL) so a broken one
@@ -460,6 +504,10 @@ typedef struct {
                             // origin bottom/center shifts are not final.
     int shadowSizeOverride; // > 0: overrides env shadow.size
     float shadowRangeOverride;  // > 0: overrides sun.range
+    int variation;          // the map's variation the scene starts in (0 = the map as written); one
+                            // the map doesn't have fails the load
+    MS_VariationBuild variationBuild;   // default MS_VARIATIONS_PREBUILD
+    MS_VariationCaches variationCaches; // default MS_VARIATION_CACHES_KEPT
 #ifdef MONOLITH_EDITOR
     const char *shaderDefines;  // editor: put before the source of a surface shader (e.g. the
                                 // "#define MS_BAKE ..." lines of --bake-surface); NULL = none
@@ -973,8 +1021,94 @@ typedef struct {
                                 // summed over frames)
     int movableUnitsMade;       // units made after the load (groups turned for the first time)
     double movableMakeMs;       // the time those took (the stalls), summed
+    int variationSwitches;      // MS_SetVariation calls that published a built variation
+    double variationSwitchMs;   //   ... their time, summed
+    int variationRebuilds;      // variations built after the load, and group / entity variation changes
+    double variationRebuildMs;  //   ... their time (the stalls), summed
 } MS_CacheStats;
 MS_CacheStats MS_GetCacheStats(const MS_Scene *scene);
+
+// ======================================================================================
+// Variations (monolith's docs/variations.md)
+// ======================================================================================
+// A map may declare variations: other looks of the same level (a winter version, night). The map's
+// variation applies everywhere; a group or one entity can be shown in another variation of the map's
+// list, or follow the map again (MS_VARIATION_FOLLOW). An entity is shown in its own variation if set,
+// else its group's, else the map's. In a variation an object may differ in anything its line has, may
+// be absent (MS_EntityPresent), and the environment, materials and fog zones may differ; the scene is
+// then exactly what the map's text with that variation written into it would load.
+//
+// Call these between frames (outside R3D_Begin .. R3D_End, as MS_Load): they replace what draws. They
+// return false for an unknown variation, group or entity, the reason in MS_LastError(). A switch of
+// the map's variation to a built one, with no group or entity variation set, only publishes it (no
+// allocation, upload or compile); a group or entity variation is a one-time rebuild of what it
+// touches (logged, counted in MS_CacheStats). After MS_SetVariation call MS_ApplyEnvironment (then
+// MS_ApplyQuality and your own overrides), as after a reload: the environment may differ.
+
+#define MS_VARIATION_FOLLOW (-1)    // a group follows the map, an entity its group
+
+// What differs about an entity in a variation, against variation 0 (MS_EntityVaries)
+#define MS_VARIES_PRESENCE  1u      // `only` / `except`
+#define MS_VARIES_GEOMETRY  2u      // its numbers, rot, scale, origin, a model's file, a shape's kind, collide
+#define MS_VARIES_LOOK      4u      // its material keys, a light's colour, energy, range ...
+#define MS_VARIES_SHADOW    8u      // shadow on / off, a light's shadow or biases
+#define MS_VARIES_MATERIAL  16u     // drawn with a material a swap or `in "<v>" material` changes
+
+// 1 + the variations the map declares (1 for a map without them; 0 for NULL)
+int MS_VariationCount(const MS_Scene *scene);
+// Variation v's name ("base" for an unnamed 0), NULL when out of range
+const char *MS_VariationName(const MS_Scene *scene, int v);
+// The variation with this name, -1 if there is none
+int MS_FindVariation(const MS_Scene *scene, const char *name);
+
+// The map's variation
+bool MS_SetVariation(MS_Scene *scene, int v);
+int MS_GetVariation(const MS_Scene *scene);
+// A group's variation (index into groupRecords); v = MS_VARIATION_FOLLOW: the map's. Get: as set
+bool MS_SetGroupVariation(MS_Scene *scene, int group, int v);
+int MS_GetGroupVariation(const MS_Scene *scene, int group);
+// An entity's variation; v = MS_VARIATION_FOLLOW: its group's, else the map's. Get: as set
+bool MS_SetEntityVariation(MS_Scene *scene, int entity, int v);
+int MS_GetEntityVariation(const MS_Scene *scene, int entity);
+// Many entities in one rebuild
+bool MS_SetEntityVariations(MS_Scene *scene, const int *entities, int count, int v);
+// The variation an entity is shown in (entity, then group, then map); -1 when out of range
+int MS_EntityVariation(const MS_Scene *scene, int entity);
+// False while `only` / `except` leaves the entity out of the variation it is shown in (or out of range)
+bool MS_EntityPresent(const MS_Scene *scene, int entity);
+// MS_VARIES_* bits: what differs about the entity in variation v against variation 0 (0 in variation 0)
+unsigned int MS_EntityVaries(const MS_Scene *scene, int entity, int v);
+
+// Builds variation v now (with MS_VARIATIONS_ON_SWITCH: at a loading screen, so the first switch to it
+// is instant). True when it is built (also when it was already).
+bool MS_BuildVariation(MS_Scene *scene, int v);
+
+// What one variation's build holds: the pieces it owns and those it shares with another variation's
+typedef struct {
+    bool built;
+    int meshesOwn, meshesShared;            // merged box meshes (one material, one cell)
+    int buffersOwn, buffersShared;          // instance buffers (instanced boxes, model and shape groups)
+    int shadowMapsOwn, shadowMapsShared;    // the sun's tiles and shadowed lights' maps
+    int materialsOwn, materialsShared;      // GPU materials (aliases)
+    bool skyOwn, collidersOwn;              // its own sky / ambient map, its own colliders and BVH
+    long long gpuBytesOwn, cpuBytesOwn;     // what it allocated beyond the shared pieces
+    double buildMs;                         // its build (0 for the first one: the load's)
+} MS_VariationStats;
+bool MS_GetVariationStats(const MS_Scene *scene, int v, MS_VariationStats *out);
+
+#ifdef MONOLITH_EDITOR
+// Editor (the variation overlay and panels, docs/variations.md 8.2). The `only` (1) / `except` (2)
+// prefix of the entity's line, 0 for none or out of range
+int MS_EntityPresenceKind(const MS_Scene *scene, int entity);
+// What the entity's line sets in variation v itself or through its parents (its variants' keys with
+// their values where short: "model models/x.glb, scale, shadow off"; a group key: "group shadow on"),
+// appended to the heap string *buf (*len its length, *cap its room; grown with MS_RESERVE). Nothing for
+// variation 0 or a line without variants there. False when out of memory.
+bool MS_EntityVariantText(const MS_Scene *scene, int entity, int v, char **buf, int *len, int *cap);
+// What variation v itself does to the group `name` (its `in "<v>" group` swaps and keys:
+// "swap \"wood\" \"frozen wood\", shadow on"), appended likewise
+bool MS_GroupVariantText(const MS_Scene *scene, const char *name, int v, char **buf, int *len, int *cap);
+#endif
 
 #ifdef MONOLITH_EDITOR
 // ======================================================================================
@@ -1137,6 +1271,11 @@ void MS_PaintUnwrapFree(MS_PaintUnwrap *u);
 // set. scene NULL = the built-in defaults (BuiltinEnvironment(), docs/map-format.md 2.5). For --new-map
 // and export. Values are written so that they read back as the same floats.
 bool MS_WriteEnvironment(const MS_Scene *scene, FILE *f);
+
+// The variation data of a map that has variations (docs/variations.md 6.3), for --dump-scene: one line
+// per variation, per rule (`swap`, `groupkey`, `varenv`, `varmaterial`) and per varied line (`varies`);
+// diff: without map lines. Nothing for a map without variations. False when f has an error.
+bool MS_DumpVariations(const MS_Scene *scene, FILE *f, bool diff);
 
 // Files the loaded scene depends on, each once: [0] is the map file, then every imported map-text
 // file, shader, texture, panorama and model file a statement references (in the order the parser

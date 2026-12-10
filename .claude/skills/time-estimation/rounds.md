@@ -49,3 +49,24 @@ Task prompt: `/tmp/monolith-task-prompts/2026-12-09_r3d-shadow-samplers-and-shad
 | **Total** | **65–75 min** | **~25 min** | |
 
 Why it was off: the regression and export rows were scaled from larger rounds (11 packages, export `./build.sh`), but here 6 packages rendered 4 at a time in 26 s, and a harness build against `prebuilt/` takes seconds. The leak check (8 min) was a third of the total, and the docs were written while it ran.
+
+## 2026-12-09: map variations (winter / night, switched at run time; 6 streams)
+
+Task prompt: `/tmp/monolith-task-prompts/2026-12-09_map-variations.md`. Plan: the lead (design note, merges, checks, benches, docs) and 6 streams by worktree agents (A runtime data, B switching (A's agent continued), C editor view, D edits and requests, E export and example, F map variations), C+D in parallel with B, E+F in parallel. Clock times are approximate (from file mtimes and the session).
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Phase 0: design note, header, both builds | 20–25 min | ~25 min (to ~12:35), then the developer's approval and a nested-variations change (~10 min) | builds ~2 min |
+| Baseline (worktree, build, references) | 5 min | ~4 min (12:40–12:44) | build ~1.5 min, regression 11 s |
+| Phase 1 (stream A) | 45–65 min | ~70 min (agent), merge + checks ~10 min | its proofs, unit tests |
+| Phase 2 (stream B) | 90–130 min | ~45 min first version (no sharing: sent back), ~90 min Phase 2b (the sharing), ~60 min a GPU-timing bug (ground mesh missing in 1 of 20–40 runs under GPU load), ~20 min a parser rule | `test variations` ~12 min a run (20% more after the warm-up frame) |
+| Phase 3 (streams C, D, in parallel with B) | 40–60 min | C ~18 min, D ~37 min; merges ~15 min (one doc conflict each, 8 test diffs after B's id change) | `./build.sh test` ~15 min |
+| Phase 4 (stream E, parallel with F) | 25–35 min | ~27 min | export builds |
+| Phase 5 (stream F) | 35–55 min | ~19 min + the developer's look approval | its proofs |
+| Lost scratch (the developer cleaned /tmp: baseline, scripts, evidence) | — | ~20 min to rebuild on disk (`build/variations-round/`) | baseline build + 2 regressions |
+| Phase 2 / 5 benches (A/B pairs: 5 maps, 3 variations vs flattened, switching, a recheck; loads) | 25–45 min | ~35 min (full runs ~12 s each: 4 pairs per comparison) | — |
+| Viewer on-switch (the developer's memory decision), export + harness check | — | ~15 min | export build ~2 min |
+| Phase 6: docs (glossary, docs-simple page, history, known issues), final builds, all unit tests, leak check | 30–35 min | ~45 min (docs written while streams and benches ran) | unit tests ~15 min, leak check ~9 min |
+| **Total** | **5.5–8 h** | **~8 h** (12:10–~20:15), plus the developer's answers to 6 questions | |
+
+Why it was off: within the range in total, but not where expected. The design note, Phase 1, Phase 3 and the map work were as estimated or faster; Phase 2 took ~3.5 h instead of ~2 h, because the first version skipped the sharing the developer had asked for (the brief said it plainly, but the agent took the simpler full-load route and reported it as a deviation) and a GPU-timing bug showed only under parallel GPU load. Lessons: a brief for the core of a round names the one requirement that must not be traded away and asks the agent to stop and report rather than deviate from it; run a stream's own test once under the parallel load the merged tree will see; keep the lead's scratch on disk (a gitignored folder in the repo), not in `/tmp` (a RAM tmpfs the developer may clean). Benchmarks were cheaper than estimated (12 s full runs on these maps).

@@ -116,6 +116,8 @@ import "parts/lake.map"                         # read in place of this line
 
 A part starts with its own `monolith 3` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn` or `viewpoint`. A file is read once; ids stay unique across all files. Errors name the file and line.
 
+**Variations** are other looks of the same map (a winter, a night) in the same lines: `variation 1 "winter"`, then `in "winter" env …` / `swap …` for map-wide changes, `variant "winter" …` at the end of an object line for what differs on it, `only "winter"` / `except "winter"` before a line for objects only some variations have. The full rules: [the map format](../docs/map-format.md) §2.12. **Edits while a variation is on screen** change what you see: a value that variation writes in a `variant` (its winter position, its winter `rot`) is edited there; anything else is edited on the line itself, which every variation without its own value follows (the edit's message says so). Removing or duplicating a line does it in every variation; to leave an object out of one variation only, use `except "<name>"` on its line.
+
 ## Limits you will hit
 
 - At most 1 000 000 objects (boxes, models, lights, barriers, shapes) per map, and 4 MB per map-text file; imports nest at most 256 deep.

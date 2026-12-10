@@ -1,0 +1,7 @@
+# variation-add (after the last variation line; one with a parent), variation-rename (every line naming it:
+# variation, parent, in, only, except, variant, in every file), variation-remove of one nothing names
+variation-add 4 "spring"
+variation-add 5 "late spring" parent "spring"
+variation-rename "winter" "deep winter"
+variation-rename "late spring" "may"
+variation-remove "may"

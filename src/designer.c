@@ -1,6 +1,7 @@
 #include "designer.h"
 #include "mapedit.h"
 #include "ui.h"
+#include "varview.h"
 #include <assert.h>
 #include <math.h>
 #include <limits.h>
@@ -2109,13 +2110,32 @@ static DesignerAction SnipInput(Designer *d)
 
 // What the designer points at: DesignerPick, and with the barrier overlay on the nearest barrier when
 // it is in front of the visible hit (barriers are invisible: only the overlay makes them pickable)
+// With the variation overlay on (showAbsent) also the objects the variation on screen leaves out, which no
+// runtime query hits: the nearest whose bounds (MS_ObjectBounds: where it would be) the ray enters in front
+// of the hit (lights aside: they can't be selected; barriers only while they are shown)
 static DesignerHit PickShown(const Designer *d, Vector3 origin, Vector3 dir)
 {
     DesignerHit hit = DesignerPick(origin, dir);
-    if (!d->showBarriers || scene->barrierCount == 0) return hit;
-    MS_Hit b = MS_RaycastBarriers(scene, origin, dir, ObjIsNone(hit.obj) ? 0.0f : hit.dist);
-    if (b.obj.kind != MS_OBJ_NONE && (ObjIsNone(hit.obj) || b.dist < hit.dist)) hit = (DesignerHit){ b.obj, b.point, b.normal, b.dist };
+    if (d->showBarriers && scene->barrierCount > 0) {
+        MS_Hit b = MS_RaycastBarriers(scene, origin, dir, ObjIsNone(hit.obj) ? 0.0f : hit.dist);
+        if (b.obj.kind != MS_OBJ_NONE && (ObjIsNone(hit.obj) || b.dist < hit.dist)) hit = (DesignerHit){ b.obj, b.point, b.normal, b.dist };
+    }
+    if (!d->showAbsent || !scene->entityPresent) return hit;
+    for (int e = 0; e < scene->entityCount; e++) {
+        MS_ObjRef o = scene->entityObjects[e];
+        if (scene->entityPresent[e] || o.kind == MS_OBJ_LIGHT || (o.kind == MS_OBJ_BARRIER && !d->showBarriers)) continue;
+        RayCollision rc = GetRayCollisionBox((Ray){ origin, dir }, MS_ObjectBounds(scene, o));
+        if (!rc.hit || rc.distance < 0.0f || (!ObjIsNone(hit.obj) && rc.distance >= hit.dist)) continue;
+        hit = (DesignerHit){ o, rc.point, rc.normal, rc.distance };
+    }
     return hit;
+}
+
+void DesignerShowAbsent(Designer *d, bool on)
+{
+    if (d->showAbsent == on) return;
+    d->showAbsent = on;
+    d->pickValid = false;       // (the pick sees them, or no longer)
 }
 
 void DesignerShowBarriers(Designer *d, bool on)
@@ -2644,6 +2664,8 @@ void DesignerDrawBarriers(const Designer *d, Camera3D cam)
     EndOverlay3D();
 }
 void DesignerEndOverlay3D(void) { EndOverlay3D(); }
+void DesignerDrawObjWires(MS_ObjRef o, Vector3 eye, Color c) { DrawObjWires(o, eye, c); }
+void DesignerDrawObjTint(MS_ObjRef o, Vector3 eye, Color c) { DrawObjTint(o, eye, c); }
 
 void DesignerDrawOverlay(const Designer *d, Camera3D cam, bool hover)
 {
@@ -2960,6 +2982,12 @@ int DesignerDrawHud(const Designer *d, int x, int y)
             // Long lines are cut to keep the HUD on screen
             if (strlen(line) > 110) strcpy(line + 107, "...");
             HudText(TextFormat("  %s%s%d: %s", MAPEDIT_LINE_AT(r.file, r.line), line), x, y, dim);
+            y += 20;
+        }
+        // (a map with variations: which of them change it, and how; varview.c)
+        const char *varies = VarViewVariesText(VarViewEntityOf(d->hit.obj), "  varies: ");
+        if (varies) {
+            HudText(varies, x, y, dim);
             y += 20;
         }
     } else {

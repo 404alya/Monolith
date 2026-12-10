@@ -1,0 +1,18 @@
+# Variation 0 (the map as written): a move, turn, split, remove and duplicate of lines with variants and of
+# an `only` line edit the line's own values; the numbers a variant writes stay (they are that variation's),
+# split and duplicated lines carry their variants (a split repeat copy's variant numbers shifted as `repeat`
+# shifts them)
+select line 77
+move 1 0 0
+select line 78
+turn 10
+select line 89
+move 0 0 1
+select line 113
+duplicate 0 0 3
+select line 109
+move 0 1 0
+select line parts/camp.map:7
+move 0 0 0.5
+select line 101 copy 1
+remove

@@ -1,0 +1,16 @@
+file variations.map
+-77 box -12 0 -6 -8 3 -5 variant "winter" -12 0 -7 -7 4 -5
+-78 box -6 0 -6 -3 2 -5 variant "winter" rot 20 0 0
++77 id 42 box -11 0 -6 -7 3 -5 variant "winter" -12 0 -7 -7 4 -5
++78 id 43 box -6 0 -6 -3 2 -5 rot 10 0 0 variant "winter" rot 20 0 0
+-89 only "winter" shape sphere 1 -0.4 5 3 0.8 2 material "snow"
++89 id 44 only "winter" shape sphere 1 -0.4 6 3 0.8 2 material "snow"
+-101 repeat 4 0 0 -2 box 2 0 -6 3 0.05 -5 variant "thaw" 2 0 -6 3.5 0.08 -5
++101 box 2 0 -6 3 0.05 -5 variant "thaw" 2 0 -6 3.5 0.08 -5
++102 repeat 2 0 0 -2 box 2 0 -10 3 0.05 -9 variant "thaw" 2 0 -10 3.5 0.08 -9
+-109 light point -2 1.2 2 color 255 190 120 energy 3 range 8 variant "night" energy 6 color 255 170 90
++110 id 46 light point -2 2.2 2 color 255 190 120 energy 3 range 8 variant "night" energy 6 color 255 170 90
++115 id 45 light spot -6 4 1 0 -1 0.2 energy 1.5 range 10 variant "night" -6 4 2 0 -1 -0.2 inner 15 outer 30
+file parts/camp.map
+-7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
++7 id 41 box 8.2 0.4 0.7 10.8 2 3.3 rot 0 0 5 variant "winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8

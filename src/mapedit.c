@@ -147,19 +147,65 @@ typedef struct {
     int pivotPos;               // `pivot x y z`: posTok index of its x (its numbers are positional, shifted
                                 // and split like a position), -1 otherwise
     int movableTok;             // the `movable` flag, -1 = none
-    int lastEnd;                // the end of the line's last token in line order (where a key is appended)
+    int lastEnd;                // the end of the line's last token in line order (where a key is appended;
+                                // before the variants)
+    // Variations (docs/variations.md 1; docs/code/mapedit.md "Variations"). tok[n .. all) are the line's
+    // `variant "<v>" …` tokens (everything from the first `variant` on): Analyze keeps them behind the
+    // others, so every index above is the line's own; the loops over a line's keys stop at n.
+    int all;                    // the tokens with the variants (n without any)
+    int presTok, presEnd;       // `only` / `except` "<v>"…: its word and one past its last name (-1: none)
+    int varByte;                // the byte where the variants start (len: none)
+    struct VarSeg *var;         // the variants in line order (heap)
+    int varCount, varCap;
+    int numFirst, numCount;     // the line's own numbers (the run a variant's numbers replace): first token
+    signed char numAxis[8];     //   and how many; per number its axis 0..2, -1 for a size / count / direction
+    int keyAt;                  // the byte a new `rot` (or a model's `scale`) is written at: after the numbers
+    int rotEnd;                 // ... a model's new `scale`: after the line's own `rot`, else keyAt
+    // The positional numbers this statement does not edit (extra): the variants' (a whole line edited in
+    // variation 0), or the line's own and the other variants' (one variation's view, ViewOf). Shifted by
+    // `repeat`, split and duplicated like posTok, never moved or turned by the op (heap)
+    struct XPos { int tok, axis; } *x;
+    int xCount, xCap;
+    bool rotBelow;              // a view whose `rot` is a variant's while the line (or a variant nearer the
+                                // root) writes one too: a dropped rot is written `no rot`
+    bool view;                  // a view of one variation (ViewOf): tok[] is its own copy
 } Stmt;
+
+// One `variant "<v>"… <numbers> <keys>` of a line: tokens [first, end) of Stmt.tok (first: the word)
+typedef struct VarSeg {
+    int first, end;
+    int nameFirst, nameCount;
+    int numFirst, numCount;     // its numbers (0: none)
+    int keyFirst;               // its keys [keyFirst, end)
+    int rotTok, scaleTok, scaleN, pivotTok, pivotWords, clipTok;    // the keys an edit rewrites (-1: none)
+    unsigned char pivotForm;
+    signed char pivotSign[3];
+    unsigned noKeys;            // VS_* bits of its `no <key>`s
+} VarSeg;
+
+enum { VS_ROT = 1, VS_SCALE = 2, VS_PIVOT = 4, VS_CLIP = 8 };
+
+static void StmtFree(Stmt *st)
+{
+    free(st->tok);
+    free(st->var);
+    free(st->x);
+    st->tok = NULL;
+    st->var = NULL;
+    st->x = NULL;
+    st->cap = st->varCap = st->xCap = 0;
+}
 
 static bool TokIs(const Stmt *st, int i, const char *word)
 {
-    if (i < 0 || i >= st->n || st->tok[i].quoted) return false;
+    if (i < 0 || i >= st->all || st->tok[i].quoted) return false;
     int n = st->tok[i].e - st->tok[i].s;
     return (int)strlen(word) == n && memcmp(st->text + st->tok[i].s, word, (size_t)n) == 0;
 }
 
 static bool TokCopy(const Stmt *st, int i, char *out, int outSize)
 {
-    if (i < 0 || i >= st->n) return false;
+    if (i < 0 || i >= st->all) return false;
     int n = st->tok[i].e - st->tok[i].s;
     if (n >= outSize) return false;
     memcpy(out, st->text + st->tok[i].s, (size_t)n);
@@ -170,7 +216,7 @@ static bool TokCopy(const Stmt *st, int i, char *out, int outSize)
 static bool TokNum(const Stmt *st, int i, double *d, float *f)
 {
     char buf[NUMBER_MAX];
-    if (i < 0 || i >= st->n || st->tok[i].quoted || !TokCopy(st, i, buf, sizeof(buf))) return false;
+    if (i < 0 || i >= st->all || st->tok[i].quoted || !TokCopy(st, i, buf, sizeof(buf))) return false;
     char *end;
     double v = strtod(buf, &end);
     if (end == buf || *end) return false;
@@ -202,7 +248,7 @@ static int TokDecimals(const Stmt *st, int i)
 // Splits the line like the runtime's tokenizer: words, "..." strings, '#' ends the line
 static bool Tokenize(Stmt *st)
 {
-    st->n = 0;
+    st->n = st->all = 0;
     st->comment = st->len;
     int p = 0;
     if (st->len >= 3 && memcmp(st->text, "\xEF\xBB\xBF", 3) == 0) p = 3;
@@ -223,6 +269,7 @@ static bool Tokenize(Stmt *st)
         if (!slot) return false;
         *slot = t;
         p = t.e;
+        st->all = st->n;
     }
     return true;
 }
@@ -303,6 +350,102 @@ static bool TakePivotTokens(Stmt *st, int from, const char **why)
     return true;
 }
 
+// The values key tok[k] of a variant takes (as the parser's VarKeyValues reads them; at most up to end)
+static int VarKeyValues(const Stmt *st, int k, int end)
+{
+    int avail = end - k - 1, c = 0;
+    if (k >= st->all || st->tok[k].quoted || avail <= 0) return 0;
+    if (TokIs(st, k, "pivot")) {
+        if (TokNum(st, k + 1, NULL, NULL)) c = 3;
+        else c = TokIs(st, k + 1, "face") ? 2 : TokIs(st, k + 1, "edge") ? 3 : TokIs(st, k + 1, "corner") ? 4 : 1;
+    } else if (TokIs(st, k, "collide")) {
+        if (TokIs(st, k + 1, "box"))
+            while (c < avail && TokIs(st, k + 1 + c, "box")) c += 7;
+        else c = 1;
+    } else if (TokIs(st, k, "material") || TokIs(st, k, "model") || TokIs(st, k, "shape") || TokIs(st, k, "origin") ||
+               TokIs(st, k, "shadow") || (st->tok[k].e - st->tok[k].s > 9 && memcmp(st->text + st->tok[k].s, "material.", 9) == 0))
+        c = 1;
+    else while (c < avail && TokNum(st, k + 1 + c, NULL, NULL)) c++;
+    return c < avail ? c : avail;
+}
+
+// The VS_* bit of key word token k (0: another key)
+static unsigned VarKeyBit(const Stmt *st, int k)
+{
+    return TokIs(st, k, "rot") ? VS_ROT : TokIs(st, k, "scale") ? VS_SCALE : TokIs(st, k, "pivot") ? VS_PIVOT
+         : TokIs(st, k, "clip") ? VS_CLIP : 0;
+}
+
+// Reads the variants tok[n .. all) into st->var (each `variant`, its names, numbers and keys). False with a
+// reason when they can't be read the way the parser reads them
+static bool ReadVariants(Stmt *st, const char **why)
+{
+    st->varCount = 0;
+    for (int i = st->n; i < st->all; ) {
+        VarSeg x = { .first = i, .nameFirst = i + 1, .rotTok = -1, .scaleTok = -1, .pivotTok = -1, .clipTok = -1 };
+        int j = i + 1;
+        while (j < st->all && st->tok[j].quoted) j++;
+        x.nameCount = j - x.nameFirst;
+        if (x.nameCount == 0) { *why = "a variant without the names of its variations"; return false; }
+        x.numFirst = j;
+        while (j < st->all && TokNum(st, j, NULL, NULL)) j++;
+        x.numCount = j - x.numFirst;
+        x.keyFirst = j;
+        while (j < st->all && !TokIs(st, j, "variant")) {
+            if (TokIs(st, j, "no")) {
+                x.noKeys |= VarKeyBit(st, j + 1);
+                j += 2;
+                continue;
+            }
+            int c = VarKeyValues(st, j, st->all);
+            if (TokIs(st, j, "rot")) x.rotTok = j;
+            else if (TokIs(st, j, "scale")) { x.scaleTok = j; x.scaleN = c; }
+            else if (TokIs(st, j, "clip")) x.clipTok = j;
+            else if (TokIs(st, j, "pivot")) {
+                // (the words as the line's own pivot reads them: bounded by the variant's end)
+                int saveAll = st->all;
+                st->all = j + 1 + c;
+                bool ok = PivotWordsAt(st, j, &x.pivotWords, &x.pivotForm, x.pivotSign);
+                st->all = saveAll;
+                if (!ok) { *why = "a variant's pivot can't be read"; return false; }
+                x.pivotTok = j;
+            }
+            j += 1 + c;
+        }
+        x.end = j;
+        if (x.rotTok >= 0 && x.rotTok + 3 >= x.end) { *why = "a variant's rot can't be read"; return false; }
+        if (x.clipTok >= 0 && x.clipTok + 6 >= x.end) { *why = "a variant's clip can't be read"; return false; }
+        VarSeg *slot = MS_PUSH(st->var, st->varCount, st->varCap);
+        if (!slot) { *why = "out of memory"; return false; }
+        *slot = x;
+        i = j;
+    }
+    return true;
+}
+
+// Appends an extra positional number (Stmt.x): token tok with axis
+static bool AddExtra(Stmt *st, int tok, int axis)
+{
+    struct XPos *x = MS_PUSH(st->x, st->xCount, st->xCap);
+    if (!x) return false;
+    x->tok = tok;
+    x->axis = axis;
+    return true;
+}
+
+// The positional numbers of variant x: its numbers (the line's axes), a `pivot x y z`, a light's `clip`
+static bool VarSegExtras(Stmt *st, const VarSeg *x)
+{
+    bool ok = true;
+    for (int i = 0; i < x->numCount && i < st->numCount; i++)
+        if (st->numAxis[i] >= 0) ok = ok && AddExtra(st, x->numFirst + i, st->numAxis[i]);
+    if (x->pivotTok >= 0 && x->pivotForm == MS_PIVOT_POINT)
+        for (int a = 0; a < 3; a++) ok = ok && AddExtra(st, x->pivotTok + 1 + a, a);
+    if (x->clipTok >= 0 && st->kind == ST_LIGHT)
+        for (int a = 0; a < 6; a++) ok = ok && AddExtra(st, x->clipTok + 1 + a, a % 3);
+    return ok;
+}
+
 static bool Analyze(Stmt *st, const char *text, int len, const char **why)
 {
     st->text = text;
@@ -314,9 +457,17 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
     st->pivotWords = 0;
     st->pivotForm = MS_PIVOT_DEFAULT;
     st->pivotSign[0] = st->pivotSign[1] = st->pivotSign[2] = 0;
+    st->presTok = st->presEnd = -1;
+    st->varCount = st->xCount = 0;
+    st->numFirst = st->numCount = 0;
+    st->rotBelow = st->view = false;
     memset(st->repN, 0, sizeof(st->repN));
     memset(st->repFrom, 0, sizeof(st->repFrom));
     if (!Tokenize(st)) { *why = "cannot read the line"; return false; }
+    // (the variants: everything from the first `variant` on, behind the line's own tokens)
+    for (int i = 0; i < st->n; i++)
+        if (TokIs(st, i, "variant")) { st->n = i; break; }
+    st->varByte = st->n < st->all ? st->tok[st->n].s : len;
     st->lastEnd = st->n > 0 ? st->tok[st->n - 1].e : 0;
     int t = 0;
     for (;;) {
@@ -324,6 +475,13 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
             if (!TokInt(st, t + 1, &st->id)) break;
             st->idTok = t;
             t += 2;
+        } else if ((TokIs(st, t, "only") || TokIs(st, t, "except")) && st->presTok < 0) {
+            int e = t + 1;
+            while (e < st->n && st->tok[e].quoted) e++;
+            if (e == t + 1) break;
+            st->presTok = t;
+            st->presEnd = e;
+            t = e;
         } else if (TokIs(st, t, "repeat") && st->reps < 3) {
             int r = st->reps;
             st->repTok[r] = t;
@@ -355,12 +513,18 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
         st->kind = ST_LIGHT;
         int nPos = TokIs(st, t + 1, "dir") ? 0 : 3, nDir = TokIs(st, t + 1, "point") ? 0 : 3;
         for (int a = 0; a < nPos; a++) { st->posTok[st->posCount] = t + 2 + a; st->posAxis[st->posCount++] = a; }
+        st->numFirst = t + 2;
+        st->numCount = nPos + nDir;
+        for (int a = 0; a < nPos + nDir; a++) st->numAxis[a] = (signed char)(a < nPos ? a : -1);
         for (int k = t + 2 + nPos + nDir; k < st->n; k++)
             if (TokIs(st, k, "clip"))
                 for (int a = 0; a < 6; a++) { st->posTok[st->posCount] = k + 1 + a; st->posAxis[st->posCount++] = a % 3; }
     } else if (TokIs(st, t, "model")) {
         st->kind = ST_MODEL;
         for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = t + 2 + a; st->posAxis[st->posCount++] = a; }
+        st->numFirst = t + 2;
+        st->numCount = 3;
+        for (int a = 0; a < 3; a++) st->numAxis[a] = (signed char)a;
         st->zTok = t + 4;
         for (int k = t + 5; k < st->n; k++) {
             if (TokIs(st, k, "rot")) st->rotTok = k;
@@ -377,17 +541,26 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
         int argc = MS_PrimitiveArgs(shape ? "block" : st->prim, axes);
         if (argc < 0) { *why = "not an object line"; return false; }
         st->kind = ST_BOX;
-        for (int a = 0; a < argc; a++)
-            if (axes[a] >= MS_AXIS_X && axes[a] <= MS_AXIS_Z) {
+        st->numFirst = t + 1;
+        st->numCount = argc < 8 ? argc : 8;
+        for (int a = 0; a < argc; a++) {
+            bool pos = axes[a] >= MS_AXIS_X && axes[a] <= MS_AXIS_Z;
+            if (a < 8) st->numAxis[a] = (signed char)(pos ? axes[a] - MS_AXIS_X : -1);
+            if (pos) {
                 st->posTok[st->posCount] = t + 1 + a;
                 st->posAxis[st->posCount++] = axes[a] - MS_AXIS_X;
             }
+        }
         if (argc == 6 && TokIs(st, t + 7, "rot")) {     // box / block ... rot yaw pitch roll
             for (int a = 0; a < 3; a++)
                 if (!TokNum(st, t + 8 + a, NULL, NULL)) { *why = "bad rot"; return false; }
             st->rotTok = t + 7;
         }
     }
+    // (where a new key goes: right after the line's own numbers, before its keys and variants)
+    int lastNum = st->numFirst + st->numCount - 1;
+    st->keyAt = st->numCount > 0 && lastNum < st->n ? st->tok[lastNum].e : st->lastEnd;
+    st->rotEnd = st->rotTok >= 0 ? st->tok[st->rotTok + 3].e : st->keyAt;
     // (a world pivot's numbers last: shifted by `repeat`, moved and split like a position)
     if (st->pivotForm == MS_PIVOT_POINT) {
         st->pivotPos = st->posCount;
@@ -395,6 +568,12 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
     }
     for (int k = 0; k < st->posCount; k++)
         if (!TokNum(st, st->posTok[k], NULL, NULL)) { *why = "unexpected line layout"; return false; }
+    // The variants: their positional numbers are the extras of the whole line (variation 0)
+    if (st->n < st->all) {
+        if (!ReadVariants(st, why)) return false;
+        for (int i = 0; i < st->varCount; i++)
+            if (!VarSegExtras(st, &st->var[i])) { *why = "out of memory"; return false; }
+    }
     return true;
 }
 
@@ -418,14 +597,20 @@ static void CopyIndices(const Stmt *st, int c, int g[3])
     }
 }
 
-// The decimal world value of positional number k for copy indices g (double: what the
+// Positional number k of every one the line has: posTok[] (the ones the op edits), then the extras
+// (Stmt.x: the variants' numbers, or in a view the line's own and the other variants')
+static int PosAll(const Stmt *st) { return st->posCount + st->xCount; }
+static int PosTokAt(const Stmt *st, int k) { return k < st->posCount ? st->posTok[k] : st->x[k - st->posCount].tok; }
+static int PosAxisAt(const Stmt *st, int k) { return k < st->posCount ? st->posAxis[k] : st->x[k - st->posCount].axis; }
+
+// The decimal world value of positional number k (PosTokAt) for copy indices g (double: what the
 // line means; the floats the parser makes are SimValue's)
 static double WorldValue(const Stmt *st, int k, const int g[3])
 {
     double v;
-    TokNum(st, st->posTok[k], &v, NULL);
+    TokNum(st, PosTokAt(st, k), &v, NULL);
     if (st->reps == 0) return v;
-    int a = st->posAxis[k];
+    int a = PosAxisAt(st, k);
     double off = 0.0;
     for (int r = 0; r < st->reps; r++) off += g[r] * st->repD[r][a];
     return off + v;
@@ -435,7 +620,7 @@ static double WorldValue(const Stmt *st, int k, const int g[3])
 // when the line already uses more
 static int ValueDecimals(const Stmt *st, int k)
 {
-    int d = TokDecimals(st, st->posTok[k]);
+    int d = TokDecimals(st, PosTokAt(st, k));
     for (int r = 0; r < st->reps; r++) for (int a = 0; a < 3; a++) d = d > TokDecimals(st, st->repTok[r] + 2 + a) ? d : TokDecimals(st, st->repTok[r] + 2 + a);
     return d > 6 ? d : 6;
 }
@@ -559,9 +744,9 @@ typedef struct { int count[3], from[3]; } Piece;    // per repeat level: copies 
 static float SimOriginal(const Stmt *st, int k, const int g[3])
 {
     float v;
-    TokNum(st, st->posTok[k], NULL, &v);
+    TokNum(st, PosTokAt(st, k), NULL, &v);
     if (st->reps == 0) return v;
-    int a = st->posAxis[k];
+    int a = PosAxisAt(st, k);
     float off = 0.0f;
     for (int r = 0; r < st->reps; r++) off += (float)g[r] * st->repDf[r][a];
     return off + v;
@@ -584,27 +769,29 @@ static bool FoldExact(const Stmt *st, const Piece *pc, const bool *fold, double 
         kept[r] = !fold[r] || pc->count[r] > 1;
         keptReps += kept[r];
     }
-    float vf[POS_MAX];
-    for (int k = 0; k < st->posCount; k++) {
+    int all = PosAll(st);
+    float *vf = malloc(sizeof(float) * (size_t)(all > 0 ? all : 1));
+    for (int k = 0; k < all; k++) {
         double v;
-        TokNum(st, st->posTok[k], &v, NULL);
-        int a = st->posAxis[k];
+        TokNum(st, PosTokAt(st, k), &v, NULL);
+        int a = PosAxisAt(st, k);
         for (int r = 0; r < st->reps; r++)
             if (fold[r]) v += pc->from[r] * st->repD[r][a];
         decs[k] = ValueDecimals(st, k);
         vals[k] = v;
         char buf[NUMBER_MAX];
         FormatNum(v, decs[k], buf, sizeof(buf));
-        vf[k] = strtof(buf, NULL);
+        if (vf) vf[k] = strtof(buf, NULL);
     }
-    bool shifted = keptReps > 0;
+    if (!vf) return false;      // (out of memory: not folded; the piece keeps `from`, exact anyway)
+    bool shifted = keptReps > 0, exact = true;
     int total = pc->count[0] * pc->count[1] * pc->count[2];
-    for (int c = 0; c < total; c++) {
+    for (int c = 0; c < total && exact; c++) {
         int j[3] = { c / (pc->count[1] * pc->count[2]), (c / pc->count[2]) % pc->count[1], c % pc->count[2] };
         int g[3];
         for (int r = 0; r < 3; r++) g[r] = pc->from[r] + j[r];
-        for (int k = 0; k < st->posCount; k++) {
-            int a = st->posAxis[k];
+        for (int k = 0; k < all && exact; k++) {
+            int a = PosAxisAt(st, k);
             float p = vf[k];
             if (shifted) {
                 float off = 0.0f;
@@ -613,15 +800,17 @@ static bool FoldExact(const Stmt *st, const Piece *pc, const bool *fold, double 
                 p = off + vf[k];
             }
             float o = SimOriginal(st, k, g);
-            if (memcmp(&p, &o, sizeof(float)) != 0) return false;
+            exact = memcmp(&p, &o, sizeof(float)) == 0;
         }
     }
-    return true;
+    free(vf);
+    return exact;
 }
 
 // The text of an untouched piece. keepHead: it keeps the line's id and comment (the first
 // piece of the line), else both are dropped. Each changed level is folded (plain numbers)
-// where that stays exact, outer levels first; the rest keep `from`.
+// where that stays exact, outer levels first; the rest keep `from`. The variants' numbers are
+// folded with the line's own (they are shifted by `repeat` alike)
 static void PieceText(Rewrite *w, const Stmt *st, const Piece *pc, bool keepHead, StrBuf *out)
 {
     RwReset(w);
@@ -629,8 +818,15 @@ static void PieceText(Rewrite *w, const Stmt *st, const Piece *pc, bool keepHead
         if (st->idTok >= 0) RwDropTokens(w, st, st->idTok, st->idTok + 2);
         RwDropComment(w, st);
     }
-    double vals[POS_MAX];
-    int decs[POS_MAX];
+    int all = PosAll(st);
+    double *vals = malloc(sizeof(double) * (size_t)(all > 0 ? all : 1));
+    int *decs = malloc(sizeof(int) * (size_t)(all > 0 ? all : 1));
+    if (!vals || !decs) {
+        free(vals);
+        free(decs);
+        out->oom = true;
+        return;
+    }
     bool fold[3] = { false, false, false };
     for (int r = 0; r < st->reps; r++) {
         if (!LevelChanged(st, pc, r)) continue;
@@ -646,8 +842,10 @@ static void PieceText(Rewrite *w, const Stmt *st, const Piece *pc, bool keepHead
         anyShift = anyShift || (fold[r] && pc->from[r] != 0);
     }
     if (anyShift)
-        for (int k = 0; k < st->posCount; k++) RwNumber(w, st, st->posTok[k], vals[k], decs[k]);
+        for (int k = 0; k < all; k++) RwNumber(w, st, PosTokAt(st, k), vals[k], decs[k]);
     RwBuild(w, st, out);
+    free(vals);
+    free(decs);
 }
 
 // #endregion
@@ -663,6 +861,12 @@ typedef struct {
     bool refused;           // a refusal was given (its reason is in MS_LastError())
     int lineEntity;         // an entity of the line being rewritten (a model's relative pivot: LinePivot), -1
     double turnAbout[3];    // the point the last RwTransform turned about (the op's pivot, the line's, or its centre)
+    // An op in a variation (EditOp.variation > 0; docs/variations.md 8.3): what its splices changed
+    bool editedBase;        // a value of a line itself (every variation without its own value follows)
+    bool editedVariant;     // a value a variant writes
+    bool absentEdited;      // a line the variation on screen leaves out (only / except)
+    int varLines;           // EDIT_IN_ENV / EDIT_IN_SWAP: +1 a line added, -n n lines removed, 0 replaced
+    bool sharedVariant;     // a view's value came from a variant that names several variations
 } Ctx;
 
 // A refusal: the reason goes straight to the last error (MS_SetError) and C->refused is set.
@@ -908,12 +1112,13 @@ static void TurnYpr(const double ypr[3], const EditOp *op, const Mat3 *R, double
     else ModelTurn(ypr, op, R, nv);
 }
 
-// A line's `rot` (model, box, block) becomes nv[]: the numbers that change, a new `rot` after
-// token `after` when the line has none, or (drop) no `rot` at all
-static void RwRot(Rewrite *w, const Stmt *st, const double ypr[3], const double nv[3], bool drop, int after)
+// A line's `rot` (model, box, block) becomes nv[]: the numbers that change, a new `rot` at byte `at`
+// when the line has none, or (drop) no `rot` at all (a variant's `rot` over another one: `no rot`)
+static void RwRot(Rewrite *w, const Stmt *st, const double ypr[3], const double nv[3], bool drop, int at)
 {
     if (drop) {
-        if (st->rotTok >= 0) RwDropTokensBefore(w, st, st->rotTok, st->rotTok + 4);
+        if (st->rotTok >= 0 && st->rotBelow) RwStr(w, st->tok[st->rotTok].s, st->tok[st->rotTok + 3].e, "no rot");
+        else if (st->rotTok >= 0) RwDropTokensBefore(w, st, st->rotTok, st->rotTok + 4);
         return;
     }
     if (st->rotTok >= 0) {
@@ -924,7 +1129,6 @@ static void RwRot(Rewrite *w, const Stmt *st, const double ypr[3], const double 
     char text[3 * NUMBER_MAX + 8], tri[3 * NUMBER_MAX];
     FormatTriple(nv, (const int[3]){ 6, 6, 6 }, false, tri, sizeof(tri));
     snprintf(text, sizeof(text), " rot %s", tri);
-    int at = st->tok[after].e;
     RwStr(w, at, at, text);
 }
 
@@ -934,7 +1138,7 @@ static void RwModelRot(Rewrite *w, const Stmt *st, const EditOp *op, const Mat3 
     ModelRot(st, ypr);
     TurnYpr(ypr, op, R, nv);
     bool none = op->kind == EDIT_SET_ROTATION && nv[0] == 0.0 && nv[1] == 0.0 && nv[2] == 0.0;   // (removes `rot`)
-    RwRot(w, st, ypr, nv, none, st->zTok);
+    RwRot(w, st, ypr, nv, none, st->keyAt);
 }
 
 // A model's `scale` after the factors F: each model axis takes the factor of the world axis
@@ -974,8 +1178,7 @@ static bool RwModelScale(Rewrite *w, const Stmt *st, const EditOp *op)
         return true;
     }
     snprintf(text, sizeof(text), " scale %s", tri);
-    int at = st->tok[st->rotTok >= 0 ? st->rotTok + 3 : st->zTok].e;
-    RwStr(w, at, at, text);
+    RwStr(w, st->rotEnd, st->rotEnd, text);
     return true;
 }
 
@@ -1110,7 +1313,7 @@ static void RwBoxTurn(Ctx *C, const Stmt *st, double *vals, const double P[3], b
         Mat3 M = OpRotation(op);
         RwSteps(w, st, &M);
     }
-    RwRot(w, st, ypr, nv, plain, st->kw + 6);
+    RwRot(w, st, ypr, nv, plain, st->keyAt);
     // A box written plain again has the world's axes as its own: a relative pivot's axis words follow
     // its turn, so they name the same point of it (docs/code/mapedit.md "Pivots")
     if (plain && st->pivotForm >= MS_PIVOT_FACE) {
@@ -1454,8 +1657,29 @@ static bool LightTurn(Ctx *C, const Stmt *st, double *vals, bool whole)
     return true;
 }
 
+// Which part of the line splice byte s edits, for an op in a variation: a variant's value (a view's
+// tokens behind varByte) or the line's own (C->editedBase)
+static void NoteSide(Ctx *C, const Stmt *st, int s)
+{
+    if (st->view && s >= st->varByte) C->editedVariant = true;
+    else C->editedBase = true;
+}
+
+// The splices [from, w->n) of the op (not the id, the comment or the numbers written as they were)
+static void NoteSplices(Ctx *C, const Stmt *st, int from)
+{
+    const Rewrite *w = &C->rw;
+    for (int i = from; i < w->n; i++) {
+        const Splice *x = &w->sp[i];
+        if (x->e - x->s == x->repLen && memcmp(st->text + x->s, w->pool.s + x->repOff, (size_t)x->repLen) == 0) continue;
+        NoteSide(C, st, x->s);
+    }
+}
+
 // Copy c of the line as a plain line of its own (world numbers, no repeat, new id),
-// moved / turned / scaled / resized / shifted by the op (EDIT_REMOVE never gets here)
+// moved / turned / scaled / resized / shifted by the op (EDIT_REMOVE never gets here). The numbers
+// the op doesn't edit (the extras: the variants', or in a view the line's own) get the copy's world
+// values (a duplicate shifts them too)
 static bool CopyLine(Ctx *C, const Stmt *st, int c, StrBuf *out)
 {
     Rewrite *w = &C->rw;
@@ -1464,23 +1688,32 @@ static bool CopyLine(Ctx *C, const Stmt *st, int c, StrBuf *out)
     CopyIndices(st, c, g);
     for (int r = 0; r < st->reps; r++) RwDropTokens(w, st, st->repTok[r], st->repEnd[r]);
     RwDropComment(w, st);
-    double vals[POS_MAX];
+    bool dup = C->op->kind == EDIT_DUPLICATE;
+    for (int k = st->posCount; k < PosAll(st); k++)
+        RwNumber(w, st, PosTokAt(st, k), WorldValue(st, k, g) + (dup ? C->op->delta[PosAxisAt(st, k)] : 0.0), ValueDecimals(st, k));
+    int mark = w->n;
+    double vals[POS_MAX], was[POS_MAX];
     int decs[POS_MAX];
     for (int k = 0; k < st->posCount; k++) {
-        vals[k] = WorldValue(st, k, g);
+        vals[k] = was[k] = WorldValue(st, k, g);
         decs[k] = ValueDecimals(st, k);
-        if (C->op->kind == EDIT_MOVE || C->op->kind == EDIT_DUPLICATE) vals[k] += C->op->delta[st->posAxis[k]];
+        if (C->op->kind == EDIT_MOVE || dup) vals[k] += C->op->delta[st->posAxis[k]];
     }
     if (IsTransform(C->op) && !(st->kind == ST_LIGHT ? LightTurn(C, st, vals, false) : RwTransform(C, st, vals, false)))
         return false;
-    for (int k = 0; k < st->posCount; k++) RwNumber(w, st, st->posTok[k], vals[k], decs[k]);
+    NoteSplices(C, st, mark);
+    for (int k = 0; k < st->posCount; k++) {
+        if (!SameNumber(vals[k], was[k], decs[k])) NoteSide(C, st, st->tok[st->posTok[k]].s);
+        RwNumber(w, st, st->posTok[k], vals[k], decs[k]);
+    }
     RwId(w, st, C->nextId++);
     RwBuild(w, st, out);
     return !w->oom;
 }
 
 // The whole line moved / turned (keeps its prefixes; gets an id if it has none), or for
-// EDIT_DUPLICATE a shifted copy of it with a new id
+// EDIT_DUPLICATE a shifted copy of it with a new id (its extras shifted too: the copy is shifted in
+// every variation)
 static bool WholeLine(Ctx *C, const Stmt *st, int *idOut, StrBuf *out)
 {
     Rewrite *w = &C->rw;
@@ -1501,6 +1734,13 @@ static bool WholeLine(Ctx *C, const Stmt *st, int *idOut, StrBuf *out)
         for (int k = 0; k < st->posCount; k++)
             RwNumber(w, st, st->posTok[k], vals[k] + C->op->delta[st->posAxis[k]], decs[k]);
     }
+    if (C->op->kind == EDIT_DUPLICATE)
+        for (int k = st->posCount; k < PosAll(st); k++) {
+            double v;
+            TokNum(st, PosTokAt(st, k), &v, NULL);
+            RwNumber(w, st, PosTokAt(st, k), v + C->op->delta[PosAxisAt(st, k)], ValueDecimals(st, k));
+        }
+    NoteSplices(C, st, 0);
     if (C->op->kind == EDIT_DUPLICATE) {
         RwDropComment(w, st);
         RwId(w, st, *idOut = C->nextId++);
@@ -1508,6 +1748,179 @@ static bool WholeLine(Ctx *C, const Stmt *st, int *idOut, StrBuf *out)
     else *idOut = st->id;
     RwBuild(w, st, out);
     return !w->oom;
+}
+
+// ---- Variations: one variation's view of a line (docs/variations.md 8.3) ----
+//
+// An op in variation v edits each value where v sees it: the numbers, `rot`, `scale`, `pivot` or a light's
+// `clip` a variant of v's chain (v, its parent, ... nearest first) writes are edited in that variant; the
+// others on the line itself. The view is the line's Stmt with those tokens re-pointed at the variant's
+// (every splice is by byte offset, so the rewrites need nothing else); every positional number the view
+// doesn't edit becomes an extra (shifted by `repeat` and split, never moved).
+
+// Variation v's chain, nearest first (v, its parent, ... without 0): *depth entries (heap; NULL: out of memory)
+static int *VarChain(int v, int *depth)
+{
+    int n = MS_VariationCount(scene);
+    int *c = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    *depth = 0;
+    for (int u = v; c && u > 0 && u < n && *depth < n; u = scene->variations[u].parent) c[(*depth)++] = u;
+    return c;
+}
+
+// Quoted token i is the name of variation v
+static bool TokNames(const Stmt *st, int i, int v)
+{
+    const char *name = MS_VariationName(scene, v);
+    int n = st->tok[i].e - st->tok[i].s - 2;
+    return name && st->tok[i].quoted && n == (int)strlen(name) && memcmp(st->text + st->tok[i].s + 1, name, (size_t)n) == 0;
+}
+
+static bool SegNames(const Stmt *st, const VarSeg *x, int v)
+{
+    for (int q = 0; q < x->nameCount; q++)
+        if (TokNames(st, x->nameFirst + q, v)) return true;
+    return false;
+}
+
+enum { VW_NUM, VW_ROT, VW_SCALE, VW_PIVOT, VW_CLIP };
+
+// Variant x sets value `what` (VW_*), or removes it (`no <key>`: *removes)
+static bool SegSets(const VarSeg *x, int what, bool *removes)
+{
+    static const unsigned BIT[] = { 0, VS_ROT, VS_SCALE, VS_PIVOT, VS_CLIP };
+    *removes = (x->noKeys & BIT[what]) != 0;
+    switch (what) {
+    case VW_NUM: return x->numCount > 0;
+    case VW_ROT: return x->rotTok >= 0 || *removes;
+    case VW_SCALE: return x->scaleTok >= 0 || *removes;
+    case VW_PIVOT: return x->pivotTok >= 0 || *removes;
+    default: return x->clipTok >= 0 || *removes;
+    }
+}
+
+// The variant of the chain (from step `from` on) that sets `what`: its index in st->var, -1 for none
+static int ChainSeg(const Stmt *st, const int *chain, int depth, int from, int what, bool *removes)
+{
+    *removes = false;
+    for (int c = from; c < depth; c++)
+        for (int i = 0; i < st->varCount; i++)
+            if (SegNames(st, &st->var[i], chain[c]) && SegSets(&st->var[i], what, removes)) return i;
+    return -1;
+}
+
+// Appends tokens [first, first + count) of st to the view (their copies); the index of the first
+static int ViewAppend(Stmt *view, const Stmt *st, int first, int count)
+{
+    if (!MS_RESERVE(view->tok, view->cap, view->all + count)) return -1;
+    int at = view->all;
+    memcpy(view->tok + at, st->tok + first, sizeof(LTok) * (size_t)count);
+    view->all += count;
+    return at;
+}
+
+// Builds variation C->op->variation's view of the analysed line st into *view (when the line has variants
+// and the op edits numbers or keys a variant may write). Returns 0 no view (edit st itself), 1 the view
+// (StmtFree it), 2 refused (MS_LastError(): a variant removes a key the op would write)
+static unsigned char ViewOf(Ctx *C, const Stmt *st, Stmt *view, const char *where)
+{
+    const EditOp *op = C->op;
+    bool turn = op->kind == EDIT_ROTATE || op->kind == EDIT_SET_ROTATION;
+    if (op->variation <= 0 || st->varCount == 0 || (op->kind != EDIT_MOVE && !IsTransform(op))) return 0;
+    int depth, *chain = VarChain(op->variation, &depth);
+    if (!chain) { Refuse(C, "out of memory"); return 2; }
+    *view = *st;
+    view->tok = NULL;
+    view->cap = 0;
+    view->var = NULL;
+    view->varCount = view->varCap = 0;
+    view->x = NULL;
+    view->xCount = view->xCap = 0;
+    view->view = true;
+    unsigned char res = 2;
+    const char *vname = MS_VariationName(scene, op->variation);
+    if (!MS_RESERVE(view->tok, view->cap, st->all + 16)) { Refuse(C, "out of memory"); goto done; }
+    memcpy(view->tok, st->tok, sizeof(LTok) * (size_t)st->all);
+    bool rm;
+    // The numbers
+    int k = ChainSeg(st, chain, depth, 0, VW_NUM, &rm);
+    if (k >= 0) {
+        const VarSeg *x = &st->var[k];
+        if (x->numCount != st->numCount) { Refuse(C, "%s: a variant gives %d numbers, the line %d", where, x->numCount, st->numCount); goto done; }
+        for (int i = 0; i < x->numCount; i++) view->tok[st->numFirst + i] = st->tok[x->numFirst + i];
+        C->sharedVariant |= x->nameCount > 1;
+    }
+    // `rot` (a box's, block's, shape's, barrier's, model's)
+    k = ChainSeg(st, chain, depth, 0, VW_ROT, &rm);
+    if (k >= 0 && rm && turn) { Refuse(C, "%s: \"%s\"'s variant removes its rot (no rot): change that variant (variant \"%s\" rot ...)", where, vname, vname); goto done; }
+    if (k >= 0 && rm) view->rotTok = -1;
+    else if (k >= 0) {
+        // (what the chain gives without this variant's rot: the next variant's rot, or none after its
+        // `no rot`, else the line's own)
+        bool none = false;
+        int from = 0;
+        for (int c = 0; c < depth; c++) if (SegNames(st, &st->var[k], chain[c])) { from = c + 1; break; }
+        int k2 = ChainSeg(st, chain, depth, from, VW_ROT, &none);
+        view->rotBelow = k2 >= 0 ? !none : st->rotTok >= 0;
+        if ((view->rotTok = ViewAppend(view, st, st->var[k].rotTok, 4)) < 0) { Refuse(C, "out of memory"); goto done; }
+        C->sharedVariant |= st->var[k].nameCount > 1;
+    }
+    // a model's `scale`
+    k = st->kind == ST_MODEL ? ChainSeg(st, chain, depth, 0, VW_SCALE, &rm) : -1;
+    if (k >= 0 && rm && op->kind == EDIT_SCALE) { Refuse(C, "%s: \"%s\"'s variant removes its scale (no scale): change that variant", where, vname); goto done; }
+    if (k >= 0 && rm) view->scaleTok = -1;
+    else if (k >= 0) {
+        view->scaleN = st->var[k].scaleN;
+        if ((view->scaleTok = ViewAppend(view, st, st->var[k].scaleTok, 1 + view->scaleN)) < 0) { Refuse(C, "out of memory"); goto done; }
+        C->sharedVariant |= st->var[k].nameCount > 1;
+    }
+    // `pivot` (its numbers are positional: the last three of posTok)
+    k = st->kind != ST_LIGHT ? ChainSeg(st, chain, depth, 0, VW_PIVOT, &rm) : -1;
+    if (k >= 0 && rm && st->pivotForm != MS_PIVOT_DEFAULT) {
+        Refuse(C, "%s: \"%s\"'s variant removes its pivot (no pivot): change that variant", where, vname);
+        goto done;
+    }
+    if (k >= 0 && !rm) {
+        const VarSeg *x = &st->var[k];
+        if (st->pivotPos >= 0) { view->posCount -= 3; view->pivotPos = -1; }
+        if ((view->pivotTok = ViewAppend(view, st, x->pivotTok, 1 + x->pivotWords)) < 0) { Refuse(C, "out of memory"); goto done; }
+        view->pivotWords = x->pivotWords;
+        C->sharedVariant |= x->nameCount > 1;
+        view->pivotForm = x->pivotForm;
+        memcpy(view->pivotSign, x->pivotSign, 3);
+        if (x->pivotForm == MS_PIVOT_POINT) {
+            view->pivotPos = view->posCount;
+            for (int a = 0; a < 3; a++) { view->posTok[view->posCount] = view->pivotTok + 1 + a; view->posAxis[view->posCount++] = a; }
+        }
+    }
+    // a light's `clip` box (positional, after its position)
+    k = st->kind == ST_LIGHT ? ChainSeg(st, chain, depth, 0, VW_CLIP, &rm) : -1;
+    if (k >= 0) {
+        int nPos = TokIs(st, st->kw + 1, "dir") ? 0 : 3;
+        bool has = st->posCount == nPos + 6;
+        if (rm && has) { Refuse(C, "%s: \"%s\"'s variant removes the light's clip (no clip): change that variant", where, vname); goto done; }
+        if (!rm) {
+            int at = ViewAppend(view, st, st->var[k].clipTok, 7);
+            if (at < 0) { Refuse(C, "out of memory"); goto done; }
+            view->posCount = nPos + 6;
+            C->sharedVariant |= st->var[k].nameCount > 1;
+            for (int a = 0; a < 6; a++) { view->posTok[nPos + a] = at + 1 + a; view->posAxis[nPos + a] = a % 3; }
+        }
+    }
+    // The extras: every positional number of the line (its own, the variants') the view doesn't edit
+    for (int q = 0; q < st->posCount + st->xCount; q++) {
+        int t = PosTokAt(st, q);
+        bool edited = false;
+        for (int j = 0; j < view->posCount && !edited; j++) edited = view->tok[view->posTok[j]].s == st->tok[t].s;
+        if (edited) continue;
+        int at = ViewAppend(view, st, t, 1);
+        if (at < 0 || !AddExtra(view, at, PosAxisAt(st, q))) { Refuse(C, "out of memory"); goto done; }
+    }
+    res = 1;
+done:
+    free(chain);
+    if (res != 1) StmtFree(view);
+    return res;
 }
 
 // #endregion
@@ -1623,7 +2036,7 @@ static int MaxId(const Patch *P)
             int id = LineId(&P->files[f], l, &st);
             if (id > best) best = id;
         }
-    free(st.tok);
+    StmtFree(&st);
     return best;
 }
 
@@ -1645,7 +2058,7 @@ static int IdLine(const Patch *P, int id, int *file)
                 found = l + 1;
                 *file = P->files[f].scene;
             }
-    free(st.tok);
+    StmtFree(&st);
     return found;
 }
 
@@ -1787,7 +2200,7 @@ static void ActiveUse(const PFile *F, int line, char *out, int outSize)
             if (n < outSize) { memcpy(out, s + st.tok[1].s + 1, (size_t)n); out[n] = '\0'; }
         }
     }
-    free(st.tok);
+    StmtFree(&st);
     if (strcmp(out, "default") == 0) out[0] = '\0';
 }
 
@@ -2222,7 +2635,7 @@ done:
     free(found);
     free(written);
     free(mlines);
-    free(ks.tok);
+    StmtFree(&ks);
     return ok;
 }
 
@@ -4305,6 +4718,760 @@ done:
     return ok;
 }
 
+// ======================================================================================
+// #region Variations: the variant, presence, variation and `in` ops (docs/variations.md 8.3)
+// ======================================================================================
+
+// Quoted token i of st is "name" (the bytes between the quotes)
+static bool TokQuotedIs(const Stmt *st, int i, const char *name)
+{
+    if (i < 0 || i >= st->all || !st->tok[i].quoted) return false;
+    int n = st->tok[i].e - st->tok[i].s - 2;
+    return n == (int)strlen(name) && memcmp(st->text + st->tok[i].s + 1, name, (size_t)n) == 0;
+}
+
+// Tokenizes line l (0-based) of F into st (its tokens only: no analysis); false when it can't be read
+static bool LineTokens(const PFile *F, int l, Stmt *st)
+{
+    st->text = F->text + F->lines[l].start;
+    st->len = F->lines[l].contentEnd - F->lines[l].start;
+    return Tokenize(st);
+}
+
+// A variation's name as it may be written: non-empty, no '"', no control character
+static bool VarNameOk(const char *s)
+{
+    if (!s || !s[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) if (*p == '"' || *p < 32) return false;
+    return true;
+}
+
+// The tokens of a tokenized line that name a variation (heap, *count; NULL with 0 when none or out of
+// memory: *oom): a `variation` line's name and parent, an `in` line's variation, the names after an
+// `only` / `except` among the line's prefixes, the names after each `variant`
+static int *VarNameToks(const Stmt *st, int *count, bool *oom)
+{
+    int *v = NULL, cap = 0;
+    *count = 0;
+    *oom = false;
+    #define ADD_TOK(i) do { int *slot_ = MS_PUSH(v, *count, cap); if (!slot_) { *oom = true; return v; } *slot_ = (i); } while (0)
+    if (TokIs(st, 0, "variation")) {
+        if (st->all > 2 && st->tok[2].quoted) ADD_TOK(2);
+        if (TokIs(st, 3, "parent") && st->all > 4 && st->tok[4].quoted) ADD_TOK(4);
+        return v;
+    }
+    if (TokIs(st, 0, "in")) {
+        if (st->all > 1 && st->tok[1].quoted) ADD_TOK(1);
+        return v;
+    }
+    // (the prefixes: id n, only / except "<v>"…, repeat n dx dy dz [from k])
+    for (int t = 0; t < st->all; ) {
+        if (TokIs(st, t, "id")) t += 2;
+        else if (TokIs(st, t, "repeat")) t += TokIs(st, t + 5, "from") ? 7 : 5;
+        else if (TokIs(st, t, "only") || TokIs(st, t, "except")) {
+            for (t++; t < st->all && st->tok[t].quoted; t++) ADD_TOK(t);
+        } else break;
+    }
+    for (int t = 0; t < st->all; t++)
+        if (TokIs(st, t, "variant"))
+            for (int q = t + 1; q < st->all && st->tok[q].quoted; q++) ADD_TOK(q);
+    #undef ADD_TOK
+    return v;
+}
+
+// The first line (in the map's text order of every file) that names variation `name` other than its own
+// `variation` line: *file / *line (1-based), false when none (or out of memory: *oom)
+static bool VarNamedAt(const Patch *P, const char *name, Stmt *st, int *file, int *line, bool *oom)
+{
+    *oom = false;
+    bool found = false;
+    for (int f = 0; f < P->fileCount && !*oom; f++) {
+        const PFile *F = &P->files[f];
+        for (int l = 0; F->scene >= 0 && l < F->lineCount && !*oom; l++) {
+            if (!LineTokens(F, l, st)) continue;
+            int n, *t = VarNameToks(st, &n, oom);
+            for (int i = 0; i < n; i++) {
+                if (!TokQuotedIs(st, t[i], name) || (TokIs(st, 0, "variation") && t[i] == 2)) continue;
+                if (!found || ExpandedCompare(F->scene, l + 1, *file, *line) < 0) { *file = F->scene; *line = l + 1; }
+                found = true;
+            }
+            free(t);
+        }
+    }
+    return found;
+}
+
+// The last line (0-based) of the main file that is a `variation` line (-1: none), and *formatLine the
+// format line (`monolith N`, -1: none)
+static int LastVariationLine(const PFile *F, Stmt *st, int *formatLine)
+{
+    int last = -1;
+    *formatLine = -1;
+    for (int l = 0; l < F->lineCount; l++) {
+        if (!LineTokens(F, l, st) || st->all == 0) continue;
+        if (TokIs(st, 0, "variation")) last = l;
+        if (TokIs(st, 0, "monolith") && *formatLine < 0) *formatLine = l;
+    }
+    return last;
+}
+
+// Where a new `in "<v>"` line goes in the main file (0-based, the line it follows): after the last `in
+// "<v>"` line, else after the last `in` line of any variation (the map's block of them), else after v's
+// `variation` line; and never before the main-file lines defining the materials it names (mats, NULL
+// ends; a material defined in a part: its import is what counts, left to the load check). -1 when the
+// main file has none of them
+static int InInsertLine(const PFile *F, const char *v, const char *const *mats, Stmt *st)
+{
+    int lastIn = -1, anyIn = -1, varLine = -1;
+    for (int l = 0; l < F->lineCount; l++) {
+        if (!LineTokens(F, l, st)) continue;
+        if (TokIs(st, 0, "in") && TokQuotedIs(st, 1, v)) lastIn = l;
+        if (TokIs(st, 0, "in")) anyIn = l;
+        if (TokIs(st, 0, "variation") && TokQuotedIs(st, 2, v)) varLine = l;
+    }
+    int at = lastIn >= 0 ? lastIn : anyIn >= 0 ? anyIn : varLine;
+    for (int i = 0; at >= 0 && mats && mats[i]; i++) {
+        for (int m = 0; m < scene->materialCount; m++)
+            if (strcmp(scene->materials[m].name, mats[i]) == 0 && scene->materials[m].file == 0 && scene->materials[m].line - 1 > at)
+                at = scene->materials[m].line - 1;
+    }
+    return at;
+}
+
+// A new line after line l (0-based) of F: the line as it is, then text (the patch writes F's line break)
+static bool InsertAfter(Ctx *C, PFile *F, int l, const char *text)
+{
+    LineOut *o = NULL;
+    for (int i = 0; i < F->outCount && !o; i++) if (F->outs[i].line == l + 1) o = &F->outs[i];
+    if (!o) {
+        if (!(o = OutFor(F, l + 1))) return Refuse(C, "out of memory");
+        SbAdd(&o->text, F->text + F->lines[l].start, F->lines[l].contentEnd - F->lines[l].start);
+    }
+    SbStr(&o->text, "\n");
+    SbStr(&o->text, text);
+    return o->text.oom ? Refuse(C, "out of memory") : true;
+}
+
+// The variation the op names (C->op->varName), as a number; -1 refused (MS_LastError())
+static int OpVariation(Ctx *C, const char *what, bool zeroOk)
+{
+    const char *name = C->op->varName ? C->op->varName : "";
+    int v = MS_FindVariation(scene, name);
+    if (v < 0) { Refuse(C, "%s: the map has no variation \"%s\" (declare it with variation-add)", what, name); return -1; }
+    if (v == 0 && !zeroOk) { Refuse(C, "%s: \"%s\" is variation 0, the map as written: edit its lines", what, name); return -1; }
+    return v;
+}
+
+// --- variant "<v>" … on the selected lines ----------------------------------------------------
+
+// One entry of a variant's keys: tokens [first, end), the key's word at `key` (`no <key>`: the word after no)
+typedef struct { int first, end, key; bool no; } VarEntry;
+
+// The entries of tokens [from, to) of st: its numbers (key -1) and its keys
+static bool VarEntries(const Stmt *st, int from, int to, VarEntry **out, int *count)
+{
+    int cap = 0;
+    *out = NULL;
+    *count = 0;
+    int j = from;
+    if (j < to && TokNum(st, j, NULL, NULL)) {
+        int e = j;
+        while (e < to && TokNum(st, e, NULL, NULL)) e++;
+        VarEntry *x = MS_PUSH(*out, *count, cap);
+        if (!x) return false;
+        *x = (VarEntry){ j, e, -1, false };
+        j = e;
+    }
+    while (j < to) {
+        VarEntry x = { j, j + 1, j, false };
+        if (TokIs(st, j, "no") && j + 1 < to) x = (VarEntry){ j, j + 2, j + 1, true };
+        else if (!st->tok[j].quoted && st->text[st->tok[j].s] == '-') x = (VarEntry){ j, j + 1, j, false };
+        else x.end = j + 1 + VarKeyValues(st, j, to);
+        VarEntry *slot = MS_PUSH(*out, *count, cap);
+        if (!slot) return false;
+        *slot = x;
+        j = x.end;
+    }
+    return true;
+}
+
+// The key word of entry x as it compares: the word, without a leading '-'; "numbers" for the numbers
+static Span EntryKey(const Stmt *st, const VarEntry *x)
+{
+    if (x->key < 0) return (Span){ "numbers", 7 };
+    const char *s = st->text + st->tok[x->key].s;
+    int n = st->tok[x->key].e - st->tok[x->key].s;
+    if (n > 0 && s[0] == '-') { s++; n--; }
+    return (Span){ s, n };
+}
+
+// The text of tokens [first, end) of st (their bytes, as written)
+static void SbTokens(StrBuf *b, const Stmt *st, int first, int end)
+{
+    if (end > first) SbAdd(b, st->text + st->tok[first].s, st->tok[end - 1].e - st->tok[first].s);
+}
+
+// EDIT_VARIANT: each selected line's variant for v gets the op's numbers and keys (a whole line: a
+// `repeat` line is not split; a line without an id gets the next free one). The variant's own entries
+// are replaced in place; new ones are appended to it; a variant left empty goes. A variant shared with
+// other variations (`variant "winter" "night" …`) loses v's name, and v gets a variant of its own with
+// the shared entries and the changes. Returns false with the refusal
+static bool VariantLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
+{
+    const EditOp *op = C->op;
+    int v = OpVariation(C, "variant", false);
+    if (v < 0) return false;
+    const char *vname = op->varName;
+    Stmt ks = { .text = op->varText ? op->varText : "", .len = op->varText ? (int)strlen(op->varText) : 0 };
+    VarEntry *want = NULL, *have = NULL;
+    int wantCount = 0, haveCount = 0, changed = 0, objects = 0, lastLine = 0, lastFile = 0;
+    bool ok = false;
+    StrBuf b = { 0 };
+    if (!op->varRemove) {
+        if (!Tokenize(&ks) || ks.all == 0) { Refuse(C, "variant \"%s\" needs numbers or keys (or remove)", vname); goto done; }
+        if (!VarEntries(&ks, 0, ks.all, &want, &wantCount)) { Refuse(C, "out of memory"); goto done; }
+        for (int i = 0; i < wantCount; i++) {
+            Span k = EntryKey(&ks, &want[i]);
+            if (SpanIs(k, "variant") || (want[i].key >= 0 && ks.tok[want[i].key].quoted))
+                { Refuse(C, "variant \"%s\": expected numbers and keys (rot 0 30 0, no clip, -rot), not \"%.*s\"", vname, k.n, k.s); goto done; }
+        }
+    }
+    for (int k = 0; k < ssCount; k++) {
+        const StmtSel *S = &ss[k];
+        PFile *F = PatchFile(P, S->file);
+        if (!F || S->line < 1 || S->line > F->lineCount) { Refuse(C, "line %s%s%d is not in the file", LINE_AT(S->file, S->line)); goto done; }
+        const LineSpan *ls = &F->lines[S->line - 1];
+        const char *bad;
+        if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) { Refuse(C, "line %s%s%d: %s", LINE_AT(S->file, S->line), bad); goto done; }
+        if (CopyCount(st) != S->copies) { Refuse(C, "line %s%s%d: the copies don't match the loaded map", LINE_AT(S->file, S->line)); goto done; }
+        // v's variant on the line, and its name's token
+        int seg = -1, nameTok = -1;
+        for (int i = 0; i < st->varCount && seg < 0; i++)
+            for (int q = 0; q < st->var[i].nameCount; q++)
+                if (TokQuotedIs(st, st->var[i].nameFirst + q, vname)) { seg = i; nameTok = st->var[i].nameFirst + q; }
+        Rewrite *w = &C->rw;
+        RwReset(w);
+        const VarSeg *x = seg >= 0 ? &st->var[seg] : NULL;
+        bool shared = x && x->nameCount > 1;
+        free(have);
+        have = NULL;
+        haveCount = 0;
+        if (x && !VarEntries(st, x->numFirst, x->end, &have, &haveCount)) { Refuse(C, "out of memory"); goto done; }
+        if (op->varRemove) {
+            if (!x) { KeepSelection(P, S); continue; }
+            if (shared) RwDropTokensBefore(w, st, nameTok, nameTok + 1);
+            else RwDropTokensBefore(w, st, x->first, x->end);
+        } else {
+            // Which entries of v's variant stay (as written), go or change, and the entries added
+            bool *gone = calloc((size_t)(haveCount > 0 ? haveCount : 1), sizeof(bool));
+            int *repl = malloc(sizeof(int) * (size_t)(haveCount > 0 ? haveCount : 1));     // want entry, -1 none
+            bool *added = calloc((size_t)(wantCount > 0 ? wantCount : 1), sizeof(bool));
+            if (!gone || !repl || !added) { free(gone); free(repl); free(added); Refuse(C, "out of memory"); goto done; }
+            for (int h = 0; h < haveCount; h++) repl[h] = -1;
+            for (int i = 0; i < wantCount; i++) {
+                Span wk = EntryKey(&ks, &want[i]);
+                bool drop = want[i].key >= 0 && !want[i].no && ks.text[ks.tok[want[i].key].s] == '-';
+                bool hit = false;
+                for (int h = 0; h < haveCount; h++) {
+                    if (!SpanEq(EntryKey(st, &have[h]), wk)) continue;
+                    hit = true;
+                    if (drop) gone[h] = true;
+                    else repl[h] = i;
+                }
+                if (!hit && !drop) added[i] = true;
+            }
+            int kept = 0, adds = 0;
+            for (int h = 0; h < haveCount; h++) kept += !gone[h];
+            for (int i = 0; i < wantCount; i++) adds += added[i];
+            if (x && !shared) {
+                if (kept + adds == 0) RwDropTokensBefore(w, st, x->first, x->end);    // (nothing left: the variant goes)
+                else {
+                    for (int h = 0; h < haveCount; h++) {
+                        if (gone[h]) RwDropTokensBefore(w, st, have[h].first, have[h].end);
+                        else if (repl[h] >= 0) {
+                            b.len = 0;
+                            SbTokens(&b, &ks, want[repl[h]].first, want[repl[h]].end);
+                            if (b.oom) break;
+                            RwSet(w, st->tok[have[h].first].s, st->tok[have[h].end - 1].e, b.s, b.len);
+                        }
+                    }
+                    // (numbers go right after the names; keys at the variant's end)
+                    for (int i = 0; i < wantCount; i++) {
+                        if (!added[i]) continue;
+                        b.len = 0;
+                        SbStr(&b, " ");
+                        SbTokens(&b, &ks, want[i].first, want[i].end);
+                        int at = want[i].key < 0 ? st->tok[x->nameFirst + x->nameCount - 1].e : st->tok[x->end - 1].e;
+                        if (!b.oom) RwSet(w, at, at, b.s, b.len);
+                    }
+                }
+            } else if (kept + adds > 0) {
+                // A variant of v's own at the end of the line's variants (a shared one keeps its entries for the
+                // other names): ` variant "v" <numbers> <entries as kept / changed> <added>`
+                if (shared) RwDropTokensBefore(w, st, nameTok, nameTok + 1);
+                b.len = 0;
+                SbFmt(&b, " variant \"%s\"", vname);
+                for (int pass = 0; pass < 2; pass++) {     // (numbers first)
+                    for (int h = 0; h < haveCount; h++) {
+                        if (gone[h] || (have[h].key < 0) != (pass == 0)) continue;
+                        SbStr(&b, " ");
+                        if (repl[h] >= 0) SbTokens(&b, &ks, want[repl[h]].first, want[repl[h]].end);
+                        else SbTokens(&b, st, have[h].first, have[h].end);
+                    }
+                    for (int i = 0; i < wantCount; i++) {
+                        if (!added[i] || (want[i].key < 0) != (pass == 0)) continue;
+                        SbStr(&b, " ");
+                        SbTokens(&b, &ks, want[i].first, want[i].end);
+                    }
+                }
+                int at = st->all > 0 ? st->tok[st->all - 1].e : st->len;
+                if (!b.oom) RwSet(w, at, at, b.s, b.len);
+            }
+            free(gone);
+            free(repl);
+            free(added);
+            if (b.oom) { Refuse(C, "out of memory"); goto done; }
+            if (w->n == 0) { KeepSelection(P, S); continue; }
+        }
+        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        if (st->idTok < 0) RwId(w, st, id);
+        for (int i = 0; i < S->entityCount; i++)
+            if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
+        LineOut *o = OutFor(F, S->line);
+        if (!o) { Refuse(C, "out of memory"); goto done; }
+        RwBuild(w, st, &o->text);
+        if (w->oom || o->text.oom) { Refuse(C, "out of memory"); goto done; }
+        changed++;
+        objects += S->entityCount;
+        lastLine = S->line;
+        lastFile = S->file;
+    }
+    if (changed == 0) {
+        Refuse(C, op->varRemove ? "variant: no selected line has a variant \"%s\"" : "variant \"%s\": nothing changes", vname);
+        goto done;
+    }
+    if (changed == 1) PatchWhat(P, "variant \"%s\" %.100s on line %s%s%d (%d object%s)", vname, op->varRemove ? "removed" : op->varText,
+                                LINE_AT(lastFile, lastLine), objects, objects == 1 ? "" : "s");
+    else PatchWhat(P, "variant \"%s\" %.100s on %d lines (%d objects)", vname, op->varRemove ? "removed" : op->varText, changed, objects);
+    ok = true;
+done:
+    free(want);
+    free(have);
+    free(b.s);
+    StmtFree(&ks);
+    return ok;
+}
+
+// --- presence only|except "<v>"… / presence remove on the selected lines -----------------------
+
+// EDIT_PRESENCE: each selected line's `only` / `except` prefix replaced, added (after its `id n`, before its
+// `repeat`s) or removed (a whole line; a line without an id gets the next free one)
+static bool PresenceLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
+{
+    const EditOp *op = C->op;
+    StrBuf pre = { 0 };
+    Stmt ns = { .text = op->varText ? op->varText : "", .len = op->varText ? (int)strlen(op->varText) : 0 };
+    bool ok = false;
+    int changed = 0, objects = 0, lastLine = 0, lastFile = 0;
+    if (op->presenceKind != 0) {
+        if (!Tokenize(&ns) || ns.all == 0) { Refuse(C, "presence %s needs the names of variations in double quotes", op->presenceKind == 1 ? "only" : "except"); goto done; }
+        SbStr(&pre, op->presenceKind == 1 ? "only" : "except");
+        for (int i = 0; i < ns.all; i++) {
+            char name[256];
+            int n = ns.tok[i].e - ns.tok[i].s - 2;
+            if (!ns.tok[i].quoted || n <= 0 || n >= (int)sizeof(name)) { Refuse(C, "presence: the names of variations go in double quotes"); goto done; }
+            memcpy(name, ns.text + ns.tok[i].s + 1, (size_t)n);
+            name[n] = '\0';
+            if (MS_FindVariation(scene, name) < 0) { Refuse(C, "presence: the map has no variation \"%s\"", name); goto done; }
+            SbFmt(&pre, " \"%s\"", name);
+        }
+        if (pre.oom) { Refuse(C, "out of memory"); goto done; }
+    }
+    for (int k = 0; k < ssCount; k++) {
+        const StmtSel *S = &ss[k];
+        PFile *F = PatchFile(P, S->file);
+        if (!F || S->line < 1 || S->line > F->lineCount) { Refuse(C, "line %s%s%d is not in the file", LINE_AT(S->file, S->line)); goto done; }
+        const LineSpan *ls = &F->lines[S->line - 1];
+        const char *bad;
+        if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) { Refuse(C, "line %s%s%d: %s", LINE_AT(S->file, S->line), bad); goto done; }
+        if (CopyCount(st) != S->copies) { Refuse(C, "line %s%s%d: the copies don't match the loaded map", LINE_AT(S->file, S->line)); goto done; }
+        Rewrite *w = &C->rw;
+        RwReset(w);
+        bool has = st->presTok >= 0;
+        if (has && op->presenceKind != 0) {
+            int s = st->tok[st->presTok].s, e = st->tok[st->presEnd - 1].e;
+            if (e - s == pre.len && memcmp(st->text + s, pre.s, (size_t)pre.len) == 0) { KeepSelection(P, S); continue; }
+            RwSet(w, s, e, pre.s, pre.len);
+        } else if (has) RwDropTokens(w, st, st->presTok, st->presEnd);
+        else if (op->presenceKind == 0) { KeepSelection(P, S); continue; }
+        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        StrBuf ins = { 0 };
+        if (!has && st->idTok >= 0) {
+            SbStr(&ins, " ");
+            SbAdd(&ins, pre.s, pre.len);
+            RwSet(w, st->tok[st->idTok + 1].e, st->tok[st->idTok + 1].e, ins.s, ins.len);
+        } else if (!has) {     // (no id either: one insertion, `id N only "<v>" `)
+            SbFmt(&ins, "id %d ", id);
+            SbAdd(&ins, pre.s, pre.len);
+            SbStr(&ins, " ");
+            RwSet(w, st->tok[0].s, st->tok[0].s, ins.s, ins.len);
+        } else if (st->idTok < 0) RwId(w, st, id);
+        bool insOom = ins.oom;
+        free(ins.s);
+        if (insOom) { Refuse(C, "out of memory"); goto done; }
+        for (int i = 0; i < S->entityCount; i++)
+            if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
+        LineOut *o = OutFor(F, S->line);
+        if (!o) { Refuse(C, "out of memory"); goto done; }
+        RwBuild(w, st, &o->text);
+        if (w->oom || o->text.oom) { Refuse(C, "out of memory"); goto done; }
+        changed++;
+        objects += S->entityCount;
+        lastLine = S->line;
+        lastFile = S->file;
+    }
+    if (changed == 0) {
+        Refuse(C, op->presenceKind == 0 ? "presence: no selected line has only / except" : "presence: every selected line has that prefix already");
+        goto done;
+    }
+    const char *what = op->presenceKind == 0 ? "only / except removed" : pre.s;
+    if (changed == 1) PatchWhat(P, "%.200s on line %s%s%d (%d object%s)", what, LINE_AT(lastFile, lastLine), objects, objects == 1 ? "" : "s");
+    else PatchWhat(P, "%.200s on %d lines (%d objects)", what, changed, objects);
+    ok = true;
+done:
+    free(pre.s);
+    StmtFree(&ns);
+    return ok;
+}
+
+// --- variation-add / variation-rename / variation-remove ----------------------------------------
+
+static bool VariationOp(Ctx *C, Patch *P, Stmt *st)
+{
+    const EditOp *op = C->op;
+    PFile *M = PatchFile(P, 0);
+    if (!M) return Refuse(C, "the map has no main file");
+    const char *name = op->varName ? op->varName : "";
+    if (op->kind == EDIT_VARIATION_ADD) {
+        if (!VarNameOk(name)) return Refuse(C, "variation-add: a name in double quotes, not empty, without '\"'");
+        int count = MS_VariationCount(scene), have = MS_FindVariation(scene, name);
+        if (have >= 0 && !(op->id == 0 && have == 0)) return Refuse(C, "variation-add: \"%s\" is variation %d already", name, have);
+        if (op->id != 0 && op->id != count)
+            return Refuse(C, "variation-add: the map has variations 0..%d: the next one is %d (numbers have no gaps)", count - 1, count);
+        if (op->id == 0 && scene->variations && scene->variations[0].line > 0)
+            return Refuse(C, "variation-add: variation 0 has its name already (\"%s\": variation-rename it)", MsgNameOr(MS_VariationName(scene, 0)));
+        if (op->varNew && (op->id == 0 || MS_FindVariation(scene, op->varNew) <= 0))
+            return Refuse(C, op->id == 0 ? "variation-add: variation 0 takes no parent" : "variation-add: no parent \"%s\" (a parent is declared first; 0 is none)",
+                          op->varNew);
+        int formatLine, last = LastVariationLine(M, st, &formatLine);
+        int after = last >= 0 ? last : formatLine;
+        char *text = MonoStrf("variation %d \"%s\"%s%s%s", op->id, name, op->varNew ? " parent \"" : "", op->varNew ? op->varNew : "", op->varNew ? "\"" : "");
+        if (!text) return Refuse(C, "out of memory");
+        bool ok;
+        if (after >= 0) ok = InsertAfter(C, M, after, text);
+        else {      // (no format line: the first line of the file; a map without one is refused by its load)
+            LineOut *o = M->lineCount > 0 ? OutFor(M, 1) : NULL;
+            ok = o != NULL;
+            if (o) {
+                SbStr(&o->text, text);
+                SbStr(&o->text, "\n");
+                SbAdd(&o->text, M->text + M->lines[0].start, M->lines[0].contentEnd - M->lines[0].start);
+                ok = !o->text.oom;
+            }
+            if (!ok) Refuse(C, "out of memory");
+        }
+        if (ok) PatchWhat(P, "%s added (line %d)", text, after + 2);
+        free(text);
+        return ok;
+    }
+    int v = MS_FindVariation(scene, name);
+    if (v < 0) return Refuse(C, "%s: the map has no variation \"%s\"", op->kind == EDIT_VARIATION_RENAME ? "variation-rename" : "variation-remove", name);
+    if (op->kind == EDIT_VARIATION_RENAME) {
+        const char *nw = op->varNew ? op->varNew : "";
+        if (!VarNameOk(nw)) return Refuse(C, "variation-rename: a name in double quotes, not empty, without '\"'");
+        if (strcmp(nw, name) == 0) return Refuse(C, "variation-rename: \"%s\" is its name already", name);
+        if (MS_FindVariation(scene, nw) >= 0) return Refuse(C, "variation-rename: \"%s\" is variation %d's name already", nw, MS_FindVariation(scene, nw));
+        if (v == 0 && (!scene->variations || scene->variations[0].line <= 0))
+            return Refuse(C, "variation-rename: variation 0 has no `variation 0` line (variation-add 0 \"%s\" names it)", nw);
+        char *quoted = MonoStrf("\"%s\"", nw);
+        if (!quoted) return Refuse(C, "out of memory");
+        int lines = 0, names = 0;
+        bool ok = true;
+        for (int f = 0; f < P->fileCount && ok; f++) {
+            PFile *F = &P->files[f];
+            for (int l = 0; F->scene >= 0 && l < F->lineCount && ok; l++) {
+                if (!LineTokens(F, l, st)) continue;
+                bool oom;
+                int n, *t = VarNameToks(st, &n, &oom);
+                RwReset(&C->rw);
+                for (int i = 0; i < n; i++)
+                    if (TokQuotedIs(st, t[i], name)) { RwStr(&C->rw, st->tok[t[i]].s, st->tok[t[i]].e, quoted); names++; }
+                free(t);
+                if (oom) ok = Refuse(C, "out of memory");
+                if (!ok || C->rw.n == 0) continue;
+                LineOut *o = OutFor(F, l + 1);
+                if (!o) { ok = Refuse(C, "out of memory"); break; }
+                RwBuild(&C->rw, st, &o->text);
+                if (C->rw.oom || o->text.oom) ok = Refuse(C, "out of memory");
+                lines++;
+            }
+        }
+        free(quoted);
+        if (ok) PatchWhat(P, "variation %d \"%s\" renamed \"%s\" (%d name%s on %d line%s)", v, name, nw, names, names == 1 ? "" : "s", lines, lines == 1 ? "" : "s");
+        return ok;
+    }
+    // variation-remove: its line goes, while nothing names it; only the last number (no gaps)
+    bool oom;
+    int nf = 0, nl = 0;
+    if (VarNamedAt(P, name, st, &nf, &nl, &oom))
+        return Refuse(C, "variation-remove: line %s%s%d names \"%s\" (remove or rename what names it first)", LINE_AT(nf, nl), name);
+    if (oom) return Refuse(C, "out of memory");
+    int count = MS_VariationCount(scene);
+    if (v != 0 && v != count - 1)
+        return Refuse(C, "variation-remove: \"%s\" is variation %d of 0..%d: only the last one can go (the numbers have no gaps; game code may use them)",
+                      name, v, count - 1);
+    const MS_Variation *V = &scene->variations[v];
+    PFile *F = PatchFile(P, V->file);
+    if (!F || V->line < 1 || V->line > F->lineCount) return Refuse(C, "variation-remove: \"%s\" has no line of its own (variation 0 unnamed)", name);
+    LineOut *o = OutFor(F, V->line);
+    if (!o) return Refuse(C, "out of memory");
+    o->deleted = true;
+    PatchWhat(P, "variation %d \"%s\" removed (line %s%s%d)", v, name, LINE_AT(V->file, V->line));
+    return true;
+}
+
+// --- in-env / in-swap / in-material -----------------------------------------------------------
+
+// The text after the first word of s (its blanks skipped); s itself when it has one word
+static const char *AfterWord(const char *s, int *wordLen)
+{
+    s += strspn(s, " \t");
+    *wordLen = (int)strcspn(s, " \t");
+    const char *r = s + *wordLen;
+    return r + strspn(r, " \t");
+}
+
+// EDIT_IN_ENV: `in "<v>" env <key> <values>` replaced (its values), added, or removed (main file only)
+static bool InEnv(Ctx *C, Patch *P, Stmt *st)
+{
+    const EditOp *op = C->op;
+    if (OpVariation(C, "in-env", false) < 0) return false;
+    PFile *M = PatchFile(P, 0);
+    int keyLen;
+    const char *text = op->varText ? op->varText : "";
+    const char *values = AfterWord(text, &keyLen);
+    const char *key = text + strspn(text, " \t");
+    if (keyLen == 0 || (!op->varRemove && !values[0])) return Refuse(C, "in-env \"%s\" <key> <value...> | <key> remove", op->varName);
+    int found = 0;
+    for (int l = 0; M && l < M->lineCount; l++) {
+        if (!LineTokens(M, l, st) || !TokIs(st, 0, "in") || !TokQuotedIs(st, 1, op->varName) || !TokIs(st, 2, "env") || st->all < 4) continue;
+        if (st->tok[3].e - st->tok[3].s != keyLen || memcmp(st->text + st->tok[3].s, key, (size_t)keyLen) != 0) continue;
+        LineOut *o = OutFor(M, l + 1);
+        if (!o) return Refuse(C, "out of memory");
+        found++;
+        if (op->varRemove) { o->deleted = true; continue; }
+        RwReset(&C->rw);
+        int at = st->tok[3].e;
+        StrBuf b = { 0 };
+        SbStr(&b, " ");
+        SbStr(&b, values);
+        RwSet(&C->rw, at, st->all > 4 ? st->tok[st->all - 1].e : at, b.s, b.len);
+        free(b.s);
+        RwBuild(&C->rw, st, &o->text);
+        if (C->rw.oom || o->text.oom) return Refuse(C, "out of memory");
+    }
+    if (op->varRemove && found == 0) return Refuse(C, "in-env: no line in \"%s\" env %.*s", op->varName, keyLen, key);
+    C->varLines = op->varRemove ? -found : found == 0;
+    if (found == 0) {
+        int after = M ? InInsertLine(M, op->varName, NULL, st) : -1;
+        if (after < 0) return Refuse(C, "in-env: the main file has no variation \"%s\" line", op->varName);
+        char *line = MonoStrf("in \"%s\" env %.*s %s", op->varName, keyLen, key, values);
+        bool ok = line && InsertAfter(C, M, after, line);
+        free(line);
+        if (!ok) return C->refused ? false : Refuse(C, "out of memory");
+    }
+    PatchWhat(P, "in \"%s\" env %.*s %s", op->varName, keyLen, key, op->varRemove ? "removed" : found ? values : TextFormat("%.100s (added)", values));
+    return true;
+}
+
+// Line st (`in "<v>" …`) is the swap of material a in scope group (NULL: map-wide): *to the token of the
+// material it becomes
+static bool SwapLineIs(const Stmt *st, const char *v, const char *group, const char *a, int *to)
+{
+    if (!TokIs(st, 0, "in") || !TokQuotedIs(st, 1, v)) return false;
+    int s = 2;
+    if (group) {
+        if (!TokIs(st, 2, "group") || !TokQuotedIs(st, 3, group)) return false;
+        s = 4;
+    }
+    if (!TokIs(st, s, "swap") || !TokQuotedIs(st, s + 1, a) || st->all != s + 3 || !st->tok[s + 2].quoted) return false;
+    *to = s + 2;
+    return true;
+}
+
+// EDIT_IN_SWAP: the swap of matName (in group groupName, or map-wide) in v becomes varNew, is added (main
+// file, after v's last `in` line), or goes
+static bool InSwap(Ctx *C, Patch *P, Stmt *st)
+{
+    const EditOp *op = C->op;
+    if (OpVariation(C, "in-swap", false) < 0) return false;
+    const char *a = op->matName ? op->matName : "", *g = op->groupName;
+    if (!a[0] || (!op->varRemove && (!op->varNew || !op->varNew[0])))
+        return Refuse(C, "in-swap \"%s\" [\"<group>\"] \"<a>\" \"<b>\" | \"<a>\" remove", op->varName);
+    if (!op->varRemove && strchr(op->varNew, '"')) return Refuse(C, "in-swap: a material name has no '\"'");
+    int found = 0;
+    char *quoted = op->varRemove ? NULL : MonoStrf("\"%s\"", op->varNew);
+    if (!op->varRemove && !quoted) return Refuse(C, "out of memory");
+    bool ok = true;
+    for (int f = 0; f < P->fileCount && ok; f++) {
+        PFile *F = &P->files[f];
+        for (int l = 0; F->scene >= 0 && l < F->lineCount && ok; l++) {
+            int to;
+            if (!LineTokens(F, l, st) || !SwapLineIs(st, op->varName, g, a, &to)) continue;
+            LineOut *o = OutFor(F, l + 1);
+            if (!o) { ok = Refuse(C, "out of memory"); break; }
+            found++;
+            if (op->varRemove) { o->deleted = true; continue; }
+            RwReset(&C->rw);
+            RwStr(&C->rw, st->tok[to].s, st->tok[to].e, quoted);
+            RwBuild(&C->rw, st, &o->text);
+            if (C->rw.oom || o->text.oom) ok = Refuse(C, "out of memory");
+        }
+    }
+    free(quoted);
+    if (!ok) return false;
+    const char *scope = g ? TextFormat(" group \"%s\"", g) : "";
+    if (op->varRemove && found == 0) return Refuse(C, "in-swap: \"%s\"%s swaps no \"%s\"", op->varName, scope, a);
+    C->varLines = op->varRemove ? -found : found == 0;
+    if (found == 0) {
+        PFile *M = PatchFile(P, 0);
+        const char *mats[] = { a, op->varNew, NULL };
+        int after = M ? InInsertLine(M, op->varName, mats, st) : -1;
+        if (after < 0) return Refuse(C, "in-swap: the main file has no variation \"%s\" line", op->varName);
+        char *line = MonoStrf("in \"%s\"%s swap \"%s\" \"%s\"", op->varName, scope, a, op->varNew);
+        bool done = line && InsertAfter(C, M, after, line);
+        free(line);
+        if (!done) return C->refused ? false : Refuse(C, "out of memory");
+    }
+    PatchWhat(P, "in \"%s\"%s swap \"%s\" %s", op->varName, scope, a,
+              op->varRemove ? "removed" : TextFormat("\"%s\"%s", op->varNew, found ? "" : " (added)"));
+    return true;
+}
+
+// EDIT_IN_MATERIAL: material-set on the `in "<v>" material "<m>"` lines (the first one found in the map's
+// text order holds a key, later ones lose it; "-key" removes; a new key goes onto the first line), a new
+// line (main file, after v's last `in` line) when there is none, or (remove) every such line goes
+static bool InMaterial(Ctx *C, Patch *P, Stmt *st)
+{
+    const EditOp *op = C->op;
+    if (OpVariation(C, "in-material", false) < 0) return false;
+    const char *m = op->matName ? op->matName : "";
+    if (!m[0]) return Refuse(C, "in-material \"%s\" \"<material>\" <keys...> | remove", op->varName);
+    Stmt ks = { .text = op->varText ? op->varText : "", .len = op->varText ? (int)strlen(op->varText) : 0 };
+    FileLine *lines = NULL;
+    int count = 0, cap = 0;
+    bool ok = false, *found = NULL, *written = NULL;
+    if (!op->varRemove && (!Tokenize(&ks) || ks.all == 0)) { Refuse(C, "in-material \"%s\" \"%s\" needs keys", op->varName, m); goto done; }
+    for (int f = 0; f < P->fileCount; f++)
+        for (int l = 0; P->files[f].scene >= 0 && l < P->files[f].lineCount; l++) {
+            if (!LineTokens(&P->files[f], l, st) || !TokIs(st, 0, "in") || !TokQuotedIs(st, 1, op->varName) ||
+                !TokIs(st, 2, "material") || !TokQuotedIs(st, 3, m)) continue;
+            FileLine *slot = MS_PUSH(lines, count, cap);
+            if (!slot) { Refuse(C, "out of memory"); goto done; }
+            *slot = (FileLine){ P->files[f].scene, l };
+        }
+    if (count > 1) qsort(lines, (size_t)count, sizeof(FileLine), CompareFileLines);
+    if (op->varRemove) {
+        if (count == 0) { Refuse(C, "in-material: no line in \"%s\" material \"%s\"", op->varName, m); goto done; }
+        for (int i = 0; i < count; i++) {
+            LineOut *o = OutFor(PatchFile(P, lines[i].file), lines[i].line + 1);
+            if (!o) { Refuse(C, "out of memory"); goto done; }
+            o->deleted = true;
+        }
+        PatchWhat(P, "in \"%s\" material \"%s\" removed (%d line%s)", op->varName, m, count, count == 1 ? "" : "s");
+        ok = true;
+        goto done;
+    }
+    if (count == 0) {
+        // (a new line: the keys as written, without the ones that remove)
+        PFile *M = PatchFile(P, 0);
+        const char *mats[] = { m, NULL };
+        int after = M ? InInsertLine(M, op->varName, mats, st) : -1;
+        if (after < 0) { Refuse(C, "in-material: the main file has no variation \"%s\" line", op->varName); goto done; }
+        StrBuf b = { 0 };
+        SbFmt(&b, "in \"%s\" material \"%s\"", op->varName, m);
+        int keys = 0;
+        for (int kk = 0; kk < ks.all; kk = KeyEnd(&ks, kk)) {
+            if (ks.text[ks.tok[kk].s] == '-') continue;
+            SbStr(&b, " ");
+            SbAdd(&b, ks.text + ks.tok[kk].s, ks.tok[KeyEnd(&ks, kk) - 1].e - ks.tok[kk].s);
+            keys++;
+        }
+        bool done2 = keys > 0 && !b.oom && InsertAfter(C, M, after, b.s);
+        free(b.s);
+        if (!done2) { if (!C->refused) Refuse(C, keys ? "out of memory" : "in-material: no keys to set"); goto done; }
+        PatchWhat(P, "in \"%s\" material \"%s\" %.150s (added)", op->varName, m, ks.text);
+        ok = true;
+        goto done;
+    }
+    if (!(found = calloc((size_t)ks.all, sizeof(bool))) || !(written = calloc((size_t)ks.all, sizeof(bool)))) { Refuse(C, "out of memory"); goto done; }
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < count; i++) {
+            PFile *F = PatchFile(P, lines[i].file);
+            int l = lines[i].line;
+            LineTokens(F, l, st);
+            RwReset(&C->rw);
+            int splices = 0;
+            for (int kk = 0; kk < ks.all; kk = KeyEnd(&ks, kk)) {
+                bool remove = ks.text[ks.tok[kk].s] == '-';
+                for (int k = 4; k < st->all; k = KeyEnd(st, k)) {
+                    if (!KeyNameIs(st, k, &ks, kk)) continue;
+                    int e = KeyEnd(st, k), ke = KeyEnd(&ks, kk);
+                    if (pass == 0) { found[kk] = true; continue; }
+                    if (!remove && !written[kk]) {
+                        RwSet(&C->rw, st->tok[k].s, st->tok[e - 1].e, ks.text + ks.tok[kk].s, ks.tok[ke - 1].e - ks.tok[kk].s);
+                        written[kk] = true;
+                    } else RwDropKey(&C->rw, st, k, e);
+                    splices++;
+                }
+            }
+            if (pass == 1 && i == 0)
+                for (int kk = 0; kk < ks.all; kk = KeyEnd(&ks, kk)) {
+                    if (found[kk] || ks.text[ks.tok[kk].s] == '-') continue;
+                    int ke = KeyEnd(&ks, kk), at = st->tok[st->all - 1].e;
+                    StrBuf b = { 0 };
+                    SbStr(&b, " ");
+                    SbAdd(&b, ks.text + ks.tok[kk].s, ks.tok[ke - 1].e - ks.tok[kk].s);
+                    if (b.oom) { free(b.s); Refuse(C, "out of memory"); goto done; }
+                    RwSet(&C->rw, at, at, b.s, b.len);
+                    free(b.s);
+                    splices++;
+                }
+            if (pass == 0 || splices == 0) continue;
+            LineOut *o = OutFor(F, l + 1);
+            if (!o) { Refuse(C, "out of memory"); goto done; }
+            RwBuild(&C->rw, st, &o->text);
+            if (C->rw.oom || o->text.oom) { Refuse(C, "out of memory"); goto done; }
+        }
+    PatchWhat(P, "in \"%s\" material \"%s\" %.150s", op->varName, m, ks.text);
+    ok = true;
+done:
+    free(found);
+    free(written);
+    free(lines);
+    StmtFree(&ks);
+    return ok;
+}
+
+// The ops by name that write variation lines (no selection)
+static bool IsVariationLineOp(const EditOp *op)
+{
+    return op->kind == EDIT_VARIATION_ADD || op->kind == EDIT_VARIATION_RENAME || op->kind == EDIT_VARIATION_REMOVE ||
+           op->kind == EDIT_IN_ENV || op->kind == EDIT_IN_SWAP || op->kind == EDIT_IN_MATERIAL;
+}
+
+// #endregion
+
 static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
 {
     const EditOp *op = C->op;
@@ -4332,6 +5499,17 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
     }
     if (op->kind == EDIT_SHAPE_ADD) {
         ok = ShapeAdd(C, P);
+        goto done;
+    }
+    // (variation lines by name: the selection only rides along, KeepSelection's way)
+    if (IsVariationLineOp(op)) {
+        ok = op->kind == EDIT_IN_ENV ? InEnv(C, P, &st) : op->kind == EDIT_IN_SWAP ? InSwap(C, P, &st)
+           : op->kind == EDIT_IN_MATERIAL ? InMaterial(C, P, &st) : VariationOp(C, P, &st);
+        for (int i = 0; ok && i < selCount; i++) {
+            int e = MS_ObjectEntity(scene, sel[i]);
+            MS_EntityId *id = e >= 0 ? MS_PUSH(P->sel, P->selCount, P->selCap) : NULL;
+            if (id) *id = scene->entityIds[e];
+        }
         goto done;
     }
     // (groups by name: the selection only rides along)
@@ -4429,6 +5607,10 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         ok = PivotLines(C, P, ss, ssCount, &st);
         goto doneSel;
     }
+    if (op->kind == EDIT_VARIANT || op->kind == EDIT_PRESENCE) {
+        ok = op->kind == EDIT_VARIANT ? VariantLines(C, P, ss, ssCount, &st) : PresenceLines(C, P, ss, ssCount, &st);
+        goto doneSel;
+    }
 
     int splits = 0, extraLines = 0;
     for (int k = 0; k < ssCount; k++) {
@@ -4450,7 +5632,15 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         }
         LineOut *o = OutFor(F, S->line);
         if (!o) goto oomSel;
-        if (!EditStatement(C, P, S, &st, o)) {
+        // (in a variation: the values its variants write are edited there, docs/variations.md 8.3)
+        Stmt view = { 0 };
+        unsigned char vw = ViewOf(C, &st, &view, TextFormat("line %s%s%d", LINE_AT(S->file, S->line)));
+        if (vw == 2) goto doneSel;
+        if (op->variation > 0 && MS_GetVariation(scene) == op->variation && !MS_EntityPresent(scene, S->firstEntity))
+            C->absentEdited = true;
+        bool edited = EditStatement(C, P, S, vw == 1 ? &view : &st, o);
+        if (vw == 1) StmtFree(&view);
+        if (!edited) {
             if (!C->refused) Refuse(C, "line %s%s%d: cannot rewrite it", LINE_AT(S->file, S->line));
             goto doneSel;
         }
@@ -4497,7 +5687,7 @@ doneSel:
 oom:
     Refuse(C, "out of memory");
 done:
-    free(st.tok);
+    StmtFree(&st);
     if (ok && !P->what) ok = Refuse(C, "out of memory");     // (its text could not be made)
     return ok;
 }
@@ -5187,6 +6377,103 @@ static bool PivotSelfCheck(const EditOp *op, const Patch *P, const FSet *set0, c
     return false;
 }
 
+// What a variation op's self-check compares (VarSelfCheck): the map's variations before the edit
+typedef struct { int count, number, env, swaps; } VarBefore;
+
+static VarBefore VarBeforeOf(const EditOp *op)
+{
+    VarBefore b = { MS_VariationCount(scene), -1, 0, 0 };
+    if (op->kind >= EDIT_VARIANT && op->kind <= EDIT_IN_MATERIAL && op->varName) b.number = MS_FindVariation(scene, op->varName);
+    if (b.number >= 0 && scene->variations) {
+        b.env = scene->variations[b.number].envKeys;
+        b.swaps = scene->variations[b.number].swaps;
+    }
+    return b;
+}
+
+// The variations named in a presence list (op->varText: "winter" "night") include variation u or one it is
+// inside (its chain up to 0)
+static bool PresenceNames(const EditOp *op, int u)
+{
+    Stmt ns = { .text = op->varText ? op->varText : "", .len = op->varText ? (int)strlen(op->varText) : 0 };
+    bool hit = false;
+    if (Tokenize(&ns))
+        for (int i = 0; i < ns.all && !hit; i++)
+            for (int c = u; c >= 0 && !hit; c = c > 0 ? scene->variations[c].parent : -1) hit = TokNames(&ns, i, c);
+    StmtFree(&ns);
+    return hit;
+}
+
+// A variant op sets something (numbers, a key, a `no <key>`), not only drops (`-<key>`)
+static bool VariantSets(const EditOp *op)
+{
+    Stmt ks = { .text = op->varText ? op->varText : "", .len = op->varText ? (int)strlen(op->varText) : 0 };
+    VarEntry *x = NULL;
+    int n = 0;
+    bool sets = false;
+    if (!op->varRemove && Tokenize(&ks) && VarEntries(&ks, 0, ks.all, &x, &n))
+        for (int i = 0; i < n && !sets; i++) sets = x[i].key < 0 || x[i].no || ks.text[ks.tok[x[i].key].s] != '-';
+    free(x);
+    StmtFree(&ks);
+    return sets;
+}
+
+// The self-check of the variation ops, with the edited text loaded in the variation on screen: a variant
+// makes its objects differ in that variation (MS_EntityVaries); a presence prefix leaves each object
+// there or out as the list says for the variation on screen (MS_EntityPresent); variation-add, -rename,
+// -remove give the list of variations expected; in-env / in-swap the variation's count of them. Other ops
+// pass. On a difference the texts before go back (live: set0; written: set1 -> set0) and false is
+// returned with the reason in MS_LastError()
+static bool VarSelfCheck(const EditOp *op, const Ctx *C, const Patch *P, const VarBefore *b, const FSet *set0, const FSet *set1)
+{
+    if (op->kind < EDIT_VARIANT || op->kind > EDIT_IN_MATERIAL) return true;
+    const char *bad = NULL, *name = op->varName ? op->varName : "";
+    int v = MS_FindVariation(scene, name), u = MS_GetVariation(scene);
+    const MS_Variation *V = v >= 0 && scene->variations ? &scene->variations[v] : NULL;
+    switch (op->kind) {
+    case EDIT_VARIANT:
+    case EDIT_PRESENCE:
+        for (int i = 0; i < P->selCount && !bad; i++) {
+            int e = MS_FindEntity(scene, P->sel[i]);
+            if (e < 0) bad = "an edited object is gone";
+            else if (op->kind == EDIT_VARIANT && v > 0 && VariantSets(op) && MS_EntityVaries(scene, e, v) == 0)
+                bad = TextFormat("entity %s would not differ in \"%s\"", IdText(P->sel[i]), name);
+            else if (op->kind == EDIT_PRESENCE && MS_EntityPresent(scene, e) != (op->presenceKind == 0 || PresenceNames(op, u) == (op->presenceKind == 1)))
+                bad = TextFormat("entity %s would %sbe there in \"%s\"", IdText(P->sel[i]), MS_EntityPresent(scene, e) ? "" : "not ",
+                                 MsgNameOr(MS_VariationName(scene, u)));
+        }
+        break;
+    case EDIT_VARIATION_ADD:
+        if (v != op->id || MS_VariationCount(scene) != b->count + (op->id > 0) ||
+            (V && V->parent != (op->varNew ? MS_FindVariation(scene, op->varNew) : op->id > 0 ? 0 : -1)))
+            bad = TextFormat("the map would not have variation %d \"%s\"", op->id, name);
+        break;
+    case EDIT_VARIATION_RENAME:
+        if (MS_FindVariation(scene, op->varNew ? op->varNew : "") != b->number || v >= 0 || MS_VariationCount(scene) != b->count)
+            bad = TextFormat("variation %d would not be named \"%s\"", b->number, op->varNew ? op->varNew : "");
+        break;
+    case EDIT_VARIATION_REMOVE:
+        if (v >= 0 || MS_VariationCount(scene) != b->count - (b->number > 0)) bad = TextFormat("variation \"%s\" would still be there", name);
+        break;
+    case EDIT_IN_ENV:
+    case EDIT_IN_SWAP:
+        if (!V || (op->kind == EDIT_IN_ENV ? V->envKeys - b->env : V->swaps - b->swaps) != C->varLines)
+            bad = TextFormat("\"%s\" would not have the %s expected", name, op->kind == EDIT_IN_ENV ? "env keys" : "swaps");
+        break;
+    default: break;
+    }
+    if (!bad) return true;
+    char *why = MS_StrDup(bad);
+    MS_EditStats stats;
+    if (set1 ? !FSetWriteAndReload(set1, set0) : FSetLive(set0, &stats) != MS_RELOADED)
+        TraceLog(LOG_WARNING, "monolith: variation edit: the map could not be put back: %s", MS_LastError());
+    static const char *const NAMES[] = { "variant", "presence", "variation-add", "variation-rename", "variation-remove", "in-env",
+                                         "in-swap", "in-material" };
+    MS_SetError("%s refused (self-check): %s", NAMES[op->kind - EDIT_VARIANT], why ? why : "out of memory");
+    free(why);
+    return false;
+}
+
 // #endregion
 
 // ======================================================================================
@@ -5210,6 +6497,9 @@ static void FreeStep(MapEditor *E, EditStep *s)
     free(s->groupNew);
     free(s->noteText);
     free(s->noteWas);
+    free(s->varName);
+    free(s->varNew);
+    free(s->varText);
     free(s->what);
     for (int i = 0; i < s->moreCount; i++) {
         free(s->more[i].material);
@@ -5368,6 +6658,23 @@ static bool KeepOp(EditStep *step, const EditOp *op)
         if (!(step->filePath = MS_StrDup(op->filePath ? op->filePath : ""))) return false;
         step->op.filePath = step->filePath;
     }
+    step->op.varName = step->op.varNew = step->op.varText = NULL;
+    if (op->kind >= EDIT_VARIANT && op->kind <= EDIT_IN_MATERIAL) {
+        step->varName = op->varName ? MS_StrDup(op->varName) : NULL;
+        step->varNew = op->varNew ? MS_StrDup(op->varNew) : NULL;
+        step->varText = op->varText ? MS_StrDup(op->varText) : NULL;
+        if ((op->varName && !step->varName) || (op->varNew && !step->varNew) || (op->varText && !step->varText)) return false;
+        step->op.varName = step->varName;
+        step->op.varNew = step->varNew;
+        step->op.varText = step->varText;
+        if (op->kind == EDIT_IN_SWAP || op->kind == EDIT_IN_MATERIAL) {
+            step->matName = op->matName ? MS_StrDup(op->matName) : NULL;
+            step->groupName = op->groupName ? MS_StrDup(op->groupName) : NULL;
+            if ((op->matName && !step->matName) || (op->groupName && !step->groupName)) return false;
+            step->op.matName = step->matName;
+            step->op.groupName = step->groupName;
+        }
+    }
     return true;
 }
 
@@ -5385,6 +6692,30 @@ static MS_EntityId *SelectionIds(const MS_ObjRef *sel, int selCount, int *count)
 
 static unsigned char MoveStep(MapEditor *E, const MS_ObjRef *sel, int selCount, const EditOp *op,
                               MS_EntityId **outSel, int *outSelCount);
+
+// What an op in a variation did beyond its text (docs/variations.md 8.3), appended to the note: a removed
+// or duplicated line is one in every variation; a value the variation doesn't override was edited on the
+// line itself (said once per variation: E->baseNoted)
+static void VariationNote(MapEditor *E, const EditOp *op, const Ctx *C)
+{
+    if (op->variation <= 0) { E->baseNoted = 0; return; }
+    const char *v = MsgNameOr(MS_VariationName(scene, op->variation));
+    if (op->kind == EDIT_REMOVE) {
+        MsgAppendf(&E->note, "; removed in every variation (presence except \"%s\" leaves it out of \"%s\" only)", v, v);
+        return;
+    }
+    if (op->kind == EDIT_DUPLICATE) {
+        MsgAppendf(&E->note, "; the copies are in every variation");
+        return;
+    }
+    if (C->absentEdited) MsgAppendf(&E->note, "; not in \"%s\" (only / except): its line edited", v);
+    if (C->editedBase && E->baseNoted != op->variation) {
+        MsgAppendf(&E->note, "; edited the base line: every variation without its own value follows");
+        E->baseNoted = op->variation;
+    }
+    if (C->editedVariant) MsgAppendf(&E->note, "; edited the variant values \"%s\" shows%s", v,
+                                     C->sharedVariant ? " (a variant shared with other variations: they follow)" : "");
+}
 
 // MapEditApply, and with *paint (MapEditPushPaint) a step that holds the paint as well: *paint is
 // the step's (NULL) once it is pushed; a paint step isn't auto-saved here (the draw mode writes its
@@ -5425,6 +6756,7 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
     Patch P = { 0 };
     EditStep step = { 0 };
     unsigned char res = 1;
+    VarBefore varBefore = VarBeforeOf(op);
     if (!(live ? FSetFromWork(E, &set0) : FSetFromDisk(&set0))) goto done;
     if (!PatchFromSet(&P, &set0)) goto done;
     if (!BuildPatch(&C, &P, sel, selCount)) goto done;      // (the refusal is the last error)
@@ -5447,11 +6779,12 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
             MS_SetError("the edit would break the map, not applied: %s", MS_LastError());
             goto done;
         }
-        if (!PivotSelfCheck(op, &P, &set0, NULL)) goto done;
+        if (!PivotSelfCheck(op, &P, &set0, NULL) || !VarSelfCheck(op, &C, &P, &varBefore, &set0, NULL)) goto done;
         // (out of memory taking the texts: the scene shows them, the working copy can't: drop the history)
         if (!CommitWork(E, &set1)) { MapEditBegin(E); MS_SetError("out of memory"); goto done; }
         E->workHash = scene->hash;
-    } else if (!FSetWriteAndReload(&set0, &set1) || !PivotSelfCheck(op, &P, &set0, &set1)) goto done;
+    } else if (!FSetWriteAndReload(&set0, &set1) || !PivotSelfCheck(op, &P, &set0, &set1) ||
+               !VarSelfCheck(op, &C, &P, &varBefore, &set0, &set1)) goto done;
     step.hashAfter = scene->hash;
     if (P.selByStmt) {
         // (the keys the edited lines got are the runtime's: read them from the scene now)
@@ -5472,6 +6805,7 @@ static unsigned char ApplyStep(MapEditor *E, const MS_ObjRef *sel, int selCount,
     E->noteFile = P.noteFile;
     E->noteLine = P.noteLine;
     MsgSetf(&E->note, "%s", E->undo[E->undoCount - 1].what);
+    VariationNote(E, op, &C);
     res = live && E->autoSave && !painted ? AutoSave(E) : 0;     // (2: the save failed, the note says why)
 done:
     FreeStep(E, &step);
@@ -6210,7 +7544,7 @@ void MapEditClassify(const MS_ObjRef *objs, int count, unsigned char *classes)
         }
         classes[i] = c;
     }
-    free(st.tok);
+    StmtFree(&st);
     for (int f = 0; files && f < fileCount; f++) free(files[f].lines);
     free(files);
     free(indexed);
@@ -6360,6 +7694,37 @@ static bool ScriptPreview(const ObjList *sel, const double delta[3], const EditO
     return ok;
 }
 
+// The raw script line after its first `words` words (quotes kept, as written), without a comment outside
+// "quotes" and without trailing blanks (raw is cut there)
+static char *RawRest(char *raw, int words)
+{
+    char *p = raw;
+    for (int i = 0; i < words; i++) {
+        p += strspn(p, " \t");
+        if (*p == '"') { char *q = strchr(p + 1, '"'); p = q ? q + 1 : p + strlen(p); }
+        else p += strcspn(p, " \t");
+    }
+    p += strspn(p, " \t");
+    bool quoted = false;
+    char *e = p;
+    for (; *e && (quoted || *e != '#'); e++) if (*e == '"') quoted = !quoted;
+    while (e > p && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r')) e--;
+    *e = '\0';
+    return p;
+}
+
+// --apply-edits' `variation <v>` (a noGpu scene, no working copy): the map loaded again in variation v
+// (the scene the caller gave becomes this one: MapEditRunScript's scene after it). False: MS_LastError()
+static bool ScriptReloadIn(int v)
+{
+    MS_LoadOptions opt = { .noGpu = true, .variation = v };
+    MS_Scene *again = MS_Load(scene->path, &opt);
+    if (!again) return false;
+    MS_Unload(scene);
+    scene = again;
+    return true;
+}
+
 // The edit script, file mode (E without a working copy: --apply-edits) or live (--edit-script)
 static int RunScript(MapEditor *E, const char *scriptPath, bool live)
 {
@@ -6372,6 +7737,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
     bool previewing = false;
     MS_Transform *previewFrom = NULL;
     int noteSel = -1;           // `select note ...`: the selected note (MS_Scene.notes index; then sel is empty)
+    int variation = MS_GetVariation(scene);     // `variation <n|name>`: the variation the ops edit in
     char *save = text;
     while (save && *save && status == 0) {
         char *line = save, *nl = strchr(save, '\n');
@@ -6621,7 +7987,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                 t++;
             }
             isEdit = okp && t == ps.n && (op.kind != EDIT_PAINT_ADD || !op.paint.material || op.paint.atlas);
-            free(ps.tok);
+            StmtFree(&ps);
             if (!isEdit)
                 MsgSetStatic(&msg, op.kind == EDIT_PAINT_ADD ? "paint-add \"<material>\"|own [\"<atlas>\"] faces <+x,-x,...>|slot <N> <x> <y> <w> <h> [nearest]"
                                    : op.kind == EDIT_PAINT_SET ? "paint-set \"<material>\"|own faces <+x,...>|slot <N> [<x> <y> <w> <h>] [nearest|trilinear]"
@@ -6689,6 +8055,83 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             isEdit = n == 1 || (n == 2 && ScriptInt(w[1], &v) && v >= 1 && v <= 2147483647);
             op.id = (int)v;
             if (!isEdit) MsgSetStatic(&msg, "id [<n>] (1..2147483647; without n: the next free id for each line without one)");
+        } else if (strcmp(w[0], "variant") == 0) {
+            // variant "<v>" <numbers or keys…> | no <key> | -<key> | remove (docs/variations.md 8.3)
+            op.kind = EDIT_VARIANT;
+            op.varName = n >= 3 ? w[1] : "";
+            op.varRemove = n == 3 && strcmp(w[2], "remove") == 0;
+            op.varText = n >= 3 ? RawRest(raw, 2) : "";
+            isEdit = n >= 3;
+            if (!isEdit) MsgSetStatic(&msg, "variant \"<variation>\" <numbers or keys...> | no <key> | -<key> | -numbers | remove");
+        } else if (strcmp(w[0], "presence") == 0) {
+            // presence only|except "<v>"… | presence remove
+            op.kind = EDIT_PRESENCE;
+            op.presenceKind = n >= 3 && strcmp(w[1], "only") == 0 ? 1 : n >= 3 && strcmp(w[1], "except") == 0 ? 2 : 0;
+            op.varText = op.presenceKind ? RawRest(raw, 2) : "";
+            isEdit = op.presenceKind != 0 || (n == 2 && strcmp(w[1], "remove") == 0);
+            if (!isEdit) MsgSetStatic(&msg, "presence only|except \"<variation>\"... | presence remove");
+        } else if (strcmp(w[0], "variation-add") == 0) {
+            // variation-add <n> "<name>" [parent "<p>"]
+            long num = -1;
+            op.kind = EDIT_VARIATION_ADD;
+            isEdit = (n == 3 || (n == 5 && strcmp(w[3], "parent") == 0)) && ScriptInt(w[1], &num) && num >= 0 && num <= 1000000;
+            op.id = (int)num;
+            op.varName = n >= 3 ? w[2] : "";
+            op.varNew = n == 5 ? w[4] : NULL;
+            if (!isEdit) MsgSetStatic(&msg, "variation-add <n> \"<name>\" [parent \"<parent>\"]");
+        } else if (strcmp(w[0], "variation-rename") == 0 || strcmp(w[0], "variation-remove") == 0) {
+            bool rename = w[0][12] == 'n';
+            op.kind = rename ? EDIT_VARIATION_RENAME : EDIT_VARIATION_REMOVE;
+            isEdit = n == (rename ? 3 : 2);
+            op.varName = n >= 2 ? w[1] : "";
+            op.varNew = rename && n == 3 ? w[2] : NULL;
+            if (!isEdit) MsgSetStatic(&msg, rename ? "variation-rename \"<old>\" \"<new>\"" : "variation-remove \"<name>\"");
+        } else if (strcmp(w[0], "in-env") == 0) {
+            // in-env "<v>" <key> <value…> | <key> remove
+            op.kind = EDIT_IN_ENV;
+            op.varName = n >= 4 ? w[1] : "";
+            op.varRemove = n == 4 && strcmp(w[3], "remove") == 0;
+            op.varText = n >= 4 ? (op.varRemove ? w[2] : RawRest(raw, 2)) : "";
+            isEdit = n >= 4;
+            if (!isEdit) MsgSetStatic(&msg, "in-env \"<variation>\" <key> <value...> | <key> remove");
+        } else if (strcmp(w[0], "in-swap") == 0) {
+            // in-swap "<v>" ["<group>"] "<a>" "<b>" | "<a>" remove
+            op.kind = EDIT_IN_SWAP;
+            op.varRemove = n >= 4 && strcmp(w[n - 1], "remove") == 0;
+            int names = op.varRemove ? n - 2 : n - 1;      // (the quoted words after the command: v, [group], a, [b])
+            bool group = op.varRemove ? names == 3 : names == 4;
+            isEdit = (op.varRemove && (names == 2 || names == 3)) || (!op.varRemove && (names == 3 || names == 4));
+            op.varName = n >= 2 ? w[1] : "";
+            op.groupName = isEdit && group ? w[2] : NULL;
+            op.matName = isEdit ? w[group ? 3 : 2] : "";
+            op.varNew = isEdit && !op.varRemove ? w[group ? 4 : 3] : NULL;
+            if (!isEdit) MsgSetStatic(&msg, "in-swap \"<variation>\" [\"<group>\"] \"<material>\" \"<becomes>\" | ... \"<material>\" remove");
+        } else if (strcmp(w[0], "in-material") == 0) {
+            // in-material "<v>" "<m>" <key value…> | remove
+            op.kind = EDIT_IN_MATERIAL;
+            op.varName = n >= 4 ? w[1] : "";
+            op.matName = n >= 4 ? w[2] : "";
+            op.varRemove = n == 4 && strcmp(w[3], "remove") == 0;
+            op.varText = n >= 4 && !op.varRemove ? RawRest(raw, 3) : "";
+            isEdit = n >= 4;
+            if (!isEdit) MsgSetStatic(&msg, "in-material \"<variation>\" \"<material>\" <keys...> (\"-key\" removes one) | remove");
+        } else if (strcmp(w[0], "variation") == 0) {
+            // variation <n|name>: the variation on screen for the ops after it (docs/variations.md 8.3)
+            long num = -1;
+            int v = n == 2 ? (ScriptInt(w[1], &num) ? (int)num : MS_FindVariation(scene, w[1])) : -1;
+            if (n != 2) MsgSetStatic(&msg, "variation <n|name>");
+            else if (v < 0 || v >= MS_VariationCount(scene)) MsgSetf(&msg, "variation: the map has no variation \"%s\"", w[1]);
+            else if (v == MS_GetVariation(scene)) ok = true;
+            else if (live) MsgSetf(&msg, "variation: --edit-script edits in the variation the scene loaded in (\"%s\"): start it with --variation %s",
+                                   MsgNameOr(MS_VariationName(scene, MS_GetVariation(scene))), w[1]);
+            else if (MS_SetVariation(scene, v) || ScriptReloadIn(v)) ok = true;
+            else MsgSetf(&msg, "variation: cannot load the map in \"%s\": %s", w[1], MS_LastError());
+            if (ok) {
+                variation = v;
+                sel.n = 0;
+                noteSel = -1;
+                MsgSetf(&msg, "variation %d \"%s\" on screen (the selection is empty)", v, MsgNameOr(MS_VariationName(scene, v)));
+            }
         } else if ((strcmp(w[0], "undo") == 0 || strcmp(w[0], "redo") == 0) && n == 1) {
             MS_EntityId *ids;
             int count;
@@ -6759,7 +8202,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                  ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom);
             MsgSetf(&msg, ok ? "preview: %d object%s shifted" : "preview move <dx> <dy> <dz> (needs a selection; refused?)",
                     sel.n, sel.n == 1 ? "" : "s");
-        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id undo redo print%s)", w[0],
+        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id variation variant presence variation-add variation-rename variation-remove in-env in-swap in-material undo redo print%s)", w[0],
                        live ? " save disk preview" : "");
 
         if (isEdit && previewOp) {
@@ -6775,6 +8218,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                 op.note = noteSel;
                 op.noteWas = scene->notes[noteSel].text;
             }
+            op.variation = variation;
             ok = MapEditApply(E, sel.v, sel.n, &op, &ids, &count) != 1;     // (2: applied, the auto save failed)
             MsgSetf(&msg, "%s", ok ? MapEditNote(E) : MS_LastError());
             if (ok) SelectIds(&sel, ids, count);

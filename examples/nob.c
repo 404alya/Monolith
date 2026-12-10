@@ -1102,6 +1102,8 @@ int main(int argc, char **argv)
     const char *entities = Example("05_entities", "entities", nob_temp_sprintf("%s/05_entities/main.c", gHere), none,
                                    true);
     const char *doors = Example("06_doors", "doors", nob_temp_sprintf("%s/06_doors/main.c", gHere), none, true);
+    const char *variations = Example("07_variations", "variations", nob_temp_sprintf("%s/07_variations/main.c", gHere),
+                                     none, true);
     Build();
 
     Say("built: %s", RelativeToRoot(minimal));
@@ -1125,6 +1127,11 @@ int main(int argc, char **argv)
     Data("06_doors", "06_doors/scene", "scene");
     Data("06_doors", "../tests/pivots/models", "scene/models");
     Compiled("06_doors", "scene");
+
+    // (monolith's test package of map variations, tests/variations, as the scene: one copy in the repo)
+    Say("built: %s", RelativeToRoot(variations));
+    Data("07_variations", "../tests/variations", "scene");
+    Compiled("07_variations", "scene");
 
     PrintSummary();
     return 0;

@@ -31,6 +31,8 @@ Every request goes through a queue on disk, worked through by one long-lived Cla
 
 Transitions: `queued → claimed → (question ↔ claimed) → done | failed | cancelled`, and `claimed → queued` (requeue after a restart). After `queued` **only the coordinator writes `state`**: the editor asks for a cancel by creating **`requests/<id>/cancel`** (one line, the time), so editor and coordinator never race on the same file. The single exception: when no coordinator holds the lock, the editor turns a `queued` bundle with a cancel straight into `cancelled` (+ `result.md`) itself, since nobody else can.
 
+**`requests/<id>/request.json`** (bundle format 10, `.claude/skills/map-request/bundle-reference.md`): `build/tools/request-queue` reads it line by line (`prompt`, `model`, the first `"package":` line), and the editor's restore reads `slug`, `map.path` and `camera` the same way. A request on a map with variations records the variation on screen on one line of its own, `"variation": { "number": 1, "name": "winter" }` ([variations.md](variations.md) §8.4): it starts with its own key, so none of those reads can take it for theirs; the session that carries the request reads it (and `request.md`'s line under the view).
+
 **`requests/.coordinator/`** (dot folder: invisible to `ls`-based tools such as the leak check's cleanup):
 - `lock`: held (Linux: `flock(2)`) by the wrapper around the coordinator's `claude` for as long as it runs. "Is a coordinator running?" = "is the lock held?"; the kernel drops it when the process dies, however it dies.
 - `seen`: the events the watcher has reported in this coordinator's life (`queued <id>`, `cancel <id>`); `start` empties it.

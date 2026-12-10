@@ -2,7 +2,7 @@ monolith 3
 # pine_forest.map -- a foggy pine forest at dusk. Design brief: MAP.md (read it first).
 # Format: docs/code/monolith_scene.md (and docs/map-format.md). Paths are
 # relative to this folder. Asset provenance: ASSETS.md and models/*.asset.md.
-
+variation 1 "winter"                 # variations: the block at the end of the file (MAP.md, Variations)
 # --- Materials: flat, muted dusk palette (low-poly style); only the forest floor is textured
 material "default" albedo 120 116 110 roughness 0.9 metalness 0
 # forest floor: ambientCG Ground037 (CC0), 2.1 m tile on the 200 m ground slab (600 / 2.1 = 286)
@@ -24,7 +24,7 @@ material "iron" albedo 40 40 44 roughness 0.6 metalness 0.6
 material "embers" albedo 30 14 8 emission 255 110 40 emission_energy 5 roughness 1 metalness 0
 # Poly Pizza lantern: keep its flat-colour atlas, not metallic
 material "lantern" roughness 0.6 metalness 0.1 inherit albedo
-
+material "snow" albedo 212 218 230 normal_map "textures/ground037_normal_gl.jpg" normal_scale 0.3 roughness 0.92 metalness 0 uv_scale 286 286 wrap repeat   # variation "winter": the ground (a swap target, defined before the ground box)
 # --- Environment: dusk. Low warm sun ahead-left of the path (light travels +Z, slightly +X),
 # deep blue sky with an orange horizon, violet distance fog, sun shafts between the trunks.
 env sky.mode procedural
@@ -133,12 +133,12 @@ model "models/campfire.glb" 0 0 0 rot 20 0 0 scale 3.2 origin bottom material.0 
 use "embers"
 block 0 0 0 0.5 0.12 0.5
 use "default"
-light point 0 1.1 0 color 255 130 50 energy 5 range 18 falloff 1 fogEnergy 0.8 shadow on
+light point 0 1.1 0 color 255 130 50 energy 5 range 18 falloff 1 fogEnergy 0.8 shadow on variant "winter" color 255 112 36 energy 7 range 20 fogEnergy 1
 
 group "clearing: camp"
 model "models/tent.glb" -6.5 0 -4 rot 55 0 0 scale 5 origin bottom material.0 "wood" material.1 "canvas"
 model "models/log.glb" 3.4 0 -1.6 rot 160 0 0 scale 3.6 origin bottom material.0 "bark" material.1 "wood"
-model "models/log.glb" -0.8 0 3.8 rot 85 0 0 scale 3.4 origin bottom material.0 "bark" material.1 "wood"
+model "models/log.glb" -0.8 0 3.8 rot 85 0 0 scale 3.4 origin bottom material.0 "bark" material.1 "wood" variant "winter" -0.5 0 2.9 rot 95 0 0
 model "models/stump_old.glb" -2.8 0 2.4 rot 30 0 0 scale 2.6 origin bottom material "bark"
 model "models/lantern.glb" -2.8 0.69 2.4 rot 10 0 0 scale 0.45 origin bottom material "lantern" collide none
 light point -2.8 1.0 2.4 color 255 180 110 energy 1.2 range 7 fogEnergy 1
@@ -155,9 +155,9 @@ use "default"
 model "models/lantern.glb" 2.2 1.2 40 rot 15 0 0 scale 0.45 origin bottom material "lantern" collide none
 model "models/lantern.glb" -2.4 1.2 30 rot 75 0 0 scale 0.45 origin bottom material "lantern" collide none
 model "models/lantern.glb" 2.6 1.2 20 rot 40 0 0 scale 0.45 origin bottom material "lantern" collide none
-light point 2.2 1.55 40 color 255 180 110 energy 1.2 range 8 fogEnergy 1
-light point -2.4 1.55 30 color 255 180 110 energy 1.2 range 8 fogEnergy 1
-light point 2.6 1.55 20 color 255 180 110 energy 1.2 range 8 fogEnergy 1
+light point 2.2 1.55 40 color 255 180 110 energy 1.2 range 8 fogEnergy 1 variant "winter" energy 1.5
+light point -2.4 1.55 30 color 255 180 110 energy 1.2 range 8 fogEnergy 1 variant "winter" energy 1.5
+light point 2.6 1.55 20 color 255 180 110 energy 1.2 range 8 fogEnergy 1 variant "winter" energy 1.5
 
 group "ridge: terraces"
 # Rock outcrop north-east of the clearing: three flat-topped terraces (y 2, 4.4, 6.8)
@@ -891,3 +891,70 @@ model "models/tree_pineSmallA.glb" -15.22 0 -5.66 rot 310 0 0 scale 5.18 origin 
 model "models/tree_pineSmallA.glb" -10.42 0 10.76 rot 90 0 0 scale 5.09 origin bottom material.0 "needles_blue" material.1 "bark" collide box -0.025 -0.05 -0.025 0.025 0.4 0.025
 model "models/tree_pineSmallA.glb" -14.13 0 -22.01 rot 345 0 0 scale 3.81 origin bottom material.0 "needles_dark" material.1 "bark" collide box -0.025 -0.05 -0.025 0.025 0.4 0.025
 model "models/tree_pineSmallA.glb" 17.55 0 17.38 rot 10 0 0 scale 5.09 origin bottom material.0 "needles_dark" material.1 "bark" collide box -0.025 -0.05 -0.025 0.025 0.4 0.025
+
+# --- Variations (docs/map-format.md 2.12). 0 is the dusk above; 1 "winter" (line 5) snows the forest in;
+# 2 "blizzard" is the winter in a white-out. Kept at the end so the lines above keep their numbers.
+variation 2 "blizzard" parent "winter"
+
+# winter: snow on the ground, the needles and the moss; a cold low sun, white-blue sky and fog
+# (the winter ground "snow" is defined at line 27: a swap target must come before the lines it is drawn on)
+material "snow drift" albedo 212 218 230 roughness 0.92 metalness 0
+in "winter" swap "forest floor" "snow"
+in "winter" material "needles" albedo 176 190 196
+in "winter" material "needles_dark" albedo 116 136 138
+in "winter" material "needles_blue" albedo 146 168 182
+in "winter" material "moss" albedo 218 223 232
+in "winter" material "rock" albedo 104 106 116
+in "winter" env sun.direction 0.62 -0.2 0.76
+in "winter" env sun.color 215 225 255
+in "winter" env sun.energy 2.4
+in "winter" env sun.softness 5
+in "winter" env sun.fogEnergy 0.8
+in "winter" env sun.specular 0.5
+in "winter" env sky.skyTopColor 60 84 140
+in "winter" env sky.skyHorizonColor 176 190 214
+in "winter" env sky.groundHorizonColor 176 190 214
+in "winter" env sky.groundBottomColor 150 160 180
+in "winter" env sky.sunColor 255 236 210
+in "winter" env sky.sunEnergy 4
+in "winter" env ambientSky.skyTopColor 110 135 190
+in "winter" env ambientSky.skyHorizonColor 160 172 200
+in "winter" env ambientSky.groundBottomColor 150 160 185
+in "winter" env ambientSky.groundHorizonColor 140 150 175
+in "winter" env ambient.energy 1
+in "winter" env background.color 140 156 190
+in "winter" env fog.color 140 156 190
+in "winter" env fog.density 0.012
+in "winter" env volumetricFog.scatteringColor 225 232 250
+in "winter" env volumetricFog.emissionColor 140 156 190
+in "winter" env tonemap.exposure 0.8
+
+# blizzard: winter in a white-out: dense white fog, a weak diffuse sun
+in "blizzard" env sun.energy 1
+# (the blizzard keeps winter's sun softness: a softness of its own would cost it its own sun shadow tiles, ~310 MiB)
+in "blizzard" env sky.skyTopColor 150 160 178
+in "blizzard" env sky.skyHorizonColor 205 210 220
+in "blizzard" env sky.groundHorizonColor 205 210 220
+in "blizzard" env fog.color 196 204 220
+in "blizzard" env fog.density 0.045
+in "blizzard" env volumetricFog.emissionColor 196 204 220
+in "blizzard" env volumetricFog.emissionEnergy 0.3
+in "blizzard" env ambient.energy 1.15
+
+# winter: snow drifts on the ground (they cast shadows and collide), firewood stacked by the tent
+group "winter: snow drifts"
+only "winter" shape sphere -7.5 -0.7 14 6 1.6 3.5 material "snow drift"
+only "winter" shape sphere 7.2 -0.6 26 5 1.4 3 material "snow drift"
+only "winter" shape sphere -7 -0.7 35 4.5 1.6 4 material "snow drift"
+only "winter" shape sphere 8 -0.8 44 7 1.8 4 material "snow drift"
+only "winter" shape sphere -9.5 -0.6 -6.5 5 1.5 3 material "snow drift"
+only "winter" shape sphere 11 -0.6 -8 4 1.3 5 material "snow drift"
+only "winter" shape sphere 18.5 -0.7 -20 3 1.8 6 material "snow drift"
+only "winter" shape sphere -40 -0.7 30 6 1.6 4 material "snow drift"
+only "winter" shape sphere -11.5 -0.6 7.5 3 1.4 3 material "snow drift"
+only "winter" box 22.05 2 -41.95 27.95 2.12 -10.05 material "snow drift"
+only "winter" box 28.05 4.4 -39.95 33.95 4.52 -14.05 material "snow drift"
+only "winter" box 34.05 6.8 -37.95 51.95 6.92 -20.05 material "snow drift"
+group "winter: firewood"
+only "winter" model "models/log.glb" -5.2 0 -7.2 rot 55 0 0 scale 3 origin bottom material.0 "bark" material.1 "wood"
+only "winter" model "models/log.glb" -4.6 0 -7.6 rot 58 0 0 scale 3 origin bottom material.0 "bark" material.1 "wood"

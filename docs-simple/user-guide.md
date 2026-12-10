@@ -22,6 +22,8 @@ The editor starts in **walk mode** at the map's spawn point. The HUD shows state
 
 In **spectator mode** you fly freely: WASD + mouse, **E** / **Q** (or Space) up and down, the wheel sets the speed (1–400 m/s), Shift ×4, Alt ×0.25. **←** / **→** fly to the previous / next viewpoint of the map. **P** prints and copies the view as `--pos … --look …`, handy for a `viewpoint` line. **G** moves the walking player to the camera. **O** shows or hides barriers (invisible walls). **U** shows or hides the map's notes (editor-only text; see below).
 
+On a map with **variations** (other looks of the same level: a winter, a night) the HUD names the one on screen. **Y** / **Shift+Y** show the next / previous one, **Alt+Y** a list to pick one by name (type to filter, **Enter**, **Esc**); with objects selected, **Alt+Y** shows just those objects in the variation you pick (or *follow* to undo it), while the rest of the map stays in its own. **Shift+O** tints what the variations change: orange geometry, blue look, violet shadow, green `only` lines, red `except` lines, a cyan outline for a changed material; objects missing from the variation on screen show as faint outlines and can still be selected. Point at an object for a label of what changes in which variation. The variation on screen is never saved to the map.
+
 The map reloads whenever one of its files changes, whether you or Claude edited it. The HUD says `map reloaded (N boxes)`, or shows the parse error in red; the previous version stays loaded until the file is valid again.
 
 ## Pointing at things and sending a request
@@ -76,7 +78,7 @@ Off by default; shows what the renderer draws. **F3** cycles outlines: by materi
 
 **F5** lists every map line with an `id n` prefix: type to filter, **Enter** flies to the line's objects and selects them, **Delete** removes the id only, **Shift+Delete** removes the objects. **Ctrl+I** gives the selected line an id.
 
-**F6** lists every group by name, sorted by area (the text before `": "`). **Enter** selects the group and flies to it; **Ctrl+R** renames, **Delete** twice deletes, **Ctrl+D** duplicates, **Ctrl+N** makes a group from the selection, **Ctrl+G** puts the selection into the highlighted group. These are manual edits like any other (undo, **Ctrl+S**). More in [editor tools](editor-tools.md#groups-as-units).
+**F6** lists every group by name, sorted by area (the text before `": "`). **Enter** selects the group and flies to it; **Ctrl+R** renames, **Delete** twice deletes, **Ctrl+D** duplicates, **Ctrl+N** makes a group from the selection, **Ctrl+G** puts the selection into the highlighted group. These are manual edits like any other (undo, **Ctrl+S**). On a map with variations both panels show what each variation changes, and **Ctrl+Y** in the groups panel shows the group in another variation. More in [editor tools](editor-tools.md#groups-as-units).
 
 ## Graphics settings (F2)
 

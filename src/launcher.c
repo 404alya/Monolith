@@ -1221,6 +1221,10 @@ static bool BuildBundle(Bundle *B, const DesignRequest *req)
     ShellQuote(B->mapPath, B->mapPathQ, sizeof(B->mapPathQ));
     snprintf(B->shotCmd, sizeof(B->shotCmd), "%s --shot requests/%s/before.png --shot-size %d %d --eye %.6f %.6f %.6f --look %.6f %.6f --map %s",
              B->binaryQ, B->id, req->width, req->height, req->eye.x, req->eye.y, req->eye.z, B->yawDeg, B->pitchDeg, B->mapPathQ);
+    // (the variation on screen: the shot shows the map in it, docs/variations.md 8.4)
+    size_t used = strlen(B->shotCmd);
+    if (MS_GetVariation(scene) > 0 && used < sizeof(B->shotCmd))
+        snprintf(B->shotCmd + used, sizeof(B->shotCmd) - used, " --variation %d", MS_GetVariation(scene));
     return true;
 }
 
@@ -1841,10 +1845,26 @@ static void WriteMapFilesMd(FILE *f, const Bundle *B)
 
 // request.md after its title and Model line (WriteBundleFiles writes those two once the model is
 // known)
+// The variation on screen (docs/variations.md 8.4), under the view: only for a map with variations
+static void MdVariation(FILE *f)
+{
+    if (MS_VariationCount(scene) <= 1) return;
+    int v = MS_GetVariation(scene);
+    const char *name = MsgNameOr(MS_VariationName(scene, v));
+    if (v == 0)
+        fprintf(f, "*Variation on screen: %s (0), the map as written. The map has variations (`variation` lines): an edit of a line "
+                   "changes every variation that doesn't write its own value (`variant`), and an object can be in some variations only "
+                   "(`only` / `except`).*\n\n", name);
+    else
+        fprintf(f, "*Variation on screen: %s (%d). Edit its variant keys for what should change in %s only; the base line for what "
+                   "should change everywhere.* The images show the map in it; verify with `--variation %d` (the map-request skill).\n\n",
+                name, v, name, v);
+}
+
 static void WriteRequestMdBody(FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(f, "Request `%s`, submitted %s from the monolith map designer. Bundle format 9: besides the "
+    fprintf(f, "Request `%s`, submitted %s from the monolith map designer. Bundle format 10: besides the "
                "crosshair hit and the selected objects it may contain **screen regions** the developer "
                "dragged over the frame, **sketches** (strokes drawn over it) and **volumes**, boxes marked in world space "
                "(see *Screen regions*, *Sketches* and *Volumes* below and `.claude/skills/map-request/bundle-reference.md`).\n\n",
@@ -1880,6 +1900,7 @@ static void WriteRequestMdBody(FILE *f, const Bundle *B)
                "outlined and numbered, the sketches drawn in their colours and labelled S1, S2, ... and the volumes drawn "
                "as green boxes labelled V1, V2, ...)%s%s.\n\n", r->regionCount ? ", plus one crop `region-<n>.png` per region" : "",
                r->sketchCount ? ", plus `sketch.png`, only the strokes on a transparent background" : "");
+    MdVariation(f);
 
     fprintf(f, "## Crosshair hit\n\n");
     if (B->hit) {
@@ -2422,7 +2443,7 @@ static void WriteSketchesJson(FILE *f, const DesignRequest *r)
 static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(head, "{\n  \"format\": 9,\n  \"id\": "); JsonStr(head, B->id);
+    fprintf(head, "{\n  \"format\": 10,\n  \"id\": "); JsonStr(head, B->id);
     fprintf(head, ",\n  \"slug\": "); JsonStr(head, B->slug);
     fprintf(head, ",\n  \"created\": "); JsonStr(head, B->created);
     fprintf(head, ",\n  \"instructions\": ");
@@ -2445,6 +2466,12 @@ static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
     fprintf(f, ",\n  \"images\": { \"view\": \"view.png\", \"marked\": \"view-marked.png\", \"regions\": [");
     for (int i = 0; i < r->regionCount; i++) fprintf(f, "%s\"region-%d.png\"", i ? ", " : "", i + 1);
     fprintf(f, "], \"sketch\": %s }", r->sketchCount ? "\"sketch.png\"" : "null");
+    // (the variation on screen, only for a map with variations; one line: request-queue reads the file line by line)
+    if (MS_VariationCount(scene) > 1) {
+        fprintf(f, ",\n  \"variation\": { \"number\": %d, \"name\": ", MS_GetVariation(scene));
+        JsonStr(f, MsgNameOr(MS_VariationName(scene, MS_GetVariation(scene))));
+        fprintf(f, " }");
+    }
 
     fprintf(f, ",\n  \"hit\": ");
     if (B->hit) {
@@ -2540,6 +2567,7 @@ static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
     fprintf(f, ", \"--shot\", \"requests/%s/before.png\", \"--shot-size\", \"%d\", \"%d\", \"--eye\", \"%.6f\", \"%.6f\", \"%.6f\", \"--look\", \"%.6f\", \"%.6f\", \"--map\", ",
             B->id, r->width, r->height, r->eye.x, r->eye.y, r->eye.z, B->yawDeg, B->pitchDeg);
     JsonStr(f, B->mapPath);
+    if (MS_GetVariation(scene) > 0) fprintf(f, ", \"--variation\", \"%d\"", MS_GetVariation(scene));
     fprintf(f, "]\n  }");
 
     fprintf(f, ",\n  \"map\": {\n    \"path\": "); JsonStr(f, B->mapPath);

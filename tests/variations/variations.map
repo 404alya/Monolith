@@ -1,0 +1,123 @@
+monolith 3
+# variations.map -- the test package of map variations (docs/variations.md): every statement and key of
+# variation data, three variations and a nested one. "winter" adds and removes objects, swaps a model file,
+# moves and resizes boxes, turns shadows off and on and changes collision; "thaw" (inside winter) changes
+# some of winter back; "night" relights the yard. The camp is an imported part with its own variants.
+# Used by the flatten proof (--variation v against --flatten-variation v) of every phase. Brief: MAP.md.
+
+# --- Variations (before every line that names them)
+variation 0 "summer"
+variation 1 "winter"
+variation 2 "thaw" parent "winter"
+variation 3 "night"
+
+# --- Materials
+material "default" albedo 180 180 180 roughness 0.9 metalness 0
+material "grass" albedo 95 130 70 roughness 0.95
+material "snow" albedo 235 240 248 roughness 0.8
+material "slush" albedo 170 175 180 roughness 0.6
+material "stone" albedo 150 140 125 roughness 0.85
+material "wood" albedo 120 80 50 roughness 0.7
+material "frozen wood" albedo 160 170 185 roughness 0.5
+material "water" albedo 40 70 95 roughness 0.1
+material "ice" albedo 190 215 235 roughness 0.2 collide off
+material "needles" albedo 60 95 60 roughness 0.9 metalness 0
+material "bark" albedo 90 70 50 roughness 0.9 metalness 0
+material "glass" albedo 200 210 220 roughness 0.1 emission 0 0 0
+material "lamp" albedo 220 200 160 roughness 0.6 metalness 0.1 inherit albedo
+material "post" albedo 90 150 110 roughness 0.8
+material "path" albedo 160 150 130 roughness 0.9
+
+# --- What the variations change in the whole map
+in "winter" env sun.direction 0.35 -0.4 0.8
+in "winter" env sun.color 200 215 255
+in "winter" env fog.color 200 210 230
+in "winter" env sky.skyTopColor 120 140 180
+in "thaw" env sun.direction 0.5 -0.7 0.4
+in "night" env sun.energy 0.3
+in "night" env sun.shadow off
+in "night" env tonemap.exposure 1.6
+in "night" env ambient.energy 1.2
+in "winter" material "needles" albedo 205 215 220
+in "thaw" material "needles" roughness 0.5
+in "night" material "glass" emission 255 220 160 emission_energy 2
+in "winter" material "stone" shadow off
+in "thaw" material "stone" shadow on
+in "winter" swap "grass" "snow"
+in "thaw" swap "snow" "slush"
+in "winter" group "camp" swap "wood" "frozen wood"
+in "night" group "lanterns" shadow on
+in "winter" group "path" material "snow"
+
+# --- Environment (a few keys; the rest are the built-in defaults)
+env sun.direction 0.55 -0.78 0.3
+env sun.color 255 238 214
+env sun.energy 2
+env sun.shadow on
+env shadow.size 4096
+env fog.color 150 148 143
+env tonemap.exposure 0.9
+
+# --- Player start (feet, yaw) and spectator viewpoints (eye, target)
+spawn 0 0 14 180
+viewpoint "Yard" 0 7 18 0 1 0
+viewpoint "Walls" -9 3 6 -7 1 -6
+viewpoint "Camp" 12 3 10 9 1 2
+viewpoint "Pond and path" 4 5 -10 -2 0 -16
+
+# --- Geometry
+group "ground"
+use "grass"
+box -30 -1 -30 30 0 30
+
+# Walls: one moves and grows in winter, one turns in winter, one turned wall stands straight in the thaw;
+# stone casts no shadow in winter, again in the thaw
+group "walls"
+use "stone"
+box -12 0 -6 -8 3 -5 variant "winter" -12 0 -7 -7 4 -5
+box -6 0 -6 -3 2 -5 variant "winter" rot 20 0 0
+block -1 0 -5.5 2 2.5 1 rot 30 0 0 variant "thaw" no rot
+stairs -10 0 -2 2 4 0.3 0.5 variant "thaw" -10 0 -2 2.5 4 0.35 0.5 variant "winter" material "snow"
+waffle -14 -9 0 4 -8 0.4 1.5 2 variant "night" material "post"
+
+# Trees: winter swaps the file and grows it; one tree casts no shadow in winter and at night
+group "trees"
+model "models/tree_pineTallC.glb" -4 0 4 scale 3 origin bottom material.0 "needles" material.1 "bark" variant "winter" model "models/tree_pineRoundC.glb" scale 3.5
+model "models/tree_pineTallC.glb" -7 0 6 rot 40 0 0 scale 2.5 origin bottom material.0 "needles" material.1 "bark" variant "winter" "night" shadow off
+except "winter" model "models/rock_largeA.glb" -2 0 8 scale 0.6 origin bottom
+model "models/rock_largeA.glb" 3 0 7 scale 1.2 origin bottom collide aabb variant "winter" collide none
+only "winter" shape sphere 1 -0.4 5 3 0.8 2 material "snow"
+only "summer" box 5 0 4 6 0.5 5 material "wood"
+
+# The pond: water in summer, ice (collide off) in winter; its fog only in winter
+group "pond"
+box -4 -0.05 -16 0 0.05 -12 material "water" variant "winter" material "ice"
+only "winter" fogzone -6 -1 -18 2 4 -10 fade 4 fog.density 0.03 fog.color 220 230 240
+barrier -4 0 -16 0 1 -12 variant "winter" -4 0 -16 0 0.1 -12
+
+# The path: drawn with snow in winter (a group key on boxes and a shape)
+group "path"
+use "path"
+repeat 4 0 0 -2 box 2 0 -6 3 0.05 -5 variant "thaw" 2 0 -6 3.5 0.08 -5
+shape cylinder 2.5 0 -14 1 0.3 1 variant "night" shape cone rot 0 0 0
+
+# Lanterns: their lights shadowed at night only (a group key), one light only at night, one only in the
+# map as written; a shadowed light turns its shadow off in winter
+group "lanterns"
+use "lamp"
+model "models/lantern.glb" -2 0 2 scale 0.45 origin bottom collide none
+light point -2 1.2 2 color 255 190 120 energy 3 range 8 variant "night" energy 6 color 255 170 90
+id 30 only "night" light point 2 2.5 -3 color 196 222 255 energy 3 range 10 clip -2 0 -7 6 5 1
+light point 6 2 -3 color 255 220 180 energy 2 range 6 shadow on depthBias 0.02 variant "winter" shadow off variant "thaw" no depthBias
+only "summer" light spot 0 5 0 0 -1 0 energy 2 range 12 inner 20 outer 35
+light spot -6 4 -2 0 -1 0.2 energy 1.5 range 10 variant "night" -6 4 -1 0 -1 -0.2 inner 15 outer 30
+box 0.5 0 -2 1 1.5 -1.5 material "glass"
+
+# A movable door, frozen in winter
+group "door"
+use "wood"
+id 21 block 6 0 -6 1 2.2 0.1 pivot edge -x -z movable variant "winter" material "frozen wood"
+use "default"
+
+# The camp: an imported part with its own variants
+import "parts/camp.map"

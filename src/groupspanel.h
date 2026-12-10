@@ -9,6 +9,7 @@
 #include "editmode.h"
 #include "spectator.h"
 #include "ui.h"
+#include "varview.h"
 
 // One row: an area header (the text before ": " shared by several groups; its groups follow it) or
 // a group by name (every `group` statement with that name)
@@ -56,8 +57,10 @@ void GroupsPanelClose(GroupsPanel *p);
 bool GroupsPanelCapturesInput(const GroupsPanel *p);         // open, or just closed
 // Input while it captures it (F6 opening is main.c's; ESC / F6 close it, ESC first closes a text
 // field). Edits go through the edit mode (live, undoable); ENTER flies the spectator to the group
-// (an area row: all its groups), selects it and closes the panel. EDITMODE_RELOADED: the scene changed.
-EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spectator *spec, float dt);
+// (an area row: all its groups), selects it and closes the panel. A map with variations: CTRL+Y /
+// CTRL+SHIFT+Y show the row's group in the next / previous variation for viewing (after the last: it
+// follows the map again; MS_SetGroupVariation through vv). EDITMODE_RELOADED: the scene changed.
+EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spectator *spec, VarView *vv, float dt);
 void GroupsPanelDraw(GroupsPanel *p, const Designer *d, int screenW, int screenH);
 void GroupsPanelFree(GroupsPanel *p);
 

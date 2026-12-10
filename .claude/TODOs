@@ -22,4 +22,9 @@
 10340192497228523638 - Shadow arrays: shrink + reload holds old+new layers Arrays never shrink; reload is new-before-old so layers double. Needs handle indirection: r3d patches.md P34
 523158065875989503 - task: shadow house lamps with small point-light cubes 64 lamps x 48 MiB cube = 3 GiB; needs smaller lamp cubes. Request 2026-11-27_132050_make-sure-house-light-points-are
 15857629825801436125 - bug: package path changes a pixel of a runtime shot pine_forest view 1: same .mapb in another folder, 1 px (max 2/255) differs; harness viewer, deterministic per path
+4089698538417309693 - task: skip door pane shaders while the door is closed hysteria-whitespace door_world.glsl, door_view.glsl: parallax panes run behind closed leaves. Request 2026-12-07_200720
 7962035970034587562 - bug: voxel-test shot at yaw 0 logs GL_INVALID_VALUE at load monolith --view 1 --eye -16 1.77 5.5 --look 0 0 --shot; also before R3D P36/37; its export viewer is clean
+2555966484983190692 - bug: gcc-built export viewer differs up to 67 px tests/variations view 1 (pine_forest 1 px); export build uses cc=gcc, clang is 0 px. Prefer clang or document
+3590122334302051657 - task: overlay outline of a varied object's base place Editor overlay can't draw where a moved/resized variant object stands in variation 0: needs base records kept
+6582894066632473045 - task: share variation sets on maps with a paint layer Maps with paint build each variation in full (no shared meshes, buffers, maps): docs/variations.md Stream B
+13993084987948114473 - task: stress-test cross-set mesh copy in MakeGroupMovable Same copy path as the fixed group-mix ground bug; only the pose test pairs cover it, no load loop yet

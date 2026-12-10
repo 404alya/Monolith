@@ -242,6 +242,7 @@ typedef struct {
 // Where a load's time went (ms), for the load log line (LogLoadTimes)
 typedef struct {
     double parse, models, bvh, shaders, textures, hidden, meshes;
+    double variations;                  // ResolveVariation (a map with variations)
     int shaderLoads;                    // R3D_LoadSurfaceShader calls (compiled shaders)
 } LoadTimes;
 
@@ -267,7 +268,8 @@ typedef struct {
 // ModelGroup for models), bounds = the union of their boxes. Clustered and instanced, except a
 // merged box range (MatDef.merge): its draw is `mesh`, the visible faces of its boxes (empty: none).
 // size: its largest object's ObjectSize (the automatic draw distance, RangeDrawDistance)
-typedef struct { int group, first, count; BoundingBox bounds; R3D_Mesh mesh; float size; } DrawRange;
+// shared: a merged box range's mesh is another set's (region "Variations: sets": never freed here)
+typedef struct { int group, first, count; BoundingBox bounds; R3D_Mesh mesh; float size; bool shared; } DrawRange;
 
 // An object to sort into cells: group, then big (wider than a cell in x or z: one cluster per
 // group), then turned (a turned box: ranges of their own after the axis-aligned ones), then cell,
@@ -280,6 +282,7 @@ typedef struct {
     int piece, material;
     R3D_InstanceBuffer inst;
     bool instLoaded, painted;
+    bool instShared;            // inst is another set's (region "Variations: sets": never freed here)
     int count;
 } ShapeGroup;
 
@@ -294,6 +297,7 @@ typedef struct {
     R3D_InstanceBuffer inst;
     bool instLoaded;            // inst exists (a failed BuildModelGroups may stop before it)
     bool painted;               // inst carries the paint keys (R3D_INSTANCE_CUSTOM)
+    bool instShared;            // inst is another set's (region "Variations: sets": never freed here)
     int count;
 } ModelGroup;
 
@@ -323,6 +327,131 @@ typedef struct {
     PivotSpec pivot;
 } GroupStmt;
 
+// --- Variations (monolith's docs/variations.md): the map as written is variation 0; each declared one
+// is stored as what differs. The object lines' variants are stored resolved (the records the line makes
+// in that variation), everything else as rules applied when a variation's records are made
+// (ResolveVariation). A map without `variation` lines has none of it (VarData.count 0).
+
+// The kinds of a variant's records (VarStmt.first / count)
+enum { VR_BOX, VR_MODEL, VR_LIGHT, VR_SHAPE, VR_BARRIER, VR_PIVOT, VR_COUNT };
+
+// What the variants of a line set along a variation's chain (VarStmt.keys): which keys, so a group key
+// can tell whether a variant already set it, and MS_EntityVaries what changes
+enum {
+    VK_NUMBERS = 1, VK_ROT = 2, VK_SCALE = 4, VK_ORIGIN = 8, VK_FILE = 16, VK_KIND = 32, VK_COLLIDE = 64,
+    VK_MATERIAL = 128, VK_SHADOW = 256, VK_LOOK = 512, VK_BIAS = 1024, VK_PIVOT = 2048,
+};
+
+// One object line's records in one variation (`variant "<v>"` on the line, with the variants of v's
+// parents applied first): [first, first + count) of each kind's var* array; line / file: the line's
+typedef struct {
+    int variation, stmt;
+    int first[VR_COUNT], count[VR_COUNT];
+    unsigned keys;                      // VK_* bits: the keys and numbers the variants of the chain set
+    int line, file;
+} VarStmt;
+
+// `only` / `except` on an object line (what 0: stmt = its statement) or a `fogzone` line (what 1: its
+// zone's index): the variations it names are list[listFirst .. + listCount)
+typedef struct {
+    int what, index;
+    int kind;                           // 1 only, 2 except
+    int listFirst, listCount;
+} VarPresence;
+
+// `in "<v>" env <key> <value…>`: the value as the field's own bytes (a path: `path`, heap)
+typedef struct {
+    int variation;
+    char *key;
+    int type;                           // T_*
+    unsigned char value[sizeof(BoundingBox)];
+    char *path;
+    int line, file;
+} VarEnv;
+
+// `in "<v>" [group "<g>"] swap "<a>" "<b>"`: group NULL for the map-wide form
+typedef struct {
+    int variation;
+    char *group;
+    int from, to;
+    int line, file;
+} VarSwap;
+
+// `in "<v>" group "<g>" shadow on|off` / `material "<m>"`: set bit 0 shadow, bit 1 material
+typedef struct {
+    int variation;
+    char *group;
+    unsigned set;
+    bool shadow;
+    int material;
+    int line, file;
+} VarGroupKey;
+
+// A material as it is in a variation (its `in "<v>" material` keys, and those of v's parents, applied
+// to the material the map's lines make): the whole record
+typedef struct {
+    int variation, material;
+    int line, file;                     // the first `in` line that gives it keys
+    MS_Material M;
+    MatDef D;
+} VarMaterial;
+
+// Everything a map's variations add to it. vars[0] is the map as written; count = 1 + the declared
+// ones, 0 for a map without variations (then every array here is empty)
+typedef struct {
+    MS_Variation *vars;
+    int count, cap;
+    VarStmt *stmts;                     // sorted by statement, then variation
+    int stmtCount, stmtCap;
+    VarPresence *presence;              // sorted: object lines by statement, then fog zones by index
+    int presenceCount, presenceCap;
+    int *list;                          // the variation lists of `only` / `except`
+    int listCount, listCap;
+    VarEnv *env;
+    int envCount, envCap;
+    VarSwap *swaps;
+    int swapCount, swapCap;
+    VarGroupKey *groupKeys;
+    int groupKeyCount, groupKeyCap;
+    VarMaterial *materials;             // sorted by variation, then material
+    int materialCount, materialCap;
+    // The variants' records (VarStmt ranges): boxes (a turned one: its record in turned[turn[i]],
+    // written[] the box as written), models (their `collide box` boxes and slots are in the map's
+    // localColliders / modelSlots), lights, shapes, barriers, the pivots of their copies
+    BoundingBox *boxes;
+    MS_Ref *boxRefs;
+    int *boxTurn;
+    int boxCount, boxCap, boxRefCap, boxTurnCap;
+    MS_TurnedBox *turned;
+    BoundingBox *turnedWritten;
+    int turnedCount, turnedCap, turnedWrittenCap;
+    MS_ModelInstance *models;
+    int modelCount, modelCap;
+    MS_LightDef *lights;
+    int lightCount, lightCap;
+    MS_Shape *shapes;
+    BoundingBox *shapeWritten;
+    MS_TurnedBox *shapeHull;
+    int shapeCount, shapeCap, shapeWrittenCap, shapeHullCap;
+    MS_Barrier *barriers;
+    BoundingBox *barrierWritten;
+    int barrierCount, barrierCap, barrierWrittenCap;
+    PivotDef *pivots;
+    int pivotCount, pivotCap;
+} VarData;
+
+// A choice of variations (docs/variations.md 4.3): the map's, and those groups (by name) and entities
+// (by id) have of their own (MS_VARIATION_FOLLOW is never stored: a choice that follows is removed)
+typedef struct { char *name; int v; } VarGroupChoice;
+typedef struct { MS_EntityId id; int v; } VarEntityChoice;
+typedef struct {
+    int map;
+    VarGroupChoice *groups;
+    int groupCount, groupCap;
+    VarEntityChoice *entities;
+    int entityCount, entityCap;
+} VarAssign;
+
 // One map-text file of the map: [0] the main map file, then each file it imports (directly or not)
 // in the order they were first reached. Every line a message names is a line of one of them
 // (MS_Ref.file and the other `file` fields index this list); a compiled map lists the files it was
@@ -330,6 +459,7 @@ typedef struct {
 typedef struct {
     char *path;                         // package-relative ([0]: the main file's name)
     char *fullPath;                     // the name messages use: root + path ([0]: the map text's path)
+    int importFile, importLine;         // the `import` line that reached it (-1 0 for [0]): parse order
 #ifdef MONOLITH_EDITOR
     MS_MapFile pub;                     // MS_MapFileAt's view (its strings are path and fullPath)
     char *text;                         // its bytes as parsed, for MS_GetLine (NULL for a compiled map)
@@ -340,7 +470,7 @@ typedef struct {
 } MapSrc;
 
 // One parsed (and possibly uploaded) map
-typedef struct {
+typedef struct SceneData {
     int formatVersion;
     char *path, *root;
     char *srcPath;                      // the main map text the lines in messages refer to ("file:line: ...")
@@ -471,8 +601,52 @@ typedef struct {
     int movableEntityCount, movableEntityCap;
     bool pivotData;                     // the map writes a pivot, `movable`, a group id or a group pivot
 
+    // Variations (VarData; the records above are the map as written until ResolveVariation makes them
+    // those of one variation): the variation they are, and per object whether `only` / `except` leaves
+    // it out there (NULL: every object of the kind is present); per entity the same (NULL: all present)
+    VarData var;
+    int variation;
+    unsigned char *boxGone, *modelGone, *lightGone, *shapeGone, *barrierGone;
+    bool *entityPresent;
+    unsigned char *stmtVaries;          // per statement and variation (stmt * var.count + v): MS_VARIES_* bits
+                                        // against variation 0, plus VARIES_LINE in [stmt * var.count + 0]
+    // A set of a map with variations (region "Variations: sets"): another set it takes its files from
+    // (model files, textures, shader programs, the sky when its keys are equal; borrow: NULL = its own),
+    // which of them are that set's (never freed here), its sun shadow maps and their state while another
+    // set is shown (NULL: none yet), the time its build took
+    const struct SceneData *borrow;
+    bool filesBorrowed, skyBorrowed;
+    int texBorrowed, shaderBorrowed;
+    struct SetCache *cache;
+    double buildMs;
+    // A set built from another (base: it takes base's pieces where they are equal, and is freed before
+    // it; NULL: built as a load builds a map), its place in the build order (sets are freed in reverse),
+    // which pieces are base's (never freed here): per material its instanced box buffer and GPU material,
+    // per light its shadow map, the unit buffer, the face layout cubes, the colliders and their BVH, the
+    // sun shadow maps (merged meshes: DrawRange.shared; model and shape group buffers: their instShared).
+    // diff: where it differs from base (world boxes; the first diffBoxes are boxes; diffAll: everywhere),
+    // sunDiffers: its sun's direction or shadow keys differ from base's. matSrc: per material its values
+    // before the upload (whether two sets' GPU materials are the same). While it is built: per material of
+    // it the material of base with its name (matFrom, -1) and its draw class (matKey), per model and shape
+    // the one of base it takes over (-1)
+    const struct SceneData *base;
+    int buildSeq;
+    unsigned char *instShared, *matShared, *lightShared;
+    bool unitShared, faceCubesShared, collidersShared, cacheShared;
+    BoundingBox *diff;
+    int diffCount, diffBoxes;
+    bool diffAll, sunDiffers;
+    R3D_Material *matSrc;
+    int *matFrom, *modelFrom, *shapeFrom;
+    unsigned long long *matKey;
+    // Per light whose shadow map is this set's own (not shared): the set the map was last drawn for when
+    // that set was left (NULL: none since it was made, or one since freed) and whether it was drawn then
+    const struct SceneData **mapFor;
+    bool *mapDrawn;
+    struct MS_Private *retireTo;        // a set of a map with variations: where meshes it replaces wait (LiveRetire)
+
 #ifdef MONOLITH_EDITOR
-    char **deps;                        // files it depends on; [0] = the map file
+    char **deps;                       // files it depends on; [0] = the map file
     int depCount, depCap;
     MS_Note *notes;                     // `note` lines (editor only: no compiled record)
     int noteCount, noteCap;
@@ -580,12 +754,44 @@ struct BoxDraw {
     R3D_MeshData cube;
 };
 
+// A set's sun shadow maps and their state while another set is shown (MS_VARIATION_CACHES_KEPT): its
+// own maps (own) or the scene's first ones (the first set's), the tiles and the camera-fitted cache as
+// they were when it was last shown, and whether they were up to date then
+struct SetCache {
+    R3D_ShadowMap maps[SUN_TILE_COUNT];
+    bool own, saved, tilesValid, camValid;
+    SunShadowTiles tiles;
+    SunShadowCache camCache;
+    const struct SceneData *last;       // the set the saved state was drawn for (NULL: unknown)
+};
+
+// GPU pieces of the sets of a map with variations, named by their GPU objects (a mesh's place in R3D's
+// buffers, a buffer's first GL name): what making a movable unit changes (region "Variations: sets")
+typedef struct {
+    R3D_Mesh *meshes;
+    int meshCount, meshCap;
+    unsigned int *bufs;
+    int bufCount, bufCap;
+    bool oom;
+} PieceSet;
+
+// The sets of a map with variations: one per variation of the map (sets[v], NULL until built), the mix of
+// the current group and entity choices (NULL: none), and the set the others take their files from (ref:
+// the first built; freed last)
+typedef struct {
+    SceneData **sets;
+    int count;
+    SceneData *mix, *ref;
+    int seq;                            // the next set's buildSeq
+} VarSets;
+
 // What taking boxes out of the static draws changed (DrawOutTake), so it can be put back
 // (DrawOutUndo: the preview's End) or kept (DrawOutKeep: a movable unit)
 struct DrawOut {
     unsigned char *hiddenOrig;          // d->hidden before (NULL: none)
     int *ranges, rangeCount;            // merged ranges built again without the boxes
     R3D_Mesh *meshOrig;                 //   and their meshes before
+    bool *sharedOrig;                   //   and whether those were another set's (DrawRange.shared)
     int *instMat, *instSlot, instCount; // the boxes of instanced materials: material, slot in its buffer
     Vector3 *instScaleOrig;             //   and its scale before
     long long trisDrawn;                // d->boxTrisDrawn, d->boxMeshCount before
@@ -636,7 +842,31 @@ struct EditPreview {
 struct MS_Private {
     SceneData *d;
     MS_LoadOptions opt;
+    int variation;                      // the map's variation (MS_GetVariation; kept across reloads)
+    // Variations (region "Variations: sets"): the choice shown (map, groups, entities), the sets built,
+    // the groups made movable after the load (made in every set built later too), a compiled map's bytes
+    // (a set is read again from them; a text map: from the first set's texts), the sun's first maps
+    VarAssign assign;
+    VarSets vs;
+    char **madeGroups;
+    int madeCount, madeCap;
+    unsigned char *cmBytes;
+    int cmSize;
+    R3D_ShadowMap sunShadowBase[SUN_TILE_COUNT];
     MS_RenderSettings rs;
+    // A scene built from another (region "Building from a built scene"): the world bounds of what differs
+    // (dirty regions), the occlusion volume's bytes as last uploaded (kept by the editor and for a map with
+    // variations: a change recomputes only the voxels near it)
+    BoundingBox *dirty;
+    int dirtyCount, dirtyCap;
+    unsigned char *aoGrid;
+    int aoDim[3];
+    BoundingBox aoRegion;
+    float aoVoxel, aoIntensity;
+    // Meshes replaced since the last frame (a live edit, a set of a map with variations built or freed),
+    // freed by the next MS_DrawGeometry, after a frame drew their successors: see LiveRetire
+    R3D_Mesh *retired;
+    int retiredCount, retiredCap;
 #ifdef MONOLITH_EDITOR
     char *error;                        // MS_Error: the last failed (re)load's message (heap), NULL = ""
     bool errorOom;                      //   ... and building that copy ran out of memory
@@ -649,15 +879,7 @@ struct MS_Private {
     float pollTimer, settleTime;
     unsigned long long triedHash;
 
-    // Live edits (MS_EditSetText): the world bounds of what the last edit changed, the occlusion
-    // volume's bytes as last uploaded (an edit recomputes only the voxels near a change), the
-    // preview of a transform (MS_EditPreviewBegin .. End; NULL = none)
-    BoundingBox *dirty;
-    int dirtyCount, dirtyCap;
-    unsigned char *aoGrid;
-    int aoDim[3];
-    BoundingBox aoRegion;
-    float aoVoxel, aoIntensity;
+    // The preview of a transform (MS_EditPreviewBegin .. End; NULL = none)
     struct EditPreview *pv;
 
     // Painting (region "Painting"): images provided for package paths (MS_PaintAtlasProvide), the
@@ -673,11 +895,6 @@ struct MS_Private {
     struct ProvidedUnwrap *unwraps;
     int unwrapCount, unwrapCap;
     unsigned int unwrapGeneration;
-
-    // Meshes a live edit replaced, freed by the next MS_DrawGeometry (after a frame drew the new ones):
-    // see LiveRetire
-    R3D_Mesh *retired;
-    int retiredCount, retiredCap;
 
     // The render inspector (region "Draw ranges"): per draw range the objects it draws, built on
     // the first query after a version change (rangeObj: box indices of the box ranges, then model
@@ -739,6 +956,23 @@ static bool UnitsGpu(SceneData *d, int first);
 static void UnitsFreeGpu(SceneData *d);
 static void UnitsFreeOverlays(SceneData *d);
 static void UnitsFree(SceneData *d);
+
+// The sets of a map with variations (region "Variations: sets"), used by the load before it
+static void VarSetsFree(VarSets *x, const SceneData *skip);
+static void VarAssignFree(VarAssign *a);
+static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *a);
+static bool VarSetsStart(MS_Scene *s, VarAssign *a);
+static void VarPrebuild(MS_Scene *s);
+static void VarWarmUp(MS_Scene *s);
+static bool VarMaterialOrder(const SceneData *d);
+static int VarRunEnd(const SceneData *d, int kind, int i);
+static bool VarMapState(SceneData *d);
+static bool ModelGroupFromBase(SceneData *d, ModelGroup *G, const CellItem *items, int count);
+static bool ShapeGroupFromBase(SceneData *d, ShapeGroup *G, const CellItem *items);
+static void UnitPieces(const SceneData *x, const int *list, int count, bool merged, PieceSet *ps);
+static bool SetOwnPieces(SceneData *x, const PieceSet *ps);
+static bool SetOwnColliders(SceneData *x);
+static void PieceSetFree(PieceSet *ps);
 
 // #endregion
 
@@ -3162,6 +3396,272 @@ static bool ShapeRaycast(const MS_Shape *s, Vector3 origin, Vector3 dir, float l
 // #endregion
 
 // ======================================================================================
+// #region Variations: the lookups the parser, compiled maps and the load share (monolith's docs/variations.md)
+// ======================================================================================
+
+// Whether object i of a kind is left out (only / except) in the variation a scene's records are: its
+// kind's array (SceneData.boxGone ...), NULL when none of the kind is
+static inline bool Gone(const unsigned char *gone, int i) { return gone && gone[i]; }
+
+// The statement of object i of a kind (its prim), by the VR_* kind
+static int VarPrimOf(const SceneData *d, int kind, int i)
+{
+    switch (kind) {
+        case VR_BOX: return d->boxRefs[i].prim;
+        case VR_MODEL: return d->models[i].ref.prim;
+        case VR_LIGHT: return d->lights[i].ref.prim;
+        case VR_SHAPE: return d->shapes[i].ref.prim;
+        default: return d->barriers[i].ref.prim;
+    }
+}
+
+// How many objects of a VR_* kind the records hold
+static int VarKindCount(const SceneData *d, int kind)
+{
+    return kind == VR_BOX ? d->boxCount : kind == VR_MODEL ? d->modelCount : kind == VR_LIGHT ? d->lightCount :
+           kind == VR_SHAPE ? d->shapeCount : d->barrierCount;
+}
+
+#ifdef MONOLITH_EDITOR
+// The variation named `name` (variation 0's name too), -1 for none
+static int VarByName(const VarData *V, const char *name)
+{
+    for (int v = 0; v < V->count; v++)
+        if (V->vars[v].name && strcmp(V->vars[v].name, name) == 0) return v;
+    return -1;
+}
+#endif
+
+// Whether u is v or one of v's parents. Variation 0 is in no other variation's chain: a list that names
+// it means the map as written only
+static bool VarInChain(const VarData *V, int v, int u)
+{
+    if (v == 0) return u == 0;
+    for (int w = v; w > 0; w = V->vars[w].parent)
+        if (w == u) return true;
+    return false;
+}
+
+// v's chain (its outermost parent first, v last) in a heap array of *n entries (none for v = 0); NULL
+// when out of memory
+static int *VarChain(const VarData *V, int v, int *n)
+{
+    int depth = 0;
+    for (int w = v; w > 0; w = V->vars[w].parent) depth++;
+    int *c = malloc(sizeof(int) * (size_t)(depth > 0 ? depth : 1));
+    if (!c) return NULL;
+    int k = depth;
+    for (int w = v; w > 0; w = V->vars[w].parent) c[--k] = w;
+    *n = depth;
+    return c;
+}
+
+// The presence record of statement `index` (what 0) or fog zone `index` (what 1), NULL for none
+static const VarPresence *VarPresenceOf(const VarData *V, int what, int index)
+{
+    int lo = 0, hi = V->presenceCount - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        const VarPresence *p = &V->presence[mid];
+        if (p->what == what && p->index == index) return p;
+        if (p->what < what || (p->what == what && p->index < index)) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return NULL;
+}
+
+// Whether a line with presence record p (NULL: none) is there in variation v: `only` when the list names
+// v or one of its parents, `except` when it names none of them
+static bool VarPresent(const VarData *V, const VarPresence *p, int v)
+{
+    if (!p) return true;
+    bool named = false;
+    for (int k = 0; k < p->listCount && !named; k++) named = VarInChain(V, v, V->list[p->listFirst + k]);
+    return p->kind == 1 ? named : !named;
+}
+
+// The records of statement s in variation v: its VarStmt for v, else for v's nearest parent that has one;
+// NULL: the line as written
+static const VarStmt *VarStmtOf(const VarData *V, int s, int v)
+{
+    if (v <= 0 || V->stmtCount == 0) return NULL;
+    int lo = 0, hi = V->stmtCount;             // the first record of a statement >= s
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (V->stmts[mid].stmt < s) lo = mid + 1;
+        else hi = mid;
+    }
+    for (int w = v; w > 0; w = V->vars[w].parent)
+        for (int k = lo; k < V->stmtCount && V->stmts[k].stmt == s; k++)
+            if (V->stmts[k].variation == w) return &V->stmts[k];
+    return NULL;
+}
+
+// Material m as it is in variation v: its VarMaterial for v or v's nearest parent with one; NULL: the
+// map's material
+static const VarMaterial *VarMaterialOf(const VarData *V, int m, int v)
+{
+    for (int w = v; w > 0; w = V->vars[w].parent)
+        for (int k = 0; k < V->materialCount; k++)
+            if (V->materials[k].variation == w && V->materials[k].material == m) return &V->materials[k];
+    return NULL;
+}
+
+// The heap fields of a material record (name, shader, texture paths, uniforms, samplers, paint atlas)
+static void MatFields(MS_Material *M, MatDef *D)
+{
+    free((char *)M->name);
+    free((char *)M->shader);
+    for (int k = 0; k < MAP_COUNT; k++) free(D->maps[k]);
+    for (int k = 0; k < D->uniformCount; k++) free(D->uniforms[k].name);
+    for (int k = 0; k < D->samplerCount; k++) { free(D->samplers[k].name); free(D->samplers[k].path); }
+    free(D->uniforms);
+    free(D->samplers);
+    free(D->paint);
+    *M = (MS_Material){ 0 };
+    *D = (MatDef){ 0 };
+}
+
+// A deep copy of a material record (its strings and arrays its own); false when out of memory (*M, *D
+// then hold what was copied, for MatFields)
+static bool MatCopy(MS_Material *M, MatDef *D, const MS_Material *sM, const MatDef *sD)
+{
+    *M = *sM;
+    *D = *sD;
+    M->name = NULL;
+    M->shader = NULL;
+    for (int k = 0; k < MAP_COUNT; k++) D->maps[k] = NULL;
+    D->paint = NULL;
+    D->uniforms = NULL;
+    D->samplers = NULL;
+    D->uniformCount = D->uniformCap = D->samplerCount = D->samplerCap = 0;
+    bool ok = (M->name = MS_StrDup(sM->name)) != NULL;
+    if (ok && sM->shader) ok = (M->shader = MS_StrDup(sM->shader)) != NULL;
+    for (int k = 0; ok && k < MAP_COUNT; k++) if (sD->maps[k]) ok = (D->maps[k] = MS_StrDup(sD->maps[k])) != NULL;
+    if (ok && sD->paint) ok = (D->paint = MS_StrDup(sD->paint)) != NULL;
+    ok = ok && MS_RESERVE(D->uniforms, D->uniformCap, sD->uniformCount) && MS_RESERVE(D->samplers, D->samplerCap, sD->samplerCount);
+    for (int k = 0; ok && k < sD->uniformCount; k++) {
+        D->uniforms[k] = sD->uniforms[k];
+        D->uniforms[k].name = MS_StrDup(sD->uniforms[k].name);
+        D->uniformCount = k + 1;
+        ok = D->uniforms[k].name != NULL;
+    }
+    for (int k = 0; ok && k < sD->samplerCount; k++) {
+        D->samplers[k] = sD->samplers[k];
+        D->samplers[k].name = MS_StrDup(sD->samplers[k].name);
+        D->samplers[k].path = MS_StrDup(sD->samplers[k].path);
+        D->samplerCount = k + 1;
+        ok = D->samplers[k].name && D->samplers[k].path;
+    }
+    return ok;
+}
+
+// The env key's place: its type and where its value lives in *e (*sky: its SKY_KEYS index for a
+// `sky.*` / `ambientSky.*` key, else -1; *amb: an `ambientSky.*` one). False for an unknown key.
+static bool EnvKeyLocate(EnvDef *e, const char *key, int *type, void **dst, int *sky, bool *amb)
+{
+    *sky = -1;
+    *amb = false;
+    for (int i = 0; i < COUNT(ENV_KEYS); i++)
+        if (strcmp(ENV_KEYS[i].key, key) == 0) {
+            *type = ENV_KEYS[i].type;
+            *dst = (char *)&e->env + ENV_KEYS[i].off;
+            return true;
+        }
+    for (int i = 0; i < COUNT(DEF_KEYS); i++)
+        if (strcmp(DEF_KEYS[i].key, key) == 0) {
+            *type = DEF_KEYS[i].type;
+            *dst = (char *)e + DEF_KEYS[i].off;
+            return true;
+        }
+    *amb = strncmp(key, "ambientSky.", 11) == 0;
+    if (*amb || strncmp(key, "sky.", 4) == 0) *sky = SkyKeyIndex(key + (*amb ? 11 : 4));
+    if (*sky < 0) return false;
+    *type = SKY_KEYS[*sky].type;
+    *dst = (char *)(*amb ? &e->ambient : &e->sky) + SKY_KEYS[*sky].off;
+    return true;
+}
+
+// The "set by the map" flags of an env key, as a line that sets it leaves them
+static void EnvMarkSet(EnvDef *e, const char *key, int sky, bool amb)
+{
+    if (strcmp(key, "shadow.home") == 0) e->homeSet = true;
+    if (strcmp(key, "fogCache.region") == 0) e->fogRegionSet = true;
+    if (sky >= 0 && amb) e->ambientSet |= 1u << sky;
+    if (sky >= 0 && !amb && strcmp(SKY_KEYS[sky].key, "sunDirection") == 0) e->skySunDirSet = true;
+}
+
+// An `in "<v>" env` value into *e (its key is a known one: checked when it was read)
+static void VarEnvApply(EnvDef *e, const VarEnv *x)
+{
+    int type, sky;
+    bool amb;
+    void *dst;
+    if (!EnvKeyLocate(e, x->key, &type, &dst, &sky, &amb)) return;
+    if (type == T_PATH) snprintf(dst, MS_PATH_MAX, "%s", x->path ? x->path : "");
+    else memcpy(dst, x->value, (size_t)TypeSize(type));
+    EnvMarkSet(e, x->key, sky, amb);
+}
+
+// Each variation's counts of what it changes itself (MS_Variation): env values, materials, swaps, group
+// keys, variant lines, only / except lines (one place for both inputs)
+static void VarCountAll(VarData *V)
+{
+    for (int v = 0; v < V->count; v++) {
+        MS_Variation *X = &V->vars[v];
+        X->envKeys = X->materialKeys = X->swaps = X->groupKeys = X->variants = X->onlyLines = X->exceptLines = 0;
+    }
+    for (int i = 0; i < V->envCount; i++) V->vars[V->env[i].variation].envKeys++;
+    for (int i = 0; i < V->materialCount; i++) V->vars[V->materials[i].variation].materialKeys++;
+    for (int i = 0; i < V->swapCount; i++) V->vars[V->swaps[i].variation].swaps++;
+    for (int i = 0; i < V->groupKeyCount; i++)
+        V->vars[V->groupKeys[i].variation].groupKeys += (int)((V->groupKeys[i].set & 1) + (V->groupKeys[i].set >> 1 & 1));
+    for (int i = 0; i < V->stmtCount; i++) V->vars[V->stmts[i].variation].variants++;
+    for (int i = 0; i < V->presenceCount; i++) {
+        const VarPresence *p = &V->presence[i];
+        for (int k = 0; k < p->listCount; k++) {
+            MS_Variation *X = &V->vars[V->list[p->listFirst + k]];
+            if (p->kind == 1) X->onlyLines++;
+            else X->exceptLines++;
+        }
+    }
+}
+
+// Everything a map's variations hold
+static void VarFree(VarData *V)
+{
+    for (int v = 0; v < V->count; v++) free((char *)V->vars[v].name);
+    free(V->vars);
+    free(V->stmts);
+    free(V->presence);
+    free(V->list);
+    for (int i = 0; i < V->envCount; i++) { free(V->env[i].key); free(V->env[i].path); }
+    free(V->env);
+    for (int i = 0; i < V->swapCount; i++) free(V->swaps[i].group);
+    free(V->swaps);
+    for (int i = 0; i < V->groupKeyCount; i++) free(V->groupKeys[i].group);
+    free(V->groupKeys);
+    for (int i = 0; i < V->materialCount; i++) MatFields(&V->materials[i].M, &V->materials[i].D);
+    free(V->materials);
+    free(V->boxes);
+    free(V->boxRefs);
+    free(V->boxTurn);
+    free(V->turned);
+    free(V->turnedWritten);
+    free(V->models);
+    free(V->lights);
+    free(V->shapes);
+    free(V->shapeWritten);
+    free(V->shapeHull);
+    free(V->barriers);
+    free(V->barrierWritten);
+    free(V->pivots);
+    *V = (VarData){ 0 };
+}
+
+// #endregion
+
+// ======================================================================================
 // #region Parser
 // ======================================================================================
 // The text parser exists only in editor builds: games read compiled maps (see "Compiled maps").
@@ -3189,6 +3689,15 @@ typedef struct {
     int openCount, openCap;     //   import in turn): a cycle is an import of one of them
     const MS_MapFileText *given; // a live edit's texts (MS_EditSetText): an import takes the text given
     int givenCount;             //   for its path, else reads the file
+    // Variations (region "Parser", Variations): scratch for an object line with variants (its tokens as
+    // written, the variant part, the line rebuilt for one variation, its parts), and the `in "<v>"
+    // material` lines, applied to the materials once every line is read (VarResolveMaterials)
+    Token *otok, *btok, *vsrc, *vtok;
+    int otokCap, btokCap, vsrcCap, vtokCap;
+    struct VarPart *parts;
+    int partCap;
+    struct VarMatLine *inMat;
+    int inMatCount, inMatCap;
 } Parser;
 
 // "<path>:" of map-text file `file` before a line number in a message, "" for the main file:
@@ -5204,7 +5713,7 @@ static int AddSrc(SceneData *d, const char *path, const char *fullPath, char *te
         free(f);
         return -1;
     }
-    *m = (MapSrc){ .path = p, .fullPath = f, .text = text, .textSize = size };
+    *m = (MapSrc){ .path = p, .fullPath = f, .importFile = importFile, .importLine = importLine, .text = text, .textSize = size };
     m->pub = (MS_MapFile){ .path = p, .fullPath = f, .size = size, .importFile = importFile, .importLine = importLine };
     if (!SrcSetAdd(d, d->srcCount - 1)) {
         d->srcCount--;                  // (as if never added: the text stays the caller's)
@@ -5379,14 +5888,911 @@ static bool ParseNote(Parser *P, const Placement *pl, Token *tok, int n)
     return true;
 }
 
+// --- Variations (docs/variations.md 1): `variation`, `in "<v>" …`, `only` / `except`, `variant "<v>" …`
+
+// The object lines' keywords, and per kind the keys a variant may set (for its checks and messages) and
+// how many positional numbers the line has (a light's: by its type)
+enum { OBJ_BOX, OBJ_BLOCK, OBJ_STAIRS, OBJ_WAFFLE, OBJ_BARRIER, OBJ_SHAPE, OBJ_MODEL, OBJ_LIGHT, OBJ_KINDS };
+static const char *const OBJ_NAMES[] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light" };
+static const char *const OBJ_VARY_KEYS[] = {
+    "rot material pivot", "rot material pivot", "material pivot", "material pivot", "rot pivot",
+    "shape rot material pivot", "model rot scale origin material material.N collide shadow pivot",
+    "color energy range falloff specular fogEnergy inner outer shadow depthBias slopeBias clip",
+};
+static const int OBJ_NUMBERS[] = { 6, 6, 7, 8, 6, 6, 3, 3 };
+_Static_assert(COUNT(OBJ_NAMES) == OBJ_KINDS && COUNT(OBJ_VARY_KEYS) == OBJ_KINDS && COUNT(OBJ_NUMBERS) == OBJ_KINDS,
+               "a list per object kind");
+
+// A key of a line with its values (a run of the line's tokens)
+struct VarPart { const Token *tok; int count; };
+
+// An `in "<v>" material` line, kept until every line is read: its tokens from `material` on (heap copies)
+struct VarMatLine {
+    int variation, material, line, file;
+    char **s;
+    bool *quoted;
+    int n;
+};
+
+// One `variant "<v>"…` of a line: its tokens in P->vsrc (names, then the numbers, then the keys up to
+// keyEnd)
+typedef struct { int nameFirst, nameCount, numFirst, numCount, keyFirst, keyEnd; } VarSpec;
+
+// The object kind (OBJ_*) of a keyword, -1 for none
+static int ObjKindOf(Token t)
+{
+    for (int k = 0; !t.quoted && k < OBJ_KINDS; k++)
+        if (strcmp(t.s, OBJ_NAMES[k]) == 0) return k;
+    return -1;
+}
+
+// How many values key tok[k] of an object line takes (as its kind's parser reads them; at most up to n)
+static int VarKeyValues(const Token *tok, int k, int n)
+{
+    const char *key = tok[k].s;
+    int avail = n - k - 1, c = 0;
+    if (tok[k].quoted || avail <= 0) return 0;
+    const Token *v = &tok[k + 1];
+    if (strcmp(key, "pivot") == 0) {
+        if (IsNumber(v[0])) c = 3;
+        else c = !strcmp(v[0].s, "face") ? 2 : !strcmp(v[0].s, "edge") ? 3 : !strcmp(v[0].s, "corner") ? 4 : 1;
+    } else if (strcmp(key, "collide") == 0) {
+        if (!v[0].quoted && strcmp(v[0].s, "box") == 0)
+            while (c < avail && !v[c].quoted && strcmp(v[c].s, "box") == 0) c += 7;
+        else c = 1;
+    } else if (strcmp(key, "material") == 0 || strncmp(key, "material.", 9) == 0 || strcmp(key, "model") == 0 ||
+               strcmp(key, "shape") == 0 || strcmp(key, "origin") == 0 || strcmp(key, "shadow") == 0) c = 1;
+    else if (strcmp(key, "movable") == 0) c = 0;
+    else while (c < avail && IsNumber(v[c])) c++;
+    return c < avail ? c : avail;
+}
+
+// Whether kind may set `key` in a variant (OBJ_VARY_KEYS; "material.N": material.<digits>)
+static bool VarKeyAllowed(int kind, const char *key)
+{
+    const char *list = OBJ_VARY_KEYS[kind];
+    size_t len = strlen(key);
+    for (const char *w = list; *w; ) {
+        size_t wl = strcspn(w, " ");
+        if (wl == len && strncmp(w, key, len) == 0) return true;
+        if (wl == 10 && strncmp(w, "material.N", 10) == 0 && strncmp(key, "material.", 9) == 0 && key[9] &&
+            strspn(key + 9, "0123456789") == strlen(key + 9))
+            return true;
+        w += wl;
+        while (*w == ' ') w++;
+    }
+    return false;
+}
+
+// The VK_* bit of a key a variant sets
+static unsigned VarKeyBit(int kind, const char *key)
+{
+    if (strcmp(key, "rot") == 0) return VK_ROT;
+    if (strcmp(key, "scale") == 0) return VK_SCALE;
+    if (strcmp(key, "origin") == 0) return VK_ORIGIN;
+    if (strcmp(key, "model") == 0) return VK_FILE;
+    if (strcmp(key, "shape") == 0) return VK_KIND;
+    if (strcmp(key, "collide") == 0) return VK_COLLIDE;
+    if (strcmp(key, "pivot") == 0) return VK_PIVOT;
+    if (strcmp(key, "material") == 0 || strncmp(key, "material.", 9) == 0) return VK_MATERIAL;
+    if (strcmp(key, "shadow") == 0) return VK_SHADOW;
+    if (strcmp(key, "depthBias") == 0 || strcmp(key, "slopeBias") == 0) return VK_BIAS;
+    return kind == OBJ_LIGHT ? VK_LOOK : 0;
+}
+
+// "unknown variation" for a name no `variation` line declares (before this line)
+static bool VarUnknown(Parser *P, const char *name)
+{
+    return Fail(P, "unknown variation \"%s\" (declare it with a variation line before the lines that name it)", name);
+}
+
+// `variation <n> "<name>" [parent "<p>"]` (main file only): variation n of the map, n >= 1, each once and
+// without gaps (checked after the last line: VarFinishParse); `variation 0 "<name>"` names the map as
+// written. A parent is declared before its child, with a lower number; no parent: 0.
+static bool ParseVariation(Parser *P, Token *tok, int n)
+{
+    static const char *USAGE = "variation takes a number and a name: variation 1 \"winter\" [parent \"<name>\"]";
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    if (P->cur.file != 0) return FailF(P, "variation lines belong in the main map file (%s)", d->srcs[0].path);
+    if (n != 3 && n != 5) return Fail(P, "%s", USAGE);
+    int num;
+    if (!NumI(P, tok[1], 0, MS_MAX_OBJECTS, &num)) return false;
+    if (!tok[2].quoted || !tok[2].s[0]) return Fail(P, "%s", USAGE);
+    const char *name = tok[2].s;
+
+    // The list: [0] the map as written ("base" until it is named), grown to n (unset entries: no name)
+    if (V->count == 0) {
+        char *base = MS_StrDup("base");
+        if (!base || !MS_RESERVE(V->vars, V->cap, 1)) { free(base); return Fail(P, "out of memory", NULL); }
+        V->vars[0] = (MS_Variation){ .name = base, .parent = -1 };
+        V->count = 1;
+    }
+    if (!MS_RESERVE(V->vars, V->cap, num + 1)) return Fail(P, "out of memory", NULL);
+    while (V->count <= num) V->vars[V->count++] = (MS_Variation){ 0 };
+    MS_Variation *X = &V->vars[num];
+    if (X->line > 0) return FailF(P, "variation %d is declared twice (also on line %d)", num, X->line);
+    int other = VarByName(V, name);
+    if (other >= 0 && other != num)
+        return FailF(P, "the name \"%s\" is variation %d's already (names are unique)", name, other);
+
+    // The parent
+    int parent = num == 0 ? -1 : 0;
+    if (n == 5) {
+        if (tok[3].quoted || strcmp(tok[3].s, "parent") != 0 || !tok[4].quoted) return Fail(P, "%s", USAGE);
+        if (num == 0) return Fail(P, "variation 0 is the map as written: it takes no parent", NULL);
+        parent = VarByName(V, tok[4].s);
+        if (parent < 0)
+            return Fail(P, "unknown parent \"%s\" (a parent is declared before its child)", tok[4].s);
+        if (parent == 0) return Fail(P, "no parent means variation 0: leave out parent \"%s\"", tok[4].s);
+        if (parent > num)
+            return FailF(P, "parent \"%s\" is variation %d: a parent is declared before its child, with a lower number",
+                         tok[4].s, parent);
+    }
+    char *copy;
+    if (!Dup(P, name, &copy)) return false;
+    free((char *)X->name);
+    X->name = copy;
+    X->parent = parent;
+    X->line = P->line;
+    X->file = P->cur.file;
+    return true;
+}
+
+// `only|except "<v>"…` among a line's prefixes (before its keyword): taken out of tok; the list goes to
+// d->var.list (*first, *count), *kind 1 for only, 2 for except (0: the line has neither)
+static bool TakePresence(Parser *P, Token *tok, int *n, int *kind, int *first, int *count)
+{
+    VarData *V = &P->d->var;
+    *kind = 0;
+    for (int i = 0; i < *n && !tok[i].quoted; ) {
+        const char *w = tok[i].s;
+        if (strcmp(w, "id") == 0) { i += 2; continue; }
+        if (strcmp(w, "repeat") == 0) {
+            i += 5;
+            if (i < *n && !tok[i].quoted && strcmp(tok[i].s, "from") == 0) i += 2;
+            continue;
+        }
+        if (strcmp(w, "only") != 0 && strcmp(w, "except") != 0) break;
+        if (*kind) return Fail(P, "a line takes one only or except (only and except on one line)", NULL);
+        *kind = w[0] == 'o' ? 1 : 2;
+        *first = V->listCount;
+        int j = i + 1;
+        for (; j < *n && tok[j].quoted; j++) {
+            int v = VarByName(V, tok[j].s);
+            if (v < 0) return VarUnknown(P, tok[j].s);
+            for (int k = *first; k < V->listCount; k++) {
+                int u = V->list[k];
+                if (u == v) return FailF(P, "%s names \"%s\" twice", w, tok[j].s);
+                if (VarInChain(V, v, u) || VarInChain(V, u, v))
+                    return FailF(P, "%s names \"%s\" and \"%s\", one inside the other (a list takes in a variation's "
+                                    "descendants already)", w, V->vars[u].name, tok[j].s);
+            }
+            int *slot = MS_PUSH(V->list, V->listCount, V->listCap);
+            if (!slot) return Fail(P, "out of memory", NULL);
+            *slot = v;
+        }
+        if (j == i + 1) return FailF(P, "%s takes the names of variations in double quotes: %s \"winter\" box ...", w, w);
+        *count = j - i - 1;
+        memmove(&tok[i], &tok[j], sizeof(Token) * (size_t)(*n - j));
+        *n -= j - i;
+    }
+    return true;
+}
+
+// Appends a presence record (what 0: statement `index`, 1: fog zone `index`)
+static bool AddPresence(Parser *P, int what, int index, int kind, int first, int count)
+{
+    VarPresence *p = MS_PUSH(P->d->var.presence, P->d->var.presenceCount, P->d->var.presenceCap);
+    if (!p) return Fail(P, "out of memory", NULL);
+    *p = (VarPresence){ .what = what, .index = index, .kind = kind, .listFirst = first, .listCount = count };
+    return true;
+}
+
+// `in "<v>" env <key> <value…>`: the key's value in v, read and checked as the same `env` line's
+static bool ParseInEnv(Parser *P, int v, Token *tok, int n)
+{
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    if (P->cur.file != 0) return FailF(P, "in ... env lines belong in the main map file (%s)", d->srcs[0].path);
+    if (n < 5 || tok[3].quoted) return Fail(P, "in ... env takes a key and a value: in \"winter\" env fog.density 0.01", NULL);
+    const char *key = tok[3].s;
+    if (strcmp(key, "shadow.size") == 0)
+        return Fail(P, "shadow.size can't vary: it is read once, before the renderer starts", NULL);
+    for (int i = 0; i < V->envCount; i++)
+        if (V->env[i].variation == v && strcmp(V->env[i].key, key) == 0)
+            return FailF(P, "in \"%s\" env %s is given twice (also on line %d)", V->vars[v].name, key, V->env[i].line);
+
+    // Read as an `env` line into the map's environment, taken out, the environment put back
+    EnvDef *saved = malloc(sizeof(EnvDef));
+    if (!saved) return Fail(P, "out of memory", NULL);
+    *saved = d->env;
+    bool ok = ParseEnv(P, &tok[2], n - 2);
+    VarEnv x = { .variation = v, .line = P->line, .file = P->cur.file };
+    int sky;
+    bool amb;
+    void *dst;
+    if (ok && EnvKeyLocate(&d->env, key, &x.type, &dst, &sky, &amb)) {
+        if (x.type == T_PATH) ok = (x.path = MS_StrDup(dst)) != NULL;
+        else memcpy(x.value, dst, (size_t)TypeSize(x.type));
+        ok = ok && (x.key = MS_StrDup(key)) != NULL;
+        VarEnv *slot = ok ? MS_PUSH(V->env, V->envCount, V->envCap) : NULL;
+        if (slot) *slot = x;
+        else {
+            free(x.key);
+            free(x.path);
+            ok = Fail(P, "out of memory", NULL);
+        }
+    }
+    d->env = *saved;
+    free(saved);
+    if (ok) V->vars[v].envKeys++;
+    return ok;
+}
+
+// `in "<v>" material "<m>" <key value…>`: checked now (applied to a copy of the material, then put
+// back), kept as tokens, applied with every line known (VarResolveMaterials)
+static bool ParseInMaterial(Parser *P, int v, Token *tok, int n)
+{
+    SceneData *d = P->d;
+    if (n < 5 || !tok[3].quoted) return Fail(P, "in ... material takes a material and keys: in \"winter\" material \"snow\" albedo 250 250 255", NULL);
+    int m = FindMaterial(d, tok[3].s);
+    if (m < 0) return Fail(P, "unknown material \"%s\" (define it with 'material' before the line)", tok[3].s);
+    for (int i = 4; i < n; i++)
+        if (!tok[i].quoted && (strcmp(tok[i].s, "paint") == 0 || strcmp(tok[i].s, "paint_filter") == 0 ||
+                               strcmp(tok[i].s, "paint_grid") == 0))
+            return Fail(P, "paint atlases don't vary: in ... material takes every material key but paint, paint_filter "
+                           "and paint_grid (got %s)", tok[i].s);
+
+    // The check: the keys applied to the material as it is, then the material put back
+    MS_Material saveM;
+    MatDef saveD;
+    unsigned long long h[3] = { d->matLookHash[m], d->matShapeHash[m], d->matPaintlessHash[m] };
+    if (!MatCopy(&saveM, &saveD, &d->materials[m], &d->matDefs[m])) {
+        MatFields(&saveM, &saveD);
+        return Fail(P, "out of memory", NULL);
+    }
+    bool ok = ParseMaterial(P, &tok[2], n - 2);
+    MatFields(&d->materials[m], &d->matDefs[m]);
+    d->materials[m] = saveM;
+    d->matDefs[m] = saveD;
+    d->matLookHash[m] = h[0];
+    d->matShapeHash[m] = h[1];
+    d->matPaintlessHash[m] = h[2];
+    if (!ok) return false;
+
+    // Kept: its tokens from `material` on
+    struct VarMatLine *L = MS_PUSH(P->inMat, P->inMatCount, P->inMatCap);
+    if (!L) return Fail(P, "out of memory", NULL);
+    *L = (struct VarMatLine){ .variation = v, .material = m, .line = P->line, .file = P->cur.file };
+    L->s = calloc((size_t)(n - 2), sizeof(char *));
+    L->quoted = calloc((size_t)(n - 2), sizeof(bool));
+    if (!L->s || !L->quoted) return Fail(P, "out of memory", NULL);
+    for (int i = 2; i < n; i++) {
+        if (!(L->s[i - 2] = MS_StrDup(tok[i].s))) return Fail(P, "out of memory", NULL);
+        L->quoted[i - 2] = tok[i].quoted;
+        L->n = i - 1;
+    }
+    d->var.vars[v].materialKeys++;
+    return true;
+}
+
+// `swap "<a>" "<b>"` of `in "<v>" [group "<g>"] swap …` (tok: from `swap`; group NULL: map-wide)
+static bool ParseInSwap(Parser *P, int v, const char *group, Token *tok, int n)
+{
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    if (n != 3 || !tok[1].quoted || !tok[2].quoted)
+        return Fail(P, "swap takes two materials: in \"winter\" [group \"<g>\"] swap \"<from>\" \"<to>\"", NULL);
+    int a = FindMaterial(d, tok[1].s), b = FindMaterial(d, tok[2].s);
+    if (a < 0 || b < 0) return Fail(P, "swap: unknown material \"%s\" (define it with 'material' before the line)", tok[a < 0 ? 1 : 2].s);
+    if (a == b) return Fail(P, "swap \"%s\" to itself", tok[1].s);
+    for (int i = 0; i < V->swapCount; i++) {
+        const VarSwap *s = &V->swaps[i];
+        if (s->variation == v && s->from == a && ((!group && !s->group) || (group && s->group && strcmp(group, s->group) == 0)))
+            return FailF(P, "\"%s\" is swapped twice in \"%s\"%s%s%s (also on line %d)", tok[1].s, V->vars[v].name,
+                         group ? " in group \"" : "", group ? group : "", group ? "\"" : "", s->line);
+    }
+    VarSwap x = { .variation = v, .from = a, .to = b, .line = P->line, .file = P->cur.file };
+    if (group && !(x.group = MS_StrDup(group))) return Fail(P, "out of memory", NULL);
+    VarSwap *slot = MS_PUSH(V->swaps, V->swapCount, V->swapCap);
+    if (!slot) { free(x.group); return Fail(P, "out of memory", NULL); }
+    *slot = x;
+    V->vars[v].swaps++;
+    return true;
+}
+
+// `in "<v>" group "<g>" shadow on|off` / `material "<m>"` (tok: from the key): one record per (v, g)
+static bool ParseInGroupKey(Parser *P, int v, const char *group, Token *tok, int n)
+{
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    bool shadow = strcmp(tok[0].s, "shadow") == 0;
+    if (n != 2) return Fail(P, shadow ? "in ... group ... shadow takes on or off" : "in ... group ... material takes a material name in double quotes", NULL);
+    bool on = false;
+    int m = -1;
+    if (shadow && !OnOff(P, tok[1], &on)) return false;
+    if (!shadow) {
+        if (!tok[1].quoted) return Fail(P, "in ... group ... material takes a material name in double quotes", NULL);
+        if ((m = FindMaterial(d, tok[1].s)) < 0) return Fail(P, "unknown material \"%s\" (define it with 'material' before the line)", tok[1].s);
+    }
+    unsigned bit = shadow ? 1u : 2u;
+    VarGroupKey *k = NULL;
+    for (int i = 0; i < V->groupKeyCount && !k; i++)
+        if (V->groupKeys[i].variation == v && strcmp(V->groupKeys[i].group, group) == 0) k = &V->groupKeys[i];
+    if (k && (k->set & bit))
+        return FailF(P, "in \"%s\" group \"%s\" %s is given twice (also on line %d)", V->vars[v].name, group, tok[0].s, k->line);
+    if (!k) {
+        char *g = MS_StrDup(group);
+        if (!g || !(k = MS_PUSH(V->groupKeys, V->groupKeyCount, V->groupKeyCap))) { free(g); return Fail(P, "out of memory", NULL); }
+        *k = (VarGroupKey){ .variation = v, .group = g, .material = -1, .line = P->line, .file = P->cur.file };
+    }
+    k->set |= bit;
+    if (shadow) k->shadow = on;
+    else k->material = m;
+    V->vars[v].groupKeys++;
+    return true;
+}
+
+// `in "<v>" env|material|swap|group …`: what changes in variation v (never 0: the map's own lines are 0)
+static bool ParseIn(Parser *P, Token *tok, int n)
+{
+    static const char *USAGE = "in takes a variation and what changes in it: in \"winter\" env|material|swap|group ...";
+    VarData *V = &P->d->var;
+    if (n < 3 || !tok[1].quoted) return Fail(P, "%s", USAGE);
+    int v = VarByName(V, tok[1].s);
+    if (v < 0) return VarUnknown(P, tok[1].s);
+    if (v == 0) return Fail(P, "in names a variation, not \"%s\": variation 0 is the map's own lines", tok[1].s);
+    const char *what = tok[2].quoted ? "" : tok[2].s;
+    if (strcmp(what, "env") == 0) return ParseInEnv(P, v, tok, n);
+    if (strcmp(what, "material") == 0) return ParseInMaterial(P, v, tok, n);
+    if (strcmp(what, "swap") == 0) return ParseInSwap(P, v, NULL, &tok[2], n - 2);
+    if (strcmp(what, "group") == 0) {
+        if (n < 6 || !tok[3].quoted || !tok[3].s[0])
+            return Fail(P, "in ... group takes a group and a change: in \"winter\" group \"<g>\" swap|shadow|material ...", NULL);
+        const char *key = tok[4].quoted ? "" : tok[4].s;
+        if (strcmp(key, "swap") == 0) return ParseInSwap(P, v, tok[3].s, &tok[4], n - 4);
+        if (strcmp(key, "shadow") == 0 || strcmp(key, "material") == 0) return ParseInGroupKey(P, v, tok[3].s, &tok[4], n - 4);
+        return Fail(P, "in ... group: unknown change '%s' (swap, shadow or material)", tok[4].s);
+    }
+    return Fail(P, "in: unknown change '%s' (env, material, swap or group)", tok[2].s);
+}
+
+// Takes a box's, block's, stairs', waffle's or shape's `material "<m>"` out of tok[from..*n): the line's
+// objects are drawn with m instead of the active `use` (P->cur.material: the caller puts it back)
+static bool TakeMaterialKey(Parser *P, Token *tok, int *n, int from)
+{
+    int o = from;
+    bool seen = false;
+    for (int i = from; i < *n; ) {
+        if (tok[i].quoted || strcmp(tok[i].s, "material") != 0) { tok[o++] = tok[i++]; continue; }
+        if (seen) return Fail(P, "only one material per line", NULL);
+        if (i + 1 >= *n || !tok[i + 1].quoted) return Fail(P, "material takes a material name in double quotes: material \"name\"", NULL);
+        int mi = FindMaterial(P->d, tok[i + 1].s);
+        if (mi < 0) return Fail(P, "unknown material \"%s\" (define it with 'material' before the line)", tok[i + 1].s);
+        P->cur.material = mi;
+        seen = true;
+        i += 2;
+    }
+    *n = o;
+    return true;
+}
+
+// The objects of an object line (tok[t] its keyword, its prefixes read into pl): `pivot`, `movable` and
+// a box's or shape's `material` taken out, the primitive's own parser, then the copies' pivot defs.
+// Shared by a line as written and the line rebuilt for a variation (ParseVariants).
+static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl)
+{
+    SceneData *d = P->d;
+    const char *prim = tok[t].quoted ? "" : tok[t].s;
+    PivotSpec pv;
+    bool movable;
+    if (!TakePivotKeys(P, tok, &n, t + 1, &pv, &movable)) return false;
+    if (strcmp(prim, "light") == 0) {
+        if (pv.form || movable) return Fail(P, "a light turns with its group: it takes no pivot or movable", NULL);
+        if (!NoStrings(P, tok, t + 1, n)) return false;
+        return ParseLight(P, &tok[t + 1], n - t - 1, pl);
+    }
+    bool ok;
+    if (strcmp(prim, "model") == 0) ok = ParseModel(P, &tok[t + 1], n - t - 1, pl);
+    else {
+        int use = P->cur.material;
+        bool barrier = strcmp(prim, "barrier") == 0;
+        ok = (barrier || TakeMaterialKey(P, tok, &n, t + 1)) && NoStrings(P, tok, 0, n);
+        if (ok && barrier) ok = ParseBarrier(P, &tok[t + 1], n - t - 1, pl);
+        else if (ok && strcmp(prim, "shape") == 0) ok = ParseShape(P, &tok[t + 1], n - t - 1, pl);
+        else if (ok) {
+            int i = 0;
+            while (i < COUNT(PRIMS) && strcmp(prim, PRIMS[i].name) != 0) i++;
+            if (i == COUNT(PRIMS)) {
+                P->cur.material = use;
+                return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
+                               "material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or "
+                               "repeat)", prim);
+            }
+            ok = ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, pl);
+        }
+        P->cur.material = use;
+    }
+    if (ok && (pv.form || movable)) {
+        d->pivotData = true;
+        ok = AddPivotDefs(P, pl, &pv, movable);
+    }
+    return ok;
+}
+
+// The object records' counts (what a line made: the counts after it minus before)
+typedef struct { int box, turned, model, light, shape, barrier, pivot, colliders; } ObjCounts;
+
+static ObjCounts CountsOf(const SceneData *d)
+{
+    return (ObjCounts){ d->boxCount, d->turnedCount, d->modelCount, d->lightCount, d->shapeCount, d->barrierCount,
+                        d->pivotDefCount, d->modelColliderCount };
+}
+
+// Moves the records a variant's parse appended (after *c) from the map's arrays into the variations'
+// (s: their ranges), and puts the map's counts back
+static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
+{
+    VarData *V = &d->var;
+    int nb = d->boxCount - c->box, nm = d->modelCount - c->model, nl = d->lightCount - c->light;
+    int ns = d->shapeCount - c->shape, na = d->barrierCount - c->barrier, np = d->pivotDefCount - c->pivot;
+    if (!MS_RESERVE(V->boxes, V->boxCap, V->boxCount + nb) || !MS_RESERVE(V->boxRefs, V->boxRefCap, V->boxCount + nb) ||
+        !MS_RESERVE(V->boxTurn, V->boxTurnCap, V->boxCount + nb) ||
+        !MS_RESERVE(V->turned, V->turnedCap, V->turnedCount + nb) ||
+        !MS_RESERVE(V->turnedWritten, V->turnedWrittenCap, V->turnedCount + nb) ||
+        !MS_RESERVE(V->models, V->modelCap, V->modelCount + nm) || !MS_RESERVE(V->lights, V->lightCap, V->lightCount + nl) ||
+        !MS_RESERVE(V->shapes, V->shapeCap, V->shapeCount + ns) ||
+        !MS_RESERVE(V->shapeWritten, V->shapeWrittenCap, V->shapeCount + ns) ||
+        !MS_RESERVE(V->shapeHull, V->shapeHullCap, V->shapeCount + ns) ||
+        !MS_RESERVE(V->barriers, V->barrierCap, V->barrierCount + na) ||
+        !MS_RESERVE(V->barrierWritten, V->barrierWrittenCap, V->barrierCount + na) ||
+        !MS_RESERVE(V->pivots, V->pivotCap, V->pivotCount + np))
+        return false;
+    s->first[VR_BOX] = V->boxCount;
+    for (int i = c->box; i < d->boxCount; i++) {
+        int t = d->boxTurned ? d->boxTurned[i] : -1;
+        V->boxes[V->boxCount] = d->boxes[i];
+        V->boxRefs[V->boxCount] = d->boxRefs[i];
+        V->boxTurn[V->boxCount++] = t >= 0 ? V->turnedCount : -1;
+        if (t >= 0) {
+            V->turned[V->turnedCount] = d->turned[t];
+            V->turnedWritten[V->turnedCount++] = d->turnedWritten[t];
+        }
+    }
+    s->first[VR_MODEL] = V->modelCount;
+    for (int i = c->model; i < d->modelCount; i++) V->models[V->modelCount++] = d->models[i];
+    s->first[VR_LIGHT] = V->lightCount;
+    for (int i = c->light; i < d->lightCount; i++) V->lights[V->lightCount++] = d->lights[i];
+    s->first[VR_SHAPE] = V->shapeCount;
+    for (int i = c->shape; i < d->shapeCount; i++) {
+        V->shapes[V->shapeCount] = d->shapes[i];
+        V->shapeWritten[V->shapeCount] = d->shapeWritten[i];
+        V->shapeHull[V->shapeCount++] = d->shapeHull[i];
+    }
+    s->first[VR_BARRIER] = V->barrierCount;
+    for (int i = c->barrier; i < d->barrierCount; i++) {
+        V->barriers[V->barrierCount] = d->barriers[i];
+        V->barrierWritten[V->barrierCount++] = d->barrierWritten[i];
+    }
+    s->first[VR_PIVOT] = V->pivotCount;
+    for (int i = c->pivot; i < d->pivotDefCount; i++) V->pivots[V->pivotCount++] = d->pivotDefs[i];
+    int count[VR_COUNT] = { nb, nm, nl, ns, na, np };
+    memcpy(s->count, count, sizeof(count));
+    d->boxCount = c->box;
+    d->turnedCount = c->turned;
+    d->modelCount = c->model;
+    d->modelColliderCount = c->colliders;
+    d->lightCount = c->light;
+    d->shapeCount = c->shape;
+    d->barrierCount = c->barrier;
+    d->pivotDefCount = c->pivot;
+    return true;
+}
+
+// Splits an object line tok[0..n) (tok[t] its keyword) into its head (a shape's kind, a model's file, a
+// light's type: *head, NULL for none), its positional numbers (nums, *numCount; *need: how many the kind
+// has) and its keys with their values (P->parts, *partCount)
+static bool VarSplitLine(Parser *P, int kind, const Token *tok, int n, int t, const Token **head, Token *nums,
+                         int *numCount, int *need, int *partCount)
+{
+    int i = t + 1;
+    *head = NULL;
+    *numCount = *partCount = 0;
+    *need = OBJ_NUMBERS[kind];
+    if (kind == OBJ_SHAPE || kind == OBJ_MODEL || kind == OBJ_LIGHT) {
+        if (i < n) *head = &tok[i];
+        i++;
+        if (kind == OBJ_LIGHT && *head && strcmp((*head)->s, "spot") == 0) *need = 6;
+    }
+    while (i < n) {
+        if (*numCount < *need && IsNumber(tok[i])) { nums[(*numCount)++] = tok[i++]; continue; }
+        int c = VarKeyValues(tok, i, n);
+        struct VarPart *p = MS_RESERVE(P->parts, P->partCap, *partCount + 1) ? &P->parts[(*partCount)++] : NULL;
+        if (!p) return Fail(P, "out of memory", NULL);
+        *p = (struct VarPart){ &tok[i], 1 + c };
+        i += 1 + c;
+    }
+    return true;
+}
+
+// The `variant "<v>"…` part of an object line (P->vsrc[0..vn)) into specs (*specs, heap, *count), checked:
+// the names known (not 0, each once on the line), all the kind's numbers or none, only the keys a variant
+// of the kind may set (`no <key>` too)
+static bool VarSpecs(Parser *P, int kind, int need, int vn, VarSpec **specs, int *count)
+{
+    VarData *V = &P->d->var;
+    const Token *s = P->vsrc;
+    int cap = 0;
+    *specs = NULL;
+    *count = 0;
+    for (int i = 0; i < vn; ) {
+        // `variant` and its names
+        VarSpec x = { .nameFirst = i + 1 };
+        int j = i + 1;
+        while (j < vn && s[j].quoted) {
+            int v = VarByName(V, s[j].s);
+            if (v < 0) return VarUnknown(P, s[j].s);
+            if (v == 0) return Fail(P, "variant names a variation, not \"%s\": variation 0 is the line as written", s[j].s);
+            for (int k = 0; k < *count; k++)
+                for (int q = 0; q < (*specs)[k].nameCount; q++)
+                    if (strcmp(s[(*specs)[k].nameFirst + q].s, s[j].s) == 0) return Fail(P, "two variants of \"%s\" on one line", s[j].s);
+            for (int q = x.nameFirst; q < j; q++)
+                if (strcmp(s[q].s, s[j].s) == 0) return Fail(P, "two variants of \"%s\" on one line", s[j].s);
+            j++;
+        }
+        x.nameCount = j - x.nameFirst;
+        if (x.nameCount == 0)
+            return Fail(P, "variant takes the names of variations in double quotes: variant \"winter\" <numbers or keys>", NULL);
+
+        // The numbers: all of them or none
+        x.numFirst = j;
+        while (j < vn && IsNumber(s[j])) j++;
+        x.numCount = j - x.numFirst;
+        if (x.numCount != 0 && x.numCount != need)
+            return FailF(P, "variant \"%s\": a %s line has %d numbers, the variant gives %d (give all of them, or none)",
+                         s[x.nameFirst].s, OBJ_NAMES[kind], need, x.numCount);
+
+        // The keys, up to the next `variant`
+        x.keyFirst = j;
+        while (j < vn && (s[j].quoted || strcmp(s[j].s, "variant") != 0)) {
+            const char *k = s[j].s;
+            bool no = !s[j].quoted && strcmp(k, "no") == 0;
+            if (no) {
+                if (j + 1 >= vn) return Fail(P, "no takes the key to remove: variant \"winter\" no clip", NULL);
+                k = s[++j].s;
+            }
+            if (s[j].quoted) return Fail(P, "variant: expected a key, got the string \"%s\"", k);
+            if (strcmp(k, "id") == 0 || strcmp(k, "repeat") == 0 || strcmp(k, "group") == 0 || strcmp(k, "movable") == 0)
+                return Fail(P, "variant: %s can't vary (an object's id, repeat, group and movable are the same in every variation)", k);
+            int other = ObjKindOf(s[j]);
+            if (other >= 0 && !VarKeyAllowed(kind, k))
+                return FailF(P, "variant: a %s line can't become a %s (write two lines with only / except)", OBJ_NAMES[kind], k);
+            if (!VarKeyAllowed(kind, k))
+                return FailF(P, "variant: '%s' is not a key a %s line can vary (%s)", k, OBJ_NAMES[kind], OBJ_VARY_KEYS[kind]);
+            if (no && (strcmp(k, "model") == 0 || strcmp(k, "shape") == 0))
+                return FailF(P, "variant: no %s: a %s line always has one", k, OBJ_NAMES[kind]);
+            j += no ? 1 : 1 + VarKeyValues(s, j, vn);
+        }
+        x.keyEnd = j;
+        VarSpec *slot = MS_RESERVE(*specs, cap, *count + 1) ? &(*specs)[(*count)++] : NULL;
+        if (!slot) return Fail(P, "out of memory", NULL);
+        *slot = x;
+        i = j;
+    }
+    return true;
+}
+
+// The line (P->btok[0..bn), keyword at t) rebuilt for variation v: the variants of v's chain applied in
+// turn (numbers replaced; a key replaced, added or removed; a model's file, a shape's kind) into
+// P->vtok (*vn tokens); *keys: the VK_* bits they set
+static bool VarBuildLine(Parser *P, int kind, int bn, int t, const VarSpec *specs, int specCount, int v, int *vn,
+                         unsigned *keys)
+{
+    VarData *V = &P->d->var;
+    const Token *head;
+    Token nums[8];
+    int numCount, need, parts;
+    if (!VarSplitLine(P, kind, P->btok, bn, t, &head, nums, &numCount, &need, &parts)) return false;
+    Token headTok = head ? *head : (Token){ 0 };
+    int depth;
+    int *chain = VarChain(V, v, &depth);
+    if (!chain) return Fail(P, "out of memory", NULL);
+    *keys = 0;
+    for (int c = 0; c < depth; c++) {
+        const VarSpec *x = NULL;
+        for (int k = 0; k < specCount && !x; k++)
+            for (int q = 0; q < specs[k].nameCount && !x; q++)
+                if (VarByName(V, P->vsrc[specs[k].nameFirst + q].s) == chain[c]) x = &specs[k];
+        if (!x) continue;
+        const Token *s = P->vsrc;
+        if (x->numCount) {
+            for (int q = 0; q < x->numCount; q++) nums[q] = s[x->numFirst + q];
+            numCount = x->numCount;
+            *keys |= VK_NUMBERS;
+        }
+        for (int j = x->keyFirst; j < x->keyEnd; ) {
+            bool no = strcmp(s[j].s, "no") == 0 && !s[j].quoted;
+            const Token *k = &s[no ? j + 1 : j];
+            int values = no ? 0 : VarKeyValues(s, j, x->keyEnd);
+            *keys |= VarKeyBit(kind, k->s);
+            if (!no && ((kind == OBJ_MODEL && strcmp(k->s, "model") == 0) || (kind == OBJ_SHAPE && strcmp(k->s, "shape") == 0))) {
+                if (values > 0) headTok = s[j + 1];
+                j += 1 + values;
+                continue;
+            }
+            // Every part of the key goes; a set one comes back in the first one's place (or at the end)
+            int at = -1, o = 0;
+            for (int p = 0; p < parts; p++) {
+                if (strcmp(P->parts[p].tok[0].s, k->s) == 0) { if (at < 0) at = o; continue; }
+                P->parts[o++] = P->parts[p];
+            }
+            parts = o;
+            if (!no) {
+                if (!MS_RESERVE(P->parts, P->partCap, parts + 1)) { free(chain); return Fail(P, "out of memory", NULL); }
+                if (at < 0) at = parts;
+                memmove(&P->parts[at + 1], &P->parts[at], sizeof(struct VarPart) * (size_t)(parts - at));
+                P->parts[at] = (struct VarPart){ &s[j], 1 + values };
+                parts++;
+            }
+            j += no ? 2 : 1 + values;
+        }
+    }
+    free(chain);
+
+    // The tokens: the prefixes, the keyword, the head, the numbers, the keys
+    int total = t + 1 + (head ? 1 : 0) + numCount;
+    for (int p = 0; p < parts; p++) total += P->parts[p].count;
+    if (!MS_RESERVE(P->vtok, P->vtokCap, total)) return Fail(P, "out of memory", NULL);
+    int o = 0;
+    for (int i = 0; i <= t; i++) P->vtok[o++] = P->btok[i];
+    if (head) P->vtok[o++] = headTok;
+    for (int i = 0; i < numCount; i++) P->vtok[o++] = nums[i];
+    for (int p = 0; p < parts; p++)
+        for (int i = 0; i < P->parts[p].count; i++) P->vtok[o++] = P->parts[p].tok[i];
+    *vn = o;
+    return true;
+}
+
+// The variants of the object line just parsed (P->cur.prim; its tokens without them in P->btok[0..bn),
+// keyword at t; the variant part in P->vsrc[0..vn); `made`: the counts before its records, `pres`: its
+// only / except or NULL): per variation it names, the line rebuilt and parsed again, its records moved
+// into the variations' (one VarStmt each, in variation order). Each must make as many objects of each
+// kind as the line.
+static bool ParseVariants(Parser *P, int kind, int bn, int t, int vn, const Placement *pl, const ObjCounts *made,
+                          const VarPresence *pres)
+{
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    ObjCounts base = CountsOf(d);
+    int lineMade[VR_COUNT - 1] = { base.box - made->box, base.model - made->model, base.light - made->light,
+                                   base.shape - made->shape, base.barrier - made->barrier };
+    int need = OBJ_NUMBERS[kind];
+    if (kind == OBJ_LIGHT && bn > t + 1 && strcmp(P->btok[t + 1].s, "spot") == 0) need = 6;
+    VarSpec *specs;
+    int specCount;
+    bool ok = VarSpecs(P, kind, need, vn, &specs, &specCount);
+
+    // The variations named, in number order
+    for (int v = 1; ok && v < V->count; v++) {
+        bool named = false;
+        for (int k = 0; k < specCount && !named; k++)
+            for (int q = 0; q < specs[k].nameCount && !named; q++)
+                named = VarByName(V, P->vsrc[specs[k].nameFirst + q].s) == v;
+        if (!named) continue;
+        if (!VarPresent(V, pres, v)) {
+            ok = Fail(P, "variant \"%s\": the line is not there in it (its only / except leaves it out)", V->vars[v].name);
+            break;
+        }
+        int n2;
+        VarStmt s = { .variation = v, .stmt = P->cur.prim, .line = P->line, .file = P->cur.file };
+        ok = VarBuildLine(P, kind, bn, t, specs, specCount, v, &n2, &s.keys);
+        ObjCounts before = CountsOf(d);
+        P->cur.copy = P->cur.part = 0;
+        ok = ok && ParseObject(P, P->vtok, n2, t, pl);
+        if (!ok) break;
+        ObjCounts after = CountsOf(d);
+        int got[VR_COUNT - 1] = { after.box - before.box, after.model - before.model, after.light - before.light,
+                                  after.shape - before.shape, after.barrier - before.barrier };
+        static const char *const WHAT[] = { "boxes", "models", "lights", "shapes", "barriers" };
+        for (int k = 0; ok && k < VR_COUNT - 1; k++)
+            if (got[k] != lineMade[k])
+                ok = FailF(P, "variant \"%s\" makes %d %s, the line %d (a variant keeps the line's objects: a stairs its "
+                              "steps, a waffle its fins and ledges)", V->vars[v].name, got[k], WHAT[k], lineMade[k]);
+        if (ok && !VarTakeRecords(d, &before, &s)) ok = Fail(P, "out of memory", NULL);
+        VarStmt *slot = ok ? MS_PUSH(V->stmts, V->stmtCount, V->stmtCap) : NULL;
+        if (ok && !slot) ok = Fail(P, "out of memory", NULL);
+        if (slot) *slot = s;
+        V->vars[v].variants++;
+    }
+    free(specs);
+    return ok;
+}
+
+// After the last line: no gaps in the variations' numbers, the presence records sorted, the groups the
+// `in … group` lines name exist and have objects their keys reach, the counts per variation, and the
+// materials of each variation (VarResolveMaterials)
+static bool VarResolveMaterials(Parser *P);
+
+static int ComparePresence(const void *pa, const void *pb)
+{
+    const VarPresence *a = pa, *b = pb;
+    if (a->what != b->what) return a->what < b->what ? -1 : 1;
+    return (a->index > b->index) - (a->index < b->index);
+}
+
+static bool VarFinishParse(Parser *P)
+{
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    if (V->count == 0) return true;
+    P->path = d->srcPath;
+    for (int v = 1; v < V->count; v++)
+        if (!V->vars[v].name) {
+            int at = 0;
+            for (int w = v + 1; w < V->count && !at; w++) at = V->vars[w].line;
+            P->line = at;
+            return FailF(P, "variation %d is missing (variations are numbered 1, 2, 3 ... without gaps)", v);
+        }
+    if (V->presenceCount > 0) qsort(V->presence, (size_t)V->presenceCount, sizeof(VarPresence), ComparePresence);
+
+    // The groups `in … group` names: one exists, and has something its key reaches
+    for (int pass = 0; pass < 2; pass++) {
+        int count = pass == 0 ? V->swapCount : V->groupKeyCount;
+        for (int i = 0; i < count; i++) {
+            const char *g = pass == 0 ? V->swaps[i].group : V->groupKeys[i].group;
+            if (!g) continue;
+            int variation = pass == 0 ? V->swaps[i].variation : V->groupKeys[i].variation;
+            P->path = SrcName(d, pass == 0 ? V->swaps[i].file : V->groupKeys[i].file);
+            P->line = pass == 0 ? V->swaps[i].line : V->groupKeys[i].line;
+            bool found = false, lit = false, drawn = false;
+            for (int k = 0; k < d->groupCount && !found; k++) found = strcmp(d->groups[k], g) == 0;
+            if (!found) return FailF(P, "in \"%s\" group \"%s\": no group has that name", V->vars[variation].name, g);
+            if (pass == 0) continue;
+            #define IN_G(r) ((r).group >= 0 && strcmp(d->groups[(r).group], g) == 0)
+            for (int k = 0; k < d->modelCount && !lit; k++) lit = IN_G(d->models[k].ref);
+            drawn = lit;
+            for (int k = 0; k < d->lightCount && !lit; k++) lit = IN_G(d->lights[k].ref);
+            for (int k = 0; k < d->boxCount && !drawn; k++) drawn = IN_G(d->boxRefs[k]);
+            for (int k = 0; k < d->shapeCount && !drawn; k++) drawn = IN_G(d->shapes[k].ref);
+            #undef IN_G
+            if ((V->groupKeys[i].set & 1) && !lit)
+                return FailF(P, "in \"%s\" group \"%s\" shadow: the group has no model or light line (boxes and shapes "
+                                "cast shadows by their material: swap it, or change it with in ... material)",
+                             V->vars[variation].name, g);
+            if ((V->groupKeys[i].set & 2) && !drawn)
+                return FailF(P, "in \"%s\" group \"%s\" material: the group has no box, shape or model line",
+                             V->vars[variation].name, g);
+        }
+    }
+    P->path = d->srcPath;
+    P->line = 0;
+    if (!VarResolveMaterials(P) || !VarMaterialOrder(d)) return false;
+    VarCountAll(V);
+    return true;
+}
+
+static int CompareVarMaterials(const void *pa, const void *pb)
+{
+    const VarMaterial *a = pa, *b = pb;
+    if (a->variation != b->variation) return a->variation < b->variation ? -1 : 1;
+    return (a->material > b->material) - (a->material < b->material);
+}
+
+// Each material in each variation that gives it keys itself: the map's material with the `in … material`
+// keys of the variation's chain applied in order (parents first, each in map order), as a whole record
+static bool VarResolveMaterials(Parser *P)
+{
+    SceneData *d = P->d;
+    VarData *V = &d->var;
+    for (int i = 0; i < P->inMatCount; i++) {
+        const struct VarMatLine *L0 = &P->inMat[i];
+        int v = L0->variation, m = L0->material;
+        bool done = false;
+        for (int k = 0; k < V->materialCount && !done; k++) done = V->materials[k].variation == v && V->materials[k].material == m;
+        if (done) continue;
+
+        // The map's material kept aside, the keys applied to it in place, the result taken, the material put back
+        MS_Material saveM;
+        MatDef saveD;
+        unsigned long long h[3] = { d->matLookHash[m], d->matShapeHash[m], d->matPaintlessHash[m] };
+        bool ok = MatCopy(&saveM, &saveD, &d->materials[m], &d->matDefs[m]);
+        int depth = 0;
+        int *chain = ok ? VarChain(V, v, &depth) : NULL;
+        ok = ok && chain;
+        if (!ok) Fail(P, "out of memory", NULL);
+        for (int c = 0; ok && c < depth; c++)
+            for (int j = 0; ok && j < P->inMatCount; j++) {
+                const struct VarMatLine *L = &P->inMat[j];
+                if (L->variation != chain[c] || L->material != m) continue;
+                ok = MS_RESERVE(P->vtok, P->vtokCap, L->n);
+                if (!ok) { Fail(P, "out of memory", NULL); break; }
+                for (int q = 0; q < L->n; q++) P->vtok[q] = (Token){ L->s[q], L->quoted[q] };
+                P->path = SrcName(d, L->file);
+                P->line = L->line;
+                ok = ParseMaterial(P, P->vtok, L->n);
+            }
+        free(chain);
+        VarMaterial *slot = ok ? MS_PUSH(V->materials, V->materialCount, V->materialCap) : NULL;
+        if (ok && !slot) ok = Fail(P, "out of memory", NULL);
+        if (slot) *slot = (VarMaterial){ .variation = v, .material = m, .line = L0->line, .file = L0->file,
+                                         .M = d->materials[m], .D = d->matDefs[m] };
+        else MatFields(&d->materials[m], &d->matDefs[m]);
+        d->materials[m] = saveM;
+        d->matDefs[m] = saveD;
+        d->matLookHash[m] = h[0];
+        d->matShapeHash[m] = h[1];
+        d->matPaintlessHash[m] = h[2];
+        if (!ok) return false;
+    }
+    if (V->materialCount > 0) qsort(V->materials, (size_t)V->materialCount, sizeof(VarMaterial), CompareVarMaterials);
+    P->path = d->srcPath;
+    P->line = 0;
+    return true;
+}
+
+// The parser's variation scratch (ParseScene frees it with the parser)
+static void VarParserFree(Parser *P)
+{
+    for (int i = 0; i < P->inMatCount; i++) {
+        for (int q = 0; q < P->inMat[i].n; q++) free(P->inMat[i].s[q]);
+        free(P->inMat[i].s);
+        free(P->inMat[i].quoted);
+    }
+    free(P->inMat);
+    free(P->otok);
+    free(P->btok);
+    free(P->vsrc);
+    free(P->vtok);
+    free(P->parts);
+}
+
+// Whether a line has a token of the variations' prefixes or suffix (only, except, variant), so the rest
+// of the parser takes it apart; lines without one take the path they took before variations
+static bool VarWords(const Token *tok, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!tok[i].quoted && (strcmp(tok[i].s, "only") == 0 || strcmp(tok[i].s, "except") == 0 || strcmp(tok[i].s, "variant") == 0))
+            return true;
+    return false;
+}
+
 // One statement (already tokenized, at least one token)
 static bool ParseStatement(Parser *P, Token *tok, int n)
 {
     SceneData *d = P->d;
+    // Variations: `only` / `except` among the prefixes come out first (the hashes and the statement key
+    // take the line as written: htok)
+    const Token *htok = tok;
+    int hn = n, pres = 0, presFirst = 0, presCount = 0;
+    bool varWords = VarWords(tok, n);
+    if (varWords) {
+        if (!MS_RESERVE(P->otok, P->otokCap, n)) return Fail(P, "out of memory", NULL);
+        memcpy(P->otok, tok, sizeof(Token) * (size_t)n);
+        htok = P->otok;
+        if (!TakePresence(P, tok, &n, &pres, &presFirst, &presCount)) return false;
+        if (n == 0) return Fail(P, "only / except: missing the line after them", NULL);
+    }
     const char *kw = tok[0].quoted ? "" : tok[0].s;
     if (strcmp(kw, "monolith") == 0 || strcmp(kw, "material") == 0 || strcmp(kw, "env") == 0 || strcmp(kw, "import") == 0 ||
-        strcmp(kw, "fogzone") == 0)
-        HashLook(d, tok, n);
+        strcmp(kw, "fogzone") == 0 || strcmp(kw, "variation") == 0 || strcmp(kw, "in") == 0)
+        HashLook(d, htok, hn);
+    if (varWords) {
+        // Only object lines take a variant; only those and fog zones take only / except
+        int t = 0;
+        while (t < n && !tok[t].quoted && (strcmp(tok[t].s, "id") == 0 || strcmp(tok[t].s, "repeat") == 0)) {
+            t += strcmp(tok[t].s, "id") == 0 ? 2 : 5;
+            if (t < n && !tok[t].quoted && strcmp(tok[t].s, "from") == 0) t += 2;
+        }
+        bool object = t < n && ObjKindOf(tok[t]) >= 0;
+        bool variant = false;
+        for (int i = 0; i < n; i++) variant = variant || (!tok[i].quoted && strcmp(tok[i].s, "variant") == 0);
+        if (pres && !object && strcmp(kw, "fogzone") != 0)
+            return Fail(P, "only and except are for object lines and fogzone lines (box, block, stairs, waffle, barrier, "
+                           "shape, model, light, fogzone)", NULL);
+        if (variant && !object)
+            return Fail(P, "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light)", NULL);
+    }
 
     if (strcmp(kw, "monolith") == 0) {
         if (P->sawStatement) return Fail(P, "the format line 'monolith N' must be the first statement", NULL);
@@ -5418,7 +6824,12 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
         return true;
     }
     if (strcmp(kw, "env") == 0) return ParseEnv(P, tok, n);
-    if (strcmp(kw, "fogzone") == 0) return ParseFogZone(P, tok, n);
+    if (strcmp(kw, "fogzone") == 0) {
+        int z = d->fogZoneCount;
+        return ParseFogZone(P, tok, n) && (!pres || AddPresence(P, 1, z, pres, presFirst, presCount));
+    }
+    if (strcmp(kw, "variation") == 0) return ParseVariation(P, tok, n);
+    if (strcmp(kw, "in") == 0) return ParseIn(P, tok, n);
     if (strcmp(kw, "paint") == 0) return ParsePaint(P, tok, n);
     if (strcmp(kw, "spawn") == 0) {
         float v[5] = { 0 };
@@ -5460,38 +6871,25 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
     if (strcmp(prim, "group") == 0) return ParseGroup(P, &pl, &tok[t], n - t);
     if (strcmp(prim, "note") == 0) return ParseNote(P, &pl, &tok[t], n - t);     // (no statement: no object)
     P->cur.prim = P->prim++;
-    if (!AddStatement(P, &pl, tok, n)) return false;     // (its key from the whole line, pivot included)
+    if (!AddStatement(P, &pl, htok, hn)) return false;     // (its key from the whole line, pivot and variants included)
     P->cur.copy = P->cur.part = 0;
+    if (!varWords) return ParseObject(P, tok, n, t, &pl);
 
-    // `pivot …` and `movable` (docs/movable-objects.md 1), taken out before the primitive's own keys
-    PivotSpec pv;
-    bool movable;
-    if (!TakePivotKeys(P, tok, &n, t + 1, &pv, &movable)) return false;
-    bool ok;
-    if (strcmp(prim, "light") == 0) {
-        if (pv.form || movable) return Fail(P, "a light turns with its group: it takes no pivot or movable", NULL);
-        if (!NoStrings(P, tok, t + 1, n)) return false;
-        return ParseLight(P, &tok[t + 1], n - t - 1, &pl);
-    }
-    if (strcmp(prim, "model") == 0) ok = ParseModel(P, &tok[t + 1], n - t - 1, &pl);
-    else {
-        if (!NoStrings(P, tok, 0, n)) return false;
-        if (strcmp(prim, "barrier") == 0) ok = ParseBarrier(P, &tok[t + 1], n - t - 1, &pl);
-        else if (strcmp(prim, "shape") == 0) ok = ParseShape(P, &tok[t + 1], n - t - 1, &pl);
-        else {
-            int i = 0;
-            while (i < COUNT(PRIMS) && strcmp(prim, PRIMS[i].name) != 0) i++;
-            if (i == COUNT(PRIMS))
-                return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                               "material, use, env, fogzone, paint, import, spawn, viewpoint, note, id or repeat)", prim);
-            ok = ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, &pl);
-        }
-    }
-    if (ok && (pv.form || movable)) {
-        d->pivotData = true;
-        ok = AddPivotDefs(P, &pl, &pv, movable);
-    }
-    return ok;
+    // A line with variation data: its variant part taken out (everything from the first `variant`), the
+    // line as written kept for the variants (P->btok), parsed, then each variant
+    int vn = 0, kind = ObjKindOf(tok[t]);
+    for (int i = t + 1; i < n && !vn; i++)
+        if (!tok[i].quoted && strcmp(tok[i].s, "variant") == 0) vn = n - i;
+    if (!MS_RESERVE(P->vsrc, P->vsrcCap, vn > 0 ? vn : 1) || !MS_RESERVE(P->btok, P->btokCap, n)) return Fail(P, "out of memory", NULL);
+    memcpy(P->vsrc, tok + n - vn, sizeof(Token) * (size_t)vn);
+    n -= vn;
+    memcpy(P->btok, tok, sizeof(Token) * (size_t)n);
+    int bn = n;
+    ObjCounts made = CountsOf(d);
+    if (!ParseObject(P, tok, n, t, &pl)) return false;
+    VarPresence line = { .what = 0, .index = P->cur.prim, .kind = pres, .listFirst = presFirst, .listCount = presCount };
+    if (pres && !AddPresence(P, 0, P->cur.prim, pres, presFirst, presCount)) return false;
+    return vn == 0 || ParseVariants(P, kind, bn, t, vn, &pl, &made, pres ? &line : NULL);
 }
 
 // The lines of one map-text file (P->cur.file), each statement parsed in turn
@@ -5534,7 +6932,7 @@ static bool ParseText(Parser *P, const char *text, int size)
     P->line = 0;
     if (P->d->boxCount == 0 && P->d->modelCount == 0 && P->d->shapeCount == 0)
         return Fail(P, "map is empty (no boxes, models or shapes)", NULL);
-    return ResolvePaintEntities(P);
+    return ResolvePaintEntities(P) && VarFinishParse(P);
 }
 
 #endif
@@ -5557,7 +6955,7 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          16         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          17         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
 #define CM_MAX_ENV          4096        // env records (the key tables have ~120 keys)
@@ -5787,12 +7185,68 @@ typedef struct {
     float point[3];
 } CmPivot;
 
+// --- Variations (sections 25-39; all empty for a map without variations). The map as written is in the
+// sections above; these hold what differs (VarData): the variants resolved, the rest as rules.
+
+// A variation (record i is variation i: [0] the map as written, its name "base" unless the map names
+// it, parent -1, line 0 when unnamed): its name, the variation it is declared in (0 for a top-level one,
+// always lower than i), its `variation` line
+typedef struct {
+    uint32_t name;
+    int32_t parent, line, file;
+} CmVariation;
+
+// An `in "<v>" env` value: the env record of section 14 with its variation and line
+typedef struct {
+    uint32_t variation;
+    CmEnv env;
+    int32_t line, file;
+} CmVarEnv;
+
+// A material in a variation: the record of section 4 with the variation's chain of `in … material` keys
+// applied (its uniforms and samplers follow the map's in sections 5 and 6); line: its first such line
+typedef struct {
+    uint32_t variation, material;
+    int32_t line, file;
+    CmMaterial m;
+} CmVarMaterial;
+
+// An `in "<v>" [group "<g>"] swap "<from>" "<to>"`: group a group name's string, CM_NONE map-wide
+typedef struct {
+    uint32_t variation, group, from, to;
+    int32_t line, file;
+} CmVarSwap;
+
+// `in "<v>" group "<g>" shadow|material`: set bit 0 shadow (on: shadow 1), bit 1 material (else -1)
+typedef struct {
+    uint32_t variation, group, set, shadow;
+    int32_t material, line, file;
+} CmVarGroupKey;
+
+// `only` / `except` (kind 1 / 2) on statement `index` (what 0) or fog zone `index` (what 1): the
+// variations in section 26's [listFirst, listFirst + listCount)
+typedef struct {
+    uint32_t what, index, kind, listFirst, listCount;
+} CmVarPresence;
+
+// A statement's records in a variation: per kind (box, model, light, shape, barrier, pivot) its range in
+// sections 33-38, consecutive in their order; keys: the VK_* bits its variants set; line: the line's
+typedef struct {
+    uint32_t variation, stmt;
+    uint32_t first[VR_COUNT], count[VR_COUNT];
+    uint32_t keys;
+    int32_t line, file;
+} CmVarStmt;
+
 // The section ids, in file order (an id is also the section's place in the section table)
 enum {
     CM_STRINGS = 1, CM_BOXES, CM_GROUPS, CM_MATERIALS, CM_UNIFORMS, CM_SAMPLERS, CM_LIGHTS, CM_VIEWPOINTS,
     CM_MODEL_FILES, CM_MODELS, CM_COLLIDERS, CM_SLOTS, CM_STATEMENTS, CM_ENV, CM_SPAWN, CM_DEPS,
     CM_BOX_TURNS, CM_PAINT, CM_SOURCES, CM_FOG_ZONES, CM_BARRIERS, CM_SHAPES, CM_GROUP_INFO, CM_PIVOTS,
-    CM_SECTIONS = CM_PIVOTS
+    CM_VARIATIONS, CM_VAR_LISTS, CM_VAR_ENV, CM_VAR_MATERIALS, CM_VAR_SWAPS, CM_VAR_GROUP_KEYS, CM_VAR_PRESENCE,
+    CM_VAR_STMTS, CM_VAR_BOXES, CM_VAR_MODELS, CM_VAR_LIGHTS, CM_VAR_SHAPES, CM_VAR_BARRIERS, CM_VAR_PIVOTS,
+    CM_VAR_BOX_TURNS,
+    CM_SECTIONS = CM_VAR_BOX_TURNS
 };
 
 // What the code knows about one section: its name (for messages), its record size and the most
@@ -5829,6 +7283,21 @@ static const CmSectionInfo CM_SECTION[CM_SECTIONS + 1] = {
     [CM_SHAPES]      = { "shapes", sizeof(CmShape), MS_MAX_OBJECTS },
     [CM_GROUP_INFO]  = { "group info", sizeof(CmGroupInfo), MS_MAX_OBJECTS },
     [CM_PIVOTS]      = { "pivots", sizeof(CmPivot), MS_MAX_OBJECTS },
+    [CM_VARIATIONS]  = { "variations", sizeof(CmVariation), MS_MAX_OBJECTS },
+    [CM_VAR_LISTS]   = { "variation lists", 4, MS_MAX_OBJECTS },
+    [CM_VAR_ENV]     = { "variation environment", sizeof(CmVarEnv), MS_MAX_OBJECTS },
+    [CM_VAR_MATERIALS] = { "variation materials", sizeof(CmVarMaterial), MS_MAX_OBJECTS },
+    [CM_VAR_SWAPS]   = { "swaps", sizeof(CmVarSwap), MS_MAX_OBJECTS },
+    [CM_VAR_GROUP_KEYS] = { "group keys", sizeof(CmVarGroupKey), MS_MAX_OBJECTS },
+    [CM_VAR_PRESENCE] = { "presence", sizeof(CmVarPresence), MS_MAX_OBJECTS },
+    [CM_VAR_STMTS]   = { "variant statements", sizeof(CmVarStmt), MS_MAX_OBJECTS },
+    [CM_VAR_BOXES]   = { "variant boxes", sizeof(CmBox), MS_MAX_OBJECTS },
+    [CM_VAR_MODELS]  = { "variant models", sizeof(CmModel), MS_MAX_OBJECTS },
+    [CM_VAR_LIGHTS]  = { "variant lights", sizeof(CmLight), MS_MAX_OBJECTS },
+    [CM_VAR_SHAPES]  = { "variant shapes", sizeof(CmShape), MS_MAX_OBJECTS },
+    [CM_VAR_BARRIERS] = { "variant barriers", sizeof(CmBarrier), MS_MAX_OBJECTS },
+    [CM_VAR_PIVOTS]  = { "variant pivots", sizeof(CmPivot), MS_MAX_OBJECTS },
+    [CM_VAR_BOX_TURNS] = { "variant box turns", sizeof(CmBoxTurn), MS_MAX_OBJECTS },
 };
 
 // --- Reader
@@ -5847,6 +7316,7 @@ typedef struct {
     CmSection sec[CM_SECTIONS + 1]; // by section id, from the checked section table
     const char *str;                // the string table (NUL-terminated: checked)
     uint32_t strSize;
+    uint32_t uniformsUsed, samplersUsed;    // the uniform / sampler records the materials read so far use
 } CmReader;
 
 // Writes "<file>: <message>" into the last error (ErrPutV); returns false, so a check can
@@ -6119,7 +7589,8 @@ static bool CmReadSources(CmReader *R, const CmHeader *h)
         if (snprintf(full, sizeof(full), "%s%s", d->root, rel) >= (int)sizeof(full))
             return CmFail(R, "path too long: \"%s\"", rel);
         MapSrc *m = &d->srcs[i];
-        *m = (MapSrc){ .path = MS_StrDup(rel), .fullPath = MS_StrDup(i == 0 ? d->srcPath : full) };
+        *m = (MapSrc){ .path = MS_StrDup(rel), .fullPath = MS_StrDup(i == 0 ? d->srcPath : full), .importFile = c.importFile,
+                       .importLine = c.importLine };
         d->srcCount = (int)i + 1;
         if (!m->path || !m->fullPath || !SrcSetAdd(d, (int)i)) return CmFail(R, "out of memory");
 #ifdef MONOLITH_EDITOR
@@ -6346,18 +7817,15 @@ static bool CmReadMaterialParams(CmReader *R, const CmMaterial *c, MatDef *D, co
     return true;
 }
 
-// Material i: its strings (name, shader, texture maps: present, inside the package), its numbers
-// (finite, as every number the parser reads), its lines and enums, then its uniforms and samplers
-static bool CmReadMaterial(CmReader *R, uint32_t i, uint32_t *uniformsUsed, uint32_t *samplersUsed)
+// A material record c into *M, *D (zeroed first; the caller counts it before, so FreeData finds its
+// strings): its strings (name, shader, texture maps: present, inside the package), its numbers (finite,
+// as every number the parser reads), its lines and enums, then its uniforms and samplers. `first`:
+// material 0 (named "default")
+static bool CmReadMaterialRecord(CmReader *R, const CmMaterial *cp, MS_Material *M, MatDef *D, bool first,
+                                 uint32_t *uniformsUsed, uint32_t *samplersUsed)
 {
-    SceneData *d = R->d;
-    CmMaterial c;
-    CmRecord(R, CM_MATERIALS, i, &c);
-
-    // Counted first: the strings below are heap copies FreeData must find
-    MS_Material *M = &d->materials[i];
-    MatDef *D = &d->matDefs[i];
-    d->materialCount = (int)i + 1;
+    const SceneData *d = R->d;
+    CmMaterial c = *cp;
     *M = (MS_Material){ .material = R3D_MATERIAL_BASE };
     *D = (MatDef){ 0 };
 
@@ -6365,7 +7833,7 @@ static bool CmReadMaterial(CmReader *R, uint32_t i, uint32_t *uniformsUsed, uint
     char *name, *shader;
     if (!CmName(R, c.name, "material", &name)) return false;
     M->name = name;
-    if (i == 0 && strcmp(name, "default") != 0)
+    if (first && strcmp(name, "default") != 0)
         return CmFail(R, "compiled map: material 0 must be \"default\"");
     if (!CmPath(R, c.shader, true, "material shader", &shader)) return false;
     M->shader = shader;
@@ -6386,6 +7854,16 @@ static bool CmReadMaterial(CmReader *R, uint32_t i, uint32_t *uniformsUsed, uint
     return CmReadMaterialParams(R, &c, D, name, uniformsUsed, samplersUsed);
 }
 
+// Material i (section "materials"), counted before it is read
+static bool CmReadMaterial(CmReader *R, uint32_t i, uint32_t *uniformsUsed, uint32_t *samplersUsed)
+{
+    SceneData *d = R->d;
+    CmMaterial c;
+    CmRecord(R, CM_MATERIALS, i, &c);
+    d->materialCount = (int)i + 1;
+    return CmReadMaterialRecord(R, &c, &d->materials[i], &d->matDefs[i], i == 0, uniformsUsed, samplersUsed);
+}
+
 // Material 0 is always "default" (InitData makes it before the first line is parsed). Every
 // uniform and sampler record belongs to exactly one material.
 static bool CmReadMaterials(CmReader *R)
@@ -6396,27 +7874,22 @@ static bool CmReadMaterials(CmReader *R)
     if (!MS_RESERVE(d->materials, d->materialCap, (int)n) || !MS_RESERVE(d->matDefs, d->matDefCap, (int)n))
         return CmFail(R, "out of memory");
 
-    uint32_t uniformsUsed = 0, samplersUsed = 0;
     for (uint32_t i = 0; i < n; i++)
-        if (!CmReadMaterial(R, i, &uniformsUsed, &samplersUsed)) return false;
-
-    // No record left over that no material's range covers
-    if (uniformsUsed != R->sec[CM_UNIFORMS].count || samplersUsed != R->sec[CM_SAMPLERS].count)
-        return CmFail(R, "compiled map: uniforms or samplers no material uses");
-    return true;
+        if (!CmReadMaterial(R, i, &R->uniformsUsed, &R->samplersUsed)) return false;
+    return true;     // (CmReadVarMaterials checks that no uniform or sampler is left over)
 }
 
 // Boxes as Box() leaves them: corners ordered (its fminf / fmaxf), corners and size finite, and
 // in map order (a statement's boxes follow the previous statement's)
-static bool CmReadBoxes(CmReader *R)
+static bool CmReadBoxes(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_BOXES].count;
+    uint32_t n = R->sec[id].count;
     if (!MS_RESERVE(d->boxes, d->boxCap, (int)n) || !MS_RESERVE(d->boxRefs, d->boxRefCap, (int)n))
         return CmFail(R, "out of memory");
     for (uint32_t i = 0; i < n; i++) {
         CmBox c;
-        CmRecord(R, CM_BOXES, i, &c);
+        CmRecord(R, id, i, &c);
         BoundingBox b = { V3(c.min), V3(c.max) };
         if (!FiniteOrdered(c.min, c.max) || !FiniteBox(b))
             return CmFail(R, "box %u: coordinate or size out of range", i);
@@ -6433,10 +7906,10 @@ static bool CmReadBoxes(CmReader *R)
 // written; its record and world AABB are rebuilt with the parser's own code (TurnedBoxMake), so
 // the bits match a text load. TurnedBox's guarantees: one record per turned box, in box order, a
 // finite nonzero rotation, then TurnedBox's and Box()'s checks on the result.
-static bool CmReadBoxTurns(CmReader *R)
+static bool CmReadBoxTurns(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_BOX_TURNS].count;
+    uint32_t n = R->sec[id].count;
     if (n == 0) return true;
     if (n > (uint32_t)d->boxCount)
         return CmFail(R, "compiled map: more box turns (%u) than boxes (%d)", n, d->boxCount);
@@ -6450,7 +7923,7 @@ static bool CmReadBoxTurns(CmReader *R)
     for (uint32_t i = 0; i < n; i++) {
         // Check: an existing box, after the previous turn's, turned by a finite nonzero rotation
         CmBoxTurn c;
-        CmRecord(R, CM_BOX_TURNS, i, &c);
+        CmRecord(R, id, i, &c);
         if (c.box >= (uint32_t)d->boxCount) return CmFail(R, "box turn %u: box %u out of range", i, c.box);
         if (i > 0 && c.box <= prev) return CmFail(R, "box turn %u: not in box order", i);
         prev = c.box;
@@ -6532,14 +8005,14 @@ static bool CmReadSlots(CmReader *R)
 // Model instances, after the files, colliders and slots they index. The parser's guarantees for a
 // `model` line: finite transform, positive scale, enums in range, collider ranges only for
 // `collide box …`, map order, and its cap on collision boxes (an `aabb` model makes one per copy)
-static bool CmReadModels(CmReader *R)
+static bool CmReadModels(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_MODELS].count;
+    uint32_t n = R->sec[id].count;
     if (!MS_RESERVE(d->models, d->modelCap, (int)n)) return CmFail(R, "out of memory");
     for (uint32_t i = 0; i < n; i++) {
         CmModel c;
-        CmRecord(R, CM_MODELS, i, &c);
+        CmRecord(R, id, i, &c);
         MS_ModelInstance M = { 0 };
 
         // The file, the transform and the enums
@@ -6672,14 +8145,14 @@ static bool CmLightInRange(const CmLight *c)
 }
 
 // Lights: checked (CmLightInRange, the source reference, map order), then into R3D_Light fields
-static bool CmReadLights(CmReader *R)
+static bool CmReadLights(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_LIGHTS].count;
+    uint32_t n = R->sec[id].count;
     if (!MS_RESERVE(d->lights, d->lightCap, (int)n)) return CmFail(R, "out of memory");
     for (uint32_t i = 0; i < n; i++) {
         CmLight c;
-        CmRecord(R, CM_LIGHTS, i, &c);
+        CmRecord(R, id, i, &c);
         if (!CmLightInRange(&c)) return CmFail(R, "light %u: value out of range", i);
         MS_LightDef L = { 0 };
         if (!CmReadRef(R, &c.ref, false, "light", i, &L.ref)) return false;
@@ -6762,10 +8235,10 @@ static bool CmReadFogZones(CmReader *R)
 // The barriers as ParseBarrier leaves them: the box as written with ordered corners, finite numbers
 // (BarrierMake's checks on the rebuilt record), a source reference, in map order; and within
 // MS_MAX_OBJECTS with the other objects (read last of them)
-static bool CmReadBarriers(CmReader *R)
+static bool CmReadBarriers(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_BARRIERS].count;
+    uint32_t n = R->sec[id].count;
     if (n == 0) return true;
     if ((int64_t)ObjectCount(d) + n > MS_MAX_OBJECTS)
         return CmFail(R, "compiled map: too many objects (at most %d)", MS_MAX_OBJECTS);
@@ -6773,7 +8246,7 @@ static bool CmReadBarriers(CmReader *R)
         return CmFail(R, "out of memory");
     for (uint32_t i = 0; i < n; i++) {
         CmBarrier c;
-        CmRecord(R, CM_BARRIERS, i, &c);
+        CmRecord(R, id, i, &c);
         BoundingBox w = { V3(c.min), V3(c.max) };
         MS_Barrier b = { 0 };
         if (!FiniteOrdered(c.min, c.max) || !FiniteBox(w) || !Finite3(c.rotationDeg) ||
@@ -6792,10 +8265,10 @@ static bool CmReadBarriers(CmReader *R)
 // > 0, sy > 0 (a plane: 0), finite numbers (ShapeMake's checks on the rebuilt record), a source
 // reference with a material, in map order; and within MS_MAX_OBJECTS with the boxes and models (read
 // after them, before the paint entries that name shapes)
-static bool CmReadShapes(CmReader *R)
+static bool CmReadShapes(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_SHAPES].count;
+    uint32_t n = R->sec[id].count;
     if (n == 0) return true;
     if ((int64_t)ObjectCount(d) + n > MS_MAX_OBJECTS)
         return CmFail(R, "compiled map: too many objects (at most %d)", MS_MAX_OBJECTS);
@@ -6804,7 +8277,7 @@ static bool CmReadShapes(CmReader *R)
         return CmFail(R, "out of memory");
     for (uint32_t i = 0; i < n; i++) {
         CmShape c;
-        CmRecord(R, CM_SHAPES, i, &c);
+        CmRecord(R, id, i, &c);
         if (c.kind >= MS_SHAPE_KIND_COUNT) return CmFail(R, "shape %u: unknown kind %u", i, c.kind);
         BoundingBox w = { V3(c.min), V3(c.max) };
         MS_Shape sh = { 0 };
@@ -6839,36 +8312,17 @@ static bool CmReadSpawn(CmReader *R)
     return true;
 }
 
-// One env record: the key's table entry by name, the type it must have, the value checked as
-// the text parser checks it, then stored where the text parser stores it
-static bool CmReadEnvRecord(CmReader *R, const CmEnv *c)
+// One env record into *e: the key's table entry by name (EnvKeyLocate: ENV_KEYS, DEF_KEYS, then the sky
+// tables), the type it must have, the value checked as the text parser checks it, then stored where the
+// text parser stores it
+static bool CmReadEnvInto(CmReader *R, const CmEnv *c, EnvDef *e)
 {
-    EnvDef *e = &R->d->env;
     const char *key;
     if (!CmString(R, c->key, false, "env key", &key)) return false;
-
-    // The key's table entry: ENV_KEYS (R3D_Environment fields), DEF_KEYS, then the sky tables
-    // (`sky.*` and `ambientSky.*` share SKY_KEYS)
-    int type = -1;
+    int type = -1, sky;
+    bool amb;
     void *dst = NULL;
-    int sky = -1;
-    bool amb = false;
-    for (int i = 0; i < COUNT(ENV_KEYS) && !dst; i++)
-        if (strcmp(ENV_KEYS[i].key, key) == 0) {
-            type = ENV_KEYS[i].type;
-            dst = (char *)&e->env + ENV_KEYS[i].off;
-        }
-    for (int i = 0; i < COUNT(DEF_KEYS) && !dst; i++)
-        if (strcmp(DEF_KEYS[i].key, key) == 0) { type = DEF_KEYS[i].type; dst = (char *)e + DEF_KEYS[i].off; }
-    if (!dst) {
-        amb = strncmp(key, "ambientSky.", 11) == 0;
-        if (amb || strncmp(key, "sky.", 4) == 0) sky = SkyKeyIndex(key + (amb ? 11 : 4));
-        if (sky >= 0) {
-            type = SKY_KEYS[sky].type;
-            dst = (char *)(amb ? &e->ambient : &e->sky) + SKY_KEYS[sky].off;
-        }
-    }
-    if (!dst) return CmFail(R, "unknown env key '%s'", key);
+    if (!EnvKeyLocate(e, key, &type, &dst, &sky, &amb)) return CmFail(R, "unknown env key '%s'", key);
     if (c->type != (uint32_t)type) return CmFail(R, "env key '%s': wrong value type", key);
 
     // The parser's guarantees per value type; the words a type doesn't use are 0
@@ -6914,11 +8368,14 @@ static bool CmReadEnvRecord(CmReader *R, const CmEnv *c)
 
     // The checks across keys and the "set by the map" flags, exactly as the parser leaves them
     if (!CheckEnvValue(key, type, dst, R->d->path, 0)) return false;
-    if (strcmp(key, "shadow.home") == 0) e->homeSet = true;
-    if (strcmp(key, "fogCache.region") == 0) e->fogRegionSet = true;
-    if (sky >= 0 && amb) e->ambientSet |= 1u << sky;
-    if (sky >= 0 && !amb && strcmp(SKY_KEYS[sky].key, "sunDirection") == 0) e->skySunDirSet = true;
+    EnvMarkSet(e, key, sky, amb);
     return true;
+}
+
+// One env record of the map's environment
+static bool CmReadEnvRecord(CmReader *R, const CmEnv *c)
+{
+    return CmReadEnvInto(R, c, &R->d->env);
 }
 
 // Env records override the built-in environment InitData set, key by key, in file order
@@ -6964,10 +8421,10 @@ static bool CmReadDeps(CmReader *R)
 // The copies of lines that write `pivot` or `movable` (after every object: a statement's objects must
 // be known), with the parser's checks: a statement in range that makes no light, (statement, copy)
 // strictly increasing, a valid pivot, movable 0 or 1, at least one of them
-static bool CmReadPivots(CmReader *R)
+static bool CmReadPivots(CmReader *R, int id)
 {
     SceneData *d = R->d;
-    uint32_t n = R->sec[CM_PIVOTS].count;
+    uint32_t n = R->sec[id].count;
     if (!MS_RESERVE(d->pivotDefs, d->pivotDefCap, (int)n)) return CmFail(R, "out of memory");
     unsigned char *light = n > 0 ? calloc((size_t)(d->stmtCount > 0 ? d->stmtCount : 1), 1) : NULL;
     if (n > 0 && !light) return CmFail(R, "out of memory");
@@ -6976,7 +8433,7 @@ static bool CmReadPivots(CmReader *R)
     bool ok = true;
     for (uint32_t i = 0; ok && i < n; i++) {
         CmPivot c;
-        CmRecord(R, CM_PIVOTS, i, &c);
+        CmRecord(R, id, i, &c);
         PivotDef *p = &d->pivotDefs[i];
         *p = (PivotDef){ .prim = (int)c.stmt, .copy = (int)c.copy, .movable = c.movable == 1 };
         const PivotDef *prev = i > 0 ? &d->pivotDefs[i - 1] : NULL;
@@ -6989,6 +8446,291 @@ static bool CmReadPivots(CmReader *R)
     if (n > 0) d->pivotData = true;
     free(light);
     return ok;
+}
+
+// --- The variations (sections 25-39), after every section of the map as written: the parser's checks
+// on each, and the counts per variation (VarCountAll)
+
+// The variations: none (an empty section), or variation 0 and at least one more, names unique and not
+// empty, each parent lower than its child (0's: -1), lines in the main file
+static bool CmReadVariations(CmReader *R)
+{
+    SceneData *d = R->d;
+    VarData *V = &d->var;
+    uint32_t n = R->sec[CM_VARIATIONS].count;
+    if (n == 0) return true;
+    if (n == 1) return CmFail(R, "compiled map: variation 0 without another one");
+    if (!MS_RESERVE(V->vars, V->cap, (int)n)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < n; i++) {
+        CmVariation c;
+        CmRecord(R, CM_VARIATIONS, i, &c);
+        MS_Variation *X = &V->vars[i];
+        *X = (MS_Variation){ .parent = c.parent, .line = c.line, .file = c.file };
+        V->count = (int)i + 1;
+        char *name;
+        if (!CmName(R, c.name, "variation", &name)) return false;
+        X->name = name;
+        if ((i == 0 ? c.parent != -1 : (c.parent < 0 || (uint32_t)c.parent >= i)) || c.line < 0 || c.file != 0 ||
+            (i > 0 && c.line == 0))
+            return CmFail(R, "compiled map: variation %u: bad parent or line", i);
+        for (uint32_t k = 0; k < i; k++)
+            if (strcmp(V->vars[k].name, name) == 0) return CmFail(R, "compiled map: variation %u: name \"%s\" twice", i, name);
+    }
+    return true;
+}
+
+// The lists of `only` / `except` (variation numbers) and the presence records over them: sorted by what,
+// then index; a statement or fog zone that exists; a list of variations, none twice, none inside another
+static bool CmReadPresence(CmReader *R)
+{
+    SceneData *d = R->d;
+    VarData *V = &d->var;
+    uint32_t nl = R->sec[CM_VAR_LISTS].count, n = R->sec[CM_VAR_PRESENCE].count;
+    if ((nl > 0 || n > 0) && V->count == 0) return CmFail(R, "compiled map: only / except without variations");
+    if (!MS_RESERVE(V->list, V->listCap, (int)nl) || !MS_RESERVE(V->presence, V->presenceCap, (int)n)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < nl; i++) {
+        uint32_t x;
+        CmRecord(R, CM_VAR_LISTS, i, &x);
+        if (x >= (uint32_t)V->count) return CmFail(R, "compiled map: variation list %u: variation %u out of range", i, x);
+        V->list[V->listCount++] = (int)x;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        CmVarPresence c;
+        CmRecord(R, CM_VAR_PRESENCE, i, &c);
+        VarPresence p = { (int)c.what, (int)c.index, (int)c.kind, (int)c.listFirst, (int)c.listCount };
+        const VarPresence *prev = i > 0 ? &V->presence[i - 1] : NULL;
+        bool ok = c.what <= 1 && c.index < (uint32_t)(c.what == 0 ? d->stmtCount : d->fogZoneCount) && (c.kind == 1 || c.kind == 2) &&
+                  c.listCount >= 1 && (uint64_t)c.listFirst + c.listCount <= nl &&
+                  (!prev || prev->what < p.what || (prev->what == p.what && prev->index < p.index));
+        for (int a = 0; ok && a < p.listCount; a++)
+            for (int b = 0; ok && b < a; b++) {
+                int x = V->list[p.listFirst + a], y = V->list[p.listFirst + b];
+                ok = x != y && !VarInChain(V, x, y) && !VarInChain(V, y, x);
+            }
+        if (!ok) return CmFail(R, "compiled map: presence %u: bad line, kind or list", i);
+        V->presence[V->presenceCount++] = p;
+    }
+    return true;
+}
+
+// Exchanges the map's object records with the variants' (the readers of the map's sections then read
+// the variants' sections into the variants' arrays, with the same checks)
+#define VAR_SWAP(a, b) do { char t_[sizeof(a)]; _Static_assert(sizeof(a) == sizeof(b), "same type"); \
+                            memcpy(t_, &(a), sizeof(a)); memcpy(&(a), &(b), sizeof(a)); memcpy(&(b), t_, sizeof(a)); } while (0)
+static void VarSwapRecords(SceneData *d)
+{
+    VarData *V = &d->var;
+    VAR_SWAP(d->boxes, V->boxes); VAR_SWAP(d->boxRefs, V->boxRefs); VAR_SWAP(d->boxCount, V->boxCount);
+    VAR_SWAP(d->boxCap, V->boxCap); VAR_SWAP(d->boxRefCap, V->boxRefCap);
+    VAR_SWAP(d->boxTurned, V->boxTurn); VAR_SWAP(d->boxTurnedCap, V->boxTurnCap);
+    VAR_SWAP(d->turned, V->turned); VAR_SWAP(d->turnedWritten, V->turnedWritten); VAR_SWAP(d->turnedCount, V->turnedCount);
+    VAR_SWAP(d->turnedCap, V->turnedCap); VAR_SWAP(d->turnedWrittenCap, V->turnedWrittenCap);
+    VAR_SWAP(d->models, V->models); VAR_SWAP(d->modelCount, V->modelCount); VAR_SWAP(d->modelCap, V->modelCap);
+    VAR_SWAP(d->lights, V->lights); VAR_SWAP(d->lightCount, V->lightCount); VAR_SWAP(d->lightCap, V->lightCap);
+    VAR_SWAP(d->shapes, V->shapes); VAR_SWAP(d->shapeWritten, V->shapeWritten); VAR_SWAP(d->shapeHull, V->shapeHull);
+    VAR_SWAP(d->shapeCount, V->shapeCount); VAR_SWAP(d->shapeCap, V->shapeCap); VAR_SWAP(d->shapeWrittenCap, V->shapeWrittenCap);
+    VAR_SWAP(d->shapeHullCap, V->shapeHullCap);
+    VAR_SWAP(d->barriers, V->barriers); VAR_SWAP(d->barrierWritten, V->barrierWritten); VAR_SWAP(d->barrierCount, V->barrierCount);
+    VAR_SWAP(d->barrierCap, V->barrierCap); VAR_SWAP(d->barrierWrittenCap, V->barrierWrittenCap);
+    VAR_SWAP(d->pivotDefs, V->pivots); VAR_SWAP(d->pivotDefCount, V->pivotCount); VAR_SWAP(d->pivotDefCap, V->pivotCap);
+}
+#undef VAR_SWAP
+
+// The variants' records (sections 33-39) with the checks of the map's (the readers of those sections),
+// then the variant statements over them (section 32): a variation and a statement in range, sorted by
+// statement then variation, each kind's range right after the previous one's, as many boxes, models,
+// lights, shapes and barriers as the line makes (its records the line's), a variant only where the line
+// is there; every record in a range
+static bool CmReadVariants(CmReader *R)
+{
+    SceneData *d = R->d;
+    VarData *V = &d->var;
+    if (R->sec[CM_VAR_STMTS].count > 0 && V->count == 0) return CmFail(R, "compiled map: variants without variations");
+    int colliders = d->modelColliderCount;
+    bool pivotData = d->pivotData;
+    VarSwapRecords(d);
+    bool ok = CmReadBoxes(R, CM_VAR_BOXES) && CmReadBoxTurns(R, CM_VAR_BOX_TURNS) && CmReadModels(R, CM_VAR_MODELS) &&
+              CmReadShapes(R, CM_VAR_SHAPES) && CmReadLights(R, CM_VAR_LIGHTS) && CmReadBarriers(R, CM_VAR_BARRIERS) &&
+              CmReadPivots(R, CM_VAR_PIVOTS);
+    VarSwapRecords(d);
+    d->modelColliderCount = colliders;
+    d->pivotData = pivotData;
+    if (!ok) return false;
+    if (!V->boxTurn && V->boxCount > 0) {       // (no turned variant box: every one axis-aligned)
+        if (!MS_RESERVE(V->boxTurn, V->boxTurnCap, V->boxCount)) return CmFail(R, "out of memory");
+        for (int i = 0; i < V->boxCount; i++) V->boxTurn[i] = -1;
+    }
+
+    // What each statement makes as written, per kind (the variants make the same)
+    int n = d->stmtCount > 0 ? d->stmtCount : 1;
+    int *made = calloc((size_t)n * (VR_COUNT - 1), sizeof(int));
+    if (!made) return CmFail(R, "out of memory");
+    for (int kind = VR_BOX; kind < VR_PIVOT; kind++)
+        for (int i = 0; i < VarKindCount(d, kind); i++) {
+            int s = VarPrimOf(d, kind, i);
+            if (s >= 0 && s < d->stmtCount) made[s * (VR_COUNT - 1) + kind]++;
+        }
+
+    uint32_t ns = R->sec[CM_VAR_STMTS].count;
+    int used[VR_COUNT] = { 0 };
+    int have[VR_COUNT] = { V->boxCount, V->modelCount, V->lightCount, V->shapeCount, V->barrierCount, V->pivotCount };
+    ok = MS_RESERVE(V->stmts, V->stmtCap, (int)ns);
+    if (!ok) CmFail(R, "out of memory");
+    for (uint32_t i = 0; ok && i < ns; i++) {
+        CmVarStmt c;
+        CmRecord(R, CM_VAR_STMTS, i, &c);
+        VarStmt x = { .variation = (int)c.variation, .stmt = (int)c.stmt, .keys = c.keys, .line = c.line, .file = c.file };
+        const VarStmt *prev = i > 0 ? &V->stmts[i - 1] : NULL;
+        ok = c.variation >= 1 && c.variation < (uint32_t)V->count && c.stmt < (uint32_t)d->stmtCount && c.keys < 4096 &&
+             c.line >= 0 && c.file >= 0 && c.file < d->srcCount &&
+             (!prev || prev->stmt < x.stmt || (prev->stmt == x.stmt && prev->variation < x.variation)) &&
+             VarPresent(V, VarPresenceOf(V, 0, x.stmt), x.variation);
+        for (int k = 0; ok && k < VR_COUNT; k++) {
+            x.first[k] = (int)c.first[k];
+            x.count[k] = (int)c.count[k];
+            ok = c.first[k] == (uint32_t)used[k] && (uint64_t)c.first[k] + c.count[k] <= (uint64_t)have[k] &&
+                 (k == VR_PIVOT || (int)c.count[k] == made[x.stmt * (VR_COUNT - 1) + k]);
+            if (ok) used[k] += (int)c.count[k];
+            for (int q = x.first[k]; ok && q < x.first[k] + x.count[k]; q++) {
+                int prim = k == VR_BOX ? V->boxRefs[q].prim : k == VR_MODEL ? V->models[q].ref.prim : k == VR_LIGHT ? V->lights[q].ref.prim :
+                           k == VR_SHAPE ? V->shapes[q].ref.prim : k == VR_BARRIER ? V->barriers[q].ref.prim : V->pivots[q].prim;
+                ok = prim == x.stmt;
+            }
+        }
+        if (!ok) CmFail(R, "compiled map: variant statement %u: bad variation, statement, order or records", i);
+        else V->stmts[V->stmtCount++] = x;
+    }
+    for (int k = 0; ok && k < VR_COUNT; k++)
+        if (used[k] != have[k]) ok = CmFail(R, "compiled map: variant records no variant statement uses");
+    free(made);
+    return ok;
+}
+
+// The `in "<v>" env` values: a variation (not 0), each key once per variation and never shadow.size,
+// each value checked as the map's env records (into a scratch environment, then kept)
+static bool CmReadVarEnv(CmReader *R)
+{
+    SceneData *d = R->d;
+    VarData *V = &d->var;
+    uint32_t n = R->sec[CM_VAR_ENV].count;
+    if (n == 0) return true;
+    EnvDef *e = malloc(sizeof(EnvDef));
+    if (!e || !MS_RESERVE(V->env, V->envCap, (int)n)) { free(e); return CmFail(R, "out of memory"); }
+    bool ok = true;
+    for (uint32_t i = 0; ok && i < n; i++) {
+        CmVarEnv c;
+        CmRecord(R, CM_VAR_ENV, i, &c);
+        BuiltinEnvironment(e);
+        const char *key;
+        ok = CmString(R, c.env.key, false, "env key", &key) && CmReadEnvInto(R, &c.env, e);
+        if (!ok) break;
+        ok = c.variation >= 1 && c.variation < (uint32_t)V->count && c.line > 0 && c.file == 0 && strcmp(key, "shadow.size") != 0;
+        for (int k = 0; ok && k < V->envCount; k++) ok = !(V->env[k].variation == (int)c.variation && strcmp(V->env[k].key, key) == 0);
+        if (!ok) { CmFail(R, "compiled map: variation env %u: bad variation, key or line", i); break; }
+        VarEnv x = { .variation = (int)c.variation, .type = (int)c.env.type, .line = c.line, .file = c.file };
+        int type, sky;
+        bool amb;
+        void *dst;
+        EnvKeyLocate(e, key, &type, &dst, &sky, &amb);
+        if (type == T_PATH) ok = (x.path = MS_StrDup(dst)) != NULL;
+        else memcpy(x.value, dst, (size_t)TypeSize(type));
+        ok = ok && (x.key = MS_StrDup(key)) != NULL;
+        if (!ok) { free(x.path); CmFail(R, "out of memory"); break; }
+        V->env[V->envCount++] = x;
+    }
+    free(e);
+    return ok;
+}
+
+// The variations' materials: sorted by variation (not 0) then material, each the record of a material
+// of the map (its name), read with the map's checks; then no uniform or sampler record is left over
+static bool CmReadVarMaterials(CmReader *R)
+{
+    SceneData *d = R->d;
+    VarData *V = &d->var;
+    uint32_t n = R->sec[CM_VAR_MATERIALS].count;
+    if (!MS_RESERVE(V->materials, V->materialCap, (int)n)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < n; i++) {
+        CmVarMaterial c;
+        CmRecord(R, CM_VAR_MATERIALS, i, &c);
+        VarMaterial *x = &V->materials[V->materialCount++];
+        *x = (VarMaterial){ .variation = (int)c.variation, .material = (int)c.material, .line = c.line, .file = c.file };
+        const VarMaterial *prev = i > 0 ? &V->materials[i - 1] : NULL;
+        if (c.variation < 1 || c.variation >= (uint32_t)V->count || c.material >= (uint32_t)d->materialCount ||
+            c.line <= 0 || c.file < 0 || c.file >= d->srcCount ||
+            (prev && (prev->variation > x->variation || (prev->variation == x->variation && prev->material >= x->material))))
+            return CmFail(R, "compiled map: variation material %u: bad variation, material, order or line", i);
+        if (!CmReadMaterialRecord(R, &c.m, &x->M, &x->D, false, &R->uniformsUsed, &R->samplersUsed)) return false;
+        if (strcmp(x->M.name, d->materials[x->material].name) != 0)
+            return CmFail(R, "compiled map: variation material %u: not material %d's name", i, x->material);
+    }
+    if (R->uniformsUsed != R->sec[CM_UNIFORMS].count || R->samplersUsed != R->sec[CM_SAMPLERS].count)
+        return CmFail(R, "compiled map: uniforms or samplers no material uses");
+    return true;
+}
+
+// The group name a record names (an existing group's): *out the map's copy
+static bool CmGroupName(CmReader *R, uint32_t off, const char **out)
+{
+    const char *g;
+    if (!CmString(R, off, false, "group", &g)) return false;
+    for (int k = 0; k < R->d->groupCount; k++)
+        if (strcmp(R->d->groups[k], g) == 0) { *out = R->d->groups[k]; return true; }
+    return CmFail(R, "compiled map: no group \"%s\"", g);
+}
+
+// The swaps (a variation, not 0; materials of the map, two different ones; a group that exists or none;
+// a material swapped once per variation and group) and the group keys (a variation; a group that exists
+// and has what the key reaches; a key once per variation and group)
+static bool CmReadVarRules(CmReader *R)
+{
+    SceneData *d = R->d;
+    VarData *V = &d->var;
+    uint32_t n = R->sec[CM_VAR_SWAPS].count, ng = R->sec[CM_VAR_GROUP_KEYS].count;
+    if ((n > 0 || ng > 0) && V->count == 0) return CmFail(R, "compiled map: swaps or group keys without variations");
+    if (!MS_RESERVE(V->swaps, V->swapCap, (int)n) || !MS_RESERVE(V->groupKeys, V->groupKeyCap, (int)ng)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < n; i++) {
+        CmVarSwap c;
+        CmRecord(R, CM_VAR_SWAPS, i, &c);
+        const char *g = NULL;
+        if (c.group != CM_NONE && !CmGroupName(R, c.group, &g)) return false;
+        bool ok = c.variation >= 1 && c.variation < (uint32_t)V->count && c.from < (uint32_t)d->materialCount &&
+                  c.to < (uint32_t)d->materialCount && c.from != c.to && c.line > 0 && c.file >= 0 && c.file < d->srcCount;
+        for (int k = 0; ok && k < V->swapCount; k++) {
+            const VarSwap *o = &V->swaps[k];
+            ok = !(o->variation == (int)c.variation && o->from == (int)c.from && ((!g && !o->group) || (g && o->group && strcmp(g, o->group) == 0)));
+        }
+        if (!ok) return CmFail(R, "compiled map: swap %u: bad variation, materials or line", i);
+        VarSwap x = { (int)c.variation, NULL, (int)c.from, (int)c.to, c.line, c.file };
+        if (g && !(x.group = MS_StrDup(g))) return CmFail(R, "out of memory");
+        V->swaps[V->swapCount++] = x;
+    }
+    for (uint32_t i = 0; i < ng; i++) {
+        CmVarGroupKey c;
+        CmRecord(R, CM_VAR_GROUP_KEYS, i, &c);
+        const char *g;
+        if (!CmGroupName(R, c.group, &g)) return false;
+        bool lit = false, drawn = false;
+        #define IN_G(r) ((r).group >= 0 && strcmp(d->groups[(r).group], g) == 0)
+        for (int k = 0; k < d->modelCount && !lit; k++) lit = IN_G(d->models[k].ref);
+        drawn = lit;
+        for (int k = 0; k < d->lightCount && !lit; k++) lit = IN_G(d->lights[k].ref);
+        for (int k = 0; k < d->boxCount && !drawn; k++) drawn = IN_G(d->boxRefs[k]);
+        for (int k = 0; k < d->shapeCount && !drawn; k++) drawn = IN_G(d->shapes[k].ref);
+        #undef IN_G
+        bool ok = c.variation >= 1 && c.variation < (uint32_t)V->count && c.set >= 1 && c.set <= 3 &&
+                  c.shadow <= ((c.set & 1) ? 1u : 0u) &&
+                  ((c.set & 2) ? (c.material >= 0 && c.material < d->materialCount) : c.material == -1) &&
+                  (!(c.set & 1) || lit) && (!(c.set & 2) || drawn) && c.line > 0 && c.file >= 0 && c.file < d->srcCount;
+        for (int k = 0; ok && k < V->groupKeyCount; k++)
+            ok = !(V->groupKeys[k].variation == (int)c.variation && strcmp(V->groupKeys[k].group, g) == 0);
+        if (!ok) return CmFail(R, "compiled map: group key %u: bad variation, key, material or line", i);
+        VarGroupKey x = { (int)c.variation, MS_StrDup(g), c.set, c.shadow == 1, c.material, c.line, c.file };
+        if (!x.group) return CmFail(R, "out of memory");
+        V->groupKeys[V->groupKeyCount++] = x;
+    }
+    VarCountAll(V);
+    return true;
 }
 
 // The parser refuses a map without boxes, models and shapes
@@ -7024,22 +8766,29 @@ static bool ReadCompiled(SceneData *d, const char *bytes, int size)
            CmReadGroups(&R) &&          // a group (or none)
            CmReadGroupInfo(&R) &&       // (a group's id against the statements' keys)
            CmReadMaterials(&R) &&       // and a material; slots name materials too
-           CmReadBoxes(&R) &&
-           CmReadBoxTurns(&R) &&        // a turn rebuilds a box read above
+           CmReadBoxes(&R, CM_BOXES) &&
+           CmReadBoxTurns(&R, CM_BOX_TURNS) &&      // a turn rebuilds a box read above
            CmReadModelFiles(&R) &&      // a model indexes a file,
            CmReadColliders(&R) &&       // a range of colliders
            CmReadSlots(&R) &&           // and a range of slots
-           CmReadModels(&R) &&
-           CmReadShapes(&R) &&          // (after boxes and models: the object cap)
+           CmReadModels(&R, CM_MODELS) &&
+           CmReadShapes(&R, CM_SHAPES) &&           // (after boxes and models: the object cap)
            CmReadPaint(&R) &&           // a paint entry names a material and a box, model or shape
-           CmReadLights(&R) &&
+           CmReadLights(&R, CM_LIGHTS) &&
            CmReadViewpoints(&R) &&
            CmReadFogZones(&R) &&
-           CmReadBarriers(&R) &&        // (after boxes, models and lights: the object cap)
-           CmReadPivots(&R) &&          // (after every object: a light's line takes no pivot)
+           CmReadBarriers(&R, CM_BARRIERS) &&       // (after boxes, models and lights: the object cap)
+           CmReadPivots(&R, CM_PIVOTS) &&           // (after every object: a light's line takes no pivot)
            CmReadSpawn(&R) &&
            CmReadEnv(&R) &&
            CmReadDeps(&R) &&
+           CmReadVariations(&R) &&      // the variations: their declarations,
+           CmReadPresence(&R) &&        // only / except over them,
+           CmReadVariants(&R) &&        // the variants' records (where the lines are there),
+           CmReadVarEnv(&R) &&
+           CmReadVarMaterials(&R) &&    // (then no uniform or sampler is left over)
+           CmReadVarRules(&R) &&        // swaps and group keys
+           VarMaterialOrder(d) &&       // (a material they give a line is defined before it, as the text's parser checks)
            CmCheckNotEmpty(&R);
 }
 
@@ -7173,8 +8922,8 @@ static CmRef CmRefOf(MS_Ref r) { return (CmRef){ r.line, r.file, r.prim, r.group
 #define CM_XYZ(v)   { (v).x, (v).y, (v).z }
 #define CM_RGBA(c)  { (c).r, (c).g, (c).b, (c).a }
 
-// One env record of `type` from the value at p
-static void CmPutEnv(CmWriter *W, const char *key, int type, const void *p)
+// The env record of `type` from the value at p
+static CmEnv CmEnvOf(CmWriter *W, const char *key, int type, const void *p)
 {
     CmEnv c = { .key = CmStr(W, key), .type = (uint32_t)type };
     switch (type) {
@@ -7193,6 +8942,13 @@ static void CmPutEnv(CmWriter *W, const char *key, int type, const void *p)
         case T_PATH: c.value[0] = CmStr(W, p); break;
         default: memcpy(c.value, p, 4); break;
     }
+    return c;
+}
+
+// One env record of `type` from the value at p
+static void CmPutEnv(CmWriter *W, const char *key, int type, const void *p)
+{
+    CmEnv c = CmEnvOf(W, key, type, p);
     CmPut(W, CM_ENV, &c);
 }
 
@@ -7282,13 +9038,11 @@ static void CmPutPivots(CmWriter *W, const SceneData *d)
     }
 }
 
-// Each material, then its uniforms and samplers: its ranges start where the previous material's
-// ended (CmReadMaterialParams relies on it)
-static void CmPutMaterials(CmWriter *W, const SceneData *d)
+// A material's record; its uniforms and samplers appended to their sections (its ranges start where
+// the previous material's ended: CmReadMaterialParams relies on it)
+static CmMaterial CmMaterialOf(CmWriter *W, const MS_Material *M, const MatDef *D)
 {
-    for (int i = 0; i < d->materialCount; i++) {
-        const MS_Material *M = &d->materials[i];
-        const MatDef *D = &d->matDefs[i];
+    {
         const R3D_Material *m = &M->material;
 
         // Strings in this order: name, shader, then the maps (in the loop below)
@@ -7319,7 +9073,6 @@ static void CmPutMaterials(CmWriter *W, const SceneData *d)
             c.mapFile[k] = D->mapFile[k];
         }
         c.paint = CmStr(W, D->paint);
-        CmPut(W, CM_MATERIALS, &c);
 
         // Its uniforms and samplers, right after the previous material's
         for (int k = 0; k < D->uniformCount; k++) {
@@ -7333,6 +9086,16 @@ static void CmPutMaterials(CmWriter *W, const SceneData *d)
             CmSampler sm = { sname, path, S->line, S->file, S->data };
             CmPut(W, CM_SAMPLERS, &sm);
         }
+        return c;
+    }
+}
+
+// Each material, then its uniforms and samplers
+static void CmPutMaterials(CmWriter *W, const SceneData *d)
+{
+    for (int i = 0; i < d->materialCount; i++) {
+        CmMaterial c = CmMaterialOf(W, &d->materials[i], &d->matDefs[i]);
+        CmPut(W, CM_MATERIALS, &c);
     }
 }
 
@@ -7349,6 +9112,19 @@ static void CmPutBoxes(CmWriter *W, const SceneData *d)
             CmPut(W, CM_BOX_TURNS, &r);
         }
     }
+}
+
+// A model instance's record
+static CmModel CmModelOf(const MS_ModelInstance *M)
+{
+    return (CmModel){
+        .file = M->file,
+        .position = CM_XYZ(M->position), .rotationDeg = CM_XYZ(M->rotationDeg), .scale = CM_XYZ(M->scale),
+        .origin = M->origin, .collide = M->collide, .castShadow = M->castShadow,
+        .colliderFirst = M->colliderFirst, .colliderCount = M->colliderCount,
+        .slotFirst = M->slotFirst, .slotCount = M->slotCount,
+        .ref = CmRefOf(M->ref),
+    };
 }
 
 // Model files, their colliders and slot materials, then the instances that index them
@@ -7368,15 +9144,7 @@ static void CmPutModels(CmWriter *W, const SceneData *d)
         CmPut(W, CM_SLOTS, &c);
     }
     for (int i = 0; i < d->modelCount; i++) {
-        const MS_ModelInstance *M = &d->models[i];
-        CmModel c = {
-            .file = M->file,
-            .position = CM_XYZ(M->position), .rotationDeg = CM_XYZ(M->rotationDeg), .scale = CM_XYZ(M->scale),
-            .origin = M->origin, .collide = M->collide, .castShadow = M->castShadow,
-            .colliderFirst = M->colliderFirst, .colliderCount = M->colliderCount,
-            .slotFirst = M->slotFirst, .slotCount = M->slotCount,
-            .ref = CmRefOf(M->ref),
-        };
+        CmModel c = CmModelOf(&d->models[i]);
         CmPut(W, CM_MODELS, &c);
     }
 }
@@ -7397,11 +9165,10 @@ static void CmPutPaint(CmWriter *W, const SceneData *d)
     }
 }
 
-// A light without a clip box stores zeros there (the reader ignores them)
-static void CmPutLights(CmWriter *W, const SceneData *d)
+// A light's record; one without a clip box stores zeros there (the reader ignores them)
+static CmLight CmLightOf(const MS_LightDef *L)
 {
-    for (int i = 0; i < d->lightCount; i++) {
-        const MS_LightDef *L = &d->lights[i];
+    {
         const R3D_Light *l = &L->light;
         CmLight c = {
             .type = l->type,
@@ -7418,6 +9185,15 @@ static void CmPutLights(CmWriter *W, const SceneData *d)
             memcpy(c.clipMin, &L->clipBox.min, sizeof(c.clipMin));
             memcpy(c.clipMax, &L->clipBox.max, sizeof(c.clipMax));
         }
+        return c;
+    }
+}
+
+// The lights in map order
+static void CmPutLights(CmWriter *W, const SceneData *d)
+{
+    for (int i = 0; i < d->lightCount; i++) {
+        CmLight c = CmLightOf(&d->lights[i]);
         CmPut(W, CM_LIGHTS, &c);
     }
 }
@@ -7498,6 +9274,99 @@ static void CmPutSources(CmWriter *W, const SceneData *d)
             .size = (uint64_t)F->size, .hash = F->hash
         };
         CmPut(W, CM_SOURCES, &c);
+    }
+}
+
+// The variations (sections 25-39; nothing for a map without them): the declarations, the lists, the
+// env values, the materials (their uniforms and samplers after the map's), the swaps, the group keys,
+// the presence records, the variants' statements and their records (a turned box as written, with its
+// turn in section 39; models' colliders and slots are in sections 11 and 12 with the map's)
+static void CmPutVariations(CmWriter *W, const SceneData *d)
+{
+    const VarData *V = &d->var;
+    for (int v = 0; v < V->count; v++) {
+        const MS_Variation *X = &V->vars[v];
+        CmVariation c = { CmStr(W, X->name), X->parent, X->line, X->file };
+        CmPut(W, CM_VARIATIONS, &c);
+    }
+    for (int i = 0; i < V->listCount; i++) {
+        uint32_t x = (uint32_t)V->list[i];
+        CmPut(W, CM_VAR_LISTS, &x);
+    }
+    for (int i = 0; i < V->envCount; i++) {
+        const VarEnv *x = &V->env[i];
+        CmVarEnv c = { .variation = (uint32_t)x->variation, .line = x->line, .file = x->file,
+                       .env = CmEnvOf(W, x->key, x->type, x->type == T_PATH ? (const void *)x->path : (const void *)x->value) };
+        CmPut(W, CM_VAR_ENV, &c);
+    }
+    for (int i = 0; i < V->materialCount; i++) {
+        const VarMaterial *x = &V->materials[i];
+        CmVarMaterial c = { (uint32_t)x->variation, (uint32_t)x->material, x->line, x->file, CmMaterialOf(W, &x->M, &x->D) };
+        CmPut(W, CM_VAR_MATERIALS, &c);
+    }
+    for (int i = 0; i < V->swapCount; i++) {
+        const VarSwap *x = &V->swaps[i];
+        CmVarSwap c = { (uint32_t)x->variation, CmStr(W, x->group), (uint32_t)x->from, (uint32_t)x->to, x->line, x->file };
+        CmPut(W, CM_VAR_SWAPS, &c);
+    }
+    for (int i = 0; i < V->groupKeyCount; i++) {
+        const VarGroupKey *x = &V->groupKeys[i];
+        CmVarGroupKey c = { (uint32_t)x->variation, CmStr(W, x->group), x->set, x->shadow ? 1u : 0u,
+                            (x->set & 2) ? x->material : -1, x->line, x->file };
+        CmPut(W, CM_VAR_GROUP_KEYS, &c);
+    }
+    for (int i = 0; i < V->presenceCount; i++) {
+        const VarPresence *x = &V->presence[i];
+        CmVarPresence c = { (uint32_t)x->what, (uint32_t)x->index, (uint32_t)x->kind, (uint32_t)x->listFirst, (uint32_t)x->listCount };
+        CmPut(W, CM_VAR_PRESENCE, &c);
+    }
+    for (int i = 0; i < V->stmtCount; i++) {
+        const VarStmt *x = &V->stmts[i];
+        CmVarStmt c = { .variation = (uint32_t)x->variation, .stmt = (uint32_t)x->stmt, .keys = x->keys, .line = x->line,
+                        .file = x->file };
+        for (int k = 0; k < VR_COUNT; k++) { c.first[k] = (uint32_t)x->first[k]; c.count[k] = (uint32_t)x->count[k]; }
+        CmPut(W, CM_VAR_STMTS, &c);
+    }
+    for (int i = 0; i < V->boxCount; i++) {
+        int t = V->boxTurn[i];
+        const BoundingBox *b = t >= 0 ? &V->turnedWritten[t] : &V->boxes[i];
+        CmBox c = { CM_XYZ(b->min), CM_XYZ(b->max), CmRefOf(V->boxRefs[i]) };
+        CmPut(W, CM_VAR_BOXES, &c);
+        if (t >= 0) {
+            CmBoxTurn r = { (uint32_t)i, CM_XYZ(V->turned[t].rotationDeg) };
+            CmPut(W, CM_VAR_BOX_TURNS, &r);
+        }
+    }
+    for (int i = 0; i < V->modelCount; i++) {
+        CmModel c = CmModelOf(&V->models[i]);
+        CmPut(W, CM_VAR_MODELS, &c);
+    }
+    for (int i = 0; i < V->lightCount; i++) {
+        CmLight c = CmLightOf(&V->lights[i]);
+        CmPut(W, CM_VAR_LIGHTS, &c);
+    }
+    for (int i = 0; i < V->shapeCount; i++) {
+        const MS_Shape *sh = &V->shapes[i];
+        const BoundingBox *w = &V->shapeWritten[i];
+        Vector3 rot = sh->turned ? sh->shape.rotationDeg : (Vector3){ 0 };
+        CmShape c = { (uint32_t)sh->kind, CM_XYZ(w->min), CM_XYZ(w->max), CM_XYZ(rot), CmRefOf(sh->ref) };
+        CmPut(W, CM_VAR_SHAPES, &c);
+    }
+    for (int i = 0; i < V->barrierCount; i++) {
+        const MS_Barrier *b = &V->barriers[i];
+        const BoundingBox *w = &V->barrierWritten[i];
+        Vector3 rot = b->turned ? b->shape.rotationDeg : (Vector3){ 0 };
+        CmBarrier c = { CM_XYZ(w->min), CM_XYZ(w->max), CM_XYZ(rot), CmRefOf(b->ref) };
+        CmPut(W, CM_VAR_BARRIERS, &c);
+    }
+    for (int i = 0; i < V->pivotCount; i++) {
+        const PivotDef *p = &V->pivots[i];
+        CmPivot c = {
+            .stmt = (uint32_t)p->prim, .copy = (uint32_t)p->copy, .form = p->pivot.form,
+            .sign = { p->pivot.sign[0], p->pivot.sign[1], p->pivot.sign[2] }, .movable = p->movable ? 1 : 0,
+            .point = CM_XYZ(p->pivot.point)
+        };
+        CmPut(W, CM_VAR_PIVOTS, &c);
     }
 }
 
@@ -7582,6 +9451,7 @@ static unsigned char *WriteCompiled(const SceneData *d, int *outSize)
     CmPutSources(&W, d);
     CmPutGroupInfo(&W, d);
     CmPutPivots(&W, d);
+    CmPutVariations(&W, d);
 
     // The file, then the writer's buffers freed
     unsigned char *out = CmAssemble(&W, d, srcNameOff, src->hash, src->size, outSize);
@@ -7616,18 +9486,18 @@ static BoundingBox ContentBounds(const SceneData *d)
     BoundingBox r = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
     const int *moving = d->units ? d->entityMovables : NULL;
     for (int i = 0; i < d->boxCount; i++) {
-        if (GroundLike(d->boxes[i]) || (moving && moving[d->objEntities[i]] >= 0)) continue;
+        if (GroundLike(d->boxes[i]) || (moving && moving[d->objEntities[i]] >= 0) || Gone(d->boxGone, i)) continue;
         r.min = Vector3Min(r.min, d->boxes[i].min);
         r.max = Vector3Max(r.max, d->boxes[i].max);
     }
     for (int i = 0; i < d->modelCount; i++) {
-        if (moving && moving[d->objEntities[d->boxCount + i]] >= 0) continue;
+        if ((moving && moving[d->objEntities[d->boxCount + i]] >= 0) || Gone(d->modelGone, i)) continue;
         r.min = Vector3Min(r.min, d->models[i].bounds.min);
         r.max = Vector3Max(r.max, d->models[i].bounds.max);
     }
     for (int i = 0; i < d->shapeCount; i++) {
         int e = d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + i];
-        if (GroundLike(d->shapes[i].box) || (moving && moving[e] >= 0)) continue;
+        if (GroundLike(d->shapes[i].box) || (moving && moving[e] >= 0) || Gone(d->shapeGone, i)) continue;
         r.min = Vector3Min(r.min, d->shapes[i].box.min);
         r.max = Vector3Max(r.max, d->shapes[i].box.max);
     }
@@ -7829,7 +9699,8 @@ static void AoSplatTurned(const MS_TurnedBox *t, const BoundingBox *box, const f
 static void AoSplat(const SceneData *d, int b, const float *rmin, float voxel, const int wlo[3], const int wdim[3],
                     float *dist, float *axis)
 {
-    if (d->boxOut && d->boxOut[b]) return;     // (a movable unit's box: in no static cache)
+    if ((d->boxOut && d->boxOut[b]) || Gone(d->boxGone, b)) return;     // (a movable unit's box, or one left
+                                                                        //  out: in no static cache)
     const MS_TurnedBox *t = TurnedOf(d, b);
     if (t) AoSplatTurned(t, &d->boxes[b], rmin, voxel, wlo, wdim, dist);
     else AoSplatBox(&d->boxes[b], rmin, voxel, wlo, wdim, dist, axis);
@@ -7864,22 +9735,8 @@ static unsigned char *AoBake(const SceneData *d, float voxel, BoundingBox *regio
     return grid;
 }
 
-#ifndef MONOLITH_EDITOR
-static bool BakeOcclusionVolume(const SceneData *d, float voxel, float intensity)
-{
-    double t0 = GetTime();
-    BoundingBox region;
-    int dim[3];
-    unsigned char *grid = AoBake(d, voxel, &region, dim);
-    if (!grid) return false;
-    R3D_SetWorldOcclusion(grid, dim[0], dim[1], dim[2], region.min, voxel, AO_DIST_MIN, AO_DIST_MAX, intensity);
-    TraceLog(LOG_INFO, "monolith_scene: occlusion volume %d x %d x %d (%.1f MB, %.2f m voxels) baked in %.0f ms",
-             dim[0], dim[1], dim[2], (size_t)dim[0] * dim[1] * dim[2] / (1024.0 * 1024.0), voxel, (GetTime() - t0) * 1000.0);
-    free(grid);
-    return true;
-}
-#else
-// The same, and the editor keeps the bytes (MS_EditSetText recomputes the voxels near a change)
+// The occlusion volume of d, uploaded. The editor and a map with variations keep its bytes (a live edit or
+// a switch to another set recomputes only the voxels near what differs: AoUpdate)
 static bool BakeOcclusionVolume(MS_Private *p, const SceneData *d, float voxel, float intensity)
 {
     double t0 = GetTime();
@@ -7887,18 +9744,24 @@ static bool BakeOcclusionVolume(MS_Private *p, const SceneData *d, float voxel, 
     int dim[3];
     unsigned char *grid = AoBake(d, voxel, &region, dim);
     free(p->aoGrid);
-    p->aoGrid = grid;
+    p->aoGrid = NULL;
     if (!grid) return false;
     R3D_SetWorldOcclusion(grid, dim[0], dim[1], dim[2], region.min, voxel, AO_DIST_MIN, AO_DIST_MAX, intensity);
     TraceLog(LOG_INFO, "monolith_scene: occlusion volume %d x %d x %d (%.1f MB, %.2f m voxels) baked in %.0f ms",
              dim[0], dim[1], dim[2], (size_t)dim[0] * dim[1] * dim[2] / (1024.0 * 1024.0), voxel, (GetTime() - t0) * 1000.0);
+#ifndef MONOLITH_EDITOR
+    if (d->var.count == 0) {
+        free(grid);
+        return true;
+    }
+#endif
+    p->aoGrid = grid;
     memcpy(p->aoDim, dim, sizeof(p->aoDim));
     p->aoRegion = region;
     p->aoVoxel = voxel;
     p->aoIntensity = intensity;
     return true;
 }
-#endif
 #endif
 
 // #endregion
@@ -8202,19 +10065,22 @@ static void FinishGeometry(SceneData *d)
 {
     BoundingBox b = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
     for (int i = 0; i < d->boxCount; i++) {
+        if (Gone(d->boxGone, i)) continue;      // (an object only / except leaves out counts nowhere)
         b.min = Vector3Min(b.min, d->boxes[i].min);
         b.max = Vector3Max(b.max, d->boxes[i].max);
     }
     for (int i = 0; i < d->modelCount; i++) {
+        if (Gone(d->modelGone, i)) continue;
         b.min = Vector3Min(b.min, d->models[i].bounds.min);
         b.max = Vector3Max(b.max, d->models[i].bounds.max);
     }
     for (int i = 0; i < d->shapeCount; i++) {
+        if (Gone(d->shapeGone, i)) continue;
         b.min = Vector3Min(b.min, d->shapes[i].box.min);
         b.max = Vector3Max(b.max, d->shapes[i].box.max);
     }
     for (int i = 0; i < d->lightCount; i++)
-        if (d->lights[i].light.type != R3D_LIGHT_DIR) {
+        if (d->lights[i].light.type != R3D_LIGHT_DIR && !Gone(d->lightGone, i)) {
             b.min = Vector3Min(b.min, d->lights[i].light.position);
             b.max = Vector3Max(b.max, d->lights[i].light.position);
         }
@@ -8398,14 +10264,13 @@ static const PivotDef *FindPivotDef(const SceneData *d, int prim, int copy)
     return NULL;
 }
 
-#ifdef MONOLITH_EDITOR
-// Whether an object's line copy is `movable` (live edits treat a changed flag as a changed object)
+// Whether an object's line copy is `movable` (a scene built from another treats a changed flag as a changed
+// object)
 static bool RefMovable(const SceneData *d, const MS_Ref *r)
 {
     const PivotDef *p = d->pivotDefCount > 0 ? FindPivotDef(d, r->prim, r->copy) : NULL;
     return p && p->movable;
 }
-#endif
 
 // A written pivot resolved on a box (centre, axes, size): a world point as it is, a relative one on the box
 static MS_Pivot PivotResolve(const PivotSpec *s, Vector3 center, const Vector3 axis[3], Vector3 size)
@@ -8429,6 +10294,7 @@ static int AddMovable(SceneData *d, int group, const int *list, int first, int c
     for (int k = 0; k < count; k++) {
         int e = list ? list[k] : first + k;
         d->movableEntityList[d->movableEntityCount + k] = e;
+        if (d->entityPresent && !d->entityPresent[e]) continue;     // (left out: in no bounds)
         BoundingBox eb = EntityBounds(d, e);
         BoundingBox *t = d->entityObjects[e].kind == MS_OBJ_LIGHT ? &lb : &b;
         *t = (BoundingBox){ Vector3Min(t->min, eb.min), Vector3Max(t->max, eb.max) };
@@ -8531,6 +10397,7 @@ static bool BuildPivots(SceneData *d)
         BoundingBox b = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } }, lb = b;
         for (int k = 0; k < G->entityCount; k++) {
             int e = d->groupEntityList[G->entityFirst + k];
+            if (d->entityPresent && !d->entityPresent[e]) continue;     // (left out: in no bounds)
             BoundingBox eb = EntityBounds(d, e);
             BoundingBox *t = d->entityObjects[e].kind == MS_OBJ_LIGHT ? &lb : &b;
             *t = (BoundingBox){ Vector3Min(t->min, eb.min), Vector3Max(t->max, eb.max) };
@@ -8597,6 +10464,17 @@ static inline const MS_TurnedBox *ColliderTurn(const SceneData *d, int c)
     return sh >= 0 && d->shapes[sh].turned ? &d->shapeHull[sh] : NULL;
 }
 
+// Whether collider c is an object only / except leaves out (a box, shape or barrier: a model left out
+// has none)
+static bool ColliderGone(const SceneData *d, int c)
+{
+    if (c < d->boxCount) return Gone(d->boxGone, c);
+    int b = c - BarrierColliderFirst(d);
+    if (b >= 0) return Gone(d->barrierGone, b);
+    int sh = b + d->shapeCount;
+    return sh >= 0 && Gone(d->shapeGone, sh);
+}
+
 // Node `ni` over colliderOrder[first, first + count): leaves of <= 4 colliders, split at the
 // middle of the longest axis of the centres' bounds (in place, like BvhBuild)
 static void ColliderBvhBuild(SceneData *d, const BoundingBox *c, int ni, int first, int count, int depth)
@@ -8653,9 +10531,12 @@ static bool BuildColliderBvh(SceneData *d)
         ErrSet("%s: out of memory (collider BVH)", d->path);
         return false;
     }
-    for (int i = 0; i < n; i++) d->colliderOrder[i] = i;
+    // (the colliders of objects only / except leave out are in no node: no collision, no ray hit)
+    int k = 0;
+    for (int i = 0; i < n; i++)
+        if (!ColliderGone(d, i)) d->colliderOrder[k++] = i;
     d->colliderNodeCount = 1;
-    ColliderBvhBuild(d, c, 0, 0, n, 0);
+    ColliderBvhBuild(d, c, 0, 0, k, 0);
     return true;
 }
 
@@ -8727,6 +10608,7 @@ static bool ParseScene(SceneData *d, char *text, int size, const MS_MapFileText 
     }
     Parser P = { .d = d, .path = d->srcPath, .given = given, .givenCount = givenCount };
     bool ok = ParseText(&P, text, size);
+    VarParserFree(&P);
     free(P.lineBuf);
     free(P.tok);
     free(P.open);
@@ -9026,6 +10908,24 @@ static bool LoadModelFiles(SceneData *d)
     return true;
 }
 
+// Another set's model files (the same list: the same map), taken as they are: loaded once per scene
+static bool BorrowModelFiles(SceneData *d)
+{
+    const SceneData *b = d->borrow;
+    if (b->modelFileCount != d->modelFileCount) return ErrSet("%s: the sets' model files differ", d->path);
+    for (int i = 0; i < d->modelFileCount; i++) {
+        MS_ModelFile *F = &d->modelFiles[i];
+        const MS_ModelFile *O = &b->modelFiles[i];
+        F->model = O->model;
+        F->loaded = O->loaded;
+        F->bounds = O->bounds;
+        F->triangleCount = O->triangleCount;
+        d->modelPick[i] = b->modelPick[i];
+    }
+    d->filesBorrowed = true;
+    return true;
+}
+
 // noGpu loads (the peek before R3D_Init, reading a map without a window) don't upload models, but a
 // broken model file must still fail the load the way the GPU load would. So every model
 // file is imported here with assimp on the CPU (no GL) and dropped: the same call and
@@ -9155,7 +11055,8 @@ static bool ResolveModels(SceneData *d)
 
         int localFirst = M->colliderFirst, localCount = M->colliderCount;
         M->colliderFirst = nc;
-        if (M->collide == MS_COLLIDE_AABB) d->colliders[nc++] = M->bounds;
+        if (Gone(d->modelGone, i)) localCount = 0;      // (left out by only / except: no collider)
+        else if (M->collide == MS_COLLIDE_AABB) d->colliders[nc++] = M->bounds;
         else if (M->collide == MS_COLLIDE_BOXES)
             for (int k = 0; k < localCount; k++) d->colliders[nc++] = TransformBox(d->localColliders[localFirst + k], m);
         M->colliderCount = nc - M->colliderFirst;
@@ -9244,7 +11145,7 @@ static void FreeModelGroups(SceneData *d)
 {
     for (int g = 0; g < d->modelGroupCount; g++) {
         ModelGroup *G = &d->modelGroups[g];
-        if (G->instLoaded) R3D_UnloadInstanceBuffer(G->inst);
+        if (G->instLoaded && !G->instShared) R3D_UnloadInstanceBuffer(G->inst);
         free(G->slotMat);
         free(G->model.materials);
         if (G->ownMeshes) free(G->model.meshes);
@@ -9274,14 +11175,15 @@ static int SlotMaterial(const SceneData *d, const MS_ModelInstance *M, int s)
 // and scale, and the R3D_Model copy it is drawn with. GPU; after ResolveModels.
 // --- The draw index of models and shapes (SceneData.modelSlotOf ...: KeepDrawIndex, DrawIndexBuild)
 // Whether the upload keeps the draw index: editor builds always (live edits and the preview), game
-// builds when the map has movable units (else it is built when a group is first made movable)
+// builds when the map has movable units or variations (its sets are built from each other; else it is
+// built when a group is first made movable)
 static inline bool KeepDrawIndex(const SceneData *d)
 {
 #ifdef MONOLITH_EDITOR
     (void)d;
     return true;
 #else
-    return d->movableCount > 0;
+    return d->movableCount > 0 || d->var.count > 0;
 #endif
 }
 
@@ -9359,6 +11261,8 @@ static bool BuildModelGroups(SceneData *d)
         const MS_ModelInstance *M = &d->models[i];
         const MS_ModelFile *F = &d->modelFiles[M->file];
         int slots = F->model.materialCount;
+        groupOf[i] = -1;
+        if (Gone(d->modelGone, i)) continue;    // (left out by only / except: in no draw)
         for (int k = 0; k < M->slotCount; k++)
             if (d->modelSlots[M->slotFirst + k].slot >= F->model.materialCount && (i == 0 || d->models[i - 1].ref.prim != M->ref.prim))
                 TraceLog(LOG_WARNING, "monolith_scene: %s:%d: material.%d: \"%s\" has %d material slot%s (0..%d); ignored",
@@ -9389,12 +11293,16 @@ static bool BuildModelGroups(SceneData *d)
         ErrSet("%s: out of memory", d->path);
         return false;
     }
-    for (int i = 0; i < d->modelCount; i++) items[i] = MakeCellItem(groupOf[i], i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
-    qsort(items, d->modelCount, sizeof(CellItem), CompareCellItems);
-    // (the draw index: where each instance sits, for the units and the preview; out of memory: none)
+    int ni = 0;
+    for (int i = 0; i < d->modelCount; i++)
+        if (groupOf[i] >= 0) items[ni++] = MakeCellItem(groupOf[i], i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
+    qsort(items, (size_t)ni, sizeof(CellItem), CompareCellItems);
+    // (the draw index: where each instance sits, for the units and the preview; out of memory: none;
+    // -1: in no draw)
     if (KeepDrawIndex(d)) {
         d->modelSlotOf = malloc(sizeof(int) * d->modelCount);
         d->modelRangeOf = malloc(sizeof(int) * d->modelCount);
+        for (int i = 0; d->modelSlotOf && d->modelRangeOf && i < d->modelCount; i++) d->modelSlotOf[i] = d->modelRangeOf[i] = -1;
     }
 
     bool ok = true;
@@ -9447,30 +11355,33 @@ static bool BuildModelGroups(SceneData *d)
         }
         int count = G->count;
         G->painted = painted;
-        G->inst = R3D_LoadInstanceBuffer(count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE |
-                                                (painted ? R3D_INSTANCE_CUSTOM : 0));
-        G->instLoaded = true;
-        if (G->inst.capacity < count) { ok = false; break; }
-        if (painted) {
-            Vector4 *cus = R3D_MapInstances(G->inst, R3D_INSTANCE_CUSTOM, false);
-            for (int k = 0; k < count && cus; k++) {
-                int i = items[at + k].index;
-                cus[k] = (Vector4){ d->modelPaintKey ? (float)d->modelPaintKey[i] : 0.0f, 2.0f, 0.0f, 0.0f };
+        // (a set built from another: that set's buffer when it holds the same instances)
+        if (!ModelGroupFromBase(d, G, items + at, count)) {
+            G->inst = R3D_LoadInstanceBuffer(count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE |
+                                                    (painted ? R3D_INSTANCE_CUSTOM : 0));
+            G->instLoaded = true;
+            if (G->inst.capacity < count) { ok = false; break; }
+            if (painted) {
+                Vector4 *cus = R3D_MapInstances(G->inst, R3D_INSTANCE_CUSTOM, false);
+                for (int k = 0; k < count && cus; k++) {
+                    int i = items[at + k].index;
+                    cus[k] = (Vector4){ d->modelPaintKey ? (float)d->modelPaintKey[i] : 0.0f, 2.0f, 0.0f, 0.0f };
+                }
+                if (cus) R3D_UnmapInstances(G->inst, R3D_INSTANCE_CUSTOM);
+                else ok = false;
             }
-            if (cus) R3D_UnmapInstances(G->inst, R3D_INSTANCE_CUSTOM);
-            else ok = false;
+            Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
+            Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
+            Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
+            if (!pos || !rot || !scl) ok = false;
+            for (int k = 0; k < count && ok; k++) {
+                const MS_ModelInstance *M = &d->models[items[at + k].index];
+                pos[k] = M->translation;
+                rot[k] = M->rotation;
+                scl[k] = M->scale;
+            }
+            R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
         }
-        Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
-        Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
-        Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
-        if (!pos || !rot || !scl) ok = false;
-        for (int k = 0; k < count && ok; k++) {
-            const MS_ModelInstance *M = &d->models[items[at + k].index];
-            pos[k] = M->translation;
-            rot[k] = M->rotation;
-            scl[k] = M->scale;
-        }
-        R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
         int rangesBefore = d->modelRangeCount;
         if (ok && !AddRanges(&d->modelRanges, &d->modelRangeCount, &d->modelRangeCap, g, items + at, count)) ok = false;
         if (ok) ModelIndexFill(d, items + at, rangesBefore);
@@ -9484,7 +11395,7 @@ static bool BuildModelGroups(SceneData *d)
 static void FreeShapeGroups(SceneData *d)
 {
     for (int g = 0; g < d->shapeGroupCount; g++)
-        if (d->shapeGroups[g].instLoaded) R3D_UnloadInstanceBuffer(d->shapeGroups[g].inst);
+        if (d->shapeGroups[g].instLoaded && !d->shapeGroups[g].instShared) R3D_UnloadInstanceBuffer(d->shapeGroups[g].inst);
     free(d->shapeGroups);
     d->shapeGroups = NULL;
     d->shapeGroupCount = 0;
@@ -9519,11 +11430,11 @@ static bool BuildShapeGroups(SceneData *d)
     int np = 0;
     for (int i = 0; i < d->shapeCount; i++) {
         ShapePiece pc[SHAPE_PIECES_MAX];
-        np += ShapePieces(&d->shapes[i], pc);
+        if (!Gone(d->shapeGone, i)) np += ShapePieces(&d->shapes[i], pc);
     }
     int *groupOf = malloc(sizeof(int) * (size_t)SHAPE_PIECE_COUNT * (size_t)d->materialCount);
-    CellItem *items = malloc(sizeof(CellItem) * (size_t)np);
-    d->shapeGroups = calloc((size_t)np, sizeof(ShapeGroup));
+    CellItem *items = malloc(sizeof(CellItem) * (size_t)(np > 0 ? np : 1));
+    d->shapeGroups = calloc((size_t)(np > 0 ? np : 1), sizeof(ShapeGroup));
     // (the draw index: where each piece sits, for the units and the preview; out of memory: none)
     if (KeepDrawIndex(d)) ShapeIndexAlloc(d);
     bool ok = groupOf && items && d->shapeGroups;
@@ -9534,6 +11445,7 @@ static bool BuildShapeGroups(SceneData *d)
     for (int i = 0; ok && i < d->shapeCount; i++) {
         const MS_Shape *S = &d->shapes[i];
         ShapePiece pc[SHAPE_PIECES_MAX];
+        if (Gone(d->shapeGone, i)) continue;    // (left out by only / except: in no draw)
         int count = ShapePieces(S, pc), m = S->ref.material;
         for (int k = 0; k < count; k++) {
             int *g = &groupOf[pc[k].piece * d->materialCount + m];
@@ -9550,24 +11462,27 @@ static bool BuildShapeGroups(SceneData *d)
     // Per group its buffer and its ranges
     for (int g = 0, at = 0; ok && g < d->shapeGroupCount; at += d->shapeGroups[g++].count) {
         ShapeGroup *G = &d->shapeGroups[g];
-        G->inst = R3D_LoadInstanceBuffer(G->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE |
-                                                   (G->painted ? R3D_INSTANCE_CUSTOM : 0));
-        G->instLoaded = true;
-        if (G->inst.capacity < G->count) { ok = false; break; }
-        Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
-        Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
-        Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
-        Vector4 *cus = G->painted ? R3D_MapInstances(G->inst, R3D_INSTANCE_CUSTOM, false) : NULL;
-        ok = pos && rot && scl && (cus || !G->painted);
-        for (int k = 0; k < G->count && ok; k++) {
-            ShapeInstance(d, items[at + k].index, pos, rot, scl, k);
-            if (cus) {
-                int i = items[at + k].index / SHAPE_PIECES_MAX;
-                cus[k] = (Vector4){ d->shapePaintKey ? (float)d->shapePaintKey[i] : 0.0f, 2.0f, 0.0f, 0.0f };
+        // (a set built from another: that set's buffer when it holds the same pieces)
+        if (!ShapeGroupFromBase(d, G, items + at)) {
+            G->inst = R3D_LoadInstanceBuffer(G->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE |
+                                                       (G->painted ? R3D_INSTANCE_CUSTOM : 0));
+            G->instLoaded = true;
+            if (G->inst.capacity < G->count) { ok = false; break; }
+            Vector3 *pos = R3D_MapInstances(G->inst, R3D_INSTANCE_POSITION, false);
+            Quaternion *rot = R3D_MapInstances(G->inst, R3D_INSTANCE_ROTATION, false);
+            Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
+            Vector4 *cus = G->painted ? R3D_MapInstances(G->inst, R3D_INSTANCE_CUSTOM, false) : NULL;
+            ok = pos && rot && scl && (cus || !G->painted);
+            for (int k = 0; k < G->count && ok; k++) {
+                ShapeInstance(d, items[at + k].index, pos, rot, scl, k);
+                if (cus) {
+                    int i = items[at + k].index / SHAPE_PIECES_MAX;
+                    cus[k] = (Vector4){ d->shapePaintKey ? (float)d->shapePaintKey[i] : 0.0f, 2.0f, 0.0f, 0.0f };
+                }
             }
+            R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) |
+                                        (scl ? R3D_INSTANCE_SCALE : 0) | (cus ? R3D_INSTANCE_CUSTOM : 0));
         }
-        R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) |
-                                    (scl ? R3D_INSTANCE_SCALE : 0) | (cus ? R3D_INSTANCE_CUSTOM : 0));
         int rangesBefore = d->shapeRangeCount;
         if (ok && !AddRanges(&d->shapeRanges, &d->shapeRangeCount, &d->shapeRangeCap, g, items + at, G->count)) ok = false;
         if (ok) ShapeIndexFill(d, items + at, rangesBefore);
@@ -9607,7 +11522,7 @@ static bool BuildFaceCubes(SceneData *d)
 
 static void FreeFaceCubes(SceneData *d)
 {
-    for (int c = 0; c < d->faceCubeCount; c++) {
+    for (int c = 0; c < d->faceCubeCount && !d->faceCubesShared; c++) {
         R3D_UnloadMeshData(d->faceCubes[c].data);
         R3D_UnloadMesh(d->faceCubes[c].mesh);
     }
@@ -9641,45 +11556,49 @@ static void FreeGpu(SceneData *d)
     d->paintTableTex = (Texture2D){ 0 };
     for (int i = 0; i < d->modelFileCount; i++)
         if (d->modelFiles[i].model.meshes) {
-            R3D_UnloadModel(d->modelFiles[i].model, true);
+            if (!d->filesBorrowed) R3D_UnloadModel(d->modelFiles[i].model, true);    // (another set's: not freed here)
             memset(&d->modelFiles[i].model, 0, sizeof(R3D_Model));
         }
+    // (a set's pieces that are its base's: not freed here)
     for (int i = 0; i < d->materialCount; i++) {
-        if (d->inst && d->inst[i].capacity > 0) R3D_UnloadInstanceBuffer(d->inst[i]);
-        if (d->materials[i].material.shader) R3D_UnloadSurfaceShader(d->materials[i].material.shader);
+        if (d->inst && d->inst[i].capacity > 0 && !(d->instShared && d->instShared[i])) R3D_UnloadInstanceBuffer(d->inst[i]);
+        if (d->materials[i].material.shader && !(d->matShared && d->matShared[i]))
+            R3D_UnloadSurfaceShader(d->materials[i].material.shader);
         d->materials[i].material.shader = NULL;
     }
     // (after their aliases, which share their programs)
-    for (int i = 0; i < d->shaderFileCount; i++) {
+    for (int i = d->shaderBorrowed; i < d->shaderFileCount; i++) {
         if (d->shaderFiles[i].shader) R3D_UnloadSurfaceShader(d->shaderFiles[i].shader);
         if (d->shaderFiles[i].paint) R3D_UnloadSurfaceShader(d->shaderFiles[i].paint);
     }
     free(d->shaderFiles);
     d->shaderFiles = NULL;
     d->shaderFileCount = d->shaderFileCap = 0;
-    if (d->unit.capacity > 0) R3D_UnloadInstanceBuffer(d->unit);
+    if (d->unit.capacity > 0 && !d->unitShared) R3D_UnloadInstanceBuffer(d->unit);
     d->unit = (R3D_InstanceBuffer){ 0 };
     free(d->inst);
     free(d->instCount);
     d->inst = NULL;
     d->instCount = NULL;
-    for (int r = 0; r < d->boxRangeCount; r++) R3D_UnloadMesh(d->boxRanges[r].mesh);
+    for (int r = 0; r < d->boxRangeCount; r++)
+        if (!d->boxRanges[r].shared) R3D_UnloadMesh(d->boxRanges[r].mesh);
     free(d->boxRanges);
     d->boxRanges = NULL;
     d->boxRangeCount = d->boxRangeCap = 0;
     for (int i = 0; i < d->textureCount; i++) {
-        R3D_UnloadTexture(d->textures[i].tex);
+        if (i >= d->texBorrowed) R3D_UnloadTexture(d->textures[i].tex);
         free(d->textures[i].path);
     }
     free(d->textures);
     d->textures = NULL;
     d->textureCount = d->textureCap = 0;
-    if (d->sky.texture) R3D_UnloadCubemap(d->sky);
-    if (d->ambientMap.irradiance || d->ambientMap.prefilter) R3D_UnloadAmbientMap(d->ambientMap);
+    if (d->sky.texture && !d->skyBorrowed) R3D_UnloadCubemap(d->sky);
+    if ((d->ambientMap.irradiance || d->ambientMap.prefilter) && !d->skyBorrowed) R3D_UnloadAmbientMap(d->ambientMap);
     d->sky = (R3D_Cubemap){ 0 };
     d->ambientMap = (R3D_AmbientMap){ 0 };
     for (int i = 0; d->lightShadow && i < d->lightCount; i++)
-        if (d->lights[i].shadow && d->lightShadow[i].handle) R3D_UnloadShadowMap(d->lightShadow[i]);
+        if (d->lights[i].shadow && d->lightShadow[i].handle && !(d->lightShared && d->lightShared[i]))
+            R3D_UnloadShadowMap(d->lightShadow[i]);
     free(d->lightShadow);
     free(d->lightShadowDrawn);
     d->lightShadow = NULL;
@@ -9916,7 +11835,9 @@ static bool HideGridBuild(const SceneData *d, const unsigned char *skip, HideGri
         g->bx[i] = (Box6){ { B->min.x, B->min.y, B->min.z }, { B->max.x, B->max.y, B->max.z } };
         int m = d->boxRefs[i].material, lo[3], hi[3];
         // (a turned box hides nothing: its AABB is not its shape)
-        if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || (skip && skip[i]) || TurnedOf(d, i)) continue;
+        if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || (skip && skip[i]) || TurnedOf(d, i) ||
+            Gone(d->boxGone, i))
+            continue;
         if (!HideCells(&g->bx[i], lo, hi)) g->big[g->bigCount++] = i;
         else total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
     }
@@ -9939,7 +11860,7 @@ static bool HideGridBuild(const SceneData *d, const unsigned char *skip, HideGri
             for (int i = 0; i < count; i++) {
                 int m = d->boxRefs[i].material, lo[3], hi[3], cell[3];
                 if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || (skip && skip[i]) || TurnedOf(d, i) ||
-                    !HideCells(&g->bx[i], lo, hi))
+                    Gone(d->boxGone, i) || !HideCells(&g->bx[i], lo, hi))
                     continue;
                 for (cell[0] = lo[0]; cell[0] <= hi[0]; cell[0]++)
                     for (cell[1] = lo[1]; cell[1] <= hi[1]; cell[1]++)
@@ -10166,7 +12087,7 @@ static int BoxCellItems(const SceneData *d, CellItem *items, bool *anyMerge)
     *anyMerge = false;
     for (int b = 0; b < d->boxCount; b++) {
         int m = d->boxRefs[b].material;
-        if (m < 0 || m >= d->materialCount) continue;
+        if (m < 0 || m >= d->materialCount || Gone(d->boxGone, b)) continue;
         items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
         items[n++].turned = TurnedOf(d, b) != NULL;
         *anyMerge |= d->matDefs[m].merge;
@@ -11063,7 +12984,7 @@ static int *OmniShadowSizes(const SceneData *d)
     int count = 0;
     for (int i = 0; i < d->lightCount; i++) {
         const MS_LightDef *L = &d->lights[i];
-        if (!L->shadow || L->light.type != R3D_LIGHT_OMNI) continue;
+        if (!L->shadow || L->light.type != R3D_LIGHT_OMNI || Gone(d->lightGone, i)) continue;
         sizes[i] = full;
         total += OmniCubeBytes(full);
         count++;
@@ -11106,6 +13027,85 @@ static int *OmniShadowSizes(const SceneData *d)
     return sizes;
 }
 
+// Whether two environments give the same sky and ambient map (every key they are made from)
+static bool SkyKeysEqual(const EnvDef *a, const EnvDef *b)
+{
+    Vector3 da = a->skySunDirSet ? a->sky.sunDirection : a->sun.direction;
+    Vector3 db = b->skySunDirSet ? b->sky.sunDirection : b->sun.direction;
+    return a->skyMode == b->skyMode && a->skySize == b->skySize && strcmp(a->skyPanorama, b->skyPanorama) == 0 &&
+           memcmp(&a->sky, &b->sky, sizeof(a->sky)) == 0 && a->ambientMode == b->ambientMode &&
+           a->ambientSize == b->ambientSize && a->ambientSet == b->ambientSet &&
+           memcmp(&a->ambient, &b->ambient, sizeof(a->ambient)) == 0 && memcmp(&da, &db, sizeof(da)) == 0;
+}
+
+// The textures and shader programs another set loaded (the same package): its entries copied (paths
+// owned, GPU objects not: d->texBorrowed / shaderBorrowed of them are never freed here). Not the shader
+// files of a map with paint (their paint versions are made per set). False when out of memory.
+static bool UseBorrowed(SceneData *d)
+{
+    const SceneData *b = d->borrow;
+    if (!MS_RESERVE(d->textures, d->textureCap, b->textureCount)) return false;
+    for (int i = 0; i < b->textureCount; i++) {
+        d->textures[i] = b->textures[i];
+        if (!(d->textures[i].path = MS_StrDup(b->textures[i].path))) return false;
+        d->textureCount = d->texBorrowed = i + 1;
+    }
+    if (d->paintCount > 0 || b->paintCount > 0 || b->shaderFileCount == 0) return true;
+    if (!MS_RESERVE(d->shaderFiles, d->shaderFileCap, b->shaderFileCount)) return false;
+    for (int i = 0; i < b->shaderFileCount; i++) {
+        d->shaderFiles[i] = b->shaderFiles[i];      // (rel: the other set's material string; it outlives this one)
+        d->shaderFileCount = d->shaderBorrowed = i + 1;
+    }
+    return true;
+}
+
+// The values of d's materials before the upload builds them (SceneData.matSrc). False when out of memory.
+static bool SaveMatSrc(SceneData *d)
+{
+    free(d->matSrc);
+    d->matSrc = malloc(sizeof(R3D_Material) * (size_t)(d->materialCount > 0 ? d->materialCount : 1));
+    if (!d->matSrc) return ErrSet("%s: out of memory", d->path);
+    for (int i = 0; i < d->materialCount; i++) d->matSrc[i] = d->materials[i].material;
+    return true;
+}
+
+// The sky, and the ambient map from the ambient-only copy of it: another set's when their keys are equal
+// (the set d is built from, else the one it takes its files from). False when the panorama can't be read.
+static bool UploadSky(SceneData *d)
+{
+    EnvDef *e = &d->env;
+    R3D_ProceduralSky sp = e->sky;
+    if (!e->skySunDirSet) sp.sunDirection = e->sun.direction;
+    const SceneData *other = d->base && SkyKeysEqual(&d->base->env, e) ? d->base
+                           : d->borrow && SkyKeysEqual(&d->borrow->env, e) ? d->borrow : NULL;
+    if (other) {
+        d->sky = other->sky;                    // (another set's, with the same keys)
+        d->ambientMap = other->ambientMap;
+        d->skyBorrowed = true;
+    }
+    else if (e->skyMode == SKY_PROCEDURAL) d->sky = R3D_GenProceduralSky(e->skySize, sp);
+    else if (e->skyMode == SKY_PANORAMA) {
+        char full[MS_PATH_MAX + MS_PATH_MAX];
+        snprintf(full, sizeof(full), "%s%s", d->root, e->skyPanorama);
+        d->sky = R3D_LoadCubemap(full, R3D_CUBEMAP_LAYOUT_PANORAMA);
+        if (!d->sky.texture) return ErrSet("%s: cannot load the sky panorama \"%s\"", d->path, e->skyPanorama);
+    }
+    if (d->skyBorrowed) {
+        // (the ambient map with it)
+    } else if (e->ambientMode == AMB_PROCEDURAL) {
+        R3D_ProceduralSky ap = sp;
+        for (int k = 0; k < COUNT(SKY_KEYS); k++)
+            if (e->ambientSet & (1u << k))
+                memcpy((char *)&ap + SKY_KEYS[k].off, (const char *)&e->ambient + SKY_KEYS[k].off, TypeSize(SKY_KEYS[k].type));
+        R3D_Cubemap ambientSky = R3D_GenProceduralSky(e->ambientSize, ap);
+        d->ambientMap = R3D_GenAmbientMap(ambientSky, R3D_AMBIENT_ILLUMINATION | R3D_AMBIENT_REFLECTION);
+        R3D_UnloadCubemap(ambientSky);
+    } else if (e->ambientMode == AMB_SAME && d->sky.texture) {
+        d->ambientMap = R3D_GenAmbientMap(d->sky, R3D_AMBIENT_ILLUMINATION | R3D_AMBIENT_REFLECTION);
+    }
+    return true;
+}
+
 static bool UploadGpu(SceneData *d)
 {
     d->gpu = true;
@@ -11115,6 +13115,17 @@ static bool UploadGpu(SceneData *d)
     d->lightShadowDrawn = calloc(d->lightCount > 0 ? d->lightCount : 1, sizeof(bool));
     if (!d->inst || !d->instCount || !d->lightShadow || !d->lightShadowDrawn) {
         ErrSet("%s: out of memory", d->path);
+        FreeGpu(d);
+        return false;
+    }
+    // A set of a map with variations takes another set's textures and shader programs (UseBorrowed)
+    if (d->borrow && !UseBorrowed(d)) {
+        ErrSet("%s: out of memory", d->path);
+        FreeGpu(d);
+        return false;
+    }
+    // (a map with variations: the material values as written, which another set compares with: SaveMatSrc)
+    if (d->var.count > 0 && !SaveMatSrc(d)) {
         FreeGpu(d);
         return false;
     }
@@ -11147,36 +13158,16 @@ static bool UploadGpu(SceneData *d)
     }
 
     // Sky, and the ambient map from the ambient-only copy of it
-    EnvDef *e = &d->env;
-    R3D_ProceduralSky sp = e->sky;
-    if (!e->skySunDirSet) sp.sunDirection = e->sun.direction;
-    if (e->skyMode == SKY_PROCEDURAL) d->sky = R3D_GenProceduralSky(e->skySize, sp);
-    else if (e->skyMode == SKY_PANORAMA) {
-        char full[MS_PATH_MAX + MS_PATH_MAX];
-        snprintf(full, sizeof(full), "%s%s", d->root, e->skyPanorama);
-        d->sky = R3D_LoadCubemap(full, R3D_CUBEMAP_LAYOUT_PANORAMA);
-        if (!d->sky.texture) {
-            ErrSet("%s: cannot load the sky panorama \"%s\"", d->path, e->skyPanorama);
-            FreeGpu(d);
-            return false;
-        }
-    }
-    if (e->ambientMode == AMB_PROCEDURAL) {
-        R3D_ProceduralSky ap = sp;
-        for (int k = 0; k < COUNT(SKY_KEYS); k++)
-            if (e->ambientSet & (1u << k))
-                memcpy((char *)&ap + SKY_KEYS[k].off, (const char *)&e->ambient + SKY_KEYS[k].off, TypeSize(SKY_KEYS[k].type));
-        R3D_Cubemap ambientSky = R3D_GenProceduralSky(e->ambientSize, ap);
-        d->ambientMap = R3D_GenAmbientMap(ambientSky, R3D_AMBIENT_ILLUMINATION | R3D_AMBIENT_REFLECTION);
-        R3D_UnloadCubemap(ambientSky);
-    } else if (e->ambientMode == AMB_SAME && d->sky.texture) {
-        d->ambientMap = R3D_GenAmbientMap(d->sky, R3D_AMBIENT_ILLUMINATION | R3D_AMBIENT_REFLECTION);
+    if (!UploadSky(d)) {
+        FreeGpu(d);
+        return false;
     }
 
     int *shadowSizes = OmniShadowSizes(d);
     for (int i = 0; i < d->lightCount; i++) {
         d->lightShadowDrawn[i] = false;
-        if (d->lights[i].shadow) d->lightShadow[i] = LoadLightShadow(&d->lights[i], shadowSizes ? shadowSizes[i] : 0);
+        if (d->lights[i].shadow && !Gone(d->lightGone, i))
+            d->lightShadow[i] = LoadLightShadow(&d->lights[i], shadowSizes ? shadowSizes[i] : 0);
     }
     free(shadowSizes);
     for (int f = 0; d->filePaint && f < d->modelFileCount; f++)
@@ -11224,17 +13215,33 @@ static void FreeData(SceneData *d)
     if (!d) return;
     FreeGpu(d);
     for (int i = 0; i < d->modelFileCount; i++) {
-        FreeModelPick(&d->modelPick[i]);
+        if (!d->filesBorrowed) FreeModelPick(&d->modelPick[i]);
         free((char *)d->modelFiles[i].path);
     }
+    if (d->cache && d->cache->own && !d->cacheShared)
+        for (int i = 0; i < SUN_TILE_COUNT; i++) R3D_UnloadShadowMap(d->cache->maps[i]);
+    if (!d->cacheShared) free(d->cache);
+    free(d->instShared);
+    free(d->matShared);
+    free(d->lightShared);
+    free(d->diff);
+    free(d->matSrc);
+    free(d->matFrom);
+    free(d->modelFrom);
+    free(d->shapeFrom);
+    free(d->matKey);
+    free((void *)d->mapFor);
+    free(d->mapDrawn);
     free(d->modelPick);
     free(d->modelFiles);
     free(d->models);
     free(d->localColliders);
     free(d->modelSlots);
-    free(d->colliders);
-    free(d->colliderNodes);
-    free(d->colliderOrder);
+    if (!d->collidersShared) {
+        free(d->colliders);
+        free(d->colliderNodes);
+        free(d->colliderOrder);
+    }
     for (int i = 0; i < d->materialCount; i++) {
         free((char *)d->materials[i].name);
         free((char *)d->materials[i].shader);
@@ -11296,6 +13303,14 @@ static void FreeData(SceneData *d)
     free(d->entityModels);
     free(d->objEntities);
     free(d->entityHash);
+    VarFree(&d->var);
+    free(d->boxGone);
+    free(d->modelGone);
+    free(d->lightGone);
+    free(d->shapeGone);
+    free(d->barrierGone);
+    free(d->entityPresent);
+    free(d->stmtVaries);
     free(d->path);
     free(d->srcPath);
     free(d->root);
@@ -11394,6 +13409,10 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->movables = d->movables;
     s->movableCount = d->movableCount;
     s->movableEntityList = d->movableEntityList;
+    static const MS_Variation BASE = { .name = "base", .parent = -1 };
+    s->variations = d->var.count > 0 ? d->var.vars : &BASE;
+    s->variationCount = d->var.count > 0 ? d->var.count : 1;
+    s->entityPresent = d->entityPresent;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -11416,10 +13435,632 @@ static void SetWatch(MS_Private *p, const SceneData *d)
 }
 #endif
 
-// The rest of a load, the same for every input: what follows from the parsed scene (FinishParse
-// on), then with `gpu` the model files and every GPU resource; else the model files are only checked
-static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu)
+// --- A variation's records (docs/variations.md 1.6, 2): made from the map as written before the rest of
+// the load, which then builds them as any map's (the objects a variation leaves out keep their slots)
+
+#define VARIES_LINE 0x80u               // (stmtVaries[stmt * count + 0]) the line has a variant, only or except
+
+// The swap of material m for an object of group g (NULL: none) in variation v: the nearest variation of
+// v's chain that swaps m (the group's swap before the map's at each step); m when none does. Applied once.
+static int VarSwapOf(const VarData *V, int v, const char *g, int m)
 {
+    for (int w = v; w > 0 && m >= 0; w = V->vars[w].parent) {
+        for (int pass = 0; pass < 2; pass++)
+            for (int i = 0; i < V->swapCount; i++) {
+                const VarSwap *s = &V->swaps[i];
+                if (s->variation != w || s->from != m) continue;
+                if (pass == 0 ? (g && s->group && strcmp(s->group, g) == 0) : !s->group) return s->to;
+            }
+    }
+    return m;
+}
+
+// Group g's keys in variation v: the nearest variation of the chain that sets each one (*hasShadow /
+// *material -1 when none does)
+static void VarGroupKeysOf(const VarData *V, int v, const char *g, bool *hasShadow, bool *shadow, int *material)
+{
+    *hasShadow = false;
+    *material = -1;
+    if (!g) return;
+    bool hasMat = false;
+    for (int w = v; w > 0 && (!*hasShadow || !hasMat); w = V->vars[w].parent)
+        for (int i = 0; i < V->groupKeyCount; i++) {
+            const VarGroupKey *k = &V->groupKeys[i];
+            if (k->variation != w || strcmp(k->group, g) != 0) continue;
+            if ((k->set & 1) && !*hasShadow) { *hasShadow = true; *shadow = k->shadow; }
+            if ((k->set & 2) && !hasMat) { hasMat = true; *material = k->material; }
+        }
+}
+
+// The group name of an object's line (NULL: no group)
+static const char *VarGroupName(const SceneData *d, const MS_Ref *r)
+{
+    return r->group >= 0 && r->group < d->groupCount ? d->groups[r->group] : NULL;
+}
+
+// Whether position (fa, la) comes before (fb, lb) in parse order: an imported file's lines stand at the
+// line that imports it (each file is read once). Positions on the same line: false.
+static bool ParseBefore(const SceneData *d, int fa, int la, int fb, int lb)
+{
+    int da = 0, db = 0;
+    for (int f = fa; f > 0 && f < d->srcCount && da <= d->srcCount; f = d->srcs[f].importFile) da++;
+    for (int f = fb; f > 0 && f < d->srcCount && db <= d->srcCount; f = d->srcs[f].importFile) db++;
+    for (; da > db; da--) { la = d->srcs[fa].importLine; fa = d->srcs[fa].importFile; }
+    for (; db > da; db--) { lb = d->srcs[fb].importLine; fb = d->srcs[fb].importFile; }
+    while (fa != fb && fa > 0 && fb > 0) {
+        la = d->srcs[fa].importLine; fa = d->srcs[fa].importFile;
+        lb = d->srcs[fb].importLine; fb = d->srcs[fb].importFile;
+    }
+    return la < lb;
+}
+
+// What a variation does to the materials of the map's object lines must be writable as a map (the flattened
+// map of any variation or mix: monolith's docs/variations.md 6.2): a material an object takes there by a
+// swap, a group `material` key or its line's variant is defined before the first object line it reaches,
+// as `use` asks. False with "file:line: ..." at the object line in the last error.
+static bool VarMaterialOrder(const SceneData *d)
+{
+    const VarData *V = &d->var;
+    for (int w = 1; w < V->count; w++)
+        for (int kind = VR_BOX; kind <= VR_SHAPE; kind++) {
+            if (kind == VR_LIGHT) continue;
+            for (int i = 0; i < VarKindCount(d, kind); ) {
+                int end = VarRunEnd(d, kind, i), s = VarPrimOf(d, kind, i);
+                const VarStmt *vs = VarStmtOf(V, s, w);
+                if (!VarPresent(V, VarPresenceOf(V, 0, s), w)) { i = end; continue; }
+                for (int k = i; k < end; k++) {
+                    int q = vs ? vs->first[kind] + (k - i) : -1;
+                    const MS_Ref *r0 = kind == VR_BOX ? &d->boxRefs[k] : kind == VR_MODEL ? &d->models[k].ref : &d->shapes[k].ref;
+                    const MS_Ref *r = q < 0 ? r0 : kind == VR_BOX ? &V->boxRefs[q] : kind == VR_MODEL ? &V->models[q].ref : &V->shapes[q].ref;
+                    const char *g = VarGroupName(d, r0);
+                    bool hasShadow, shadow;
+                    int gm, gkLine = 0, gkFile = 0;
+                    VarGroupKeysOf(V, w, g, &hasShadow, &shadow, &gm);
+                    if (vs && (vs->keys & VK_MATERIAL)) gm = -1;
+                    for (int x = 0; gm >= 0 && x < V->groupKeyCount; x++)
+                        if ((V->groupKeys[x].set & 2) && V->groupKeys[x].material == gm && strcmp(V->groupKeys[x].group, g) == 0 &&
+                            VarInChain(V, w, V->groupKeys[x].variation)) { gkLine = V->groupKeys[x].line; gkFile = V->groupKeys[x].file; }
+                    // (a model: its line's material, then its slots')
+                    const MS_ModelInstance *M = kind == VR_MODEL ? (q < 0 ? &d->models[k] : &V->models[q]) : NULL;
+                    const MS_ModelInstance *M0 = kind == VR_MODEL ? &d->models[k] : NULL;
+                    int slots = M ? M->slotCount : 0;
+                    for (int j = -1; j < slots; j++) {
+                        int m0 = j < 0 ? r0->material : -2;     // (a slot: the map's line's material for the same slot)
+                        for (int x = 0; j >= 0 && x < M0->slotCount; x++)
+                            if (d->modelSlots[M0->slotFirst + x].slot == d->modelSlots[M->slotFirst + j].slot)
+                                m0 = d->modelSlots[M0->slotFirst + x].material;
+                        int m = j < 0 ? r->material : d->modelSlots[M->slotFirst + j].material;
+                        if (j < 0 && gm >= 0) m = gm;
+                        if (m < 0 || m >= d->materialCount) continue;
+                        int sw = -1;
+                        for (int ww = w; ww > 0 && sw < 0; ww = V->vars[ww].parent)
+                            for (int pass = 0; pass < 2 && sw < 0; pass++)
+                                for (int x = 0; x < V->swapCount && sw < 0; x++) {
+                                    const VarSwap *S = &V->swaps[x];
+                                    if (S->variation == ww && S->from == m &&
+                                        (pass == 0 ? (g && S->group && strcmp(S->group, g) == 0) : !S->group)) sw = x;
+                                }
+                        int t = sw >= 0 ? V->swaps[sw].to : m;
+                        if (t == m0 || t < 0 || t >= d->materialCount) continue;
+                        const MS_Material *T = &d->materials[t];
+                        if (ParseBefore(d, T->file, T->line, r->file, r->line)) continue;
+                        const char *why = sw >= 0 ? "the swap" : j < 0 && gm >= 0 && gkLine ? "the group material key" : "its variant";
+                        int whyLine = sw >= 0 ? V->swaps[sw].line : j < 0 && gm >= 0 && gkLine ? gkLine : r->line;
+                        int whyFile = sw >= 0 ? V->swaps[sw].file : j < 0 && gm >= 0 && gkLine ? gkFile : r->file;
+                        // (a line of the object's file by its number, else with its file's path)
+                        char at[MS_PATH_MAX + 24], def[MS_PATH_MAX + 24];
+                        if (whyFile == r->file) snprintf(at, sizeof(at), "line %d", whyLine);
+                        else snprintf(at, sizeof(at), "%s:%d", SrcName(d, whyFile), whyLine);
+                        if (T->file == r->file) snprintf(def, sizeof(def), "line %d", T->line);
+                        else snprintf(def, sizeof(def), "%s:%d", SrcName(d, T->file), T->line);
+                        return ErrSet("%s:%d: material \"%s\" (in \"%s\", by %s on %s) is defined after this line (on %s): define it "
+                                      "before the first line it reaches", SrcName(d, r->file), r->line, T->name, V->vars[w].name, why,
+                                      at, def);
+                    }
+                }
+                i = end;
+            }
+        }
+    return true;
+}
+
+// What differs about each statement in each variation against variation 0 (MS_EntityVaries), from the
+// map as written (before ResolveVariation changes its records): d->stmtVaries. False when out of memory.
+static bool VarComputeVaries(SceneData *d)
+{
+    const VarData *V = &d->var;
+    int count = V->count;
+    free(d->stmtVaries);
+    d->stmtVaries = calloc((size_t)(d->stmtCount > 0 ? d->stmtCount : 1) * (size_t)count, 1);
+    if (!d->stmtVaries) return false;
+    for (int kind = VR_BOX; kind < VR_PIVOT; kind++) {
+        int n = VarKindCount(d, kind);
+        for (int i = 0; i < n; ) {
+            int s = VarPrimOf(d, kind, i), end = i + 1;
+            while (end < n && VarPrimOf(d, kind, end) == s) end++;
+            if (s < 0 || s >= d->stmtCount) { i = end; continue; }
+            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
+                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            const char *g = VarGroupName(d, r);
+            const VarPresence *p = VarPresenceOf(V, 0, s);
+            unsigned char *row = &d->stmtVaries[(size_t)s * (size_t)count];
+            bool line = p != NULL;
+            for (int k = 0; k < V->stmtCount && !line; k++) line = V->stmts[k].stmt == s;
+            if (line) row[0] = VARIES_LINE;
+            for (int v = 1; v < count; v++) {
+                unsigned bits = 0;
+                if (VarPresent(V, p, 0) != VarPresent(V, p, v)) bits |= MS_VARIES_PRESENCE;
+                const VarStmt *vs = VarStmtOf(V, s, v);
+                unsigned keys = vs ? vs->keys : 0;
+                if (keys & (VK_NUMBERS | VK_ROT | VK_SCALE | VK_ORIGIN | VK_FILE | VK_KIND | VK_COLLIDE | VK_PIVOT))
+                    bits |= MS_VARIES_GEOMETRY;
+                if (keys & (VK_LOOK | VK_MATERIAL)) bits |= MS_VARIES_LOOK;
+                if (keys & (VK_SHADOW | VK_BIAS)) bits |= MS_VARIES_SHADOW;
+                bool hasShadow, shadow = false;
+                int gm;
+                VarGroupKeysOf(V, v, g, &hasShadow, &shadow, &gm);
+                if (hasShadow && !(keys & VK_SHADOW) && (kind == VR_MODEL || kind == VR_LIGHT)) bits |= MS_VARIES_SHADOW;
+                if (gm >= 0 && !(keys & VK_MATERIAL) && (kind == VR_BOX || kind == VR_SHAPE || kind == VR_MODEL)) bits |= MS_VARIES_MATERIAL;
+                // The materials it is drawn with: swapped, or changed by `in … material`
+                const MS_Ref *vr = r;
+                const MS_ModelInstance *M = kind == VR_MODEL ? (vs ? &V->models[vs->first[VR_MODEL]] : &d->models[i]) : NULL;
+                if (vs && kind == VR_BOX) vr = &V->boxRefs[vs->first[VR_BOX]];
+                if (vs && kind == VR_SHAPE) vr = &V->shapes[vs->first[VR_SHAPE]].ref;
+                if (M) vr = &M->ref;
+                int nm = kind == VR_BOX || kind == VR_SHAPE || kind == VR_MODEL ? 1 + (M ? M->slotCount : 0) : 0;
+                for (int k = 0; k < nm; k++) {
+                    int m = k == 0 ? vr->material : d->modelSlots[M->slotFirst + k - 1].material;
+                    if (m >= 0 && (VarSwapOf(V, v, g, m) != m || VarMaterialOf(V, m, v))) bits |= MS_VARIES_MATERIAL;
+                }
+                row[v] = (unsigned char)bits;
+            }
+            i = end;
+        }
+    }
+    return true;
+}
+
+// The run of objects of a kind that statement-sorted index i starts: [i, *end)
+static int VarRunEnd(const SceneData *d, int kind, int i)
+{
+    int n = VarKindCount(d, kind), s = VarPrimOf(d, kind, i), end = i + 1;
+    while (end < n && VarPrimOf(d, kind, end) == s) end++;
+    return end;
+}
+
+static int ComparePivotDefs(const void *pa, const void *pb)
+{
+    const PivotDef *a = pa, *b = pb;
+    if (a->prim != b->prim) return a->prim < b->prim ? -1 : 1;
+    return (a->copy > b->copy) - (a->copy < b->copy);
+}
+
+// The variation each object is shown in, for an assignment with group or entity choices (VarAssign): per
+// VR_* kind an array (NULL for every kind when the assignment has none: every object follows the map).
+// An entity's own choice first, then its group's (by name), then the map's.
+static bool VarObjectChoices(const SceneData *d, const VarAssign *a, int *ov[VR_PIVOT])
+{
+    for (int k = 0; k < VR_PIVOT; k++) ov[k] = NULL;
+    if (!a || (a->groupCount == 0 && a->entityCount == 0)) return true;
+    for (int kind = VR_BOX; kind < VR_PIVOT; kind++) {
+        int n = VarKindCount(d, kind);
+        if (!(ov[kind] = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1)))) return false;
+        for (int i = 0; i < n; ) {
+            int end = VarRunEnd(d, kind, i), s = VarPrimOf(d, kind, i);
+            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
+                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            const char *g = VarGroupName(d, r);
+            int gv = a->map;
+            for (int q = 0; g && q < a->groupCount; q++) if (strcmp(a->groups[q].name, g) == 0) gv = a->groups[q].v;
+            unsigned int key = s >= 0 && s < d->stmtCount ? d->stmtKeys[s] : 0;
+            for (int k = i; k < end; k++) {
+                int w = gv;
+                for (int q = 0; q < a->entityCount; q++)
+                    if (a->entities[q].id.stmt == key && a->entities[q].id.index == k - i) w = a->entities[q].v;
+                ov[kind][k] = w;
+            }
+            i = end;
+        }
+    }
+    return true;
+}
+
+// The variation of copy `copy` of statement s (its first object's), for the pivots of a mix
+static int VarCopyChoice(const SceneData *d, int *const ov[VR_PIVOT], int s, int copy, int v)
+{
+    for (int kind = VR_BOX; kind < VR_PIVOT; kind++) {
+        if (!ov[kind]) return v;
+        for (int i = 0; i < VarKindCount(d, kind); i++) {
+            if (VarPrimOf(d, kind, i) != s) continue;
+            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
+                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            if (r->copy == copy) return ov[kind][i];
+        }
+    }
+    return v;
+}
+
+// The material an object in variation w draws with in a scene of map variation v: m itself when m is the
+// same in both (the same VarMaterial, or none in both), else the mix material "<name> (<w>)": m as it is
+// in w, appended to the materials once (`base`: the materials as written). -1 when out of memory.
+static int VarMixMaterial(SceneData *d, const MS_Material *baseM, const MatDef *baseD, int baseCount, int m, int w, int v)
+{
+    const VarData *V = &d->var;
+    if (m < 0 || m >= baseCount || w == v) return m;
+    const VarMaterial *x = VarMaterialOf(V, m, w);
+    if (x == VarMaterialOf(V, m, v)) return m;
+    size_t len = strlen(baseM[m].name) + strlen(V->vars[w].name) + 4;
+    char *name = malloc(len);
+    if (!name) return -1;
+    snprintf(name, len, "%s (%s)", baseM[m].name, V->vars[w].name);
+    for (int i = baseCount; i < d->materialCount; i++)
+        if (strcmp(d->materials[i].name, name) == 0) { free(name); return i; }
+    int mi = d->materialCount;
+    bool ok = MS_RESERVE(d->materials, d->materialCap, mi + 1) && MS_RESERVE(d->matDefs, d->matDefCap, mi + 1);
+#ifdef MONOLITH_EDITOR
+    ok = ok && MS_RESERVE(d->matLookHash, d->matLookHashCap, mi + 1) && MS_RESERVE(d->matShapeHash, d->matShapeHashCap, mi + 1) &&
+         MS_RESERVE(d->matPaintlessHash, d->matPaintlessHashCap, mi + 1);
+#endif
+    if (!ok) { free(name); return -1; }
+    if (!MatCopy(&d->materials[mi], &d->matDefs[mi], x ? &x->M : &baseM[m], x ? &x->D : &baseD[m])) {
+        MatFields(&d->materials[mi], &d->matDefs[mi]);
+        free(name);
+        return -1;
+    }
+    free((char *)d->materials[mi].name);
+    d->materials[mi].name = name;
+#ifdef MONOLITH_EDITOR
+    d->matLookHash[mi] = d->matShapeHash[mi] = d->matPaintlessHash[mi] = 0;
+#endif
+    d->materialCount = mi + 1;
+    return mi;
+}
+
+// Makes d (the map as written: a parse or a compiled read, before FinishParse) the records of an
+// assignment of variations (a: the map's variation, and groups' and entities' of their own; a mix): the
+// environment (the `in … env` values of the map's variation's chain, in order) and materials (VarMaterial),
+// each object's records in the variation it is shown in (VarStmt: the same count and kind as written, so
+// every index stays; object k of a line is record first + k), the group keys and swaps applied to every
+// object, what `only` / `except` leave out (d->*Gone; the fog zones they leave out dropped), and a mix
+// material "<name> (<w>)" for an object in another variation w whose material differs between w and the
+// map's. False when out of memory (the last error says so).
+static bool ResolveVariation(SceneData *d, const VarAssign *a)
+{
+    VarData *V = &d->var;
+    int v = a->map;
+    d->variation = v;
+    if (!VarComputeVaries(d)) return ErrSet("%s: out of memory", d->path);
+    int *ov[VR_PIVOT];
+    if (!VarObjectChoices(d, a, ov)) {
+        for (int k = 0; k < VR_PIVOT; k++) free(ov[k]);
+        return ErrSet("%s: out of memory", d->path);
+    }
+    #define OV(kind, i) (ov[kind] ? ov[kind][i] : v)
+    bool ok = true;
+
+    // The environment: each `in … env` value of the chain, parents first
+    int depth = 0;
+    int *chain = VarChain(V, v, &depth);
+    if (!chain) ok = false;
+    for (int c = 0; ok && c < depth; c++)
+        for (int i = 0; i < V->envCount; i++)
+            if (V->env[i].variation == chain[c]) VarEnvApply(&d->env, &V->env[i]);
+    free(chain);
+
+    // The materials (a mix keeps the materials as written, for its mix materials)
+    int baseCount = d->materialCount;
+    MS_Material *baseM = NULL;
+    MatDef *baseD = NULL;
+    if (ok && ov[VR_BOX]) {
+        baseM = calloc((size_t)baseCount, sizeof(MS_Material));
+        baseD = calloc((size_t)baseCount, sizeof(MatDef));
+        ok = baseM && baseD;
+        for (int m = 0; ok && m < baseCount; m++) ok = MatCopy(&baseM[m], &baseD[m], &d->materials[m], &d->matDefs[m]);
+    }
+    for (int m = 0; ok && m < baseCount; m++) {
+        const VarMaterial *vm = VarMaterialOf(V, m, v);
+        if (!vm) continue;
+        MatFields(&d->materials[m], &d->matDefs[m]);
+        ok = MatCopy(&d->materials[m], &d->matDefs[m], &vm->M, &vm->D);
+    }
+
+    // Each object's records in its variation; the boxes' turned records made again in box order
+    MS_TurnedBox *nt = ok ? malloc(sizeof(MS_TurnedBox) * (size_t)(d->boxCount > 0 ? d->boxCount : 1)) : NULL;
+    BoundingBox *nw = ok ? malloc(sizeof(BoundingBox) * (size_t)(d->boxCount > 0 ? d->boxCount : 1)) : NULL;
+    int *nbt = ok ? malloc(sizeof(int) * (size_t)(d->boxCount > 0 ? d->boxCount : 1)) : NULL;
+    ok = ok && nt && nw && nbt;
+    int nc = 0;
+    for (int i = 0; ok && i < d->boxCount; ) {
+        int end = VarRunEnd(d, VR_BOX, i), s = d->boxRefs[i].prim;
+        for (int k = i; k < end; k++) {
+            const VarStmt *vs = VarStmtOf(V, s, OV(VR_BOX, k));
+            int src = -1;
+            if (vs) {
+                int j = vs->first[VR_BOX] + k - i;
+                d->boxes[k] = V->boxes[j];
+                d->boxRefs[k] = V->boxRefs[j];
+                if (V->boxTurn[j] >= 0) { nt[nc] = V->turned[V->boxTurn[j]]; nw[nc] = V->turnedWritten[V->boxTurn[j]]; src = nc++; }
+            } else if (d->boxTurned && d->boxTurned[k] >= 0) {
+                nt[nc] = d->turned[d->boxTurned[k]];
+                nw[nc] = d->turnedWritten[d->boxTurned[k]];
+                src = nc++;
+            }
+            nbt[k] = src;
+        }
+        i = end;
+    }
+    if (ok) {
+        free(d->turned);
+        free(d->turnedWritten);
+        free(d->boxTurned);
+        d->turned = nt;
+        d->turnedWritten = nw;
+        d->turnedCount = nc;
+        d->turnedCap = d->turnedWrittenCap = d->boxTurnedCap = d->boxCount > 0 ? d->boxCount : 1;
+        d->boxTurned = nbt;
+        if (nc == 0) {
+            free(d->boxTurned);
+            d->boxTurned = NULL;
+            d->boxTurnedCap = 0;
+        }
+    } else { free(nt); free(nw); free(nbt); }
+    for (int kind = VR_MODEL; ok && kind < VR_PIVOT; kind++)
+        for (int i = 0; i < VarKindCount(d, kind); ) {
+            int end = VarRunEnd(d, kind, i), s = VarPrimOf(d, kind, i);
+            for (int k = i; k < end; k++) {
+                const VarStmt *vs = VarStmtOf(V, s, OV(kind, k));
+                if (!vs) continue;
+                int j = vs->first[kind] + k - i;
+                if (kind == VR_MODEL) d->models[k] = V->models[j];
+                else if (kind == VR_LIGHT) d->lights[k] = V->lights[j];
+                else if (kind == VR_SHAPE) {
+                    d->shapes[k] = V->shapes[j];
+                    d->shapeWritten[k] = V->shapeWritten[j];
+                    d->shapeHull[k] = V->shapeHull[j];
+                } else {
+                    d->barriers[k] = V->barriers[j];
+                    d->barrierWritten[k] = V->barrierWritten[j];
+                }
+            }
+            i = end;
+        }
+
+    // What only / except leave out, per object (an array only for a kind that has such an object)
+    unsigned char **gone[VR_PIVOT] = { &d->boxGone, &d->modelGone, &d->lightGone, &d->shapeGone, &d->barrierGone };
+    for (int kind = VR_BOX; ok && kind < VR_PIVOT; kind++) {
+        int n = VarKindCount(d, kind);
+        free(*gone[kind]);
+        *gone[kind] = NULL;
+        for (int i = 0; ok && i < n; i++) {
+            if (VarPresent(V, VarPresenceOf(V, 0, VarPrimOf(d, kind, i)), OV(kind, i))) continue;
+            if (!*gone[kind] && !(*gone[kind] = calloc((size_t)n, 1))) ok = false;
+            else (*gone[kind])[i] = 1;
+        }
+    }
+
+    // The group keys (unless the line's variants set the key), the swaps and the mix materials, on every
+    // object. A model line's copies share their slots: swapped once per variation (a copy in another
+    // variation than the line's first gets its own copy of the slots)
+    int *slotDone = NULL, slotDoneCount = 0, slotDoneCap = 0;      // (pairs: slotFirst as written, variation, new first)
+    for (int kind = VR_BOX; ok && kind < VR_PIVOT; kind++)
+        for (int i = 0; ok && i < VarKindCount(d, kind); ) {
+            int end = VarRunEnd(d, kind, i), s = VarPrimOf(d, kind, i);
+            slotDoneCount = 0;
+            for (int k = i; ok && k < end; k++) {
+                int w = OV(kind, k);
+                const VarStmt *vs = VarStmtOf(V, s, w);
+                unsigned keys = vs ? vs->keys : 0;
+                const MS_Ref *r0 = kind == VR_BOX ? &d->boxRefs[k] : kind == VR_MODEL ? &d->models[k].ref :
+                                   kind == VR_LIGHT ? &d->lights[k].ref : kind == VR_SHAPE ? &d->shapes[k].ref : &d->barriers[k].ref;
+                const char *g = VarGroupName(d, r0);
+                bool hasShadow, shadow = false;
+                int gm;
+                VarGroupKeysOf(V, w, g, &hasShadow, &shadow, &gm);
+                if (keys & VK_SHADOW) hasShadow = false;
+                if (keys & VK_MATERIAL) gm = -1;
+                #define MIX(m) VarMixMaterial(d, baseM, baseD, baseCount, (m), w, v)
+                if (kind == VR_BOX || kind == VR_SHAPE) {
+                    MS_Ref *r = kind == VR_BOX ? &d->boxRefs[k] : &d->shapes[k].ref;
+                    r->material = MIX(VarSwapOf(V, w, g, gm >= 0 ? gm : r->material));
+                    ok = r->material >= 0;
+                } else if (kind == VR_MODEL) {
+                    MS_ModelInstance *M = &d->models[k];
+                    if (gm >= 0) M->ref.material = gm;
+                    if (M->ref.material >= 0) {
+                        M->ref.material = MIX(VarSwapOf(V, w, g, M->ref.material));
+                        ok = M->ref.material >= 0;
+                    }
+                    if (hasShadow) M->castShadow = shadow;
+                    // The slots: their range as written swapped once per variation
+                    int found = -1;
+                    for (int q = 0; q < slotDoneCount; q += 3)
+                        if (slotDone[q] == M->slotFirst && slotDone[q + 1] == w) found = slotDone[q + 2];
+                    if (found >= 0) { M->slotFirst = found; continue; }
+                    bool shared = false;
+                    for (int q = 0; q < slotDoneCount; q += 3) shared = shared || slotDone[q] == M->slotFirst;
+                    int first = M->slotFirst;
+                    if (shared && M->slotCount > 0) {
+                        ok = MS_RESERVE(d->modelSlots, d->modelSlotCap, d->modelSlotCount + M->slotCount);
+                        if (!ok) break;
+                        int from = M->slotFirst;
+                        first = d->modelSlotCount;
+                        for (int q = 0; q < M->slotCount; q++) d->modelSlots[d->modelSlotCount++] = d->modelSlots[from + q];
+                    }
+                    for (int q = 0; ok && q < M->slotCount; q++) {
+                        MS_SlotMaterial *sm = &d->modelSlots[first + q];
+                        sm->material = MIX(VarSwapOf(V, w, g, sm->material));
+                        ok = sm->material >= 0;
+                    }
+                    ok = ok && MS_RESERVE(slotDone, slotDoneCap, slotDoneCount + 3);
+                    if (ok) {
+                        slotDone[slotDoneCount++] = M->slotFirst;
+                        slotDone[slotDoneCount++] = w;
+                        slotDone[slotDoneCount++] = first;
+                        M->slotFirst = first;
+                    }
+                } else if (kind == VR_LIGHT && hasShadow) d->lights[k].shadow = shadow;
+                #undef MIX
+            }
+            i = end;
+        }
+    free(slotDone);
+    if (!ok) ErrSet("%s: out of memory", d->path);
+
+    // The models' `collide box` boxes again in model order (the units find a model's by that order), none
+    // for a model left out; the world colliders the present models need
+    int nl = 0;
+    for (int i = 0; ok && i < d->modelCount; i++)
+        if (d->models[i].collide == MS_COLLIDE_BOXES && !Gone(d->modelGone, i)) nl += d->models[i].colliderCount;
+    BoundingBox *lc = ok ? malloc(sizeof(BoundingBox) * (size_t)(nl > 0 ? nl : 1)) : NULL;
+    if (ok && !lc) ok = ErrSet("%s: out of memory", d->path);
+    nl = 0;
+    if (ok) d->modelColliderCount = 0;
+    for (int i = 0; ok && i < d->modelCount; i++) {
+        MS_ModelInstance *M = &d->models[i];
+        bool out = Gone(d->modelGone, i);
+        int first = nl;
+        for (int k = 0; !out && M->collide == MS_COLLIDE_BOXES && k < M->colliderCount; k++)
+            lc[nl++] = d->localColliders[M->colliderFirst + k];
+        M->colliderFirst = first;
+        M->colliderCount = nl - first;
+        if (!out) d->modelColliderCount += M->collide == MS_COLLIDE_AABB ? 1 : M->colliderCount;
+    }
+    if (ok) {
+        free(d->localColliders);
+        d->localColliders = lc;
+        d->localColliderCount = nl;
+        d->localColliderCap = nl > 0 ? nl : 1;
+    }
+
+    // The pivots of the copies: the varied lines' from their records (per copy: the variation it is in)
+    if (ok && V->stmtCount > 0) {
+        int np = d->pivotDefCount;
+        for (int k = 0; k < V->stmtCount; k++) np += V->stmts[k].count[VR_PIVOT];
+        PivotDef *pd = malloc(sizeof(PivotDef) * (size_t)(np > 0 ? np : 1));
+        if (!pd) ok = ErrSet("%s: out of memory", d->path);
+        int o = 0;
+        for (int i = 0; ok && i < d->pivotDefCount; i++) {
+            const PivotDef *x = &d->pivotDefs[i];
+            if (!VarStmtOf(V, x->prim, VarCopyChoice(d, ov, x->prim, x->copy, v))) pd[o++] = *x;
+        }
+        for (int k = 0; ok && k < V->stmtCount; k++) {
+            const VarStmt *vs = &V->stmts[k];
+            for (int q = 0; q < vs->count[VR_PIVOT]; q++) {
+                const PivotDef *x = &V->pivots[vs->first[VR_PIVOT] + q];
+                if (VarStmtOf(V, vs->stmt, VarCopyChoice(d, ov, vs->stmt, x->copy, v)) == vs) pd[o++] = *x;
+            }
+        }
+        if (ok) {
+            qsort(pd, (size_t)o, sizeof(PivotDef), ComparePivotDefs);
+            free(d->pivotDefs);
+            d->pivotDefs = pd;
+            d->pivotDefCount = o;
+            d->pivotDefCap = np > 0 ? np : 1;
+        }
+    }
+
+    // The fog zones only / except leave out (the map's variation)
+    int z = 0;
+    for (int i = 0; ok && i < d->fogZoneCount; i++)
+        if (VarPresent(V, VarPresenceOf(V, 1, i), v)) d->fogZones[z++] = d->fogZones[i];
+    if (ok) d->fogZoneCount = z;
+    // The mix materials in the order of their names, where the map's first `variation` line stands (the
+    // flattened text defines them there: a material is defined before the lines that use it), so the
+    // materials after it move up by their count
+    int mixes = d->materialCount - baseCount;
+    if (ok && mixes > 0) {
+        int *order = malloc(sizeof(int) * (size_t)mixes), *to = malloc(sizeof(int) * (size_t)mixes);
+        MS_Material *mm = malloc(sizeof(MS_Material) * (size_t)mixes);
+        MatDef *md = malloc(sizeof(MatDef) * (size_t)mixes);
+        ok = order && to && mm && md;
+        if (!ok) ErrSet("%s: out of memory", d->path);
+        for (int i = 0; ok && i < mixes; i++) order[i] = i;
+        for (int i = 1; ok && i < mixes; i++)       // (insertion sort by name: a few mix materials)
+            for (int k = i; k > 0 && strcmp(d->materials[baseCount + order[k - 1]].name, d->materials[baseCount + order[k]].name) > 0; k--) {
+                int t = order[k]; order[k] = order[k - 1]; order[k - 1] = t;
+            }
+        for (int i = 0; ok && i < mixes; i++) {
+            mm[i] = d->materials[baseCount + order[i]];
+            md[i] = d->matDefs[baseCount + order[i]];
+        }
+        // (the materials defined before the first variation line: those of the main file above it and "default")
+        int first = INT_MAX, at = baseCount;
+        for (int k = 0; k < V->count; k++) if (V->vars[k].line > 0 && V->vars[k].line < first) first = V->vars[k].line;
+        for (int m = 1; m < baseCount && at == baseCount; m++)
+            if (d->materials[m].file != 0 || d->materials[m].line > first) at = m;
+        for (int m = baseCount - 1; ok && m >= at; m--) {      // (the map's from `at` on move up)
+            d->materials[m + mixes] = d->materials[m];
+            d->matDefs[m + mixes] = d->matDefs[m];
+        }
+        for (int i = 0; ok && i < mixes; i++) {
+            d->materials[at + i] = mm[i];
+            d->matDefs[at + i] = md[i];
+            to[order[i]] = at + i;
+        }
+        #define REMAP(m) do { if ((m) >= baseCount) (m) = to[(m) - baseCount]; else if ((m) >= at) (m) += mixes; } while (0)
+        for (int i = 0; ok && i < d->boxCount; i++) REMAP(d->boxRefs[i].material);
+        for (int i = 0; ok && i < d->shapeCount; i++) REMAP(d->shapes[i].ref.material);
+        for (int i = 0; ok && i < d->modelCount; i++) REMAP(d->models[i].ref.material);
+        for (int i = 0; ok && i < d->modelSlotCount; i++) REMAP(d->modelSlots[i].material);
+        for (int i = 0; ok && i < d->lightCount; i++) REMAP(d->lights[i].ref.material);
+        for (int i = 0; ok && i < d->barrierCount; i++) REMAP(d->barriers[i].ref.material);
+        for (int i = 0; ok && i < d->paintCount; i++) REMAP(d->paints[i].material);
+        #undef REMAP
+        free(order); free(to); free(mm); free(md);
+    }
+    #undef OV
+    for (int k = 0; k < VR_PIVOT; k++) free(ov[k]);
+    for (int m = 0; baseM && m < baseCount; m++) MatFields(&baseM[m], &baseD[m]);
+    free(baseM);
+    free(baseD);
+    if (!ok && !MS_LastError()[0]) ErrSet("%s: out of memory", d->path);
+    return ok;
+}
+
+// Per entity whether it is present (d->entityPresent; NULL when every object is), after BuildEntities
+static bool VarEntityPresence(SceneData *d)
+{
+    free(d->entityPresent);
+    d->entityPresent = NULL;
+    if (!d->boxGone && !d->modelGone && !d->lightGone && !d->shapeGone && !d->barrierGone) return true;
+    d->entityPresent = malloc(sizeof(bool) * (size_t)(d->entityCount > 0 ? d->entityCount : 1));
+    if (!d->entityPresent) return false;
+    for (int e = 0; e < d->entityCount; e++) {
+        MS_ObjRef o = d->entityObjects[e];
+        const unsigned char *g = o.kind == MS_OBJ_BOX ? d->boxGone : o.kind == MS_OBJ_MODEL ? d->modelGone :
+                                 o.kind == MS_OBJ_LIGHT ? d->lightGone : o.kind == MS_OBJ_SHAPE ? d->shapeGone : d->barrierGone;
+        d->entityPresent[e] = !(g && g[o.index]);
+    }
+    return true;
+}
+
+// The variation a load makes: `want` when the map has it; else (strict: a load) a failure naming the
+// count, or (a reload or live edit, whose map lost it) 0 with a log line. A map without variations: 0.
+static bool VarPick(const SceneData *d, int want, bool strict, int *out)
+{
+    int count = d->var.count > 0 ? d->var.count : 1;
+    *out = want;
+    if (want >= 0 && want < count) return true;
+    if (strict) return ErrSet("%s: variation %d is not one of the map's (it has %d: 0..%d)", d->path, want, count, count - 1);
+    TraceLog(LOG_INFO, "monolith_scene: %s: variation %d no longer exists: back to 0", d->path, want);
+    *out = 0;
+    return true;
+}
+
+// The rest of a load, the same for every input: a map with variations made the records of `variation`
+// (ResolveVariation; a map without them runs the code it always ran), what follows from the parsed
+// scene (FinishParse on), then with `gpu` the model files and every GPU resource; else the model files
+// are only checked
+static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const VarAssign *a)
+{
+    if (d->var.count > 0) {
+        double tv = GetTime();
+        if (!ResolveVariation(d, a)) return false;
+        d->times.variations = (GetTime() - tv) * 1000.0;
+        TraceLog(LOG_INFO, "monolith_scene: %s: variation %d \"%s\" of %d%s: its records made in %.2f ms", d->path, a->map,
+                 d->var.vars[a->map].name, d->var.count, a->groupCount + a->entityCount > 0 ? " (with group / entity choices)" : "",
+                 d->times.variations);
+    }
     if (!FinishParse(d, opt)) {
         ErrSet("%s: out of memory", d->path);
         return false;
@@ -11433,8 +14074,8 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu)
     PaintPrepare(d);
     if (gpu) {
         d->gpu = true;                  // (so FreeData unloads what LoadModelFiles loaded)
-        ok = LoadModelFiles(d);
-    } else ok = CheckModelFiles(d);
+        ok = d->borrow ? BorrowModelFiles(d) : LoadModelFiles(d);
+    } else ok = d->borrow || CheckModelFiles(d);
     if (ok) ok = ResolveModels(d);
     d->times.models = (GetTime() - t0) * 1000.0;
     if (ok) {
@@ -11443,12 +14084,12 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu)
         ok = BuildColliderBvh(d);
         d->times.bvh = (GetTime() - t0) * 1000.0;
     }
-    if (ok && (!BuildEntities(d) || !BuildPivots(d) || !UnitsRecords(d, 0))) {
+    if (ok && (!BuildEntities(d) || !VarEntityPresence(d) || !BuildPivots(d) || !UnitsRecords(d, 0))) {
         ErrSet("%s: out of memory", d->path);
         ok = false;
     }
     if (ok && d->paintCount > 0) PaintResolve(d);
-    if (ok && gpu) ok = UploadGpu(d);
+    if (ok && gpu && !d->base) ok = UploadGpu(d);      // (a set built from another: SetUpload)
 #ifdef MONOLITH_EDITOR
     if (ok) PaintPublish(d);
 #endif
@@ -11496,6 +14137,9 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     if (!ok) ErrSet("%s: out of memory", mapPath);
     bool compiled = IsCompiledMap(bytes, size);
     if (ok && compiled) ok = ReadCompiled(d, bytes, size);
+    // (a compiled map with variations: its bytes are kept, the other sets are read from them)
+    unsigned char *keep = ok && compiled && d->var.count > 0 ? malloc((size_t)size) : NULL;
+    if (keep) memcpy(keep, bytes, (size_t)size);
 #ifdef MONOLITH_EDITOR
     if (ok && !compiled && size > MS_FILE_MAX) {
         ErrSet("%s: cannot read file (or larger than 4 MB)", mapPath);
@@ -11522,7 +14166,14 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     }
     free(bytes);
 #endif
-    if (ok) ok = FinishLoad(d, &p->opt, p->gpu);
+    // The variation: the load option's (a first load fails on one the map lacks), else the scene's own
+    // (a reload keeps it, and the groups' and entities' choices by name and id; one the map lost falls
+    // back to 0, a choice of a group or variation it lost is dropped)
+    VarAssign a = { 0 };
+    if (ok) ok = VarPick(d, p->d ? p->variation : p->opt.variation, !p->d, &a.map);
+    if (ok && p->d && d->var.count > 0) ok = VarAssignKeep(d, &p->assign, &a);
+    if (ok && d->var.count > 0) d->retireTo = p;    // (its sets are built right after it: LiveRetire)
+    if (ok) ok = FinishLoad(d, &p->opt, p->gpu, &a);
     if (ok) ok = ShapeMeshesLoad(p, d);
     if (ok && p->gpu && !p->warnedShadowSize && R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE) != d->env.sun.shadowSize) {
         p->warnedShadowSize = true;
@@ -11531,6 +14182,8 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     }
     if (!ok) {
         FreeData(d);
+        free(keep);
+        VarAssignFree(&a);
         return false;
     }
 
@@ -11543,6 +14196,8 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     FreeProvided(p);                    // (the files are the truth again; the editor provides anew)
 #endif
     SceneData *old = p->d;
+    VarSets prev = p->vs;               // (a map with variations: its sets go with it)
+    p->vs = (VarSets){ 0 };
     p->d = d;
     s->version++;
 #ifdef MONOLITH_EDITOR
@@ -11550,8 +14205,23 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
 #endif
     p->stats = (MS_CacheStats){ 0 };    // (MS_GetCacheStats counts from the load)
     Publish(s, d);
-    FreeData(old);
+    for (int i = 0; i < SUN_TILE_COUNT; i++) p->sunShadow[i] = p->sunShadowBase[i];   // (a set's own maps go with it)
+    if (prev.ref) VarSetsFree(&prev, NULL);
+    else FreeData(old);
+    for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
+    p->madeCount = 0;
+    free(p->cmBytes);
+    p->cmBytes = keep;
+    p->cmSize = keep ? size : 0;
+    if (!VarSetsStart(s, &a)) {
+        // (out of memory for the sets' list: the map shows, nothing else is built)
+        TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
+    }
     if (p->gpu) LogLoadTimes(d, old != NULL, (GetTime() - tLoad) * 1000.0);
+    if (d->var.count > 0 && p->opt.variationBuild == MS_VARIATIONS_PREBUILD) {
+        VarPrebuild(s);
+        VarWarmUp(s);
+    }
     ErrClear();
     return true;
 }
@@ -11608,7 +14278,7 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
         return NULL;
     }
     if (p->gpu) {
-        for (int i = 0; i < SUN_TILE_COUNT; i++) p->sunShadow[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
+        for (int i = 0; i < SUN_TILE_COUNT; i++) p->sunShadow[i] = p->sunShadowBase[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
         p->sunShadowLoaded = true;
         int mapSize = R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE);
         TraceLog(LOG_INFO, "monolith_scene: %s: %d boxes (%d draws, %d merged meshes: %lld of %lld triangles drawn, %.0f ms), %d models (%d files, %d draws), %d groups, %d materials, %d lights; sun shadow %d px, %.2f cm texels",
@@ -11631,8 +14301,6 @@ void MS_Unload(MS_Scene *s)
 #ifdef MONOLITH_EDITOR
         if (p->pv) MS_EditPreviewEnd(s);
         ClipFree(p);
-        free(p->dirty);
-        free(p->aoGrid);
         free(p->rangeObj);
         free(p->rangeAt);
         free(p->rangeMatAt);
@@ -11643,10 +14311,17 @@ void MS_Unload(MS_Scene *s)
         free(p->provided);
         free(p->unwraps);
         free(p->texScratch);
+#endif
         for (int i = 0; p->gpu && i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
         free(p->retired);
-#endif
-        FreeData(p->d);
+        if (p->vs.ref) VarSetsFree(&p->vs, NULL);     // (a map with variations: every set, the shown one too)
+        else FreeData(p->d);
+        free(p->dirty);
+        free(p->aoGrid);
+        VarAssignFree(&p->assign);
+        for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
+        free(p->madeGroups);
+        free(p->cmBytes);
 #ifdef MS_PATCHED_R3D
         // The fog bake is R3D-global: without this, the next scene drawn in this R3D context
         // would sample this scene's sun visibility (R3D frees the volume itself at R3D_Close)
@@ -11657,7 +14332,7 @@ void MS_Unload(MS_Scene *s)
             if (p->aoVersion) R3D_ClearWorldOcclusion();
 #endif
             if (p->sunShadowLoaded)
-                for (int i = 0; i < SUN_TILE_COUNT; i++) R3D_UnloadShadowMap(p->sunShadow[i]);
+                for (int i = 0; i < SUN_TILE_COUNT; i++) R3D_UnloadShadowMap(p->sunShadowBase[i]);
             if (p->sunOverlayLoaded) R3D_UnloadShadowMap(p->sunOverlay);
             R3D_UnloadMesh(p->cube);
             for (int k = 0; p->shapeMeshLoaded && k < SHAPE_PIECE_COUNT; k++) R3D_UnloadMesh(p->shapeMesh[k]);
@@ -11853,7 +14528,7 @@ bool MS_Compile(const char *mapPath, const char *outPath)
     if (ok) ok = (out = WriteCompiled(d, &outSize)) != NULL;
     // The package check a noGpu load makes (model files included), then the compiled bytes read
     // back as a game would (relative to the source's package folder): what compiles, loads
-    if (ok) ok = FinishLoad(d, &(MS_LoadOptions){ .noGpu = true }, false);
+    if (ok) ok = FinishLoad(d, &(MS_LoadOptions){ .noGpu = true }, false, &(VarAssign){ 0 });
     FreeData(d);
     if (ok) {
         SceneData *r = calloc(1, sizeof(*r));
@@ -12302,7 +14977,7 @@ static void BoxDrawWrite(const SceneData *d, struct BoxDraw *b, const unsigned c
 
 static void DrawOutFree(struct DrawOut *o)
 {
-    free(o->hiddenOrig); free(o->ranges); free(o->meshOrig);
+    free(o->hiddenOrig); free(o->ranges); free(o->meshOrig); free(o->sharedOrig);
     free(o->instMat); free(o->instSlot); free(o->instScaleOrig);
     memset(o, 0, sizeof(*o));
 }
@@ -12327,6 +15002,7 @@ static bool RebuildRanges(SceneData *d, const struct DrawOut *o, const unsigned 
         }
         ok = t.count == 0 || BuildBoxMesh(d, &t, tmp, d->hidden, cube);
         R->mesh = t.mesh;
+        R->shared = false;              // (its own mesh now)
     }
     free(tmp);
     return ok;
@@ -12408,7 +15084,8 @@ static bool DrawOutTake(SceneData *d, const int *boxes, int count, const unsigne
         // the ranges of the boxes and of every box whose faces changed
         o->ranges = malloc(sizeof(int) * (size_t)(count + touchCount));
         o->meshOrig = malloc(sizeof(R3D_Mesh) * (size_t)(count + touchCount));
-        ok = ok && o->ranges && o->meshOrig;
+        o->sharedOrig = malloc(sizeof(bool) * (size_t)(count + touchCount));
+        ok = ok && o->ranges && o->meshOrig && o->sharedOrig;
         for (int k = 0; ok && k < count + touchCount; k++) {
             int b = k < count ? boxes[k] : touch[k - count];
             if (d->boxRangeOf[b] < 0 || !d->matDefs[d->boxRefs[b].material].merge) continue;
@@ -12418,6 +15095,7 @@ static bool DrawOutTake(SceneData *d, const int *boxes, int count, const unsigne
             for (int j = 0; j < o->rangeCount && !seen; j++) seen = o->ranges[j] == r;
             if (seen) continue;
             o->meshOrig[o->rangeCount] = d->boxRanges[r].mesh;
+            o->sharedOrig[o->rangeCount] = d->boxRanges[r].shared;
             o->ranges[o->rangeCount++] = r;
         }
         if (ok) ok = RebuildRanges(d, o, skip, &cube);
@@ -12432,9 +15110,10 @@ static bool DrawOutTake(SceneData *d, const int *boxes, int count, const unsigne
 static void DrawOutUndo(SceneData *d, const struct DrawOut *o)
 {
     for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++) {
-        R3D_Mesh *cur = &d->boxRanges[o->ranges[k]].mesh;
-        if (memcmp(cur, &o->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(*cur);     // (not rebuilt: it is the original)
-        *cur = o->meshOrig[k];
+        DrawRange *R = &d->boxRanges[o->ranges[k]];
+        if (memcmp(&R->mesh, &o->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(R->mesh);  // (not rebuilt: it is the original)
+        R->mesh = o->meshOrig[k];
+        R->shared = o->sharedOrig && o->sharedOrig[k];
     }
     if (o->hiddenOrig && d->hidden) memcpy(d->hidden, o->hiddenOrig, (size_t)d->boxCount);
     for (int k = 0; k < o->instCount; k++) {
@@ -12451,8 +15130,16 @@ static void DrawOutUndo(SceneData *d, const struct DrawOut *o)
 // The change stays: the meshes it replaced are unloaded (so it is made between frames), o freed
 static void DrawOutKeep(SceneData *d, struct DrawOut *o)
 {
-    for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++)
-        if (memcmp(&d->boxRanges[o->ranges[k]].mesh, &o->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(o->meshOrig[k]);
+    // (a mesh that was another set's stays: that set frees it; a set of a map with variations retires the
+    // others: LiveRetire)
+    for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++) {
+        if (memcmp(&d->boxRanges[o->ranges[k]].mesh, &o->meshOrig[k], sizeof(R3D_Mesh)) == 0 || (o->sharedOrig && o->sharedOrig[k]))
+            continue;
+        R3D_Mesh *slot = d->retireTo && o->meshOrig[k].vertexCapacity > 0
+                       ? MS_PUSH(d->retireTo->retired, d->retireTo->retiredCount, d->retireTo->retiredCap) : NULL;
+        if (slot) *slot = o->meshOrig[k];
+        else R3D_UnloadMesh(o->meshOrig[k]);
+    }
     DrawOutFree(o);
 }
 
@@ -12488,12 +15175,15 @@ static bool DrawIndexBuild(SceneData *d)
         d->modelSlotOf = malloc(sizeof(int) * (size_t)d->modelCount);
         d->modelRangeOf = malloc(sizeof(int) * (size_t)d->modelCount);
         ok = items && at && d->modelSlotOf && d->modelRangeOf;
+        int ni = 0;
         for (int i = 0; ok && i < d->modelCount; i++) {
+            d->modelSlotOf[i] = d->modelRangeOf[i] = -1;
+            if (Gone(d->modelGone, i)) continue;    // (left out by only / except: in no draw)
             int g = ModelGroupOf(d, i);
             ok = g >= 0;
-            items[i] = MakeCellItem(g, i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
+            items[ni++] = MakeCellItem(g, i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
         }
-        if (ok) qsort(items, (size_t)d->modelCount, sizeof(CellItem), CompareCellItems);
+        if (ok) qsort(items, (size_t)ni, sizeof(CellItem), CompareCellItems);
         for (int g = 0; ok && g < d->modelGroupCount; g++) at[g + 1] = at[g] + d->modelGroups[g].count;
         for (int r = 0; ok && r < d->modelRangeCount; r++) {
             const DrawRange *R = &d->modelRanges[r];
@@ -12520,6 +15210,7 @@ static bool DrawIndexBuild(SceneData *d)
         for (int i = 0; ok && i < d->shapeCount; i++) {
             const MS_Shape *S = &d->shapes[i];
             ShapePiece pc[SHAPE_PIECES_MAX];
+            if (Gone(d->shapeGone, i)) continue;    // (left out by only / except: in no draw)
             int count = ShapePieces(S, pc);
             for (int k = 0; k < count; k++) {
                 int g = 0;
@@ -12554,7 +15245,7 @@ static bool DrawIndexBuild(SceneData *d)
 // by a unit)
 static void StaticModelScale(SceneData *d, int i, Vector3 scale)
 {
-    if (!d->modelSlotOf || !d->modelRangeOf) return;
+    if (!d->modelSlotOf || !d->modelRangeOf || d->modelRangeOf[i] < 0) return;
     ModelGroup *G = &d->modelGroups[d->modelRanges[d->modelRangeOf[i]].group];
     Vector3 *scl = R3D_MapInstances(G->inst, R3D_INSTANCE_SCALE, false);
     if (scl) {
@@ -12646,6 +15337,7 @@ static void UnitsRestContent(const SceneData *d, BoundingBox *r)
     const struct Units *u = d->units;
     for (int k = 0; u && k < d->movableEntityCount; k++) {
         MS_ObjKind kind = d->entityObjects[d->movableEntityList[k]].kind;
+        if (d->entityPresent && !d->entityPresent[d->movableEntityList[k]]) continue;
         const UnitRest *R = &u->rest[k];
         BoundingBox b;
         if (kind == MS_OBJ_BOX && !GroundLike(R->box)) b = R->box;
@@ -12694,6 +15386,7 @@ static bool UnitsRecords(SceneData *d, int first)
         u->bvhParent = malloc(sizeof(int) * (size_t)d->colliderNodeCount);
         u->colliderLeaf = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
         if (!u->bvhParent || !u->colliderLeaf) return false;
+        for (int c = 0; c < n; c++) u->colliderLeaf[c] = -1;      // (an object left out by only / except: in no leaf)
         u->bvhParent[0] = -1;
         for (int ni = 0; ni < d->colliderNodeCount; ni++) {
             const BvhNode *nd = &d->colliderNodes[ni];
@@ -12892,6 +15585,7 @@ static bool UnitsGpu(SceneData *d, int first)
     if (!list) return ErrSet("%s: out of memory", d->path);
     for (int k = from; k < d->movableEntityCount; k++) {
         MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        if (d->entityPresent && !d->entityPresent[d->movableEntityList[k]]) continue;     // (left out: drawn nowhere)
         if (o.kind == MS_OBJ_BOX) list[boxes++] = o.index;
         else if (o.kind == MS_OBJ_MODEL) StaticModelScale(d, o.index, Vector3Zero());
         else if (o.kind == MS_OBJ_SHAPE) StaticShapeScale(d, o.index, true);
@@ -12913,6 +15607,7 @@ static bool UnitsGpu(SceneData *d, int first)
     int nb = 0, nm = 0, ns = 0;
     for (int k = 0; k < d->movableEntityCount; k++) {
         MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        if (d->entityPresent && !d->entityPresent[d->movableEntityList[k]]) continue;
         nb += o.kind == MS_OBJ_BOX;
         nm += o.kind == MS_OBJ_MODEL && d->modelSlotOf;
         if (o.kind == MS_OBJ_SHAPE && d->shapeRangeOf)
@@ -12931,6 +15626,7 @@ static bool UnitsGpu(SceneData *d, int first)
     nb = 0;
     for (int k = 0; ok && k < d->movableEntityCount; k++) {
         MS_ObjRef o = d->entityObjects[d->movableEntityList[k]];
+        if (d->entityPresent && !d->entityPresent[d->movableEntityList[k]]) continue;
         if (o.kind == MS_OBJ_BOX) {
             bl[nb++] = o.index;
             int m = d->boxRefs[o.index].material;
@@ -13294,22 +15990,26 @@ static void UnitsMovedClear(SceneData *d)
 
 // #endregion
 
-#ifdef MONOLITH_EDITOR
 // ======================================================================================
-// #region Live edits (editor; docs/live-editing.md)
+// #region Building from a built scene (live edits, variation sets)
 // ======================================================================================
-// MS_EditSetText parses a new map text on the CPU and swaps it in like a load, but keeps every GPU
-// resource whose input did not change: model files, textures, shaders, materials, sky, ambient
-// map, the merged box meshes and instance buffers whose boxes are the same, the light shadow maps
-// of identical lights. Objects are matched by content (not by entity id: the pieces of a split
-// `repeat` line get new ids although their boxes stay). What changed (the bounds of every object
-// without an identical one on the other side) goes into p->dirty, and the static caches redraw
-// only where it reaches: sun shadow tiles and the camera-fitted map by their light-space square,
-// light shadows by their range, the fog cache by its bake box, the occlusion volume voxel by voxel.
-// Everything kept or redrawn is what a load of the same text would make (the --edit-script tests).
+// A scene built from another built one keeps every piece whose input is the same: objects are matched by
+// content (LiveMatch), what has no partner goes into the dirty regions (p->dirty), the box draws keep the
+// other scene's merged meshes and instance buffers where their boxes are the same (UploadBoxesLive), and the
+// static caches are drawn again only where the dirty regions reach (Restamp). Used by the sets of a map with
+// variations (region "Variations: sets": each set is built from another) and by a scene whose map text is
+// replaced in memory (region "Live edits").
 
 #define LIVE_HIDE_PARTIAL_MAX   256     // more changed boxes: the hidden faces are searched again in full
 #define LIVE_AO_WINDOWS_MAX     16      // more changed boxes: one window around all of them
+
+// What a build from another scene kept and did again (UploadBoxesLive, Restamp)
+typedef struct {
+    int rangesKept, rangesRebuilt, instanceBuffersRebuilt, instanceBuffersKept;
+    int tilesDirty, lightShadowsDirty;
+    bool fogDirty, aoDirty;
+    double hiddenMs, meshesMs, aoMs;
+} LiveStats;
 
 // --- Matching objects by content: old objects in a hash table of chains (map order), each new
 // object takes the first unused old one with the same content
@@ -13371,19 +16071,98 @@ static int LiveMatchTake(LiveMatch *m, unsigned long long key, LiveSame same, co
     return -1;
 }
 
+// --- Materials of a set built from another (region "Variations: sets"). Its boxes match the other's by how
+// their material draws (MatSwapSame: a box whose material changed to one drawn the same way keeps its
+// mesh); its models and shapes by the other's material of the same name (matFrom; -2: none)
+
+// The material of the base that material m of x stands for (x not being built from another: m itself)
+static inline int LiveMatOf(const SceneData *x, int m)
+{
+    return x->matFrom && m >= 0 && m < x->materialCount ? x->matFrom[m] : m;
+}
+
+// Material ma of old and mb of d: the same material (d built from old: by name)
+static inline bool LiveMatEq(const SceneData *old, int ma, const SceneData *d, int mb)
+{
+    (void)old;
+    return LiveMatOf(d, mb) == ma;
+}
+
+// Whether objects of material i in a and of material j in b cast the same shadows (both built): the
+// same opacity, cut-out, cull, billboard and shadow flag, the same shader (its uniforms, samplers), and
+// for a cut-out or blended one the same albedo map
+static bool MatShadowSame(const SceneData *a, int i, const SceneData *b, int j)
+{
+    const R3D_Material *p = &a->materials[i].material, *q = &b->materials[j].material;
+    const MatDef *x = &a->matDefs[i], *y = &b->matDefs[j];
+    if (a->materials[i].noShadow != b->materials[j].noShadow || p->transparencyMode != q->transparencyMode ||
+        p->cullMode != q->cullMode || p->billboardMode != q->billboardMode || p->alphaCutoff != q->alphaCutoff ||
+        p->albedo.color.a != q->albedo.color.a || !p->shader != !q->shader || x->instanced != y->instanced)
+        return false;
+    if ((p->alphaCutoff > 0.0f || p->transparencyMode != R3D_TRANSPARENCY_OPAQUE) && p->albedo.texture.id != q->albedo.texture.id)
+        return false;
+    if (!p->shader) return true;
+    // (a shader may discard by any of its inputs)
+    const char *sa = a->materials[i].shader, *sb = b->materials[j].shader;
+    if (!sa || !sb || strcmp(sa, sb) != 0 || x->uniformCount != y->uniformCount || x->samplerCount != y->samplerCount ||
+        p->albedo.texture.id != q->albedo.texture.id || memcmp(&p->albedo.color, &q->albedo.color, sizeof(Color)) != 0)
+        return false;
+    for (int k = 0; k < x->uniformCount; k++)
+        if (strcmp(x->uniforms[k].name, y->uniforms[k].name) != 0 || x->uniforms[k].count != y->uniforms[k].count ||
+            memcmp(x->uniforms[k].v, y->uniforms[k].v, sizeof(x->uniforms[k].v)) != 0) return false;
+    for (int k = 0; k < x->samplerCount; k++)
+        if (strcmp(x->samplers[k].name, y->samplers[k].name) != 0 || strcmp(x->samplers[k].path, y->samplers[k].path) != 0 ||
+            x->samplers[k].data != y->samplers[k].data) return false;
+    return true;
+}
+
+// Whether boxes of material i in a and of material j in b draw the same meshes and instances and cast the
+// same shadows (a swap between the two re-points a range): the same draw kind (merged, occluder), face
+// layout, and MatShadowSame
+static bool MatSwapSame(const SceneData *a, int i, const SceneData *b, int j)
+{
+    if (i < 0 || j < 0 || i >= a->materialCount || j >= b->materialCount) return (i < 0 || i >= a->materialCount) ==
+                                                                                 (j < 0 || j >= b->materialCount);
+    const MatDef *x = &a->matDefs[i], *y = &b->matDefs[j];
+    return x->merge == y->merge && x->occluder == y->occluder && x->hasFaces == y->hasFaces &&
+           (!x->hasFaces || memcmp(x->uvFaces, y->uvFaces, 6) == 0) && MatShadowSame(a, i, b, j);
+}
+
+// A hash of what MatSwapSame compares (equal for materials it finds the same)
+static unsigned long long MatSwapKey(const SceneData *d, int m)
+{
+    if (m < 0 || m >= d->materialCount) return ~0ull;
+    const MatDef *D = &d->matDefs[m];
+    const R3D_Material *M = &d->materials[m].material;
+    unsigned char k[8] = { D->merge, D->occluder, D->hasFaces, D->instanced, d->materials[m].noShadow, M->shader != NULL,
+                           (unsigned char)M->transparencyMode, (unsigned char)M->cullMode };
+    unsigned long long h = Fnv1a64Update(FNV_OFFSET, k, sizeof(k));
+    if (D->hasFaces) h = Fnv1a64Update(h, D->uvFaces, 6);
+    return Fnv1a64Update(h, &M->alphaCutoff, sizeof(float));
+}
+
+// The draw class a box of material m is matched by: its MatSwapKey while a set is built, else m
+static inline unsigned long long BoxMatKey(const SceneData *d, int m)
+{
+    return d->matKey ? (m >= 0 && m < d->materialCount ? d->matKey[m] : ~0ull) : (unsigned long long)(long long)m;
+}
+
 static unsigned long long BoxKey(const SceneData *d, int i)
 {
     unsigned long long h = Fnv1a64Update(FNV_OFFSET, &d->boxes[i], sizeof(BoundingBox));
     const MS_TurnedBox *t = TurnedOf(d, i);
     if (t) h = Fnv1a64Update(h, t, sizeof(MS_TurnedBox));
-    return Fnv1a64Update(h, &d->boxRefs[i].material, sizeof(int));
+    unsigned long long m = BoxMatKey(d, d->boxRefs[i].material);
+    return Fnv1a64Update(h, &m, sizeof(m));
 }
 
 static bool BoxSame(const SceneData *a, int i, const SceneData *b, int j)
 {
     const MS_TurnedBox *ta = TurnedOf(a, i), *tb = TurnedOf(b, j);
-    return memcmp(&a->boxes[i], &b->boxes[j], sizeof(BoundingBox)) == 0 && a->boxRefs[i].material == b->boxRefs[j].material &&
-           !ta == !tb && (!ta || memcmp(ta, tb, sizeof(MS_TurnedBox)) == 0) &&
+    int ma = a->boxRefs[i].material, mb = b->boxRefs[j].material;
+    return memcmp(&a->boxes[i], &b->boxes[j], sizeof(BoundingBox)) == 0 &&
+           (a->matKey && b->matKey ? MatSwapSame(a, ma, b, mb) : ma == mb) &&
+           !ta == !tb && (!ta || memcmp(ta, tb, sizeof(MS_TurnedBox)) == 0) && Gone(a->boxGone, i) == Gone(b->boxGone, j) &&
            RefMovable(a, &a->boxRefs[i]) == RefMovable(b, &b->boxRefs[j]);     // (movable: drawn otherwise)
 }
 
@@ -13402,7 +16181,8 @@ static bool ModelSame(const SceneData *a, int i, const SceneData *b, int j)
 {
     const MS_ModelInstance *A = &a->models[i], *B = &b->models[j];
     if (strcmp(a->modelFiles[A->file].path, b->modelFiles[B->file].path) != 0 || A->castShadow != B->castShadow ||
-        A->ref.material != B->ref.material || A->collide != B->collide || A->slotCount != B->slotCount ||
+        !LiveMatEq(a, A->ref.material, b, B->ref.material) || A->collide != B->collide || A->slotCount != B->slotCount ||
+        Gone(a->modelGone, i) != Gone(b->modelGone, j) ||
         A->colliderCount != B->colliderCount || A->origin != B->origin ||
         memcmp(&A->transform, &B->transform, sizeof(Matrix)) != 0 || memcmp(&A->bounds, &B->bounds, sizeof(BoundingBox)) != 0 ||
         memcmp(&A->position, &B->position, sizeof(Vector3)) != 0 || memcmp(&A->rotationDeg, &B->rotationDeg, sizeof(Vector3)) != 0 ||
@@ -13410,7 +16190,7 @@ static bool ModelSame(const SceneData *a, int i, const SceneData *b, int j)
         return false;
     for (int k = 0; k < A->slotCount; k++)
         if (a->modelSlots[A->slotFirst + k].slot != b->modelSlots[B->slotFirst + k].slot ||
-            a->modelSlots[A->slotFirst + k].material != b->modelSlots[B->slotFirst + k].material) return false;
+            !LiveMatEq(a, a->modelSlots[A->slotFirst + k].material, b, b->modelSlots[B->slotFirst + k].material)) return false;
     for (int k = 0; k < A->colliderCount; k++)
         if (memcmp(&a->colliders[A->colliderFirst + k], &b->colliders[B->colliderFirst + k], sizeof(BoundingBox)) != 0) return false;
     return true;
@@ -13426,16 +16206,18 @@ static unsigned long long LightKey(const SceneData *d, int i)
     return Fnv1a64Update(h, &L->type, sizeof(L->type));
 }
 
+// (a set built from another, b->base == a: only what its shadow map depends on; its light is b's own record)
 static bool LightSame(const SceneData *a, int i, const SceneData *b, int j)
 {
     const MS_LightDef *A = &a->lights[i], *B = &b->lights[j];
     const R3D_Light *x = &A->light, *y = &B->light;
+    bool look = b->base == a || (memcmp(&x->color, &y->color, sizeof(Color)) == 0 && x->energy == y->energy &&
+                                 x->specular == y->specular && x->falloff == y->falloff && x->fogEnergy == y->fogEnergy);
     return memcmp(&x->position, &y->position, sizeof(Vector3)) == 0 && memcmp(&x->direction, &y->direction, sizeof(Vector3)) == 0 &&
-           memcmp(&x->color, &y->color, sizeof(Color)) == 0 && x->energy == y->energy && x->specular == y->specular &&
-           x->range == y->range && x->falloff == y->falloff && x->innerCutOff == y->innerCutOff &&
-           x->outerCutOff == y->outerCutOff && x->fogEnergy == y->fogEnergy && x->type == y->type &&
+           look && x->range == y->range && x->innerCutOff == y->innerCutOff && x->outerCutOff == y->outerCutOff && x->type == y->type &&
            A->shadow == B->shadow && A->depthBias == B->depthBias && A->slopeBias == B->slopeBias &&
-           A->clip == B->clip && (!A->clip || memcmp(&A->clipBox, &B->clipBox, sizeof(BoundingBox)) == 0);
+           A->clip == B->clip && (!A->clip || memcmp(&A->clipBox, &B->clipBox, sizeof(BoundingBox)) == 0) &&
+           Gone(a->lightGone, i) == Gone(b->lightGone, j);
 }
 
 // A shape: its kind, its world box and shape, its material (what its draw depends on)
@@ -13445,15 +16227,16 @@ static unsigned long long ShapeKey(const SceneData *d, int i)
     unsigned long long h = Fnv1a64Update(FNV_OFFSET, &S->kind, sizeof(S->kind));
     h = Fnv1a64Update(h, &S->box, sizeof(BoundingBox));
     h = Fnv1a64Update(h, &S->shape, sizeof(MS_TurnedBox));
-    return Fnv1a64Update(h, &S->ref.material, sizeof(int));
+    int m = LiveMatOf(d, S->ref.material);
+    return Fnv1a64Update(h, &m, sizeof(int));
 }
 
 static bool ShapeSame(const SceneData *a, int i, const SceneData *b, int j)
 {
     const MS_Shape *A = &a->shapes[i], *B = &b->shapes[j];
-    return A->kind == B->kind && A->turned == B->turned && A->ref.material == B->ref.material &&
+    return A->kind == B->kind && A->turned == B->turned && LiveMatEq(a, A->ref.material, b, B->ref.material) &&
            memcmp(&A->box, &B->box, sizeof(BoundingBox)) == 0 && memcmp(&A->shape, &B->shape, sizeof(MS_TurnedBox)) == 0 &&
-           RefMovable(a, &A->ref) == RefMovable(b, &B->ref);
+           Gone(a->shapeGone, i) == Gone(b->shapeGone, j) && RefMovable(a, &A->ref) == RefMovable(b, &B->ref);
 }
 
 // Matches every new object of one kind to an old one: from[j] = old index or -1; *changed counts
@@ -13474,6 +16257,40 @@ static bool LiveMatchAll(const SceneData *old, int oldCount, const SceneData *d,
     m.used = NULL;
     LiveMatchFree(&m);
     return true;
+}
+
+// The box meshes and face cubes old still owns when it is replaced are not freed yet: they go to
+// p->retired, freed by the next MS_DrawGeometry. Freed at once, their vertex ranges in R3D's shared
+// buffer were handed out again to the next build; with several builds before a frame (an edit script,
+// the sets of a map with variations built at the load, a mix built after them) a range filled by one,
+// freed by the next and filled again by a third was sometimes drawn with its first contents on the GPU
+// (a box drawn as another mesh, a shadow drawn from old geometry, a merged mesh drawn empty). After a
+// frame has drawn the new meshes, their ranges are reused safely. On out of memory they are freed at
+// once (as before).
+static void LiveRetire(MS_Private *p, SceneData *old)
+{
+    for (int r = 0; r < old->boxRangeCount; r++) {
+        if (old->boxRanges[r].mesh.vertexCapacity <= 0 || old->boxRanges[r].shared) continue;   // (shared: another set's)
+        R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
+        if (!slot) return;
+        *slot = old->boxRanges[r].mesh;
+        old->boxRanges[r].mesh = (R3D_Mesh){ 0 };
+    }
+    for (int c = 0; c < old->faceCubeCount && !old->faceCubesShared; c++) {
+        R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
+        if (!slot) return;
+        *slot = old->faceCubes[c].mesh;
+        old->faceCubes[c].mesh = (R3D_Mesh){ 0 };
+    }
+    for (int f = 0; old->filePaint && f < old->modelFileCount; f++)
+        for (int i = 0; old->filePaint[f].meshes && i < old->filePaint[f].meshCount; i++) {
+            R3D_Mesh *m = &old->filePaint[f].meshes[i];
+            if (m->vertexCapacity <= 0) continue;
+            R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
+            if (!slot) return;
+            *slot = *m;
+            *m = (R3D_Mesh){ 0 };
+        }
 }
 
 // --- Dirty regions
@@ -13531,6 +16348,423 @@ static void LiveBorrowFree(LiveBorrow *B)
     memset(B, 0, sizeof(*B));
 }
 
+
+// --- Boxes: the draws of d, keeping old's meshes and instance buffers where nothing changed
+
+// The entries FindHiddenFaces' occluder grid would have (HideGridBuild's count)
+static long long HideTotal(const SceneData *d)
+{
+    long long total = 0;
+    for (int b = 0; b < d->boxCount; b++) {
+        int m = d->boxRefs[b].material, lo[3], hi[3];
+        if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || TurnedOf(d, b) || Gone(d->boxGone, b)) continue;
+        Box6 bx = { { d->boxes[b].min.x, d->boxes[b].min.y, d->boxes[b].min.z }, { d->boxes[b].max.x, d->boxes[b].max.y, d->boxes[b].max.z } };
+        if (HideCells(&bx, lo, hi)) total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+    }
+    return total;
+}
+
+// The paint key a box of material m is drawn with in x (0: none; a material without paint draws none)
+static inline int BoxPaintKey(const SceneData *x, int m, int b)
+{
+    return x->matDefs[m].painted && x->boxPaintKey ? x->boxPaintKey[b] : 0;
+}
+
+// Old ranges of material m: [first[m], end[m]) in old->boxRanges; items of m start at at[m]
+typedef struct { int *first, *end, *at, *oldAt; } RangeIndex;
+
+// rebuild: per material of d, nonzero when it was built again (its boxes' meshes are not kept:
+// their UVs or textures changed) or is new (beyond old's materials); NULL: none.
+// A set of a map with variations built from old (d->base == old) takes old's pieces as they are (marked
+// shared, never freed by d): a merged range whose boxes are old's boxes of one range, each with the same
+// hidden faces (their materials may differ: MatSwapSame), an instanced material's buffer whose boxes are
+// old's boxes of one material in the same order, the unit buffer. Old's pieces that its movable units
+// changed (their boxes taken out) are not taken, and the hidden faces next to old's units are searched again.
+static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const int *boxFrom, int dirtyBoxes, LiveBorrow *B,
+                            const unsigned char *rebuild, LiveStats *st)
+{
+    bool set = d->base == old;
+    int mc = d->materialCount, oldMc = old->materialCount;
+    CellItem *items = malloc(sizeof(CellItem) * (d->boxCount > 0 ? d->boxCount : 1));
+    RangeIndex ri = { calloc(mc + 1, sizeof(int)), calloc(mc + 1, sizeof(int)), calloc(mc + 1, sizeof(int)),
+                      calloc(mc + 1, sizeof(int)) };
+    B->instFrom = calloc(mc > 0 ? mc : 1, sizeof(bool));
+    if (!items || !ri.first || !ri.end || !ri.at || !ri.oldAt || !B->instFrom) {
+        free(items); free(ri.first); free(ri.end); free(ri.at); free(ri.oldAt);
+        ErrSet("%s: out of memory", d->path);
+        return false;
+    }
+    bool anyMerge = false;
+    int n = 0;
+    for (int b = 0; b < d->boxCount; b++) {
+        int m = d->boxRefs[b].material;
+        if (m < 0 || m >= mc || Gone(d->boxGone, b)) continue;
+        items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
+        items[n++].turned = TurnedOf(d, b) != NULL;
+        d->instCount[m]++;
+        anyMerge |= d->matDefs[m].merge;
+    }
+    qsort(items, n, sizeof(CellItem), CompareCellItems);
+    // what old drew: per material its ranges and where its items start
+    // (the old draws without the boxes of movable units: never kept, the new ones may have them)
+    bool canKeep = old->boxOrder && old->instCount && old->boxOrderCount > 0 && (set || !old->boxOut);
+    // (a set: where each of old's materials starts in old's draw order, and old's boxes its units took out)
+    int *oldStart = set ? calloc((size_t)oldMc + 1, sizeof(int)) : NULL;
+    BoundingBox *outBoxes = NULL;
+    int outCount = 0, outCap = 0;
+    for (int m = 0; oldStart && old->instCount && m < oldMc; m++) oldStart[m + 1] = oldStart[m] + old->instCount[m];
+    for (int b = 0; set && old->boxOut && b < old->boxCount; b++) {
+        if (!old->boxOut[b] || outCount < 0) continue;
+        BoundingBox *slot = MS_PUSH(outBoxes, outCount, outCap);
+        if (slot) *slot = old->boxes[b];
+        else outCount = -1;
+    }
+    if (set && (!oldStart || outCount < 0)) {
+        free(items); free(ri.first); free(ri.end); free(ri.at); free(ri.oldAt); free(oldStart); free(outBoxes);
+        ErrSet("%s: out of memory", d->path);
+        return false;
+    }
+    for (int m = 0, at = 0, oat = 0; m < mc; m++) {
+        ri.at[m] = at;
+        ri.oldAt[m] = oat;
+        at += d->instCount[m];
+        oat += old->instCount && m < oldMc ? old->instCount[m] : 0;
+        ri.first[m] = ri.end[m] = 0;
+    }
+    for (int r = old->boxRangeCount - 1; r >= 0 && !set; r--) ri.first[old->boxRanges[r].group] = r;
+    for (int r = 0; r < old->boxRangeCount && !set; r++) ri.end[old->boxRanges[r].group] = r + 1;
+
+    double t0 = GetTime();
+    R3D_MeshData cube = { 0 };
+    unsigned char *hidden = NULL;
+    bool ok = true;
+    if (anyMerge) {
+        cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+        hidden = calloc(d->boxCount > 0 ? d->boxCount : 1, 1);
+        ok = cube.vertexCount == 24 && cube.indexCount == 36 && hidden;
+        // (over HIDE_ENTRIES_MAX a full search hides nothing: as it, or the copied faces would not be a search's)
+        long long total = ok ? HideTotal(d) : 0, oldTotal = ok && old->hidden ? HideTotal(old) : 0;
+        bool partial = ok && old->hidden && dirtyBoxes + outCount <= LIVE_HIDE_PARTIAL_MAX && !DirtyAll(p) &&
+                       oldTotal <= HIDE_ENTRIES_MAX && (set || !old->boxOut);
+        if (ok && total > HIDE_ENTRIES_MAX) memset(hidden, 0, (size_t)d->boxCount);
+        else if (partial) {
+            // A box's faces depend only on the boxes that touch it: copied for an unchanged box
+            // that touches no changed one, searched again for the rest (in the same grid, so with
+            // the same neighbour order as a full search)
+            int *affected = NULL, affectedCount = 0, affectedCap = 0;
+            for (int b = 0; b < d->boxCount && ok; b++) {
+                int m = d->boxRefs[b].material;
+                if (m < 0 || m >= mc || !d->matDefs[m].merge) continue;
+                bool redo = boxFrom[b] < 0;
+                for (int k = 0; k < dirtyBoxes && !redo; k++) redo = BoxesTouch(d->boxes[b], p->dirty[k]);
+                for (int k = 0; k < outCount && !redo; k++) redo = BoxesTouch(d->boxes[b], outBoxes[k]);  // (old's faces there: without its units)
+                if (!redo) hidden[b] = old->hidden[boxFrom[b]];
+                else {
+                    int *slot = MS_PUSH(affected, affectedCount, affectedCap);
+                    if (slot) *slot = b;
+                    else ok = false;
+                }
+            }
+            // The grid holds only the occluders that touch an affected box: a cell's list keeps the
+            // same boxes in the same order for every box the search visits (the others are never
+            // its neighbours)
+            unsigned char *far = ok && affectedCount > 0 ? malloc((size_t)d->boxCount) : NULL;
+            BoundingBox reach = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+            for (int k = 0; k < affectedCount; k++) reach = (BoundingBox){ Vector3Min(reach.min, d->boxes[affected[k]].min),
+                                                                          Vector3Max(reach.max, d->boxes[affected[k]].max) };
+            for (int b = 0; far && b < d->boxCount; b++) {
+                int m = d->boxRefs[b].material;
+                far[b] = 1;
+                if (m < 0 || m >= mc || !d->matDefs[m].occluder || !BoxesTouch(d->boxes[b], reach)) continue;
+                for (int k = 0; k < affectedCount && far[b]; k++) far[b] = !BoxesTouch(d->boxes[b], d->boxes[affected[k]]);
+            }
+            if (ok && affectedCount > 0 && !far) ok = false;
+            HideGrid g;
+            if (ok && affectedCount > 0 && (ok = HideGridBuild(d, far, &g))) {
+                if (!g.slots) memset(hidden, 0, (size_t)d->boxCount);
+                else {
+                    HideJob J;
+                    HideJobInit(&J, d, &g, &cube, hidden);
+                    int *nb = malloc(sizeof(int) * (size_t)d->boxCount), *stamp = malloc(sizeof(int) * (size_t)d->boxCount);
+                    Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
+                    ok = nb && stamp && piece;
+                    for (int i = 0; ok && i < d->boxCount; i++) stamp[i] = -1;
+                    for (int k = 0; ok && k < affectedCount; k++) {
+                        hidden[affected[k]] = 0;
+                        HideRange(&J, affected[k], affected[k] + 1, nb, stamp, piece);
+                    }
+                    free(nb); free(stamp); free(piece);
+                }
+                HideGridFree(&g);
+            }
+            free(far);
+            free(affected);
+        } else if (ok) ok = FindHiddenFaces(d, &cube, hidden);
+        st->hiddenMs = (GetTime() - t0) * 1000.0;
+        // A box whose faces changed is part of the change too (its cells' meshes are rebuilt below anyway)
+        for (int b = 0; ok && b < d->boxCount; b++)
+            if (boxFrom[b] >= 0 && old->hidden && hidden[b] != old->hidden[boxFrom[b]]) DirtyAdd(p, d->boxes[b]);
+        if (ok && old->unit.capacity > 0) {
+            d->unit = old->unit;
+            B->unit = !set;
+            d->unitShared = set;
+        } else if (ok) {
+            d->unit = R3D_LoadInstanceBuffer(1, R3D_INSTANCE_POSITION | R3D_INSTANCE_SCALE);
+            Vector3 *pos = R3D_MapInstances(d->unit, R3D_INSTANCE_POSITION, false);
+            Vector3 *scl = R3D_MapInstances(d->unit, R3D_INSTANCE_SCALE, false);
+            if (pos && scl) {
+                pos[0] = Vector3Zero();
+                scl[0] = Vector3One();
+            } else ok = false;
+            R3D_UnmapInstances(d->unit, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+        }
+    }
+    double tMeshes = GetTime();
+    for (int m = 0; m < mc && ok; m++) {
+        int count = d->instCount[m], at = ri.at[m], oat = ri.oldAt[m];
+        if (count == 0) continue;
+        // The same boxes in the same order as old's draws of m (and, merged, the same faces). A set: as
+        // old's draws of the material of the first box's partner, none taken out by old's units
+        int om = m;
+        if (set) {
+            int ob = boxFrom[items[at].index];
+            om = ob >= 0 ? old->boxRefs[ob].material : -1;
+            oat = om >= 0 && om < oldMc ? oldStart[om] : 0;
+        }
+        bool sameList = canKeep && om >= 0 && om < oldMc && old->instCount[om] == count;
+        for (int k = 0; sameList && k < count; k++)
+            sameList = boxFrom[items[at + k].index] == old->boxOrder[oat + k] &&
+                       (!set || !old->boxOut || !old->boxOut[old->boxOrder[oat + k]]);
+        int first = d->boxRangeCount;
+        if (!d->matDefs[m].merge) {
+            // (an instanced buffer also carries its boxes' paint keys: the same ones, or none on both sides)
+            bool samePaint = sameList && old->matDefs[om].painted == d->matDefs[m].painted;
+            for (int k = 0; samePaint && d->matDefs[m].painted && k < count; k++)
+                samePaint = BoxPaintKey(d, m, items[at + k].index) == BoxPaintKey(old, om, old->boxOrder[oat + k]);
+            if (samePaint && old->inst[om].capacity >= count) {
+                d->inst[m] = old->inst[om];
+                if (set) d->instShared[m] = 1;
+                else B->instFrom[m] = true;
+                st->instanceBuffersKept++;
+            } else if (!LoadBoxInstances(d, m, items + at, count)) {
+                ok = false;
+                if (d->inst[m].capacity < count) break;
+            } else st->instanceBuffersRebuilt++;
+            d->boxTrisDrawn += 12LL * count;
+        }
+        if (ok && !AddRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count)) ok = false;
+        if (ok && !MS_RESERVE(B->meshFrom, B->meshFromCap, d->boxRangeCount)) ok = false;
+        for (int r = first; ok && r < d->boxRangeCount; r++) B->meshFrom[r] = -1;
+        if (!ok || !d->matDefs[m].merge) continue;
+        // Merged: walk old's ranges of m alongside (both sorted by big, cell). A set: the range of the
+        // first box's partner in old, with the same boxes in the same order and faces, none taken out
+        bool keepable = canKeep && m < oldMc && !(rebuild && (rebuild[m] & PLAN_MATERIAL));
+        int o = keepable && !set ? ri.first[m] : 0, oEnd = keepable && !set ? ri.end[m] : 0;
+        for (int r = first; ok && r < d->boxRangeCount; r++) {
+            DrawRange *R = &d->boxRanges[r];
+            const CellItem *it = &items[at + R->first];
+            int keep = -1;
+            int ob = set && canKeep && old->boxRangeOf ? boxFrom[it->index] : -1, orr = ob >= 0 ? old->boxRangeOf[ob] : -1;
+            if (orr >= 0 && old->boxRanges[orr].count == R->count && old->matDefs[old->boxRanges[orr].group].merge) {
+                const DrawRange *O = &old->boxRanges[orr];
+                int ooat = oldStart[O->group];
+                bool same = old->hidden != NULL;
+                for (int k = 0; same && k < R->count; k++) {
+                    int nb = items[at + R->first + k].index, obk = old->boxOrder[ooat + O->first + k];
+                    same = boxFrom[nb] == obk && hidden[nb] == old->hidden[obk] && (!old->boxOut || !old->boxOut[obk]);
+                }
+                if (same) keep = orr;
+            }
+            while (o < oEnd) {
+                const DrawRange *O = &old->boxRanges[o];
+                int oi = old->boxOrder[oat + O->first];
+                CellItem oc = MakeCellItem(m, oi, old->boxes[oi], MS_CELL_SIZE);
+                oc.turned = TurnedOf(old, oi) != NULL;
+                int c = oc.big != it->big ? (oc.big < it->big ? -1 : 1) : oc.turned != it->turned ? (oc.turned < it->turned ? -1 : 1)
+                      : oc.cx != it->cx ? (oc.cx < it->cx ? -1 : 1) : oc.cz != it->cz ? (oc.cz < it->cz ? -1 : 1) : 0;
+                if (c < 0) { o++; continue; }
+                if (c == 0 && O->count == R->count) {
+                    bool same = true;
+                    for (int k = 0; same && k < R->count; k++) {
+                        int nb = items[at + R->first + k].index, ob = old->boxOrder[oat + O->first + k];
+                        same = boxFrom[nb] == ob && old->hidden && hidden[nb] == old->hidden[ob] &&
+                               BoxPaintKey(d, m, nb) == BoxPaintKey(old, m, ob);
+                    }
+                    if (same) keep = o;
+                }
+                break;
+            }
+            if (keep >= 0) {
+                R->mesh = old->boxRanges[keep].mesh;
+                if (set) R->shared = true;
+                else B->meshFrom[r] = keep;
+                int visible = 0;
+                for (int k = 0; k < R->count; k++)
+                    for (int f = 0; f < 6; f++) visible += !(hidden[items[at + R->first + k].index] >> f & 1);
+                d->boxTrisDrawn += 2LL * visible;
+                d->boxMeshCount += R->mesh.vertexCount > 0;
+                st->rangesKept++;
+            } else {
+                ok = BuildBoxMesh(d, R, items + at + R->first, hidden, &cube);
+                st->rangesRebuilt++;
+            }
+        }
+    }
+    st->meshesMs = (GetTime() - tMeshes) * 1000.0;
+    R3D_UnloadMeshData(cube);
+    if (ok) KeepBoxIndex(d, items, n, &hidden);
+    free(hidden);
+    free(items);
+    free(ri.first); free(ri.end); free(ri.at); free(ri.oldAt);
+    free(oldStart);
+    free(outBoxes);
+    if (!ok) ErrSet("%s: out of memory (box meshes)", d->path);
+    return ok;
+}
+
+// --- The occlusion volume: the voxels near the changed boxes again
+#ifdef MS_PATCHED_R3D
+
+// The voxels within AO_DIST_MAX of box b (AoSplatBox's range), clipped to the volume; false if none
+static bool AoWindow(const MS_Private *p, BoundingBox b, int lo[3], int hi[3])
+{
+    const float *rmin = (const float *)&p->aoRegion.min, *bmin = (const float *)&b.min, *bmax = (const float *)&b.max;
+    for (int a = 0; a < 3; a++) {
+        lo[a] = CellKey((bmin[a] - AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f);
+        hi[a] = -CellKey(-((bmax[a] + AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f));
+        if (lo[a] < 0) lo[a] = 0;
+        if (hi[a] > p->aoDim[a] - 1) hi[a] = p->aoDim[a] - 1;
+        if (lo[a] > hi[a]) return false;
+    }
+    return true;
+}
+
+// Recomputes the voxels near p->dirty[0..count) from every box of d (each voxel the same minimum
+// over the same boxes as a full bake: identical bytes) and uploads the volume. False when out of memory.
+static bool AoUpdate(MS_Private *p, const SceneData *d, int count)
+{
+    int wins = count <= LIVE_AO_WINDOWS_MAX ? count : 1;
+    for (int w = 0; w < wins; w++) {
+        int lo[3], hi[3], wdim[3];
+        bool any = false;
+        if (wins == count) any = AoWindow(p, p->dirty[w], lo, hi);
+        else {
+            // one window around every changed box
+            for (int k = 0; k < count; k++) {
+                int l[3], h[3];
+                if (!AoWindow(p, p->dirty[k], l, h)) continue;
+                for (int a = 0; a < 3; a++) {
+                    lo[a] = any && lo[a] < l[a] ? lo[a] : l[a];
+                    hi[a] = any && hi[a] > h[a] ? hi[a] : h[a];
+                }
+                any = true;
+            }
+        }
+        if (!any) continue;
+        for (int a = 0; a < 3; a++) wdim[a] = hi[a] - lo[a] + 1;
+        size_t vol = (size_t)wdim[0] * wdim[1] * wdim[2];
+        float *dist = malloc(vol * sizeof(float)), *axis = malloc(sizeof(float) * (wdim[0] + wdim[1] + wdim[2]));
+        if (!dist || !axis) { free(dist); free(axis); return false; }
+        for (size_t i = 0; i < vol; i++) dist[i] = AO_DIST_MAX;
+        for (int b = 0; b < d->boxCount; b++)
+            AoSplat(d, b, (const float *)&p->aoRegion.min, p->aoVoxel, lo, wdim, dist, axis);
+        for (int z = 0; z < wdim[2]; z++)
+            for (int y = 0; y < wdim[1]; y++) {
+                unsigned char *row = p->aoGrid + ((size_t)(z + lo[2]) * p->aoDim[1] + (y + lo[1])) * p->aoDim[0] + lo[0];
+                const float *src = dist + ((size_t)z * wdim[1] + y) * wdim[0];
+                for (int x = 0; x < wdim[0]; x++) row[x] = AoByte(src[x]);
+            }
+        free(dist);
+        free(axis);
+    }
+    R3D_SetWorldOcclusion(p->aoGrid, p->aoDim[0], p->aoDim[1], p->aoDim[2], p->aoRegion.min, p->aoVoxel, AO_DIST_MIN,
+                          AO_DIST_MAX, p->aoIntensity);
+    return true;
+}
+#endif
+
+// --- The caches after a change: what the dirty regions reach is drawn again, the rest is stamped
+// with the new version (as if drawn for it). dirtyBoxes: p->dirty[0..dirtyBoxes) are boxes (the
+// occlusion volume holds boxes only). fogAo false: the fog cache and the occlusion volume keep what
+// they have (a preview step: they catch up when the edit is confirmed). lights false: the light shadow maps'
+// state is the caller's
+static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, int dirtyBoxes, bool fogAo, bool lights,
+                    LiveStats *st)
+{
+    MS_Private *p = s->priv;
+    SceneData *d = p->d;
+    int nd = DirtyAll(p) ? 0 : p->dirtyCount;
+    if (p->frameVersion == oldVersion) p->frameVersion = s->version;   // (not a load: no first-frame log)
+#ifdef MS_PATCHED_R3D
+    if (p->tiles.version == oldVersion) {
+        for (int i = 0; i < SUN_TILE_COUNT; i++)
+            if (p->tiles.tile[i].valid && DirtyHitsMap(p, 0, nd, p->tiles.tile[i].viewProj)) {
+                p->tiles.tile[i].valid = false;
+                st->tilesDirty++;
+            }
+        p->tiles.version = s->version;
+    }
+#endif
+    if (p->camCache.valid && p->camCache.version == oldVersion) {
+        if (DirtyHitsMap(p, 0, nd, p->camCache.viewProj)) { p->camCache.valid = false; st->tilesDirty++; }
+        else p->camCache.version = s->version;
+    }
+    for (int i = 0; lights && d->lightShadowDrawn && i < d->lightCount; i++) {
+        const R3D_Light *L = &d->lights[i].light;
+        if (!d->lights[i].shadow || !d->lightShadowDrawn[i] || L->type == R3D_LIGHT_DIR) continue;
+        if (DirtyHitsSphere(p, 0, nd, L->position, L->range)) {
+            d->lightShadowDrawn[i] = false;
+            st->lightShadowsDirty++;
+        }
+    }
+#ifdef MS_PATCHED_R3D
+    if (p->fogCacheVersion && p->fogCacheVersion == oldVersion) {
+        bool keep = !fogAo;
+        if (fogAo) {
+            BoundingBox ro = FogCacheRegion(old, p->rs.fogCacheVoxel), rn = FogCacheRegion(d, p->rs.fogCacheVoxel);
+            keep = memcmp(&ro, &rn, sizeof(BoundingBox)) == 0 &&
+                   !DirtyHitsMap(p, 0, nd, SunShadowBoxMatrix(d->sunLight.direction, rn, 2.0f));
+        }
+        if (keep) p->fogCacheVersion = s->version;
+        else st->fogDirty = true;           // baked again by the next MS_DrawGeometry
+    }
+    if (p->aoVersion && p->aoVersion == oldVersion) {
+        bool keep = !fogAo || (!DirtyAll(p) && dirtyBoxes == 0);
+        if (!keep && p->aoGrid && p->rs.aoVolumeVoxel == p->aoVoxel && p->rs.aoVolumeIntensity == p->aoIntensity && !DirtyAll(p)) {
+            int dim[3];
+            BoundingBox region = AoLayout(d, p->aoVoxel, dim);
+            if (memcmp(&region, &p->aoRegion, sizeof(BoundingBox)) == 0 && memcmp(dim, p->aoDim, sizeof(dim)) == 0) {
+                double t0 = GetTime();
+                keep = AoUpdate(p, d, dirtyBoxes);
+                st->aoMs = (GetTime() - t0) * 1000.0;
+            }
+        }
+        if (!keep || dirtyBoxes > 0 || DirtyAll(p)) st->aoDirty = true;
+        if (keep) p->aoVersion = s->version;     // else baked in full by the next MS_DrawGeometry
+    }
+#else
+    (void)old;
+    (void)dirtyBoxes;
+    (void)fogAo;
+#endif
+}
+
+// #endregion
+
+#ifdef MONOLITH_EDITOR
+// ======================================================================================
+// #region Live edits (editor; docs/live-editing.md)
+// ======================================================================================
+// MS_EditSetText parses a new map text on the CPU and swaps it in like a load, but keeps every GPU
+// resource whose input did not change: model files, textures, shaders, materials, sky, ambient
+// map, the merged box meshes and instance buffers whose boxes are the same, the light shadow maps
+// of identical lights. Objects are matched by content (not by entity id: the pieces of a split
+// `repeat` line get new ids although their boxes stay). What changed (the bounds of every object
+// without an identical one on the other side) goes into p->dirty, and the static caches redraw
+// only where it reaches: sun shadow tiles and the camera-fitted map by their light-space square,
+// light shadows by their range, the fog cache by its bake box, the occlusion volume voxel by voxel.
+// Everything kept or redrawn is what a load of the same text would make (the --edit-script tests).
+
 // Zeroes in x what it shares with the other side (x = d after a failure, x = old after a success)
 static void LiveRelease(SceneData *x, bool isNew, const SceneData *d, const LiveBorrow *B)
 {
@@ -13573,38 +16807,6 @@ static void LiveRelease(SceneData *x, bool isNew, const SceneData *d, const Live
     }
 }
 
-// The box meshes and face cubes old still owns after an edit are not freed yet: they go to
-// p->retired, freed by the next MS_DrawGeometry. Freed at once, their vertex ranges in R3D's shared
-// buffer were handed out again to the next edit; with several edits before a frame (an edit script)
-// a range filled by one edit, freed by the next and filled again by a third was sometimes drawn
-// with its first contents on the GPU (a box drawn as another mesh, a shadow drawn from old
-// geometry). After a frame has drawn the new meshes, their ranges are reused safely. On out of
-// memory they are freed at once (as before).
-static void LiveRetire(MS_Private *p, SceneData *old)
-{
-    for (int r = 0; r < old->boxRangeCount; r++) {
-        if (old->boxRanges[r].mesh.vertexCapacity <= 0) continue;
-        R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
-        if (!slot) return;
-        *slot = old->boxRanges[r].mesh;
-        old->boxRanges[r].mesh = (R3D_Mesh){ 0 };
-    }
-    for (int c = 0; c < old->faceCubeCount; c++) {
-        R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
-        if (!slot) return;
-        *slot = old->faceCubes[c].mesh;
-        old->faceCubes[c].mesh = (R3D_Mesh){ 0 };
-    }
-    for (int f = 0; old->filePaint && f < old->modelFileCount; f++)
-        for (int i = 0; old->filePaint[f].meshes && i < old->filePaint[f].meshCount; i++) {
-            R3D_Mesh *m = &old->filePaint[f].meshes[i];
-            if (m->vertexCapacity <= 0) continue;
-            R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
-            if (!slot) return;
-            *slot = *m;
-            *m = (R3D_Mesh){ 0 };
-        }
-}
 
 // The paint meshes of d's painted model files: old's when d took the file over and they were built
 // from the same unwrap (or both from own UVs), else built (stats: paintMeshFiles). False when out of
@@ -13753,354 +16955,6 @@ static void PaintLiveUnwrap(const MS_Private *p, SceneData *d, int i, const Scen
     }
 }
 
-// --- Boxes: the draws of d, keeping old's meshes and instance buffers where nothing changed
-
-// The entries FindHiddenFaces' occluder grid would have (HideGridBuild's count)
-static long long HideTotal(const SceneData *d)
-{
-    long long total = 0;
-    for (int b = 0; b < d->boxCount; b++) {
-        int m = d->boxRefs[b].material, lo[3], hi[3];
-        if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || TurnedOf(d, b)) continue;
-        Box6 bx = { { d->boxes[b].min.x, d->boxes[b].min.y, d->boxes[b].min.z }, { d->boxes[b].max.x, d->boxes[b].max.y, d->boxes[b].max.z } };
-        if (HideCells(&bx, lo, hi)) total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
-    }
-    return total;
-}
-
-// The paint key a box of material m is drawn with in x (0: none; a material without paint draws none)
-static inline int BoxPaintKey(const SceneData *x, int m, int b)
-{
-    return x->matDefs[m].painted && x->boxPaintKey ? x->boxPaintKey[b] : 0;
-}
-
-// Old ranges of material m: [first[m], end[m]) in old->boxRanges; items of m start at at[m]
-typedef struct { int *first, *end, *at, *oldAt; } RangeIndex;
-
-// rebuild: per material of d, nonzero when it was built again (its boxes' meshes are not kept:
-// their UVs or textures changed) or is new (beyond old's materials); NULL: none
-static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const int *boxFrom, int dirtyBoxes, LiveBorrow *B,
-                            const unsigned char *rebuild, MS_EditStats *st)
-{
-    int mc = d->materialCount, oldMc = old->materialCount;
-    CellItem *items = malloc(sizeof(CellItem) * (d->boxCount > 0 ? d->boxCount : 1));
-    RangeIndex ri = { calloc(mc + 1, sizeof(int)), calloc(mc + 1, sizeof(int)), calloc(mc + 1, sizeof(int)),
-                      calloc(mc + 1, sizeof(int)) };
-    B->instFrom = calloc(mc > 0 ? mc : 1, sizeof(bool));
-    if (!items || !ri.first || !ri.end || !ri.at || !ri.oldAt || !B->instFrom) {
-        free(items); free(ri.first); free(ri.end); free(ri.at); free(ri.oldAt);
-        ErrSet("%s: out of memory", d->path);
-        return false;
-    }
-    bool anyMerge = false;
-    int n = 0;
-    for (int b = 0; b < d->boxCount; b++) {
-        int m = d->boxRefs[b].material;
-        if (m < 0 || m >= mc) continue;
-        items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
-        items[n++].turned = TurnedOf(d, b) != NULL;
-        d->instCount[m]++;
-        anyMerge |= d->matDefs[m].merge;
-    }
-    qsort(items, n, sizeof(CellItem), CompareCellItems);
-    // what old drew: per material its ranges and where its items start
-    // (the old draws without the boxes of movable units: never kept, the new ones may have them)
-    bool canKeep = old->boxOrder && old->instCount && old->boxOrderCount > 0 && !old->boxOut;
-    for (int m = 0, at = 0, oat = 0; m < mc; m++) {
-        ri.at[m] = at;
-        ri.oldAt[m] = oat;
-        at += d->instCount[m];
-        oat += old->instCount && m < oldMc ? old->instCount[m] : 0;
-        ri.first[m] = ri.end[m] = 0;
-    }
-    for (int r = old->boxRangeCount - 1; r >= 0; r--) ri.first[old->boxRanges[r].group] = r;
-    for (int r = 0; r < old->boxRangeCount; r++) ri.end[old->boxRanges[r].group] = r + 1;
-
-    double t0 = GetTime();
-    R3D_MeshData cube = { 0 };
-    unsigned char *hidden = NULL;
-    bool ok = true;
-    if (anyMerge) {
-        cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-        hidden = calloc(d->boxCount > 0 ? d->boxCount : 1, 1);
-        ok = cube.vertexCount == 24 && cube.indexCount == 36 && hidden;
-        // (over HIDE_ENTRIES_MAX a full search hides nothing: as it, or the copied faces would not be a search's)
-        long long total = ok ? HideTotal(d) : 0, oldTotal = ok && old->hidden ? HideTotal(old) : 0;
-        bool partial = ok && old->hidden && dirtyBoxes <= LIVE_HIDE_PARTIAL_MAX && !DirtyAll(p) && oldTotal <= HIDE_ENTRIES_MAX &&
-                       !old->boxOut;
-        if (ok && total > HIDE_ENTRIES_MAX) memset(hidden, 0, (size_t)d->boxCount);
-        else if (partial) {
-            // A box's faces depend only on the boxes that touch it: copied for an unchanged box
-            // that touches no changed one, searched again for the rest (in the same grid, so with
-            // the same neighbour order as a full search)
-            int *affected = NULL, affectedCount = 0, affectedCap = 0;
-            for (int b = 0; b < d->boxCount && ok; b++) {
-                int m = d->boxRefs[b].material;
-                if (m < 0 || m >= mc || !d->matDefs[m].merge) continue;
-                bool redo = boxFrom[b] < 0;
-                for (int k = 0; k < dirtyBoxes && !redo; k++) redo = BoxesTouch(d->boxes[b], p->dirty[k]);
-                if (!redo) hidden[b] = old->hidden[boxFrom[b]];
-                else {
-                    int *slot = MS_PUSH(affected, affectedCount, affectedCap);
-                    if (slot) *slot = b;
-                    else ok = false;
-                }
-            }
-            // The grid holds only the occluders that touch an affected box: a cell's list keeps the
-            // same boxes in the same order for every box the search visits (the others are never
-            // its neighbours)
-            unsigned char *far = ok && affectedCount > 0 ? malloc((size_t)d->boxCount) : NULL;
-            BoundingBox reach = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
-            for (int k = 0; k < affectedCount; k++) reach = (BoundingBox){ Vector3Min(reach.min, d->boxes[affected[k]].min),
-                                                                          Vector3Max(reach.max, d->boxes[affected[k]].max) };
-            for (int b = 0; far && b < d->boxCount; b++) {
-                int m = d->boxRefs[b].material;
-                far[b] = 1;
-                if (m < 0 || m >= mc || !d->matDefs[m].occluder || !BoxesTouch(d->boxes[b], reach)) continue;
-                for (int k = 0; k < affectedCount && far[b]; k++) far[b] = !BoxesTouch(d->boxes[b], d->boxes[affected[k]]);
-            }
-            if (ok && affectedCount > 0 && !far) ok = false;
-            HideGrid g;
-            if (ok && affectedCount > 0 && (ok = HideGridBuild(d, far, &g))) {
-                if (!g.slots) memset(hidden, 0, (size_t)d->boxCount);
-                else {
-                    HideJob J;
-                    HideJobInit(&J, d, &g, &cube, hidden);
-                    int *nb = malloc(sizeof(int) * (size_t)d->boxCount), *stamp = malloc(sizeof(int) * (size_t)d->boxCount);
-                    Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
-                    ok = nb && stamp && piece;
-                    for (int i = 0; ok && i < d->boxCount; i++) stamp[i] = -1;
-                    for (int k = 0; ok && k < affectedCount; k++) {
-                        hidden[affected[k]] = 0;
-                        HideRange(&J, affected[k], affected[k] + 1, nb, stamp, piece);
-                    }
-                    free(nb); free(stamp); free(piece);
-                }
-                HideGridFree(&g);
-            }
-            free(far);
-            free(affected);
-        } else if (ok) ok = FindHiddenFaces(d, &cube, hidden);
-        st->hiddenMs = (GetTime() - t0) * 1000.0;
-        // A box whose faces changed is part of the change too (its cells' meshes are rebuilt below anyway)
-        for (int b = 0; ok && b < d->boxCount; b++)
-            if (boxFrom[b] >= 0 && old->hidden && hidden[b] != old->hidden[boxFrom[b]]) DirtyAdd(p, d->boxes[b]);
-        if (ok && old->unit.capacity > 0) {
-            d->unit = old->unit;
-            B->unit = true;
-        } else if (ok) {
-            d->unit = R3D_LoadInstanceBuffer(1, R3D_INSTANCE_POSITION | R3D_INSTANCE_SCALE);
-            Vector3 *pos = R3D_MapInstances(d->unit, R3D_INSTANCE_POSITION, false);
-            Vector3 *scl = R3D_MapInstances(d->unit, R3D_INSTANCE_SCALE, false);
-            if (pos && scl) {
-                pos[0] = Vector3Zero();
-                scl[0] = Vector3One();
-            } else ok = false;
-            R3D_UnmapInstances(d->unit, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
-        }
-    }
-    double tMeshes = GetTime();
-    for (int m = 0; m < mc && ok; m++) {
-        int count = d->instCount[m], at = ri.at[m], oat = ri.oldAt[m];
-        if (count == 0) continue;
-        // The same boxes in the same order as old's draws of m (and, merged, the same faces)
-        bool sameList = canKeep && m < oldMc && old->instCount[m] == count;
-        for (int k = 0; sameList && k < count; k++) sameList = boxFrom[items[at + k].index] == old->boxOrder[oat + k];
-        int first = d->boxRangeCount;
-        if (!d->matDefs[m].merge) {
-            // (an instanced buffer also carries its boxes' paint keys: the same ones, or none on both sides)
-            bool samePaint = sameList && old->matDefs[m].painted == d->matDefs[m].painted;
-            for (int k = 0; samePaint && d->matDefs[m].painted && k < count; k++)
-                samePaint = BoxPaintKey(d, m, items[at + k].index) == BoxPaintKey(old, m, old->boxOrder[oat + k]);
-            if (samePaint && old->inst[m].capacity >= count) {
-                d->inst[m] = old->inst[m];
-                B->instFrom[m] = true;
-            } else if (!LoadBoxInstances(d, m, items + at, count)) {
-                ok = false;
-                if (d->inst[m].capacity < count) break;
-            } else st->instanceBuffersRebuilt++;
-            d->boxTrisDrawn += 12LL * count;
-        }
-        if (ok && !AddRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count)) ok = false;
-        if (ok && !MS_RESERVE(B->meshFrom, B->meshFromCap, d->boxRangeCount)) ok = false;
-        for (int r = first; ok && r < d->boxRangeCount; r++) B->meshFrom[r] = -1;
-        if (!ok || !d->matDefs[m].merge) continue;
-        // Merged: walk old's ranges of m alongside (both sorted by big, cell)
-        bool keepable = canKeep && m < oldMc && !(rebuild && (rebuild[m] & PLAN_MATERIAL));
-        int o = keepable ? ri.first[m] : 0, oEnd = keepable ? ri.end[m] : 0;
-        for (int r = first; ok && r < d->boxRangeCount; r++) {
-            DrawRange *R = &d->boxRanges[r];
-            const CellItem *it = &items[at + R->first];
-            int keep = -1;
-            while (o < oEnd) {
-                const DrawRange *O = &old->boxRanges[o];
-                int oi = old->boxOrder[oat + O->first];
-                CellItem oc = MakeCellItem(m, oi, old->boxes[oi], MS_CELL_SIZE);
-                oc.turned = TurnedOf(old, oi) != NULL;
-                int c = oc.big != it->big ? (oc.big < it->big ? -1 : 1) : oc.turned != it->turned ? (oc.turned < it->turned ? -1 : 1)
-                      : oc.cx != it->cx ? (oc.cx < it->cx ? -1 : 1) : oc.cz != it->cz ? (oc.cz < it->cz ? -1 : 1) : 0;
-                if (c < 0) { o++; continue; }
-                if (c == 0 && O->count == R->count) {
-                    bool same = true;
-                    for (int k = 0; same && k < R->count; k++) {
-                        int nb = items[at + R->first + k].index, ob = old->boxOrder[oat + O->first + k];
-                        same = boxFrom[nb] == ob && old->hidden && hidden[nb] == old->hidden[ob] &&
-                               BoxPaintKey(d, m, nb) == BoxPaintKey(old, m, ob);
-                    }
-                    if (same) keep = o;
-                }
-                break;
-            }
-            if (keep >= 0) {
-                R->mesh = old->boxRanges[keep].mesh;
-                B->meshFrom[r] = keep;
-                int visible = 0;
-                for (int k = 0; k < R->count; k++)
-                    for (int f = 0; f < 6; f++) visible += !(hidden[items[at + R->first + k].index] >> f & 1);
-                d->boxTrisDrawn += 2LL * visible;
-                d->boxMeshCount += R->mesh.vertexCount > 0;
-                st->rangesKept++;
-            } else {
-                ok = BuildBoxMesh(d, R, items + at + R->first, hidden, &cube);
-                st->rangesRebuilt++;
-            }
-        }
-    }
-    st->meshesMs = (GetTime() - tMeshes) * 1000.0;
-    R3D_UnloadMeshData(cube);
-    if (ok) KeepBoxIndex(d, items, n, &hidden);
-    free(hidden);
-    free(items);
-    free(ri.first); free(ri.end); free(ri.at); free(ri.oldAt);
-    if (!ok) ErrSet("%s: out of memory (box meshes)", d->path);
-    return ok;
-}
-
-// --- The occlusion volume: the voxels near the changed boxes again
-#ifdef MS_PATCHED_R3D
-
-// The voxels within AO_DIST_MAX of box b (AoSplatBox's range), clipped to the volume; false if none
-static bool AoWindow(const MS_Private *p, BoundingBox b, int lo[3], int hi[3])
-{
-    const float *rmin = (const float *)&p->aoRegion.min, *bmin = (const float *)&b.min, *bmax = (const float *)&b.max;
-    for (int a = 0; a < 3; a++) {
-        lo[a] = CellKey((bmin[a] - AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f);
-        hi[a] = -CellKey(-((bmax[a] + AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f));
-        if (lo[a] < 0) lo[a] = 0;
-        if (hi[a] > p->aoDim[a] - 1) hi[a] = p->aoDim[a] - 1;
-        if (lo[a] > hi[a]) return false;
-    }
-    return true;
-}
-
-// Recomputes the voxels near p->dirty[0..count) from every box of d (each voxel the same minimum
-// over the same boxes as a full bake: identical bytes) and uploads the volume. False when out of memory.
-static bool AoUpdate(MS_Private *p, const SceneData *d, int count)
-{
-    int wins = count <= LIVE_AO_WINDOWS_MAX ? count : 1;
-    for (int w = 0; w < wins; w++) {
-        int lo[3], hi[3], wdim[3];
-        bool any = false;
-        if (wins == count) any = AoWindow(p, p->dirty[w], lo, hi);
-        else {
-            // one window around every changed box
-            for (int k = 0; k < count; k++) {
-                int l[3], h[3];
-                if (!AoWindow(p, p->dirty[k], l, h)) continue;
-                for (int a = 0; a < 3; a++) {
-                    lo[a] = any && lo[a] < l[a] ? lo[a] : l[a];
-                    hi[a] = any && hi[a] > h[a] ? hi[a] : h[a];
-                }
-                any = true;
-            }
-        }
-        if (!any) continue;
-        for (int a = 0; a < 3; a++) wdim[a] = hi[a] - lo[a] + 1;
-        size_t vol = (size_t)wdim[0] * wdim[1] * wdim[2];
-        float *dist = malloc(vol * sizeof(float)), *axis = malloc(sizeof(float) * (wdim[0] + wdim[1] + wdim[2]));
-        if (!dist || !axis) { free(dist); free(axis); return false; }
-        for (size_t i = 0; i < vol; i++) dist[i] = AO_DIST_MAX;
-        for (int b = 0; b < d->boxCount; b++)
-            AoSplat(d, b, (const float *)&p->aoRegion.min, p->aoVoxel, lo, wdim, dist, axis);
-        for (int z = 0; z < wdim[2]; z++)
-            for (int y = 0; y < wdim[1]; y++) {
-                unsigned char *row = p->aoGrid + ((size_t)(z + lo[2]) * p->aoDim[1] + (y + lo[1])) * p->aoDim[0] + lo[0];
-                const float *src = dist + ((size_t)z * wdim[1] + y) * wdim[0];
-                for (int x = 0; x < wdim[0]; x++) row[x] = AoByte(src[x]);
-            }
-        free(dist);
-        free(axis);
-    }
-    R3D_SetWorldOcclusion(p->aoGrid, p->aoDim[0], p->aoDim[1], p->aoDim[2], p->aoRegion.min, p->aoVoxel, AO_DIST_MIN,
-                          AO_DIST_MAX, p->aoIntensity);
-    return true;
-}
-#endif
-
-// --- The caches after a change: what the dirty regions reach is drawn again, the rest is stamped
-// with the new version (as if drawn for it). dirtyBoxes: p->dirty[0..dirtyBoxes) are boxes (the
-// occlusion volume holds boxes only). fogAo false: the fog cache and the occlusion volume keep what
-// they have (a preview step: they catch up when the edit is confirmed)
-static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, int dirtyBoxes, bool fogAo, MS_EditStats *st)
-{
-    MS_Private *p = s->priv;
-    SceneData *d = p->d;
-    int nd = DirtyAll(p) ? 0 : p->dirtyCount;
-    if (p->frameVersion == oldVersion) p->frameVersion = s->version;   // (not a load: no first-frame log)
-#ifdef MS_PATCHED_R3D
-    if (p->tiles.version == oldVersion) {
-        for (int i = 0; i < SUN_TILE_COUNT; i++)
-            if (p->tiles.tile[i].valid && DirtyHitsMap(p, 0, nd, p->tiles.tile[i].viewProj)) {
-                p->tiles.tile[i].valid = false;
-                st->tilesDirty++;
-            }
-        p->tiles.version = s->version;
-    }
-#endif
-    if (p->camCache.valid && p->camCache.version == oldVersion) {
-        if (DirtyHitsMap(p, 0, nd, p->camCache.viewProj)) { p->camCache.valid = false; st->tilesDirty++; }
-        else p->camCache.version = s->version;
-    }
-    for (int i = 0; d->lightShadowDrawn && i < d->lightCount; i++) {
-        const R3D_Light *L = &d->lights[i].light;
-        if (!d->lights[i].shadow || !d->lightShadowDrawn[i] || L->type == R3D_LIGHT_DIR) continue;
-        if (DirtyHitsSphere(p, 0, nd, L->position, L->range)) {
-            d->lightShadowDrawn[i] = false;
-            st->lightShadowsDirty++;
-        }
-    }
-#ifdef MS_PATCHED_R3D
-    if (p->fogCacheVersion && p->fogCacheVersion == oldVersion) {
-        bool keep = !fogAo;
-        if (fogAo) {
-            BoundingBox ro = FogCacheRegion(old, p->rs.fogCacheVoxel), rn = FogCacheRegion(d, p->rs.fogCacheVoxel);
-            keep = memcmp(&ro, &rn, sizeof(BoundingBox)) == 0 &&
-                   !DirtyHitsMap(p, 0, nd, SunShadowBoxMatrix(d->sunLight.direction, rn, 2.0f));
-        }
-        if (keep) p->fogCacheVersion = s->version;
-        else st->fogDirty = true;           // baked again by the next MS_DrawGeometry
-    }
-    if (p->aoVersion && p->aoVersion == oldVersion) {
-        bool keep = !fogAo || (!DirtyAll(p) && dirtyBoxes == 0);
-        if (!keep && p->aoGrid && p->rs.aoVolumeVoxel == p->aoVoxel && p->rs.aoVolumeIntensity == p->aoIntensity && !DirtyAll(p)) {
-            int dim[3];
-            BoundingBox region = AoLayout(d, p->aoVoxel, dim);
-            if (memcmp(&region, &p->aoRegion, sizeof(BoundingBox)) == 0 && memcmp(dim, p->aoDim, sizeof(dim)) == 0) {
-                double t0 = GetTime();
-                keep = AoUpdate(p, d, dirtyBoxes);
-                st->aoMs = (GetTime() - t0) * 1000.0;
-            }
-        }
-        if (!keep || dirtyBoxes > 0 || DirtyAll(p)) st->aoDirty = true;
-        if (keep) p->aoVersion = s->version;     // else baked in full by the next MS_DrawGeometry
-    }
-#else
-    (void)old;
-    (void)dirtyBoxes;
-    (void)fogAo;
-#endif
-}
-
 // --- MS_EditSetText
 
 MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int count, MS_EditStats *stats)
@@ -14111,6 +16965,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     MS_Private *p = s->priv;
     SceneData *old = p->d;
     MS_EditStats st = { 0 };
+    LiveStats ls = { 0 };
     double t0 = GetTime();
     ErrClear();
     if (p->pv) MS_EditPreviewEnd(s);
@@ -14136,15 +16991,20 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         d->shaderDefinesFile = p->opt.shaderDefinesFile;
         st.parseMs = d->times.parse = (GetTime() - t0) * 1000.0;
     }
+    // A map with variations: the records of the scene's variation (0 when the text lost it)
+    VarAssign a = { 0 };
+    if (ok && d->var.count > 0)
+        ok = VarPick(d, p->variation, false, &a.map) && VarAssignKeep(d, &p->assign, &a) && ResolveVariation(d, &a);
     if (ok && !FinishParse(d, &p->opt)) {
         ErrSet("%s: out of memory", d->path);
         ok = false;
     }
     // Anything but objects changed (a material, env, the format): uploaded in full, from memory.
     // Except materials appended at the end, or changed only in uv_faces, filter or albedo_map: those
-    // are built again and everything else is kept (LiveMaterialPlan)
+    // are built again and everything else is kept (LiveMaterialPlan). A map with variations (before or
+    // after the edit) is uploaded in full: the live path keeps no variation's pieces yet.
     unsigned char *matRebuild = NULL;
-    bool full = !old->gpu || old->compiled;
+    bool full = !old->gpu || old->compiled || old->var.count > 0 || (d && d->var.count > 0);
     if (ok && !full && (old->lookHash != d->lookHash || old->materialCount != d->materialCount))
         full = !LiveMaterialPlan(old, d, &matRebuild);
     st.full = full;
@@ -14183,7 +17043,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     }
     if (ok) {
         double te = GetTime();
-        if (!BuildEntities(d) || !BuildPivots(d) || !UnitsRecords(d, 0)) {
+        if (!BuildEntities(d) || !VarEntityPresence(d) || !BuildPivots(d) || !UnitsRecords(d, 0)) {
             ErrSet("%s: out of memory", d->path);
             ok = false;
         }
@@ -14331,7 +17191,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
             if (ok) ok = PaintUpload(d, old, boxFrom, modelFrom, shapeFrom, &tookTable);
             B.paintTable = tookTable;
             if (ok && d->anyPaint && !tookTable) st.paintTables++;
-            if (ok) ok = UploadBoxesLive(p, old, d, boxFrom, dirtyBoxes, &B, matRebuild, &st);
+            if (ok) ok = UploadBoxesLive(p, old, d, boxFrom, dirtyBoxes, &B, matRebuild, &ls);
         }
         // Lights: an identical light keeps its shadow map (drawn again below if a change reaches it),
         // unless the new light count gives it another cube size (OmniShadowSizes)
@@ -14360,6 +17220,11 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         if (ok && d->units) ok = UnitsGpu(d, 0);     // (the units of `movable` lines leave the static draws)
     }
     if (ok) ok = ShapeMeshesLoad(p, d);     // (the first map text with shapes)
+    st.hiddenMs = ls.hiddenMs;
+    st.meshesMs = ls.meshesMs;
+    st.rangesKept = ls.rangesKept;
+    st.rangesRebuilt = ls.rangesRebuilt;
+    st.instanceBuffersRebuilt = ls.instanceBuffersRebuilt;
     st.uploadMs = (GetTime() - tu) * 1000.0 - st.hiddenMs - st.meshesMs;
     free(boxFrom);
     free(modelFrom);
@@ -14375,12 +17240,17 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         FreeData(d);
         free(matRebuild);
         LiveBorrowFree(&B);
+        VarAssignFree(&a);
         p->dirtyCount = 0;
         return MS_RELOAD_FAILED;
     }
 
-    // Swap (new before old, as a load), then the caches
+    // Swap (new before old, as a load), then the caches. A map with variations: the other sets go (the
+    // edit made the one on screen; the others are built again when they are shown)
     unsigned int oldVersion = s->version;
+    VarSets prev = p->vs;
+    p->vs = (VarSets){ 0 };
+    for (int i = 0; prev.ref && i < SUN_TILE_COUNT; i++) p->sunShadow[i] = p->sunShadowBase[i];
     p->d = d;
     s->version++;
     Publish(s, d);
@@ -14395,11 +17265,18 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         LiveRetire(p, old);
         if (full) {
             // a reload from memory: every cache is drawn again (they key on the version)
-        } else Restamp(s, oldVersion, old, dirtyBoxes, true, &st);
+        } else Restamp(s, oldVersion, old, dirtyBoxes, true, true, &ls);
     }
     FreeData(old);
+    if (prev.ref) VarSetsFree(&prev, old);
+    if (!VarSetsStart(s, &a)) TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
     free(matRebuild);
     LiveBorrowFree(&B);
+    st.tilesDirty = ls.tilesDirty;
+    st.lightShadowsDirty += ls.lightShadowsDirty;
+    st.fogDirty = ls.fogDirty;
+    st.aoDirty = ls.aoDirty;
+    st.aoMs = ls.aoMs;
     st.ms = (GetTime() - t0) * 1000.0;
     if (stats) *stats = st;
     return MS_RELOADED;
@@ -14589,8 +17466,8 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     p->pv = v;
     unsigned int oldVersion = s->version++;
     p->dirtyCount = 0;
-    MS_EditStats st = { 0 };
-    Restamp(s, oldVersion, d, 0, false, &st);
+    LiveStats st = { 0 };
+    Restamp(s, oldVersion, d, 0, false, true, &st);
     return true;
 }
 
@@ -14690,8 +17567,8 @@ bool MS_EditPreviewSet(MS_Scene *s, const MS_Transform *tr)
     FinishGeometry(d);
     s->bounds = d->bounds;
     unsigned int oldVersion = s->version++;
-    MS_EditStats st = { 0 };
-    Restamp(s, oldVersion, d, 0, false, &st);
+    LiveStats st = { 0 };
+    Restamp(s, oldVersion, d, 0, false, true, &st);
     return true;
 }
 
@@ -14755,8 +17632,8 @@ void MS_EditPreviewEnd(MS_Scene *s)
     PreviewFree(v);
     // The caches drawn during the preview showed the objects elsewhere: drawn again there
     unsigned int oldVersion = s->version++;
-    MS_EditStats st = { 0 };
-    Restamp(s, oldVersion, d, 0, false, &st);
+    LiveStats st = { 0 };
+    Restamp(s, oldVersion, d, 0, false, true, &st);
 }
 
 // #endregion
@@ -14801,6 +17678,7 @@ static bool DrawRangeObjects(const MS_Scene *s)
     p->rangeAt[nr] = at;
     for (int i = 0; i < d->modelCount; i++) {
         int r = d->modelRangeOf[i];
+        if (r < 0) continue;                    // (in no draw: left out by only / except)
         p->rangeObj[p->rangeAt[d->boxRangeCount + r] + d->modelSlotOf[i] - d->modelRanges[r].first] = i;
     }
     p->rangeData = d;
@@ -14811,7 +17689,7 @@ static bool DrawRangeObjects(const MS_Scene *s)
 int MS_BoxTriangles(const MS_Scene *s, int box)
 {
     const SceneData *d = s->priv->d;
-    if (!d->gpu || box < 0 || box >= d->boxCount) return 0;
+    if (!d->gpu || box < 0 || box >= d->boxCount || Gone(d->boxGone, box)) return 0;
     int m = d->boxRefs[box].material;
     if (m < 0 || m >= d->materialCount) return 0;
     if (!d->matDefs[m].merge || !d->hidden) return 12;
@@ -16184,6 +19062,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     }
     for (int i = 0; i < d->lightCount; i++) {
         const MS_LightDef *L = &d->lights[i];
+        if (Gone(d->lightGone, i)) continue;    // (left out by only / except)
         R3D_Light light = L->light;
 #ifdef MS_PATCHED_R3D
         // Clip box (patch 16): keeps an unshadowed light out of the room below / beside it
@@ -16630,10 +19509,10 @@ void MS_DrawGeometry(MS_Scene *s)
 {
     MS_Private *p = s->priv;
     SceneData *d = p->d;
-#ifdef MONOLITH_EDITOR
-    // (the meshes the live edits since the last frame replaced: this frame draws their successors)
+    // (the meshes replaced since the last frame: this frame draws their successors)
     for (int i = 0; i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
     p->retiredCount = 0;
+#ifdef MONOLITH_EDITOR
     if (p->filterOn) DrawFiltered(p, d);    // the render inspector's draw filter
     else {
 #endif
@@ -16650,11 +19529,7 @@ void MS_DrawGeometry(MS_Scene *s)
 #ifdef MS_PATCHED_R3D
     // Occlusion volume: once per map load (CPU bake + upload; not a pass of this frame)
     if (p->rs.aoVolumeVoxel > 0.0f && p->aoVersion != s->version) {
-#ifdef MONOLITH_EDITOR
         if (!BakeOcclusionVolume(p, d, p->rs.aoVolumeVoxel, p->rs.aoVolumeIntensity)) R3D_ClearWorldOcclusion();
-#else
-        if (!BakeOcclusionVolume(d, p->rs.aoVolumeVoxel, p->rs.aoVolumeIntensity)) R3D_ClearWorldOcclusion();
-#endif
         p->aoVersion = s->version;
         p->stats.aoBakes++;
     }
@@ -16725,6 +19600,8 @@ static void UnitsPublishTurned(MS_Scene *s)
     s->boxTurned = s->turnedBoxCount > 0 ? d->boxTurned : NULL;
 }
 
+static int MakeGroupUnit(SceneData *d, int group);
+
 int MS_MakeGroupMovable(MS_Scene *s, int group)
 {
     MS_Private *p = s->priv;
@@ -16735,26 +19612,41 @@ int MS_MakeGroupMovable(MS_Scene *s, int group)
     }
     int m = MS_GroupMovable(s, group);
     if (m >= 0) return m;
-    const MS_Group *G = &d->groupRecs[group];
-    for (int k = 0; k < G->entityCount; k++) {
-        int e = d->groupEntityList[G->entityFirst + k];
-        if (d->entityMovables[e] < 0) continue;
-        const MS_Source *src = &d->entitySources[e];
-        ErrSet("%s:%d: group \"%s\" holds a `movable` line, which moves on its own: units don't nest, so the group "
-               "can't be turned as one", SrcName(d, src->file), src->line, G->name);
-        return -1;
-    }
 #ifdef MONOLITH_EDITOR
     if (p->pv) MS_EditPreviewEnd(s);    // (its draws are built on the static draws as they are)
 #endif
     double t0 = GetTime();
-    int first = d->movableCount;
-    m = AddMovable(d, group, d->groupEntityList + G->entityFirst, 0, G->entityCount, G->pivot.point);
-    if (m < 0 || !UnitsRecords(d, first) || !UnitsGpu(d, first)) {
-        // (out of memory: a unit made half-way draws its objects as far as it got)
-        if (m >= 0) ErrAppendF(" (group \"%s\")", G->name);
-        else ErrSet("%s: out of memory (group \"%s\")", d->path, G->name);
-        return -1;
+    const MS_Group *G = &d->groupRecs[group];
+    // A map with variations: what the unit changes in any set built is no longer shared by another (each set
+    // takes its own copy first: a set changes only pieces of its own)
+    if (p->vs.ref) {
+        PieceSet ps = { 0 };
+        for (int k = 0; k < p->vs.count + 2; k++) {
+            SceneData *x = k < p->vs.count ? p->vs.sets[k] : k == p->vs.count ? p->vs.mix : p->vs.ref;
+            if (x && group < x->groupRecCount)
+                UnitPieces(x, x->groupEntityList + x->groupRecs[group].entityFirst, x->groupRecs[group].entityCount, true, &ps);
+        }
+        bool ok = !ps.oom;
+        if (!ok) ErrSet("%s: out of memory", d->path);
+        for (int k = 0; ok && k < p->vs.count + 2; k++) {
+            SceneData *x = k < p->vs.count ? p->vs.sets[k] : k == p->vs.count ? p->vs.mix : p->vs.ref;
+            if (x) ok = SetOwnPieces(x, &ps) && SetOwnColliders(x);
+        }
+        PieceSetFree(&ps);
+        if (!ok) return -1;
+    }
+    if ((m = MakeGroupUnit(d, group)) < 0) return -1;
+    // A map with variations: the group leaves the static draws of every set built (and of each one built later)
+    if (p->vs.ref) {
+        char *name = MS_StrDup(G->name);
+        char **slot = name ? MS_PUSH(p->madeGroups, p->madeCount, p->madeCap) : NULL;
+        if (slot) *slot = name;
+        else free(name);
+        for (int k = 0; k < p->vs.count + 2; k++) {
+            SceneData *x = k < p->vs.count ? p->vs.sets[k] : k == p->vs.count ? p->vs.mix : p->vs.ref;
+            if (x && x != d && MakeGroupUnit(x, group) < 0)
+                TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
+        }
     }
     // Its objects leave the occlusion volume and the fog cache: both baked again by the next frame
     if (p->aoVersion) p->aoVersion = 0;
@@ -16798,6 +19690,1680 @@ MS_CacheStats MS_GetCacheStats(const MS_Scene *s)
 {
     return s->priv->stats;
 }
+
+// #endregion
+
+// ======================================================================================
+// #region Variations: sets (monolith's docs/variations.md 2, 4)
+// ======================================================================================
+// A map with variations shows one set: the scene a load of the map in one assignment of variations
+// makes (the map's variation, and the groups' and entities' choices: VarAssign). A set is built as a load
+// builds a map (the map's text or compiled bytes read again, ResolveVariation, FinishLoad), taking the
+// model files, textures, shader programs and (when equal) the sky of the first set (VarSets.ref), so a set
+// is the size of its own geometry, draws and caches. The sets of the map's variations are kept (built at
+// load: MS_VARIATIONS_PREBUILD, or at their first switch); the mix of group and entity choices is built
+// when they change. A switch to a built set publishes it: no allocation, upload or compile.
+
+static void VarAssignFree(VarAssign *a)
+{
+    for (int i = 0; i < a->groupCount; i++) free(a->groups[i].name);
+    free(a->groups);
+    free(a->entities);
+    *a = (VarAssign){ .map = a->map };
+}
+
+// The choices of `prev` (a reload's or live edit's earlier assignment) that the new map d still has, into
+// *a (its map's variation already picked): a group by name, an entity by id, a variation in range; the
+// others dropped with a log line. False when out of memory.
+static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *a)
+{
+    for (int i = 0; i < prev->groupCount; i++) {
+        const VarGroupChoice *c = &prev->groups[i];
+        bool found = false;
+        for (int g = 0; g < d->groupCount && !found; g++) found = strcmp(d->groups[g], c->name) == 0;
+        if (!found || c->v >= d->var.count) {
+            TraceLog(LOG_INFO, "monolith_scene: group \"%s\" in variation %d: no longer in the map: follows it", c->name, c->v);
+            continue;
+        }
+        char *name = MS_StrDup(c->name);
+        VarGroupChoice *x = name ? MS_PUSH(a->groups, a->groupCount, a->groupCap) : NULL;
+        if (!x) { free(name); return ErrSet("%s: out of memory", d->path); }
+        *x = (VarGroupChoice){ name, c->v };
+    }
+    for (int i = 0; i < prev->entityCount; i++) {
+        const VarEntityChoice *c = &prev->entities[i];
+        int *slot = d->stmtSetCap ? StmtSlot(d, c->id.stmt) : NULL;
+        if (!slot || !*slot || c->v >= d->var.count) {
+            TraceLog(LOG_INFO, "monolith_scene: entity %08x:%d in variation %d: no longer in the map: follows its group",
+                     c->id.stmt, c->id.index, c->v);
+            continue;
+        }
+        VarEntityChoice *x = MS_PUSH(a->entities, a->entityCount, a->entityCap);
+        if (!x) return ErrSet("%s: out of memory", d->path);
+        *x = *c;
+    }
+    return true;
+}
+
+// Frees every set of x (each once) but `skip` (already freed by the caller), and the list: the sets built
+// later first (a set takes pieces only from one built before it), the first set last
+static void VarSetsFree(VarSets *x, const SceneData *skip)
+{
+    SceneData **all = malloc(sizeof(SceneData *) * (size_t)(x->count + 2));
+    int n = 0;
+    for (int k = 0; all && k < x->count + 2; k++) {
+        SceneData *d = k < x->count ? x->sets[k] : k == x->count ? x->mix : x->ref;
+        bool seen = !d || d == skip;
+        for (int q = 0; q < n && !seen; q++) seen = all[q] == d;
+        if (!seen) all[n++] = d;
+    }
+    for (int i = 1; i < n; i++)     // (insertion sort by build order, latest first: a handful of sets)
+        for (int j = i; j > 0 && all[j]->buildSeq > all[j - 1]->buildSeq; j--) {
+            SceneData *t = all[j];
+            all[j] = all[j - 1];
+            all[j - 1] = t;
+        }
+    for (int q = 0; q < n; q++) FreeData(all[q]);
+    free(all);
+    free(x->sets);
+    *x = (VarSets){ 0 };
+}
+
+// After a load or a live edit made p->d: the assignment it was made with becomes the scene's (taken from
+// *a), and a map with variations gets its list of sets with p->d as the first (the others take its files)
+static bool VarSetsStart(MS_Scene *s, VarAssign *a)
+{
+    MS_Private *p = s->priv;
+    SceneData *d = p->d;
+    VarAssignFree(&p->assign);
+    p->assign = *a;
+    *a = (VarAssign){ 0 };
+    p->variation = p->assign.map;
+    if (d->var.count == 0) return true;
+    if (!(p->vs.sets = calloc((size_t)d->var.count, sizeof(SceneData *)))) return ErrSet("%s: out of memory (variations)", d->path);
+    p->vs.count = d->var.count;
+    p->vs.ref = d;
+    d->retireTo = p;
+    if (!VarMapState(d)) return ErrSet("%s: out of memory (variations)", d->path);
+    if (p->assign.groupCount + p->assign.entityCount > 0) p->vs.mix = d;
+    else p->vs.sets[p->assign.map] = d;
+    return true;
+}
+
+// --- A set built from another (its base): each piece whose input is the same is the base's
+
+static inline bool SameStr(const char *a, const char *b)
+{
+    return a == b || (a && b && strcmp(a, b) == 0);
+}
+
+// Whether material i of a and material j of b make the same GPU material: the same values before the
+// upload (matSrc), files, shader, uniforms, samplers and keys
+static bool MatGpuSame(const SceneData *a, int i, const SceneData *b, int j)
+{
+    const R3D_Material *x = &a->matSrc[i], *y = &b->matSrc[j];
+#define EQ(f) (memcmp(&x->f, &y->f, sizeof(x->f)) == 0)
+    bool same = EQ(albedo.texture.id) && EQ(albedo.color) && EQ(emission.texture.id) && EQ(emission.color) && EQ(emission.energy) &&
+                EQ(normal.texture.id) && EQ(normal.scale) && EQ(orm.texture.id) && EQ(orm.occlusion) && EQ(orm.roughness) &&
+                EQ(orm.metalness) && EQ(orm.specular) && EQ(uvOffset) && EQ(uvScale) && EQ(alphaCutoff) && EQ(depth) &&
+                EQ(stencil.mode) && EQ(stencil.ref) && EQ(stencil.mask) && EQ(stencil.opFail) && EQ(stencil.opZFail) &&
+                EQ(stencil.opPass) && EQ(transparencyMode) && EQ(billboardMode) && EQ(blendMode) && EQ(cullMode) && EQ(unlit) &&
+                EQ(noDepthPrepass) && EQ(priority);
+#undef EQ
+    const MS_Material *A = &a->materials[i], *B = &b->materials[j];
+    const MatDef *P = &a->matDefs[i], *Q = &b->matDefs[j];
+    if (!same || !SameStr(A->shader, B->shader) || A->drawDistance != B->drawDistance || A->noCollide != B->noCollide ||
+        A->noShadow != B->noShadow || P->uniformCount != Q->uniformCount || P->samplerCount != Q->samplerCount ||
+        P->inherit != Q->inherit || P->wrap != Q->wrap || P->instanced != Q->instanced || P->noPrepass != Q->noPrepass ||
+        P->hasFaces != Q->hasFaces || (P->hasFaces && memcmp(P->uvFaces, Q->uvFaces, 6) != 0) || P->filter != Q->filter ||
+        !SameStr(P->paint, Q->paint) || P->paintFilter != Q->paintFilter || P->paintGrid != Q->paintGrid)
+        return false;
+    for (int k = 0; k < MAP_COUNT; k++) if (!SameStr(P->maps[k], Q->maps[k])) return false;
+    for (int k = 0; k < P->uniformCount; k++)
+        if (strcmp(P->uniforms[k].name, Q->uniforms[k].name) != 0 || P->uniforms[k].count != Q->uniforms[k].count ||
+            memcmp(P->uniforms[k].v, Q->uniforms[k].v, sizeof(P->uniforms[k].v)) != 0) return false;
+    for (int k = 0; k < P->samplerCount; k++)
+        if (strcmp(P->samplers[k].name, Q->samplers[k].name) != 0 || strcmp(P->samplers[k].path, Q->samplers[k].path) != 0 ||
+            P->samplers[k].data != Q->samplers[k].data) return false;
+    return true;
+}
+
+// The material of b named as material i of another set (i itself when it has the name there), -2: none
+static int MatIndexOf(const SceneData *b, const char *name, int i)
+{
+    if (i < b->materialCount && strcmp(b->materials[i].name, name) == 0) return i;
+    for (int k = 0; k < b->materialCount; k++) if (strcmp(b->materials[k].name, name) == 0) return k;
+    return -2;
+}
+
+// Whether the sun shadow maps drawn for a would be the same for b's casters: the same sun direction, shadow
+// keys and home (where the tiles lie), the same fog cache region
+static bool SunKeysSame(const SceneData *a, const SceneData *b)
+{
+    const SunDef *x = &a->env.sun, *y = &b->env.sun;
+    bool same = x->enabled == y->enabled && x->shadow == y->shadow && x->shadowSize == y->shadowSize && x->range == y->range &&
+                x->softness == y->softness && x->depthBias == y->depthBias && x->slopeBias == y->slopeBias &&
+                memcmp(&a->sunLight.direction, &b->sunLight.direction, sizeof(Vector3)) == 0 &&
+                a->env.fogRegionSet == b->env.fogRegionSet &&
+                (!a->env.fogRegionSet || memcmp(&a->env.fogRegion, &b->env.fogRegion, sizeof(BoundingBox)) == 0);
+#ifdef MS_PATCHED_R3D
+    Vector3 ha = ShadowHome(a), hb = ShadowHome(b);
+    same = same && memcmp(&ha, &hb, sizeof(Vector3)) == 0;
+#endif
+    return same;
+}
+
+// The face layout cubes of set d: its base's (the array copied, the meshes shared) when its materials have
+// the same layouts in the same order (the list BuildFaceCubes would make is the base's), else built.
+// False when out of memory.
+static bool SetFaceCubes(SceneData *d, const SceneData *b)
+{
+    int n = 0;
+    bool same = true;
+    for (int i = 0; i < d->materialCount && same; i++) {
+        const MatDef *D = &d->matDefs[i];
+        if (!D->hasFaces) continue;
+        int c = 0;
+        while (c < n && memcmp(b->faceCubes[c].cells, D->uvFaces, 6) != 0) c++;
+        if (c < n) continue;
+        same = n < b->faceCubeCount && memcmp(b->faceCubes[n].cells, D->uvFaces, 6) == 0;
+        n++;
+    }
+    if (!same || n != b->faceCubeCount || n == 0) return BuildFaceCubes(d);
+    if (!(d->faceCubes = malloc(sizeof(FaceCube) * (size_t)n))) return false;
+    memcpy(d->faceCubes, b->faceCubes, sizeof(FaceCube) * (size_t)n);
+    d->faceCubeCount = d->faceCubeCap = n;
+    d->faceCubesShared = true;
+    for (int i = 0; i < d->materialCount; i++) {
+        MatDef *D = &d->matDefs[i];
+        D->faceCube = 0;
+        for (int c = 0; D->hasFaces && c < n && !D->faceCube; c++)
+            if (memcmp(d->faceCubes[c].cells, D->uvFaces, 6) == 0) D->faceCube = c + 1;
+    }
+    return true;
+}
+
+// Whether object `obj` of x (its index in objEntities: boxes, models, lights, barriers, shapes) is in one of
+// x's movable units (its draws there; its static draw has a zero scale or left its mesh)
+static bool InUnit(const SceneData *x, int obj)
+{
+    return x->entityMovables && x->objEntities && x->entityMovables[x->objEntities[obj]] >= 0;
+}
+
+// Whether model group G of set d (its instances items[0..count), sorted as its buffer) draws from a group
+// buffer of d's base: the same instances (their partners) in the same slots of one of the base's groups,
+// none in the base's units (their slots there are zero), neither painted. Then G takes it (shared).
+static bool ModelGroupFromBase(SceneData *d, ModelGroup *G, const CellItem *items, int count)
+{
+    const SceneData *b = d->base;
+    if (!b || !d->modelFrom || !b->modelSlotOf || !b->modelRangeOf || G->painted || count <= 0) return false;
+    int o0 = d->modelFrom[items[0].index];
+    if (o0 < 0 || b->modelRangeOf[o0] < 0) return false;
+    int gb = b->modelRanges[b->modelRangeOf[o0]].group;
+    const ModelGroup *B = &b->modelGroups[gb];
+    if (B->count != count || B->painted || !B->instLoaded || B->inst.capacity < count) return false;
+    for (int k = 0; k < count; k++) {
+        int o = d->modelFrom[items[k].index];
+        if (o < 0 || b->modelRangeOf[o] < 0 || b->modelRanges[b->modelRangeOf[o]].group != gb || b->modelSlotOf[o] != k ||
+            InUnit(b, b->boxCount + o)) return false;
+    }
+    G->inst = B->inst;
+    G->instLoaded = G->instShared = true;
+    return true;
+}
+
+// The same for shape group G (items: pieces, shape * SHAPE_PIECES_MAX + piece)
+static bool ShapeGroupFromBase(SceneData *d, ShapeGroup *G, const CellItem *items)
+{
+    const SceneData *b = d->base;
+    if (!b || !d->shapeFrom || !b->shapeRangeOf || !b->shapeSlotOf || G->painted || G->count <= 0) return false;
+    int gb = -1;
+    for (int k = 0; k < G->count; k++) {
+        int it = items[k].index, o = d->shapeFrom[it / SHAPE_PIECES_MAX];
+        int oi = o * SHAPE_PIECES_MAX + it % SHAPE_PIECES_MAX;
+        if (o < 0 || b->shapeRangeOf[oi] < 0 || b->shapeSlotOf[oi] != k ||
+            InUnit(b, b->boxCount + b->modelCount + b->lightCount + b->barrierCount + o)) return false;
+        int g = b->shapeRanges[b->shapeRangeOf[oi]].group;
+        if (k == 0) gb = g;
+        else if (g != gb) return false;
+    }
+    const ShapeGroup *B = &b->shapeGroups[gb];
+    if (B->count != G->count || B->painted || !B->instLoaded || B->inst.capacity < G->count) return false;
+    G->inst = B->inst;
+    G->instLoaded = G->instShared = true;
+    return true;
+}
+
+// --- A set's own copies of shared pieces before its movable units change them (DrawOutTake rebuilds merged
+// ranges, the static draws of the units' instanced boxes, models and shapes get zero scales: PieceSet)
+
+static bool MeshSame(const R3D_Mesh *a, const R3D_Mesh *b)
+{
+    return a->vertexOffset == b->vertexOffset && a->vertexCapacity == b->vertexCapacity && a->indexOffset == b->indexOffset &&
+           a->indexCapacity == b->indexCapacity;
+}
+
+static void PieceAddMesh(PieceSet *ps, const R3D_Mesh *m)
+{
+    if (m->vertexCapacity <= 0) return;
+    for (int k = 0; k < ps->meshCount; k++) if (MeshSame(&ps->meshes[k], m)) return;
+    R3D_Mesh *slot = MS_PUSH(ps->meshes, ps->meshCount, ps->meshCap);
+    if (slot) *slot = *m;
+    else ps->oom = true;
+}
+
+static void PieceAddBuf(PieceSet *ps, R3D_InstanceBuffer b)
+{
+    if (!b.buffers[0]) return;
+    for (int k = 0; k < ps->bufCount; k++) if (ps->bufs[k] == b.buffers[0]) return;
+    unsigned int *slot = MS_PUSH(ps->bufs, ps->bufCount, ps->bufCap);
+    if (slot) *slot = b.buffers[0];
+    else ps->oom = true;
+}
+
+static bool PieceHasMesh(const PieceSet *ps, const R3D_Mesh *m)
+{
+    for (int k = 0; k < ps->meshCount; k++) if (MeshSame(&ps->meshes[k], m)) return true;
+    return false;
+}
+
+static bool PieceHasBuf(const PieceSet *ps, R3D_InstanceBuffer b)
+{
+    for (int k = 0; k < ps->bufCount; k++) if (b.buffers[0] && ps->bufs[k] == b.buffers[0]) return true;
+    return false;
+}
+
+static void PieceSetFree(PieceSet *ps)
+{
+    free(ps->meshes);
+    free(ps->bufs);
+    *ps = (PieceSet){ 0 };
+}
+
+// What making a unit of the entities list[0..count) changes in set x (its draw index needed), into *ps.
+// merged: also the merged meshes DrawOutTake may build again (their ranges and those of the merged boxes
+// they touch): needed only when another set owns one of them and is about to replace it (DrawOutTake
+// itself keeps a shared mesh it replaces: DrawOut.sharedOrig)
+static void UnitPieces(const SceneData *x, const int *list, int count, bool merged, PieceSet *ps)
+{
+    if (!x->gpu) return;
+    for (int k = 0; k < count; k++) {
+        int e = list[k];
+        if (x->entityPresent && !x->entityPresent[e]) continue;
+        MS_ObjRef o = x->entityObjects[e];
+        if (o.kind == MS_OBJ_BOX) {
+            int m = x->boxRefs[o.index].material;
+            if (m < 0 || m >= x->materialCount) continue;
+            if (!x->matDefs[m].merge) {
+                if (x->inst) PieceAddBuf(ps, x->inst[m]);
+                continue;
+            }
+            // (its range, and those of the merged boxes it touches: their faces are searched again)
+            for (int b = 0; merged && x->boxRangeOf && b < x->boxCount; b++) {
+                int r = x->boxRangeOf[b];
+                if (r < 0 || (b != o.index && !BoxesTouch(x->boxes[b], x->boxes[o.index]))) continue;
+                if (x->matDefs[x->boxRanges[r].group].merge) PieceAddMesh(ps, &x->boxRanges[r].mesh);
+            }
+        } else if (o.kind == MS_OBJ_MODEL && x->modelRangeOf && x->modelRangeOf[o.index] >= 0) {
+            PieceAddBuf(ps, x->modelGroups[x->modelRanges[x->modelRangeOf[o.index]].group].inst);
+        } else if (o.kind == MS_OBJ_SHAPE && x->shapeRangeOf) {
+            for (int q = 0; q < SHAPE_PIECES_MAX; q++) {
+                int r = x->shapeRangeOf[o.index * SHAPE_PIECES_MAX + q];
+                if (r >= 0) PieceAddBuf(ps, x->shapeGroups[x->shapeRanges[r].group].inst);
+            }
+        }
+    }
+}
+
+// Set x's own copies of the shared pieces in ps: merged meshes built again from its boxes (the same faces),
+// instance buffers filled again (as the upload filled them: a shared piece holds none of x's units'
+// objects). False when out of memory or video memory (the last error says so).
+static bool SetOwnPieces(SceneData *x, const PieceSet *ps)
+{
+    if (!x->gpu || !x->boxOrder) return true;
+    bool ok = true;
+    CellItem *items = malloc(sizeof(CellItem) * (size_t)(x->boxCount > 0 ? x->boxCount : 1));
+    int *at = calloc((size_t)x->materialCount + 1, sizeof(int));
+    R3D_MeshData cube = { 0 };
+    if (!items || !at) ok = false;
+    for (int m = 0; ok && m < x->materialCount; m++) at[m + 1] = at[m] + x->instCount[m];
+    for (int r = 0; ok && r < x->boxRangeCount; r++) {
+        DrawRange *R = &x->boxRanges[r];
+        if (!R->shared || !PieceHasMesh(ps, &R->mesh)) continue;
+        if (!cube.vertices) cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+        for (int k = 0; k < R->count; k++) {
+            int b = x->boxOrder[at[R->group] + R->first + k];
+            items[k] = (CellItem){ .group = R->group, .index = b, .bounds = x->boxes[b] };
+        }
+        long long tris = x->boxTrisDrawn;
+        int meshes = x->boxMeshCount;
+        DrawRange t = *R;
+        t.mesh = (R3D_Mesh){ 0 };
+        ok = cube.vertexCount == 24 && x->hidden && BuildBoxMesh(x, &t, items, x->hidden, &cube);
+        x->boxTrisDrawn = tris;         // (the same faces: counted when it was taken)
+        x->boxMeshCount = meshes;
+        if (ok) {
+            R->mesh = t.mesh;
+            R->shared = false;
+        } else R3D_UnloadMesh(t.mesh);
+    }
+    R3D_UnloadMeshData(cube);
+    for (int m = 0; ok && x->instShared && m < x->materialCount; m++) {
+        if (!x->instShared[m] || !PieceHasBuf(ps, x->inst[m])) continue;
+        for (int k = 0; k < x->instCount[m]; k++) {
+            int b = x->boxOrder[at[m] + k];
+            items[k] = (CellItem){ .group = m, .index = b, .turned = TurnedOf(x, b) != NULL };
+        }
+        R3D_InstanceBuffer shared = x->inst[m];
+        if ((ok = LoadBoxInstances(x, m, items, x->instCount[m]))) x->instShared[m] = 0;
+        else {
+            if (x->inst[m].capacity > 0) R3D_UnloadInstanceBuffer(x->inst[m]);
+            x->inst[m] = shared;
+        }
+    }
+    free(items);
+    free(at);
+    // Model and shape groups: their instances' records into a buffer of their own (slot order: the draw index)
+    for (int g = 0; ok && g < x->modelGroupCount; g++) {
+        ModelGroup *G = &x->modelGroups[g];
+        if (!G->instShared || !PieceHasBuf(ps, G->inst) || !x->modelSlotOf) continue;
+        R3D_InstanceBuffer buf = R3D_LoadInstanceBuffer(G->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE);
+        Vector3 *pos = buf.capacity >= G->count ? R3D_MapInstances(buf, R3D_INSTANCE_POSITION, false) : NULL;
+        Quaternion *rot = pos ? R3D_MapInstances(buf, R3D_INSTANCE_ROTATION, false) : NULL;
+        Vector3 *scl = rot ? R3D_MapInstances(buf, R3D_INSTANCE_SCALE, false) : NULL;
+        ok = scl != NULL;
+        for (int i = 0; ok && i < x->modelCount; i++) {
+            if (x->modelRangeOf[i] < 0 || x->modelRanges[x->modelRangeOf[i]].group != g) continue;
+            const MS_ModelInstance *M = &x->models[i];
+            pos[x->modelSlotOf[i]] = M->translation;
+            rot[x->modelSlotOf[i]] = M->rotation;
+            scl[x->modelSlotOf[i]] = M->scale;
+        }
+        R3D_UnmapInstances(buf, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+        if (ok) {
+            G->inst = buf;
+            G->instShared = false;
+        } else if (buf.capacity > 0) R3D_UnloadInstanceBuffer(buf);
+    }
+    for (int g = 0; ok && g < x->shapeGroupCount; g++) {
+        ShapeGroup *G = &x->shapeGroups[g];
+        if (!G->instShared || !PieceHasBuf(ps, G->inst) || !x->shapeSlotOf) continue;
+        R3D_InstanceBuffer buf = R3D_LoadInstanceBuffer(G->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE);
+        Vector3 *pos = buf.capacity >= G->count ? R3D_MapInstances(buf, R3D_INSTANCE_POSITION, false) : NULL;
+        Quaternion *rot = pos ? R3D_MapInstances(buf, R3D_INSTANCE_ROTATION, false) : NULL;
+        Vector3 *scl = rot ? R3D_MapInstances(buf, R3D_INSTANCE_SCALE, false) : NULL;
+        ok = scl != NULL;
+        for (int item = 0; ok && item < SHAPE_PIECES_MAX * x->shapeCount; item++) {
+            int r = x->shapeRangeOf[item];
+            if (r >= 0 && x->shapeRanges[r].group == g) ShapeInstance(x, item, pos, rot, scl, x->shapeSlotOf[item]);
+        }
+        R3D_UnmapInstances(buf, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
+        if (ok) {
+            G->inst = buf;
+            G->instShared = false;
+        } else if (buf.capacity > 0) R3D_UnloadInstanceBuffer(buf);
+    }
+    if (!ok) ErrSet("%s: out of memory (a variation's own copy of a shared draw)", x->path);
+    return ok;
+}
+
+// Set x's own colliders and BVH (a copy of the shared ones: movable units move theirs). False when out of memory.
+static bool SetOwnColliders(SceneData *x)
+{
+    if (!x->collidersShared) return true;
+    int n;
+    PublishedColliders(x, &n);
+    BoundingBox *c = x->colliders ? malloc(sizeof(BoundingBox) * (size_t)(x->colliderCount > 0 ? x->colliderCount : 1)) : NULL;
+    BvhNode *nodes = malloc(sizeof(BvhNode) * 2 * (size_t)(n > 0 ? n : 1));
+    int *order = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    if ((x->colliders && !c) || !nodes || !order) {
+        free(c); free(nodes); free(order);
+        return ErrSet("%s: out of memory", x->path);
+    }
+    if (c && x->colliderCount > 0) memcpy(c, x->colliders, sizeof(BoundingBox) * (size_t)x->colliderCount);
+    if (x->colliderNodes && x->colliderNodeCount > 0) memcpy(nodes, x->colliderNodes, sizeof(BvhNode) * (size_t)x->colliderNodeCount);
+    if (x->colliderOrder && n > 0) memcpy(order, x->colliderOrder, sizeof(int) * (size_t)n);
+    if (c) x->colliders = c;
+    x->colliderNodes = nodes;
+    x->colliderOrder = order;
+    x->collidersShared = false;
+    return true;
+}
+
+// Before the entities list[0..count) of set x become a movable unit: x's own copies of the shared instance
+// buffers that taking them out of the static draws changes (zero scales), and of its colliders; its merged
+// meshes stay shared until DrawOutTake replaces one (it keeps the shared one). False with the reason in the
+// last error.
+static bool SetOwnForUnits(SceneData *x, const int *list, int count)
+{
+    if (!SetOwnColliders(x)) return false;
+    if (!x->base || count <= 0) return true;
+    PieceSet ps = { 0 };
+    UnitPieces(x, list, count, false, &ps);
+    bool ok = !ps.oom && SetOwnPieces(x, &ps);
+    if (ps.oom) ErrSet("%s: out of memory", x->path);
+    PieceSetFree(&ps);
+    return ok;
+}
+
+// The GPU pieces of set d (its records made: FinishLoad) built from its base (d->base): every piece whose
+// input is the same is the base's (marked shared: d never frees it), the rest is built as an upload builds
+// it. Where d differs from its base goes into d->diff (its objects without a partner there, those whose
+// material casts another shadow). False with the reason in the last error (FreeData frees what was made).
+static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
+{
+    MS_Private *p = s->priv;
+    SceneData *b = (SceneData *)d->base;    // (only its matKey is set while d is matched against it)
+    size_t mc = (size_t)(d->materialCount > 0 ? d->materialCount : 1), lc = (size_t)(d->lightCount > 0 ? d->lightCount : 1);
+    d->gpu = true;
+    d->inst = calloc(mc, sizeof(R3D_InstanceBuffer));
+    d->instCount = calloc(mc, sizeof(int));
+    d->lightShadow = calloc(lc, sizeof(R3D_ShadowMap));
+    d->lightShadowDrawn = calloc(lc, sizeof(bool));
+    d->instShared = calloc(mc, 1);
+    d->matShared = calloc(mc, 1);
+    d->lightShared = calloc(lc, 1);
+    d->matFrom = malloc(sizeof(int) * mc);
+    d->matKey = malloc(sizeof(unsigned long long) * mc);
+    d->modelFrom = malloc(sizeof(int) * (size_t)(d->modelCount > 0 ? d->modelCount : 1));
+    d->shapeFrom = malloc(sizeof(int) * (size_t)(d->shapeCount > 0 ? d->shapeCount : 1));
+    unsigned long long *baseKey = malloc(sizeof(unsigned long long) * (size_t)(b->materialCount > 0 ? b->materialCount : 1));
+    int *boxFrom = malloc(sizeof(int) * (size_t)(d->boxCount > 0 ? d->boxCount : 1));
+    int *lightFrom = malloc(sizeof(int) * lc);
+    unsigned char *shadowChanged = calloc(mc, 1);
+    bool *oldBoxUsed = NULL, *oldModelUsed = NULL, *oldLightUsed = NULL, *oldShapeUsed = NULL;
+    bool ok = d->inst && d->instCount && d->lightShadow && d->lightShadowDrawn && d->instShared && d->matShared && d->lightShared &&
+              d->matFrom && d->matKey && d->modelFrom && d->shapeFrom && baseKey && boxFrom && lightFrom && shadowChanged;
+    if (!ok) ErrSet("%s: out of memory", d->path);
+    // Textures and shader programs: the first set's (UseBorrowed). Materials: the base's GPU material where
+    // the material is the same (an alias only under the same index: it carries its material's draw order)
+    if (ok && d->borrow && !UseBorrowed(d)) ok = ErrSet("%s: out of memory", d->path);
+    if (ok) ok = SaveMatSrc(d);
+    for (int i = 0; ok && i < d->materialCount; i++) {
+        int om = MatIndexOf(b, d->materials[i].name, i);
+        const R3D_Material *bm = om >= 0 ? &b->materials[om].material : NULL;
+        d->matFrom[i] = om;
+        if (bm && b->matSrc && MatGpuSame(d, i, b, om) && (!bm->shader || om == i)) {
+            d->materials[i].material = *bm;
+            d->matDefs[i].merge = b->matDefs[om].merge;
+            d->matDefs[i].occluder = b->matDefs[om].occluder;
+            d->matDefs[i].paintTex = b->matDefs[om].paintTex;
+            d->matShared[i] = 1;
+        } else if ((ok = BuildMaterial(d, i))) MaterialDrawMode(d, i);
+    }
+    if (ok && !SetFaceCubes(d, b)) ok = ErrSet("%s: out of memory", d->path);
+    // Objects matched by content (boxes by their materials' draw class: a swap keeps the mesh)
+    for (int i = 0; ok && i < d->materialCount; i++) {
+        d->matKey[i] = MatSwapKey(d, i);
+        int om = d->matFrom[i];
+        shadowChanged[i] = om < 0 || !MatShadowSame(b, om, d, i);
+    }
+    for (int i = 0; ok && i < b->materialCount; i++) baseKey[i] = MatSwapKey(b, i);
+    b->matKey = baseKey;
+    int boxesChanged = 0, modelsChanged = 0, lightsChanged = 0, shapesChanged = 0;
+    ok = ok && LiveMatchAll(b, b->boxCount, d, d->boxCount, BoxKey, BoxSame, boxFrom, &oldBoxUsed, &boxesChanged) &&
+         LiveMatchAll(b, b->modelCount, d, d->modelCount, ModelKey, ModelSame, d->modelFrom, &oldModelUsed, &modelsChanged) &&
+         LiveMatchAll(b, b->lightCount, d, d->lightCount, LightKey, LightSame, lightFrom, &oldLightUsed, &lightsChanged) &&
+         LiveMatchAll(b, b->shapeCount, d, d->shapeCount, ShapeKey, ShapeSame, d->shapeFrom, &oldShapeUsed, &shapesChanged);
+    b->matKey = NULL;
+    if (!ok && !MS_LastError()[0]) ErrSet("%s: out of memory", d->path);
+
+    // Where d differs: its boxes, models and shapes without a partner (on both sides, those drawn), and
+    // those whose material casts another shadow; boxes first (the hidden faces and the occlusion volume
+    // look at boxes only). Lights are in no other cache: a changed one has its own map.
+    p->dirtyCount = 0;
+    for (int i = 0; ok && i < b->boxCount; i++) if (!oldBoxUsed[i] && !Gone(b->boxGone, i)) DirtyAdd(p, b->boxes[i]);
+    for (int j = 0; ok && j < d->boxCount; j++) if (boxFrom[j] < 0 && !Gone(d->boxGone, j)) DirtyAdd(p, d->boxes[j]);
+    int dirtyBoxes = p->dirtyCount;
+    for (int i = 0; ok && i < b->modelCount; i++) if (!oldModelUsed[i] && !Gone(b->modelGone, i)) DirtyAdd(p, b->models[i].bounds);
+    for (int j = 0; ok && j < d->modelCount; j++) {
+        const MS_ModelInstance *M = &d->models[j];
+        if (Gone(d->modelGone, j)) continue;
+        bool dirty = d->modelFrom[j] < 0;
+        for (int sl = 0; !dirty && sl < d->modelFiles[M->file].model.materialCount; sl++) {
+            int m = SlotMaterial(d, M, sl);
+            dirty = m >= 0 && m < d->materialCount && shadowChanged[m];
+        }
+        if (dirty) DirtyAdd(p, M->bounds);
+    }
+    for (int i = 0; ok && i < b->shapeCount; i++) if (!oldShapeUsed[i] && !Gone(b->shapeGone, i)) DirtyAdd(p, b->shapes[i].box);
+    for (int j = 0; ok && j < d->shapeCount; j++) {
+        int m = d->shapes[j].ref.material;
+        if (!Gone(d->shapeGone, j) && (d->shapeFrom[j] < 0 || (m >= 0 && m < d->materialCount && shadowChanged[m])))
+            DirtyAdd(p, d->shapes[j].box);
+    }
+    if (DirtyAll(p)) dirtyBoxes = 0;
+
+    // The box draws (the unit buffer, merged meshes and instanced buffers of the same boxes: the base's)
+    LiveBorrow B = { 0 };
+    if (ok) ok = UploadBoxesLive(p, b, d, boxFrom, dirtyBoxes, &B, NULL, ls);
+    LiveBorrowFree(&B);
+
+    // Lights: an identical light takes the base's shadow map (MS_VARIATION_CACHES_KEPT: only when no
+    // difference reaches it, so the map is the same for both; REDRAW and a mix: always, a switch draws it
+    // again where the differences reach: VarSwitchCaches), unless its cube size differs (OmniShadowSizes)
+    bool redraw = p->opt.variationCaches == MS_VARIATION_CACHES_REDRAW || mix;
+    int nd = DirtyAll(p) ? 0 : p->dirtyCount;
+    int *shadowSizes = ok ? OmniShadowSizes(d) : NULL;
+    for (int j = 0; ok && j < d->lightCount; j++) {
+        d->lightShadowDrawn[j] = false;
+        if (!d->lights[j].shadow || Gone(d->lightGone, j)) continue;
+        int i = lightFrom[j], size = shadowSizes ? shadowSizes[j] : 0;
+        const R3D_Light *L = &d->lights[j].light;
+        bool take = i >= 0 && b->lights[i].shadow && b->lightShadow && b->lightShadow[i].handle;
+#ifdef MS_PATCHED_R3D
+        if (take && size > 0 && R3D_GetShadowMapSize(b->lightShadow[i]) != size) take = false;
+#endif
+        if (take && !redraw)
+            take = L->type == R3D_LIGHT_DIR ? !DirtyAll(p) && nd == 0 : !DirtyHitsSphere(p, 0, nd, L->position, L->range);
+        if (take) {
+            d->lightShadow[j] = b->lightShadow[i];
+            d->lightShadowDrawn[j] = !redraw && b->lightShadowDrawn[i];
+            d->lightShared[j] = 1;
+        } else d->lightShadow[j] = LoadLightShadow(&d->lights[j], size);
+    }
+    free(shadowSizes);
+
+    // Sky (the base's when its keys are equal), model and shape groups (a group's buffer: the base's when
+    // it holds the same instances), the movable units (taken out of the static draws: what they change is
+    // d's own first)
+    if (ok) ok = UploadSky(d);
+    if (ok) ok = BuildModelGroups(d) && BuildShapeGroups(d);
+    if (ok && d->units) ok = SetOwnForUnits(d, d->movableEntityList, d->movableEntityCount) && UnitsGpu(d, 0);
+
+    // Colliders and their BVH: the base's when they are the same (neither has movable units, which move theirs)
+    int nb = 0, nn = 0;
+    const BoundingBox *cb = ok ? PublishedColliders(b, &nb) : NULL, *cn = ok ? PublishedColliders(d, &nn) : NULL;
+    if (ok && d->movableCount == 0 && b->movableCount == 0 && nb == nn && nn > 0 && OwnColliders(b) == OwnColliders(d) &&
+        b->colliderNodeCount == d->colliderNodeCount && memcmp(cb, cn, sizeof(BoundingBox) * (size_t)nn) == 0 &&
+        memcmp(b->colliderOrder, d->colliderOrder, sizeof(int) * (size_t)nn) == 0 &&
+        memcmp(b->colliderNodes, d->colliderNodes, sizeof(BvhNode) * (size_t)d->colliderNodeCount) == 0) {
+        if (OwnColliders(d)) {
+            free(d->colliders);
+            d->colliders = b->colliders;
+        }
+        free(d->colliderNodes);
+        free(d->colliderOrder);
+        d->colliderNodes = b->colliderNodes;
+        d->colliderOrder = b->colliderOrder;
+        d->collidersShared = true;
+    }
+
+    // What differs from the base, kept for the switches (VarSwitchCaches)
+    if (ok) {
+        d->diffAll = DirtyAll(p);
+        d->diffCount = d->diffAll ? 0 : p->dirtyCount;
+        d->diffBoxes = dirtyBoxes;
+        d->sunDiffers = !SunKeysSame(b, d);
+        if (d->diffCount > 0 && !(d->diff = malloc(sizeof(BoundingBox) * (size_t)d->diffCount))) d->diffAll = true;
+        else if (d->diffCount > 0) memcpy(d->diff, p->dirty, sizeof(BoundingBox) * (size_t)d->diffCount);
+    }
+    p->dirtyCount = 0;
+    free(baseKey);
+    free(boxFrom);
+    free(lightFrom);
+    free(shadowChanged);
+    free(oldBoxUsed);
+    free(oldModelUsed);
+    free(oldLightUsed);
+    free(oldShapeUsed);
+    // (only while it was built: the next set built from d matches against its own indices)
+    free(d->matFrom);
+    free(d->matKey);
+    free(d->modelFrom);
+    free(d->shapeFrom);
+    d->matFrom = d->modelFrom = d->shapeFrom = NULL;
+    d->matKey = NULL;
+    return ok;
+}
+
+// Group `group`'s unit in set d (a group record's index: the same in every set of the map): the objects
+// out of the static draws (MS_MakeGroupMovable). Its index, or -1 with the reason in the last error.
+static int MakeGroupUnit(SceneData *d, int group)
+{
+    for (int m = 0; m < d->movableCount; m++) if (d->movables[m].group == group) return m;
+    const MS_Group *G = &d->groupRecs[group];
+    for (int k = 0; k < G->entityCount; k++) {
+        int e = d->groupEntityList[G->entityFirst + k];
+        if (d->entityMovables[e] < 0) continue;
+        const MS_Source *src = &d->entitySources[e];
+        ErrSet("%s:%d: group \"%s\" holds a `movable` line, which moves on its own: units don't nest, so the group "
+               "can't be turned as one", SrcName(d, src->file), src->line, G->name);
+        return -1;
+    }
+    // (a set built from another: its own copies of what the unit changes)
+    if (!SetOwnForUnits(d, d->groupEntityList + G->entityFirst, G->entityCount)) return -1;
+    int first = d->movableCount;
+    int m = AddMovable(d, group, d->groupEntityList + G->entityFirst, 0, G->entityCount, G->pivot.point);
+    if (m < 0 || !UnitsRecords(d, first) || !UnitsGpu(d, first)) {
+        // (out of memory: a unit made half-way draws its objects as far as it got)
+        if (m >= 0) ErrAppendF(" (group \"%s\")", G->name);
+        else ErrSet("%s: out of memory (group \"%s\")", d->path, G->name);
+        return -1;
+    }
+    return m;
+}
+
+// The state of set d's own light shadow maps across switches (SceneData.mapFor, mapDrawn). False when out
+// of memory.
+static bool VarMapState(SceneData *d)
+{
+    if (d->mapFor || d->lightCount == 0) return true;
+    d->mapFor = calloc((size_t)d->lightCount, sizeof(*d->mapFor));
+    d->mapDrawn = calloc((size_t)d->lightCount, sizeof(bool));
+    return d->mapFor && d->mapDrawn;
+}
+
+// The set that owns light j's shadow map in set x (x, or a set x was built from) and the map's light there
+static SceneData *VarMapOwner(SceneData *x, int j, int *k)
+{
+    unsigned int handle = x->lightShadow[j].handle;
+    while (x->lightShared && x->lightShared[j] && x->base) {
+        SceneData *b = (SceneData *)x->base;
+        int i = 0;
+        while (i < b->lightCount && !(b->lightShadow && b->lightShadow[i].handle == handle)) i++;
+        if (i == b->lightCount) break;
+        x = b;
+        j = i;
+    }
+    *k = j;
+    return x;
+}
+
+// The first set of the map is the one a scene starts with: its sun shadow state (the scene's first maps) is
+// kept with a SetCache of its own once another set may share it or be shown (VarPublishSet)
+static void VarFirstCache(MS_Private *p)
+{
+    SceneData *ref = p->vs.ref;
+    if (!ref || ref->cache || !p->gpu || p->opt.variationCaches != MS_VARIATION_CACHES_KEPT) return;
+    if ((ref->cache = calloc(1, sizeof(struct SetCache)))) ref->cache->tiles.current = -1;
+}
+
+// A set built for assignment a from set `base` (NULL: from the map alone): the map read again (its compiled
+// bytes, or the first set's texts), its records made (ResolveVariation) and loaded with the first set's
+// files (FinishLoad), its GPU pieces taken from base where they are the same (SetUpload; a map with a paint
+// layer: built in full), the groups made movable after the load made movable in it too, and its sun shadow
+// maps (MS_VARIATION_CACHES_KEPT: base's when its sun and casters are the same, a mix's always: drawn again
+// where they differ). NULL with the reason in the last error.
+static SceneData *VarBuild(MS_Scene *s, const VarAssign *a, SceneData *base)
+{
+    MS_Private *p = s->priv;
+    const SceneData *ref = p->vs.ref;
+    double t0 = GetTime();
+    SceneData *d = calloc(1, sizeof(*d));
+    bool ok = d && ref && InitData(d, ref->path);
+    if (!ok) ErrSet("%s: out of memory", ref ? ref->path : "monolith_scene");
+    if (ok && p->cmBytes) ok = ReadCompiled(d, (const char *)p->cmBytes, p->cmSize);
+#ifdef MONOLITH_EDITOR
+    else if (ok) {
+        // The map's texts as the first set read them: the main file's, and each file it imports
+        MS_MapFileText *given = malloc(sizeof(MS_MapFileText) * (size_t)ref->srcCount);
+        char *text = malloc((size_t)ref->srcs[0].textSize + 1);
+        ok = given && text;
+        if (!ok) ErrSet("%s: out of memory", ref->path);
+        for (int i = 0; ok && i < ref->srcCount; i++)
+            given[i] = (MS_MapFileText){ .path = ref->srcs[i].path, .text = ref->srcs[i].text, .size = ref->srcs[i].textSize };
+        if (ok) {
+            memcpy(text, ref->srcs[0].text, (size_t)ref->srcs[0].textSize);
+            text[ref->srcs[0].textSize] = '\0';
+            d->live = p;
+            ok = ParseScene(d, text, ref->srcs[0].textSize, given, ref->srcCount);
+            if (d->srcCount > 0) text = NULL;   // (d keeps it)
+        }
+        free(text);
+        free(given);
+    }
+    if (d) {
+        d->mtime = ref->mtime;
+        d->hash = ref->hash;
+        d->compiled = ref->compiled;
+    }
+#endif
+    bool mix = a->groupCount + a->entityCount > 0;
+    LiveStats ls = { 0 };
+    if (ok) {
+        d->borrow = ref;
+        d->buildSeq = ++p->vs.seq;
+        d->retireTo = p;
+        if (base && p->gpu && ref->paintCount == 0 && !ref->anyPaint && d->paintCount == 0 && base->gpu) d->base = base;
+        ok = FinishLoad(d, &p->opt, p->gpu, a);
+        if (ok && d->base) ok = SetUpload(s, d, mix, &ls);
+        if (ok && !VarMapState(d)) ok = ErrSet("%s: out of memory", d->path);
+        ok = ok && ShapeMeshesLoad(p, d);
+    }
+    // The groups made movable after the load
+    for (int i = 0; ok && i < p->madeCount; i++)
+        for (int g = 0; g < d->groupRecCount; g++)
+            if (strcmp(d->groupRecs[g].name, p->madeGroups[i]) == 0 && MakeGroupUnit(d, g) < 0) ok = false;
+    // Its sun shadow maps (MS_VARIATION_CACHES_KEPT; none when its sun casts no shadow)
+    if (ok && p->gpu && p->opt.variationCaches == MS_VARIATION_CACHES_KEPT && d->env.sun.enabled && d->env.sun.shadow) {
+        VarFirstCache(p);
+        const SceneData *from = d->base ? d->base : mix ? ref : NULL;
+        if (from && from->cache && (mix || (!d->sunDiffers && !d->diffAll && d->diffCount == 0))) {
+            d->cache = from->cache;
+            d->cacheShared = true;
+        } else {
+            ok = (d->cache = calloc(1, sizeof(struct SetCache))) != NULL;
+            if (!ok) ErrSet("%s: out of memory", d->path);
+            for (int i = 0; ok && i < SUN_TILE_COUNT; i++) d->cache->maps[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
+            if (ok) {
+                d->cache->own = true;
+                d->cache->tiles.current = -1;
+            }
+        }
+    }
+    if (!ok) {
+        FreeData(d);
+        return NULL;
+    }
+    // (room for the differences between any two sets: a switch allocates nothing, VarDiff)
+    int total = d->diffCount;
+    for (int k = 0; k < p->vs.count + 2; k++) {
+        const SceneData *x = k < p->vs.count ? p->vs.sets[k] : k == p->vs.count ? p->vs.mix : p->vs.ref;
+        if (x && x != d) total += x->diffCount;
+    }
+    if (!MS_RESERVE(p->dirty, p->dirtyCap, total)) {
+        FreeData(d);
+        ErrSet("%s: out of memory", ref->path);
+        return NULL;
+    }
+    d->buildMs = (GetTime() - t0) * 1000.0;
+    if (d->base)
+        TraceLog(LOG_DEBUG, "monolith_scene: %s: set %d built from set %d in %.1f ms: %d merged meshes kept, %d built; %d box "
+                 "buffers kept, %d built; %d differences", d->path, d->buildSeq, d->base->buildSeq, d->buildMs, ls.rangesKept,
+                 ls.rangesRebuilt, ls.instanceBuffersKept, ls.instanceBuffersRebuilt, d->diffAll ? -1 : d->diffCount);
+    return d;
+}
+
+// The GPU and CPU bytes a set holds of its own (an estimate from its records: merged meshes, instance
+// buffers, shadow maps, the sky; object records, colliders, their BVH, entities): pieces it shares with
+// another set are not counted
+static void VarSetBytes(const SceneData *d, long long *gpu, long long *cpu)
+{
+    long long g = 0, c = 0;
+    for (int r = 0; r < d->boxRangeCount; r++)
+        if (!d->boxRanges[r].shared)
+            g += (long long)d->boxRanges[r].mesh.vertexCount * (long long)sizeof(R3D_Vertex) + 4LL * d->boxRanges[r].mesh.indexCount;
+    for (int m = 0; d->instCount && m < d->materialCount; m++)
+        if (!(d->instShared && d->instShared[m])) g += 24LL * d->instCount[m];
+    for (int k = 0; k < d->modelGroupCount; k++) if (!d->modelGroups[k].instShared) g += 40LL * d->modelGroups[k].count;
+    for (int k = 0; k < d->shapeGroupCount; k++) if (!d->shapeGroups[k].instShared) g += 40LL * d->shapeGroups[k].count;
+    for (int i = 0; d->lightShadow && i < d->lightCount; i++) {
+        if (!d->lightShadow[i].handle || (d->lightShared && d->lightShared[i])) continue;
+#ifdef MS_PATCHED_R3D
+        long long size = R3D_GetShadowMapSize(d->lightShadow[i]);
+#else
+        long long size = R3D_GetHint(d->lights[i].light.type == R3D_LIGHT_OMNI ? R3D_HINT_SHADOW_OMNI_SIZE : R3D_HINT_SHADOW_SPOT_SIZE);
+#endif
+        g += (d->lights[i].light.type == R3D_LIGHT_OMNI ? 6LL : 1LL) * size * size * 2;
+    }
+    if (d->cache && d->cache->own && !d->cacheShared) {
+        long long size = R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE);
+        g += (long long)SUN_TILE_COUNT * size * size * 2;
+    }
+    if (d->gpu && !d->skyBorrowed) {
+        long long sky = d->env.skySize, amb = d->env.ambientSize;
+        g += 6LL * sky * sky * 8 + 6LL * amb * amb * 8 * 2;
+    }
+    c += (long long)d->boxCount * (long long)(sizeof(BoundingBox) + sizeof(MS_Ref) + 1);
+    c += (long long)d->modelCount * (long long)sizeof(MS_ModelInstance) + (long long)d->lightCount * (long long)sizeof(MS_LightDef);
+    c += (long long)d->shapeCount * (long long)(sizeof(MS_Shape) + sizeof(BoundingBox) + sizeof(MS_TurnedBox));
+    if (!d->collidersShared)
+        c += (long long)d->colliderCount * (long long)sizeof(BoundingBox) + (long long)d->colliderNodeCount * (long long)sizeof(BvhNode);
+    c += (long long)d->entityCount * (long long)(sizeof(MS_EntityId) + sizeof(MS_ObjRef) + sizeof(MS_Transform) + sizeof(MS_Source) +
+                                                sizeof(MS_Pivot) + 3 * sizeof(int));
+    c += (long long)d->materialCount * (long long)(sizeof(MS_Material) + sizeof(MatDef));
+    *gpu = g;
+    *cpu = c;
+}
+
+// Whether a is y or one of the sets y was built from
+static bool VarAncestor(const SceneData *a, const SceneData *y)
+{
+    for (; y; y = y->base) if (y == a) return true;
+    return false;
+}
+
+// Where sets x and y differ, into p->dirty (boxes first: *boxes of them): the differences of every set on
+// the way from one to the other through the sets they were built from (each set's from its base). False
+// when that is not known (a set on the way was built without a base, or out of memory): everything differs.
+static bool VarDiff(MS_Private *p, const SceneData *x, const SceneData *y, int *boxes)
+{
+    p->dirtyCount = 0;
+    *boxes = 0;
+    for (int pass = 0; pass < 2; pass++)
+        for (int side = 0; side < 2; side++) {
+            const SceneData *from = side == 0 ? x : y, *to = side == 0 ? y : x;
+            for (const SceneData *a = from; a && !VarAncestor(a, to); a = a->base) {
+                if (!a->base || a->diffAll) return false;
+                int lo = pass == 0 ? 0 : a->diffBoxes, hi = pass == 0 ? a->diffBoxes : a->diffCount;
+                for (int k = lo; k < hi; k++) DirtyAdd(p, a->diff[k]);
+                if (DirtyAll(p)) return false;
+            }
+            if (pass == 0) *boxes = p->dirtyCount;
+        }
+    return true;
+}
+
+// Set x is no longer shown: each of its light shadow maps records that it was drawn for x (or not)
+static void VarLeaveMaps(SceneData *x)
+{
+    for (int j = 0; x->lightShadow && x->lightShadowDrawn && j < x->lightCount; j++) {
+        if (!x->lightShadow[j].handle) continue;
+        int k;
+        SceneData *o = VarMapOwner(x, j, &k);
+        if (!o->mapFor) continue;
+        o->mapFor[k] = x;
+        o->mapDrawn[k] = x->lightShadowDrawn[j];
+    }
+}
+
+// After a switch from set old to set d (the scene's version moved from `was`): the static caches drawn
+// again only where the two sets differ (Restamp with the differences between them). tilesFor: the set the
+// sun tiles hold (old, or with MS_VARIATION_CACHES_KEPT the set d's maps were last drawn for). A light map
+// keeps the state it had for the set it was last drawn for, less where that set and d differ in its range.
+// A different sun: its maps and the fog cache are drawn again.
+static void VarSwitchCaches(MS_Scene *s, unsigned int was, const SceneData *old, SceneData *d, const SceneData *tilesFor)
+{
+    MS_Private *p = s->priv;
+    int boxes;
+    LiveStats ls = { 0 };
+    // The sun tiles of d's maps when they were drawn for another set than old (their state restored)
+    if (tilesFor != old && p->tiles.version == was) {
+        bool known = tilesFor && SunKeysSame(tilesFor, d) && VarDiff(p, tilesFor, d, &boxes);
+        int nd = known ? p->dirtyCount : 0;
+        for (int i = 0; i < SUN_TILE_COUNT; i++)
+            if (p->tiles.tile[i].valid && (!known || DirtyHitsMap(p, 0, nd, p->tiles.tile[i].viewProj))) p->tiles.tile[i].valid = false;
+        if (p->camCache.valid && p->camCache.version == was && (!known || DirtyHitsMap(p, 0, nd, p->camCache.viewProj)))
+            p->camCache.valid = false;
+        p->tiles.version = s->version;
+        if (p->camCache.valid && p->camCache.version == was) p->camCache.version = s->version;
+    }
+    // Light maps (several sets may share one): each map's state is the one recorded when the set it was last
+    // drawn for was left (VarLeaveMaps), less where that set and d differ in its range
+    for (int j = 0; d->lightShadow && d->lightShadowDrawn && j < d->lightCount; j++) {
+        if (!d->lightShadow[j].handle) continue;
+        int k;
+        SceneData *o = VarMapOwner(d, j, &k);
+        const SceneData *x = o->mapFor ? o->mapFor[k] : d;
+        if (x == d) continue;
+        const R3D_Light *L = &d->lights[j].light;
+        bool keep = x && o->mapDrawn[k] && VarDiff(p, x, d, &boxes);
+        if (keep && L->type == R3D_LIGHT_DIR) keep = p->dirtyCount == 0;
+        else if (keep) keep = !DirtyHitsSphere(p, 0, p->dirtyCount, L->position, L->range);
+        d->lightShadowDrawn[j] = keep;
+    }
+    // The rest (the sun tiles shared with old, the camera-fitted map, the fog cache, the occlusion volume): from old
+    bool known = VarDiff(p, old, d, &boxes);
+    if (!known) {
+        p->dirtyCount = -1;
+        boxes = 0;
+    }
+    Restamp(s, was, old, boxes, true, false, &ls);
+    if (!SunKeysSame(old, d)) {
+        // (the fog cache is baked with the sun; tiles drawn for old's sun are drawn again)
+#ifdef MS_PATCHED_R3D
+        if (p->fogCacheVersion) p->fogCacheVersion = 0;
+#endif
+        if (tilesFor == old) {
+            for (int i = 0; i < SUN_TILE_COUNT; i++) p->tiles.tile[i].valid = false;
+            p->camCache.valid = false;
+        }
+    }
+    p->dirtyCount = 0;
+}
+
+// Publishes set d (built). The sun shadow maps go with the sets (MS_VARIATION_CACHES_KEPT: sets that share
+// a SetCache share its maps and state; the shown set's state is saved with its cache, d's restored; REDRAW:
+// one set of maps), the scene's version moves on and every static cache is drawn again only where d differs
+// from what it holds (VarSwitchCaches), the movable units keep their poses. Allocates nothing.
+static void VarPublishSet(MS_Scene *s, SceneData *d)
+{
+    MS_Private *p = s->priv;
+    SceneData *old = p->d;
+    if (old == d) return;
+#ifdef MONOLITH_EDITOR
+    if (p->pv) MS_EditPreviewEnd(s);
+#endif
+    bool kept = p->gpu && p->opt.variationCaches == MS_VARIATION_CACHES_KEPT;
+    unsigned int was = s->version++;
+    if (p->frameVersion == was) p->frameVersion = s->version;      // (not a load: no first-frame log)
+    if (p->gpu) VarLeaveMaps(old);
+    const SceneData *tilesFor = old;
+    if (kept && old->cache != d->cache) {
+        if (old->cache) {
+            struct SetCache *c = old->cache;
+            for (int i = 0; i < SUN_TILE_COUNT; i++) c->maps[i] = p->sunShadow[i];
+            c->tiles = p->tiles;
+            c->camCache = p->camCache;
+            c->tilesValid = p->tiles.version == was;
+            c->camValid = p->camCache.valid && p->camCache.version == was;
+            c->saved = true;
+            c->last = old;
+        }
+        struct SetCache *c = d->cache;
+        for (int i = 0; i < SUN_TILE_COUNT; i++) p->sunShadow[i] = c && c->own ? c->maps[i] : p->sunShadowBase[i];
+        if (c && c->saved && c->last) {
+            p->tiles = c->tiles;
+            p->camCache = c->camCache;
+            p->tiles.version = c->tilesValid ? was : 0;
+            if (!c->camValid) p->camCache.valid = false;
+            else p->camCache.version = was;
+            tilesFor = c->last;
+        } else {
+            p->tiles = (SunShadowTiles){ .current = -1 };
+            p->camCache = (SunShadowCache){ 0 };
+            tilesFor = d;
+        }
+    }
+    p->d = d;
+    Publish(s, d);
+    if (p->gpu) VarSwitchCaches(s, was, old, d, tilesFor);
+    // The units' poses (the units are the same in every set: `movable` lines', then the groups made movable)
+    for (int m = 0; m < old->movableCount && m < d->movableCount && d->units; m++) {
+        const MS_Movable *a = &old->movables[m], *b = &d->movables[m];
+        if (memcmp(&a->rotation, &b->rotation, sizeof(Quaternion)) != 0 || memcmp(&a->translation, &b->translation, sizeof(Vector3)) != 0)
+            UnitPose(d, m, a->rotation, a->translation);
+    }
+    UnitsPublishTurned(s);
+}
+
+// Frees mix set x (not shown): a sun cache or light map whose state was drawn for it forgets that state
+static void VarFreeMix(MS_Private *p, SceneData *x)
+{
+    for (int j = 0; x->lightShadow && j < x->lightCount; j++) {
+        if (!x->lightShadow[j].handle) continue;
+        int k;
+        SceneData *o = VarMapOwner(x, j, &k);
+        if (o != x && o->mapFor && o->mapFor[k] == x) o->mapFor[k] = NULL;
+    }
+    if (p->gpu) LiveRetire(p, x);       // (its meshes: freed after the next frame, as a live edit's)
+    for (int k = 0; k < p->vs.count + 1; k++) {
+        SceneData *y = k < p->vs.count ? p->vs.sets[k] : p->vs.ref;
+        if (y && y->cache && y->cache->last == x) {
+            y->cache->last = NULL;
+            y->cache->tilesValid = y->cache->camValid = false;
+        }
+    }
+    FreeData(x);
+}
+
+// The set of the map's variation v, built now (from its parent's set, a top-level one from the first set;
+// its parent first) when it isn't yet. *built counts the sets built. NULL with the reason in the last error.
+static SceneData *VarSetOf(MS_Scene *s, int v, int *built, bool log)
+{
+    MS_Private *p = s->priv;
+    if (p->vs.sets[v]) return p->vs.sets[v];
+    int parent = p->vs.ref->var.vars[v].parent;
+    SceneData *base = parent > 0 ? VarSetOf(s, parent, built, log) : p->vs.ref;
+    if (!base) return NULL;
+    SceneData *d = VarBuild(s, &(VarAssign){ .map = v }, base);
+    if (!d) return NULL;
+    p->vs.sets[v] = d;
+    (*built)++;
+    MS_VariationStats st;
+    if (log && p->gpu && MS_GetVariationStats(s, v, &st))
+        TraceLog(LOG_INFO, "monolith_scene: variation %d \"%s\" built from \"%s\" in %.1f ms; own: %d meshes (%d shared), %d buffers "
+                 "(%d shared), %d shadow maps (%d shared), %d materials (%d shared), sky %s, colliders %s; %.1f MiB GPU, %.2f MiB CPU",
+                 v, s->variations[v].name, d->base ? s->variations[d->base->variation].name : "the map", st.buildMs, st.meshesOwn,
+                 st.meshesShared, st.buffersOwn, st.buffersShared, st.shadowMapsOwn, st.shadowMapsShared, st.materialsOwn,
+                 st.materialsShared, st.skyOwn ? "own" : "shared", st.collidersOwn ? "own" : "shared",
+                 (double)st.gpuBytesOwn / 1048576.0, (double)st.cpuBytesOwn / 1048576.0);
+    return d;
+}
+
+// Shows what the assignment says (after a change of it): the map's variation's set (built now when it isn't
+// yet) when no group or entity has a choice of its own, else a new mix set built from that set (the old mix
+// freed). *built: whether a set was built. False with the reason in the last error (the scene shows what it
+// showed).
+static bool VarShow(MS_Scene *s, bool *built)
+{
+    MS_Private *p = s->priv;
+    bool choices = p->assign.groupCount + p->assign.entityCount > 0;
+    int count = 0;
+    VarFirstCache(p);
+    SceneData *d = VarSetOf(s, p->assign.map, &count, false);
+    if (d && choices) d = VarBuild(s, &p->assign, d);
+    if (!d) return false;
+    *built = choices || count > 0;
+    SceneData *oldMix = p->vs.mix;
+    VarPublishSet(s, d);
+    p->vs.mix = choices ? d : NULL;
+    if (oldMix && oldMix != d && oldMix != p->vs.ref) VarFreeMix(p, oldMix);
+    p->variation = p->assign.map;
+    return true;
+}
+
+// Builds every variation's set not built yet (MS_VARIATIONS_PREBUILD, at the load: parents first, each from
+// its parent's set, a top-level one from the first set), and logs them: one line per set, and one for all
+// of them with what each holds of its own (pieces of its own of all it draws)
+static void VarPrebuild(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    double t0 = GetTime();
+    int built = 0;
+    VarFirstCache(p);
+    for (int v = 0; v < p->vs.count; v++)
+        if (!VarSetOf(s, v, &built, true))
+            TraceLog(LOG_WARNING, "monolith_scene: variation %d: %s (built at its first switch)", v, MS_LastError());
+    if (built == 0) return;
+    double ms = (GetTime() - t0) * 1000.0;
+    if (!p->gpu) {
+        TraceLog(LOG_INFO, "monolith_scene: variations: %d built in %.1f ms (records only)", built, ms);
+        return;
+    }
+    long long gpu = 0, cpu = 0;
+    char *line = NULL;
+    int len = 0, cap = 0;
+    for (int v = 0; v < p->vs.count; v++) {
+        const SceneData *d = p->vs.sets[v];
+        MS_VariationStats st;
+        if (!d || d == p->vs.ref || !MS_GetVariationStats(s, v, &st)) continue;
+        gpu += st.gpuBytesOwn;
+        cpu += st.cpuBytesOwn;
+        const char *name = s->variations[v].name;
+        int n = snprintf(NULL, 0, "%s%s: %d of %d meshes, %d of %d buffers, %d of %d shadow maps%s%s", len > 0 ? "; " : "", name,
+                         st.meshesOwn, st.meshesOwn + st.meshesShared, st.buffersOwn, st.buffersOwn + st.buffersShared,
+                         st.shadowMapsOwn, st.shadowMapsOwn + st.shadowMapsShared, st.skyOwn ? ", sky" : "",
+                         d->cache && d->cache->own && !d->cacheShared ? ", sun tiles" : "");
+        if (n < 0 || !MS_RESERVE(line, cap, len + n + 1)) break;
+        len += snprintf(line + len, (size_t)n + 1, "%s%s: %d of %d meshes, %d of %d buffers, %d of %d shadow maps%s%s",
+                        len > 0 ? "; " : "", name, st.meshesOwn, st.meshesOwn + st.meshesShared, st.buffersOwn,
+                        st.buffersOwn + st.buffersShared, st.shadowMapsOwn, st.shadowMapsOwn + st.shadowMapsShared,
+                        st.skyOwn ? ", sky" : "", d->cache && d->cache->own && !d->cacheShared ? ", sun tiles" : "");
+    }
+    TraceLog(LOG_INFO, "monolith_scene: variations: %d built in %.1f ms, %.1f MiB GPU and %.2f MiB CPU of their own (%s)", built, ms,
+             (double)gpu / 1048576.0, (double)cpu / 1048576.0, line ? line : "");
+    free(line);
+}
+
+// --- Shader warm-up (MS_VARIATIONS_PREBUILD): R3D compiles a shader variant when it first draws with it.
+// Each prebuilt set whose draws need a variant no set before it needed (a surface shader in a draw kind,
+// blend or shadow pass, a light type, an environment effect: VarVariantKeys) draws one frame at the load,
+// into a 1 x 1 target, from above the map with every draw distance off, so a switch to it never compiles.
+// The scene's frame state, fog zones, environment and counters are as they were after it.
+
+enum { WK_DRAW = 1, WK_SHADOW, WK_LIGHT, WK_ENV };
+
+static unsigned long long VarVariantKey(int kind, const char *shader, int a, int b)
+{
+    unsigned long long h = Fnv1a64Update(FNV_OFFSET, &kind, sizeof(kind));
+    if (shader) h = Fnv1a64Update(h, shader, strlen(shader));
+    h = Fnv1a64Update(h, &a, sizeof(a));
+    return Fnv1a64Update(h, &b, sizeof(b));
+}
+
+// Adds key k to keys[0..*n) unless it is there; *fresh: it was not. False when out of memory.
+static bool VarKeyPut(unsigned long long **keys, int *n, int *cap, unsigned long long k, bool *fresh)
+{
+    for (int i = 0; i < *n; i++) if ((*keys)[i] == k) return true;
+    unsigned long long *slot = MS_PUSH(*keys, *n, *cap);
+    if (!slot) return false;
+    *slot = k;
+    *fresh = true;
+    return true;
+}
+
+// The variant keys of set d drawn with environment env, added to keys (*fresh: one was new). False when
+// out of memory.
+static bool VarVariantKeys(const SceneData *d, const R3D_Environment *env, unsigned long long **keys, int *n, int *cap, bool *fresh)
+{
+    unsigned char *used = calloc((size_t)(d->materialCount > 0 ? d->materialCount : 1), 1);
+    if (!used) return false;
+    enum { U_MERGED = 1, U_CUBES = 2, U_MODEL = 4, U_SHAPE = 8, U_CAST = 16 };
+    for (int b = 0; b < d->boxCount; b++) {
+        int m = d->boxRefs[b].material;
+        if (m < 0 || m >= d->materialCount || Gone(d->boxGone, b)) continue;
+        used[m] |= (d->matDefs[m].merge ? U_MERGED : U_CUBES) | (d->materials[m].noShadow ? 0 : U_CAST);
+    }
+    for (int i = 0; i < d->modelCount; i++) {
+        const MS_ModelInstance *M = &d->models[i];
+        if (Gone(d->modelGone, i)) continue;
+        for (int sl = 0; sl < d->modelFiles[M->file].model.materialCount; sl++) {
+            int m = SlotMaterial(d, M, sl);
+            if (m >= 0 && m < d->materialCount) used[m] |= U_MODEL | (M->castShadow ? U_CAST : 0);
+        }
+    }
+    for (int i = 0; i < d->shapeCount; i++) {
+        int m = d->shapes[i].ref.material;
+        if (m >= 0 && m < d->materialCount && !Gone(d->shapeGone, i)) used[m] |= U_SHAPE | (d->materials[m].noShadow ? 0 : U_CAST);
+    }
+    // the shadow passes and light types the set draws
+    unsigned shadowTypes = d->env.sun.enabled && d->env.sun.shadow ? 1u << R3D_LIGHT_DIR : 0u, lightTypes = 0;
+    for (int i = 0; i < d->lightCount; i++) {
+        if (Gone(d->lightGone, i)) continue;
+        lightTypes |= 1u << d->lights[i].light.type;
+        if (d->lights[i].shadow) shadowTypes |= 1u << d->lights[i].light.type;
+    }
+    bool ok = true;
+    for (int m = 0; ok && m < d->materialCount; m++) {
+        if (!used[m]) continue;
+        const R3D_Material *M = &d->materials[m].material;
+        const char *sh = d->materials[m].shader;
+        int blend = (int)M->transparencyMode * 64 + (int)M->blendMode * 4 + (M->unlit ? 2 : 0) + (M->billboardMode != R3D_BILLBOARD_DISABLED);
+        for (int k = 0; ok && k < 4; k++)
+            if (used[m] & (1 << k)) ok = VarKeyPut(keys, n, cap, VarVariantKey(WK_DRAW, sh, 1 << k, blend), fresh);
+        for (int t = 0; ok && (used[m] & U_CAST) && t < 8; t++)
+            if (shadowTypes & (1u << t)) ok = VarKeyPut(keys, n, cap, VarVariantKey(WK_SHADOW, sh, t, (int)M->transparencyMode), fresh);
+    }
+    for (int t = 0; ok && t < 8; t++)
+        if (lightTypes & (1u << t)) ok = VarKeyPut(keys, n, cap, VarVariantKey(WK_LIGHT, NULL, t, (shadowTypes >> t) & 1), fresh);
+    if (ok) {
+        int fx = env->ssao.enabled | env->ssil.enabled << 1 | env->ssgi.enabled << 2 | env->ssr.enabled << 3 |
+                 env->volumetricFog.enabled << 4 | env->autoExposure.enabled << 5;
+        int modes = (int)env->fog.mode | (int)env->dof.mode << 4 | (int)env->bloom.mode << 8 | (int)env->tonemap.mode << 12;
+        ok = VarKeyPut(keys, n, cap, VarVariantKey(WK_ENV, NULL, fx, modes), fresh);
+    }
+    free(used);
+    return ok;
+}
+
+// One frame of the shown set, from above its bounds (every draw in view), into a 1 x 1 target
+static void VarWarmFrame(MS_Scene *s, RenderTexture2D target)
+{
+    const SceneData *d = s->priv->d;
+    Vector3 c = Vector3Scale(Vector3Add(d->bounds.min, d->bounds.max), 0.5f);
+    float half = fmaxf(fmaxf(d->bounds.max.x - d->bounds.min.x, d->bounds.max.z - d->bounds.min.z) * 0.75f, 1.0f);
+    Camera3D cam = { .position = { c.x, d->bounds.max.y + half, c.z }, .target = c, .up = { 0.0f, 0.0f, -1.0f }, .fovy = 100.0f,
+                     .projection = CAMERA_PERSPECTIVE };
+    MS_Draw(s, cam, target);
+}
+
+// The warm-up after VarPrebuild (see above); logged when a set was drawn
+static void VarWarmUp(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    if (!p->gpu || !p->vs.ref || !R3D_GetEnvironment()) return;
+    SceneData *shown = p->d;
+    double t0 = GetTime();
+    // (what the frames change and the scene keeps as it was)
+    R3D_Environment env = *R3D_GetEnvironment();
+    MS_CacheStats stats = p->stats;
+    unsigned int frameVersion = p->frameVersion;
+    int firstFrames = p->firstFrames;
+    double firstFrameMs[2] = { p->firstFrameMs[0], p->firstFrameMs[1] }, frameStart = p->frameStart;
+    Vector3 viewPos = p->viewPos;
+    bool fogZoneWrote = p->fogZoneWrote;
+    float fogBase[4], fogWritten[4];
+    memcpy(fogBase, p->fogBase, sizeof(fogBase));
+    memcpy(fogWritten, p->fogWritten, sizeof(fogWritten));
+    Color fogBaseColor = p->fogBaseColor, fogWrittenColor = p->fogWrittenColor;
+    float detail = p->rs.detailDistance;
+
+    unsigned long long *keys = NULL;
+    int n = 0, cap = 0, warmed = 0;
+    bool fresh = false, ok;
+    MS_ApplyEnvironment(s);
+    ok = VarVariantKeys(shown, R3D_GetEnvironment(), &keys, &n, &cap, &fresh);
+    RenderTexture2D target = { 0 };
+    for (int seq = 1; ok && seq <= p->vs.seq; seq++) {
+        SceneData *d = NULL;
+        for (int v = 0; v < p->vs.count && !d; v++) if (p->vs.sets[v] && p->vs.sets[v]->buildSeq == seq) d = p->vs.sets[v];
+        if (!d || d == shown) continue;
+        VarPublishSet(s, d);
+        MS_ApplyEnvironment(s);
+        fresh = false;
+        ok = VarVariantKeys(d, R3D_GetEnvironment(), &keys, &n, &cap, &fresh);
+        if (!ok || !fresh) continue;
+        R3D_GetEnvironment()->autoExposure.enabled = false;     // (its history would carry into the first frame)
+        if (!target.id) target = LoadRenderTexture(1, 1);
+        if (!target.id) break;
+        p->rs.detailDistance = 0.0f;
+        double tf = GetTime();
+        VarWarmFrame(s, target);
+        p->rs.detailDistance = detail;
+        // (the sun tiles it drew are for its eye above the map: forgotten, so the set's first frame picks its
+        // tiles as a load would; the light maps, fog cache and occlusion volume don't depend on the eye)
+        p->tiles = (SunShadowTiles){ .current = -1 };
+        p->camCache = (SunShadowCache){ 0 };
+        warmed++;
+        TraceLog(LOG_INFO, "monolith_scene: variation %d \"%s\": a frame for its shader variants in %.1f ms", d->variation,
+                 s->variations[d->variation].name, (GetTime() - tf) * 1000.0);
+    }
+    if (p->d != shown) VarPublishSet(s, shown);
+    if (warmed > 0) {
+        p->tiles = (SunShadowTiles){ .current = -1 };     // (REDRAW: the one pair of tiles, drawn for the warm-up eye)
+        p->camCache = (SunShadowCache){ 0 };
+    }
+    if (target.id) UnloadRenderTexture(target);
+    free(keys);
+    R3D_SetEnvironment(&env);
+    p->stats = stats;
+    p->frameVersion = frameVersion;     // (the next frame is the load's first)
+    p->firstFrames = firstFrames;
+    p->firstFrameMs[0] = firstFrameMs[0];
+    p->firstFrameMs[1] = firstFrameMs[1];
+    p->frameStart = frameStart;
+    p->viewPos = viewPos;
+    p->fogZoneWrote = fogZoneWrote;
+    memcpy(p->fogBase, fogBase, sizeof(fogBase));
+    memcpy(p->fogWritten, fogWritten, sizeof(fogWritten));
+    p->fogBaseColor = fogBaseColor;
+    p->fogWrittenColor = fogWrittenColor;
+    if (!ok) TraceLog(LOG_WARNING, "monolith_scene: variations: out of memory (shader warm-up)");
+    if (warmed > 0)
+        TraceLog(LOG_INFO, "monolith_scene: variations: shader variants of %d set%s drawn in %.1f ms (a switch compiles none)", warmed,
+                 warmed == 1 ? "" : "s", (GetTime() - t0) * 1000.0);
+}
+
+// What set d holds of its own and shares with the set it was built from (MS_GetVariationStats; each piece
+// counted once)
+static void VarSetStats(const MS_Private *p, const SceneData *d, MS_VariationStats *out)
+{
+    bool first = d == p->vs.ref || !p->vs.ref;
+    out->built = true;
+    for (int r = 0; r < d->boxRangeCount; r++) {
+        if (d->boxRanges[r].mesh.vertexCount <= 0) continue;
+        if (d->boxRanges[r].shared) out->meshesShared++;
+        else out->meshesOwn++;
+    }
+    for (int m = 0; d->inst && m < d->materialCount; m++) {
+        if (d->inst[m].capacity <= 0) continue;
+        if (d->instShared && d->instShared[m]) out->buffersShared++;
+        else out->buffersOwn++;
+    }
+    for (int k = 0; k < d->modelGroupCount; k++) {
+        if (d->modelGroups[k].instShared) out->buffersShared++;
+        else out->buffersOwn++;
+    }
+    for (int k = 0; k < d->shapeGroupCount; k++) {
+        if (d->shapeGroups[k].instShared) out->buffersShared++;
+        else out->buffersOwn++;
+    }
+    for (int i = 0; d->lightShadow && i < d->lightCount; i++) {
+        if (!d->lightShadow[i].handle) continue;
+        if (d->lightShared && d->lightShared[i]) out->shadowMapsShared++;
+        else out->shadowMapsOwn++;
+    }
+    if (d->cache && d->cache->own && !d->cacheShared) out->shadowMapsOwn += SUN_TILE_COUNT;
+    else if (p->gpu && d->env.sun.enabled && d->env.sun.shadow) out->shadowMapsShared += SUN_TILE_COUNT;
+    for (int m = 0; m < d->materialCount; m++) {
+        if (d->matShared && d->matShared[m]) out->materialsShared++;
+        else out->materialsOwn++;
+    }
+    out->skyOwn = d->gpu && !d->skyBorrowed;
+    out->collidersOwn = !d->collidersShared;
+    VarSetBytes(d, &out->gpuBytesOwn, &out->cpuBytesOwn);
+    out->buildMs = first ? 0.0 : d->buildMs;
+}
+
+// The log line and the stats of a change of what is shown (built: what the shown set built of its own)
+static void VarLogSwitch(MS_Scene *s, const char *what, double ms, bool built)
+{
+    MS_Private *p = s->priv;
+    if (built) {
+        p->stats.variationRebuilds++;
+        p->stats.variationRebuildMs += ms;
+    } else {
+        p->stats.variationSwitches++;
+        p->stats.variationSwitchMs += ms;
+    }
+    MS_VariationStats st = { 0 };
+    if (built && p->d && p->d->base) VarSetStats(p, p->d, &st);
+    if (built && p->d && p->d->base)
+        TraceLog(LOG_INFO, "monolith_scene: %s in %.2f ms (built: %d of %d meshes, %d of %d buffers, %d of %d shadow maps, "
+                 "colliders %s of its own)", what, ms, st.meshesOwn, st.meshesOwn + st.meshesShared, st.buffersOwn,
+                 st.buffersOwn + st.buffersShared, st.shadowMapsOwn, st.shadowMapsOwn + st.shadowMapsShared,
+                 st.collidersOwn ? "too" : "not");
+    else TraceLog(LOG_INFO, "monolith_scene: %s in %.2f ms (%s)", what, ms, built ? "built" : "prebuilt");
+}
+
+// #endregion
+
+// ======================================================================================
+// #region Public API: variations (monolith's docs/variations.md 3)
+// ======================================================================================
+
+int MS_VariationCount(const MS_Scene *s)
+{
+    return s ? s->variationCount : 0;
+}
+
+const char *MS_VariationName(const MS_Scene *s, int v)
+{
+    return s && v >= 0 && v < s->variationCount ? s->variations[v].name : NULL;
+}
+
+int MS_FindVariation(const MS_Scene *s, const char *name)
+{
+    for (int v = 0; s && name && v < s->variationCount; v++)
+        if (strcmp(s->variations[v].name, name) == 0) return v;
+    return -1;
+}
+
+int MS_GetVariation(const MS_Scene *s)
+{
+    return s ? s->priv->variation : 0;
+}
+
+// A variation number the setters take (follow: MS_VARIATION_FOLLOW too); false with a message otherwise
+static bool VarCheck(const MS_Scene *s, int v, bool follow, const char *what)
+{
+    if ((follow && v == MS_VARIATION_FOLLOW) || (v >= 0 && v < s->variationCount)) return true;
+    return ErrSet("%s: %s: no variation %d (the map has %d: 0..%d)", s->path, what, v, s->variationCount, s->variationCount - 1);
+}
+
+bool MS_SetVariation(MS_Scene *s, int v)
+{
+    MS_Private *p = s->priv;
+    if (!VarCheck(s, v, false, "MS_SetVariation")) return false;
+    if (!p->vs.ref || (v == p->assign.map && p->d == (p->vs.mix ? p->vs.mix : p->vs.sets[v]))) {
+        ErrClear();
+        return true;
+    }
+    double t0 = GetTime();
+    int was = p->assign.map;
+    p->assign.map = v;
+    bool built;
+    if (!VarShow(s, &built)) {
+        p->assign.map = was;
+        return false;
+    }
+    char *what = malloc(strlen(s->variations[v].name) + 32);
+    if (what) snprintf(what, strlen(s->variations[v].name) + 32, "variation \"%s\"", s->variations[v].name);
+    VarLogSwitch(s, what ? what : "variation", (GetTime() - t0) * 1000.0, built);
+    free(what);
+    ErrClear();
+    return true;
+}
+
+// The choice of group `name` (its index in the assignment, -1 for none)
+static int VarGroupChoiceOf(const VarAssign *a, const char *name)
+{
+    for (int i = 0; i < a->groupCount; i++) if (strcmp(a->groups[i].name, name) == 0) return i;
+    return -1;
+}
+
+static int VarEntityChoiceOf(const VarAssign *a, MS_EntityId id)
+{
+    for (int i = 0; i < a->entityCount; i++)
+        if (a->entities[i].id.stmt == id.stmt && a->entities[i].id.index == id.index) return i;
+    return -1;
+}
+
+// Sets entity id's choice in a (follow: removed); false when out of memory
+static bool VarSetEntityChoice(VarAssign *a, MS_EntityId id, int v)
+{
+    int i = VarEntityChoiceOf(a, id);
+    if (v == MS_VARIATION_FOLLOW) {
+        if (i >= 0) a->entities[i] = a->entities[--a->entityCount];
+        return true;
+    }
+    if (i >= 0) { a->entities[i].v = v; return true; }
+    VarEntityChoice *x = MS_PUSH(a->entities, a->entityCount, a->entityCap);
+    if (!x) return false;
+    *x = (VarEntityChoice){ id, v };
+    return true;
+}
+
+bool MS_SetGroupVariation(MS_Scene *s, int group, int v)
+{
+    MS_Private *p = s->priv;
+    if (group < 0 || group >= s->groupRecordCount)
+        return ErrSet("%s: MS_SetGroupVariation: no group %d", s->path, group);
+    if (!VarCheck(s, v, true, "MS_SetGroupVariation")) return false;
+    const char *name = s->groupRecords[group].name;
+    int i = VarGroupChoiceOf(&p->assign, name);
+    if ((i < 0 && v == MS_VARIATION_FOLLOW) || (i >= 0 && p->assign.groups[i].v == v) || !p->vs.ref) {
+        ErrClear();
+        return true;
+    }
+    double t0 = GetTime();
+    VarAssign was = p->assign;      // (put back when the build fails)
+    VarAssign next = { .map = p->assign.map };
+    bool ok = true;
+    for (int k = 0; ok && k < was.groupCount; k++) {
+        if (k == i) continue;
+        char *n = MS_StrDup(was.groups[k].name);
+        VarGroupChoice *x = n ? MS_PUSH(next.groups, next.groupCount, next.groupCap) : NULL;
+        if (!x) { free(n); ok = false; break; }
+        *x = (VarGroupChoice){ n, was.groups[k].v };
+    }
+    if (ok && v != MS_VARIATION_FOLLOW) {
+        char *n = MS_StrDup(name);
+        VarGroupChoice *x = n ? MS_PUSH(next.groups, next.groupCount, next.groupCap) : NULL;
+        if (!x) { free(n); ok = false; }
+        else *x = (VarGroupChoice){ n, v };
+    }
+    for (int k = 0; ok && k < was.entityCount; k++) ok = VarSetEntityChoice(&next, was.entities[k].id, was.entities[k].v);
+    if (!ok) { VarAssignFree(&next); return ErrSet("%s: out of memory", s->path); }
+    p->assign = next;
+    bool built;
+    if (!VarShow(s, &built)) {
+        VarAssignFree(&p->assign);
+        p->assign = was;
+        return false;
+    }
+    VarAssignFree(&was);
+    size_t len = strlen(name) + 64 + (v >= 0 ? strlen(s->variations[v].name) : 0);
+    char *what = malloc(len);
+    if (what) snprintf(what, len, "group \"%s\" in variation \"%s\"", name, v >= 0 ? s->variations[v].name : "(follows the map)");
+    VarLogSwitch(s, what ? what : "group variation", (GetTime() - t0) * 1000.0, built);
+    free(what);
+    ErrClear();
+    return true;
+}
+
+int MS_GetGroupVariation(const MS_Scene *s, int group)
+{
+    if (!s || group < 0 || group >= s->groupRecordCount) return MS_VARIATION_FOLLOW;
+    int i = VarGroupChoiceOf(&s->priv->assign, s->groupRecords[group].name);
+    return i >= 0 ? s->priv->assign.groups[i].v : MS_VARIATION_FOLLOW;
+}
+
+bool MS_SetEntityVariations(MS_Scene *s, const int *entities, int count, int v)
+{
+    MS_Private *p = s->priv;
+    if (!VarCheck(s, v, true, "MS_SetEntityVariations")) return false;
+    for (int k = 0; k < count; k++)
+        if (!entities || entities[k] < 0 || entities[k] >= s->entityCount)
+            return ErrSet("%s: MS_SetEntityVariation: no entity %d", s->path, entities ? entities[k] : -1);
+    if (!p->vs.ref) {
+        ErrClear();
+        return true;
+    }
+    double t0 = GetTime();
+    VarAssign was = p->assign, next = { .map = was.map };
+    bool ok = true, change = false;
+    for (int k = 0; ok && k < was.groupCount; k++) {
+        char *n = MS_StrDup(was.groups[k].name);
+        VarGroupChoice *x = n ? MS_PUSH(next.groups, next.groupCount, next.groupCap) : NULL;
+        if (!x) { free(n); ok = false; break; }
+        *x = (VarGroupChoice){ n, was.groups[k].v };
+    }
+    for (int k = 0; ok && k < was.entityCount; k++) ok = VarSetEntityChoice(&next, was.entities[k].id, was.entities[k].v);
+    for (int k = 0; ok && k < count; k++) {
+        MS_EntityId id = s->entityIds[entities[k]];
+        int i = VarEntityChoiceOf(&next, id);
+        change = change || (i < 0 ? v != MS_VARIATION_FOLLOW : next.entities[i].v != v);
+        ok = VarSetEntityChoice(&next, id, v);
+    }
+    if (!ok) { VarAssignFree(&next); return ErrSet("%s: out of memory", s->path); }
+    if (!change) {
+        VarAssignFree(&next);
+        ErrClear();
+        return true;
+    }
+    p->assign = next;
+    bool built;
+    if (!VarShow(s, &built)) {
+        VarAssignFree(&p->assign);
+        p->assign = was;
+        return false;
+    }
+    VarAssignFree(&was);
+    char what[96];      // (numbers only)
+    snprintf(what, sizeof(what), "%d entit%s in variation %d", count, count == 1 ? "y" : "ies", v);
+    VarLogSwitch(s, what, (GetTime() - t0) * 1000.0, built);
+    ErrClear();
+    return true;
+}
+
+bool MS_SetEntityVariation(MS_Scene *s, int entity, int v)
+{
+    return MS_SetEntityVariations(s, &entity, 1, v);
+}
+
+int MS_GetEntityVariation(const MS_Scene *s, int entity)
+{
+    if (!s || entity < 0 || entity >= s->entityCount) return MS_VARIATION_FOLLOW;
+    int i = VarEntityChoiceOf(&s->priv->assign, s->entityIds[entity]);
+    return i >= 0 ? s->priv->assign.entities[i].v : MS_VARIATION_FOLLOW;
+}
+
+int MS_EntityVariation(const MS_Scene *s, int entity)
+{
+    if (!s || entity < 0 || entity >= s->entityCount) return -1;
+    int v = MS_GetEntityVariation(s, entity);
+    if (v != MS_VARIATION_FOLLOW) return v;
+    const SceneData *d = s->priv->d;
+    int g = EntityRef(d, entity)->group;
+    if (g >= 0 && g < d->groupCount && d->groupRecOf) {
+        int gv = MS_GetGroupVariation(s, d->groupRecOf[g]);
+        if (gv != MS_VARIATION_FOLLOW) return gv;
+    }
+    return s->priv->variation;
+}
+
+bool MS_EntityPresent(const MS_Scene *s, int entity)
+{
+    if (!s || entity < 0 || entity >= s->entityCount) return false;
+    return !s->entityPresent || s->entityPresent[entity];
+}
+
+unsigned int MS_EntityVaries(const MS_Scene *s, int entity, int v)
+{
+    if (!s || entity < 0 || entity >= s->entityCount || v <= 0 || v >= s->variationCount) return 0;
+    const SceneData *d = s->priv->d;
+    int prim = s->entitySources[entity].prim;
+    if (!d->stmtVaries || prim < 0 || prim >= d->stmtCount) return 0;
+    return d->stmtVaries[(size_t)prim * (size_t)d->var.count + (size_t)v] &
+           (MS_VARIES_PRESENCE | MS_VARIES_GEOMETRY | MS_VARIES_LOOK | MS_VARIES_SHADOW | MS_VARIES_MATERIAL);
+}
+
+bool MS_BuildVariation(MS_Scene *s, int v)
+{
+    MS_Private *p = s->priv;
+    if (!VarCheck(s, v, false, "MS_BuildVariation")) return false;
+    if (!p->vs.ref || p->vs.sets[v]) {
+        ErrClear();
+        return true;
+    }
+    double t0 = GetTime();
+    int built = 0;
+    VarFirstCache(p);
+    if (!VarSetOf(s, v, &built, false)) return false;
+    char what[96];
+    snprintf(what, sizeof(what), "variation %d built", v);
+    VarLogSwitch(s, what, (GetTime() - t0) * 1000.0, true);
+    ErrClear();
+    return true;
+}
+
+bool MS_GetVariationStats(const MS_Scene *s, int v, MS_VariationStats *out)
+{
+    MS_Private *p = s->priv;
+    if (!out) return ErrSet("MS_GetVariationStats: no output");
+    *out = (MS_VariationStats){ 0 };
+    if (!VarCheck(s, v, false, "MS_GetVariationStats")) return false;
+    const SceneData *d = p->vs.ref ? p->vs.sets[v] : p->d;
+    if (!d) {
+        ErrClear();
+        return true;
+    }
+    VarSetStats(p, d, out);
+    ErrClear();
+    return true;
+}
+
+#ifdef MONOLITH_EDITOR
+// --- The editor's words for variation data (its overlay and panels)
+
+// Appends ", " (when *len is past start) then a and x to the heap string *b; false when out of memory
+static bool VarTextItem(char **b, int *len, int *cap, int start, const char *a, const char *x)
+{
+    const char *sep = *len > start ? ", " : "";
+    int n = (int)(strlen(sep) + strlen(a) + strlen(x));
+    if (!MS_RESERVE(*b, *cap, *len + n + 1)) return false;
+    *len += snprintf(*b + *len, (size_t)n + 1, "%s%s%s", sep, a, x);
+    return true;
+}
+
+int MS_EntityPresenceKind(const MS_Scene *s, int e)
+{
+    if (!s || e < 0 || e >= s->entityCount || s->entitySources[e].prim < 0) return 0;
+    const VarPresence *p = VarPresenceOf(&s->priv->d->var, 0, s->entitySources[e].prim);
+    return p ? p->kind : 0;
+}
+
+bool MS_EntityVariantText(const MS_Scene *s, int e, int v, char **b, int *len, int *cap)
+{
+    if (!s || e < 0 || e >= s->entityCount || v <= 0 || v >= s->variationCount || s->entitySources[e].prim < 0) return true;
+    const SceneData *d = s->priv->d;
+    const VarData *V = &d->var;
+    int prim = s->entitySources[e].prim, start = *len;
+    MS_ObjKind ok = s->entityObjects[e].kind;
+    int kind = ok == MS_OBJ_BOX ? VR_BOX : ok == MS_OBJ_MODEL ? VR_MODEL : ok == MS_OBJ_LIGHT ? VR_LIGHT
+             : ok == MS_OBJ_SHAPE ? VR_SHAPE : VR_BARRIER;
+    const VarStmt *vs = VarStmtOf(V, prim, v);
+    unsigned keys = vs ? vs->keys : 0;
+    int at = vs && vs->count[kind] > 0 ? vs->first[kind] + (s->entityIds[e].index < vs->count[kind] ? s->entityIds[e].index : 0) : -1;
+    const VarPresence *p = VarPresenceOf(V, 0, prim);
+    bool r = true;
+    if (VarPresent(V, p, 0) != VarPresent(V, p, v)) r = VarTextItem(b, len, cap, start, VarPresent(V, p, v) ? "present" : "absent", "");
+    static const char *const NAMES[] = { "numbers", "rot", "scale", "origin", "model", "shape", "collide", "material",
+                                         "shadow", "look", "bias", "pivot" };
+    for (int k = 0; r && k < COUNT(NAMES); k++) {
+        unsigned bit = 1u << k;
+        if (!(keys & bit)) continue;
+        int m = -1;
+        if (bit == VK_FILE && kind == VR_MODEL && at >= 0) r = VarTextItem(b, len, cap, start, "model ", s->modelFiles[V->models[at].file].path);
+        else if (bit == VK_KIND && kind == VR_SHAPE && at >= 0)
+            r = VarTextItem(b, len, cap, start, "shape ", MS_ShapeKindName(V->shapes[at].kind) ? MS_ShapeKindName(V->shapes[at].kind) : "?");
+        else if (bit == VK_SHADOW && at >= 0 && (kind == VR_MODEL || kind == VR_LIGHT))
+            r = VarTextItem(b, len, cap, start, "shadow ", (kind == VR_MODEL ? V->models[at].castShadow : V->lights[at].shadow) ? "on" : "off");
+        else if (bit == VK_MATERIAL && at >= 0 && (m = kind == VR_BOX ? V->boxRefs[at].material : kind == VR_SHAPE ? V->shapes[at].ref.material
+                                                     : kind == VR_MODEL ? V->models[at].ref.material : -1) >= 0 && m < d->materialCount)
+            r = VarTextItem(b, len, cap, start, "material ", d->materials[m].name);
+        else r = VarTextItem(b, len, cap, start, NAMES[k], "");
+    }
+    // Its group's keys (where no variant sets the same key), then a swap or `in … material` of what it is drawn with
+    const MS_Ref *ref = MS_ObjectRef(s, s->entityObjects[e]);
+    const char *g = ref ? VarGroupName(d, ref) : NULL;
+    bool hasShadow, shadow = false;
+    int gm;
+    VarGroupKeysOf(V, v, g, &hasShadow, &shadow, &gm);
+    if (r && hasShadow && !(keys & VK_SHADOW) && (kind == VR_MODEL || kind == VR_LIGHT))
+        r = VarTextItem(b, len, cap, start, "group shadow ", shadow ? "on" : "off");
+    if (r && gm >= 0 && gm < d->materialCount && !(keys & VK_MATERIAL) && (kind == VR_BOX || kind == VR_SHAPE || kind == VR_MODEL))
+        r = VarTextItem(b, len, cap, start, "group material ", d->materials[gm].name);
+    else if (r && (MS_EntityVaries(s, e, v) & MS_VARIES_MATERIAL) && !(keys & VK_MATERIAL))
+        r = VarTextItem(b, len, cap, start, "material swapped or changed", "");
+    return r;
+}
+
+bool MS_GroupVariantText(const MS_Scene *s, const char *name, int v, char **b, int *len, int *cap)
+{
+    if (!s || !name || v <= 0 || v >= s->variationCount) return true;
+    const SceneData *d = s->priv->d;
+    const VarData *V = &d->var;
+    int start = *len;
+    bool r = true;
+    for (int i = 0; r && i < V->swapCount; i++) {
+        const VarSwap *x = &V->swaps[i];
+        if (x->variation != v || !x->group || strcmp(x->group, name) != 0) continue;
+        r = VarTextItem(b, len, cap, start, "swap \"", d->materials[x->from].name) && VarTextItem(b, len, cap, *len + 1, "\" \"", "") &&
+            VarTextItem(b, len, cap, *len + 1, d->materials[x->to].name, "\"");
+    }
+    for (int i = 0; r && i < V->groupKeyCount; i++) {
+        const VarGroupKey *k = &V->groupKeys[i];
+        if (k->variation != v || strcmp(k->group, name) != 0) continue;
+        if (k->set & 1) r = VarTextItem(b, len, cap, start, "shadow ", k->shadow ? "on" : "off");
+        if (r && (k->set & 2)) r = VarTextItem(b, len, cap, start, "material ", d->materials[k->material].name);
+    }
+    return r;
+}
+#endif
 
 // #endregion
 
@@ -16899,6 +21465,7 @@ MS_Hit MS_Raycast(const MS_Scene *s, Vector3 origin, Vector3 dir, float maxDist)
     // Models: only strictly nearer than the best box or shape (they win a tie)
     for (int i = 0; i < s->modelCount; i++) {
         MS_Hit h;
+        if (Gone(sd->modelGone, i)) continue;   // (left out by only / except: never hit)
         float lim = best.obj.kind != MS_OBJ_NONE ? best.dist : (maxDist > 0.0f ? maxDist : 0.0f);
         if (MS_RaycastModel(s, i, origin, dir, lim, &h) && h.dist < best.dist) best = h;
     }
@@ -17384,6 +21951,101 @@ bool MS_WriteEnvironment(const MS_Scene *s, FILE *f)
     WriteDefKeys(f, e, "bloom.");
     fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid; 0 none\n");
     WriteDefKeys(f, e, "paint.");
+    return !ferror(f);
+}
+
+// --- The variation data of a dump (MS_DumpVariations; monolith's docs/code/dumpscene.md)
+
+// " line <l>" / " line <path>:<l>" of a line of map-text file `file` (nothing in the diff form)
+static void DumpVarLine(FILE *f, const SceneData *d, bool diff, int file, int line)
+{
+    if (diff) return;
+    if (file > 0 && file < d->srcCount) fprintf(f, " line %s:%d", d->srcs[file].path, line);
+    else fprintf(f, " line %d", line);
+}
+
+// The line and file of statement s (its first object's: a compiled map keeps no statement lines)
+static bool DumpVarStmtLine(const SceneData *d, int s, int *file, int *line)
+{
+    for (int kind = VR_BOX; kind < VR_PIVOT; kind++)
+        for (int i = 0; i < VarKindCount(d, kind); i++) {
+            if (VarPrimOf(d, kind, i) != s) continue;
+            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
+                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            *file = r->file;
+            *line = r->line;
+            return true;
+        }
+    return false;
+}
+
+bool MS_DumpVariations(const MS_Scene *s, FILE *f, bool diff)
+{
+    const SceneData *d = s->priv->d;
+    const VarData *V = &d->var;
+    if (V->count == 0) return !ferror(f);
+    for (int v = 0; v < V->count; v++) {
+        const MS_Variation *X = &V->vars[v];
+        fprintf(f, "variation %d \"%s\" parent %d env %d materials %d swaps %d groupkeys %d variants %d only %d except %d", v,
+                X->name, X->parent, X->envKeys, X->materialKeys, X->swaps, X->groupKeys, X->variants, X->onlyLines, X->exceptLines);
+        if (X->line > 0) DumpVarLine(f, d, diff, X->file, X->line);
+        fprintf(f, "\n");
+    }
+    for (int i = 0; i < V->swapCount; i++) {
+        const VarSwap *x = &V->swaps[i];
+        fprintf(f, "swap \"%s\"", V->vars[x->variation].name);
+        if (x->group) fprintf(f, " group \"%s\"", x->group);
+        fprintf(f, " \"%s\" \"%s\"", d->materials[x->from].name, d->materials[x->to].name);
+        DumpVarLine(f, d, diff, x->file, x->line);
+        fprintf(f, "\n");
+    }
+    for (int i = 0; i < V->groupKeyCount; i++) {
+        const VarGroupKey *x = &V->groupKeys[i];
+        fprintf(f, "groupkey \"%s\" \"%s\"", V->vars[x->variation].name, x->group);
+        if (x->set & 1) fprintf(f, " shadow %s", x->shadow ? "on" : "off");
+        if (x->set & 2) fprintf(f, " material \"%s\"", d->materials[x->material].name);
+        DumpVarLine(f, d, diff, x->file, x->line);
+        fprintf(f, "\n");
+    }
+    for (int i = 0; i < V->envCount; i++) {
+        const VarEnv *x = &V->env[i];
+        char value[MS_PATH_MAX + 64];
+        if (x->type == T_PATH) snprintf(value, sizeof(value), "\"%s\"", x->path ? x->path : "");
+        else FormatValue(value, (int)sizeof(value), x->type, x->value);
+        fprintf(f, "varenv \"%s\" %s %s", V->vars[x->variation].name, x->key, value);
+        DumpVarLine(f, d, diff, x->file, x->line);
+        fprintf(f, "\n");
+    }
+    for (int i = 0; i < V->materialCount; i++) {
+        const VarMaterial *x = &V->materials[i];
+        fprintf(f, "varmaterial \"%s\" \"%s\"", V->vars[x->variation].name, d->materials[x->material].name);
+        DumpVarLine(f, d, diff, x->file, x->line);
+        fprintf(f, "\n");
+    }
+    // The varied lines: only / except, and per variant its variation and what it sets
+    static const char *const KEY_NAMES[] = { "numbers", "rot", "scale", "origin", "model", "shape", "collide", "material",
+                                             "shadow", "look", "bias", "pivot" };
+    for (int i = 0; i < V->presenceCount; i++) {
+        const VarPresence *p = &V->presence[i];
+        int file = 0, line = 0;
+        if (p->what == 1) fprintf(f, "varies fogzone %d", p->index);
+        else {
+            fprintf(f, "varies");
+            if (DumpVarStmtLine(d, p->index, &file, &line)) DumpVarLine(f, d, diff, file, line);
+        }
+        fprintf(f, " %s", p->kind == 1 ? "only" : "except");
+        for (int k = 0; k < p->listCount; k++) fprintf(f, " \"%s\"", V->vars[V->list[p->listFirst + k]].name);
+        fprintf(f, "\n");
+    }
+    for (int i = 0; i < V->stmtCount; i++) {
+        const VarStmt *x = &V->stmts[i];
+        fprintf(f, "varies");
+        DumpVarLine(f, d, diff, x->file, x->line);
+        fprintf(f, " variant \"%s\"", V->vars[x->variation].name);
+        for (int b = 0; b < (int)(sizeof(KEY_NAMES) / sizeof(KEY_NAMES[0])); b++)
+            if (x->keys >> b & 1) fprintf(f, " %s", KEY_NAMES[b]);
+        fprintf(f, "\n");
+    }
     return !ferror(f);
 }
 
