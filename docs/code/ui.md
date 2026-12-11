@@ -21,3 +21,9 @@ Text is drawn at integer positions and the native size, so the bilinear filter s
 ## Text layout
 
 Text is laid out here, the way raylib's `DrawTextEx` / `MeasureTextEx` do it, but with a codepoint → glyph table instead of raylib's `GetGlyphIndex`, a linear search over the ~290 glyphs for every character (0.04-0.05 ms per frame of the HUD); the quads are the same.
+
+`UiTextWrap` word-wraps a string to a width and draws each line straight from the string (`TextFaceN`: the glyph loop with a byte count; no copy, no buffer), or only counts the lines; a word wider than the width gets a line of its own. Measuring uses `UiAdvance`, the same advance the drawing uses.
+
+## Lists
+
+`UiListDraw` draws a filterable list with rows of one height. `UiListDrawVar` is the same list with rows of their own heights (the keybindings panel): a callback gives the row at each list position its height and the part of it at the top that is a heading band (the selection covers only the rest), and the row is drawn with its position. The last scroll position is the first row from which the rest fits; PGUP / PGDN page by the rows that fit now. Both share one drawing function, so the fixed-height lists draw exactly as before.

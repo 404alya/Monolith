@@ -6,7 +6,7 @@ How to move through a map, point at things, send requests and follow them, use t
 
 Keys depend on the mode: **R**, **G**, **S**, **1**–**6** and others mean one thing in walk and spectator mode, another in [edit mode](editor-tools.md) and [draw mode](painting.md). The Esc keybindings panel shows each mode's keys.
 
-The editor starts in **walk mode** at the map's spawn point. The HUD shows state (mode, effects, selection, unsaved edits), not keys: press **Esc** with nothing to close and click **See keybindings** for every key, one section per mode (type to search, ←/→ change section).
+The editor starts in **walk mode** at the map's spawn point. The HUD shows state (mode, effects, selection, unsaved edits) at the top, and **key hints** at the bottom left: the keys that do something right now, in this mode, with this selection, on this map. Hold **Shift**, **Ctrl** or **Alt** to see only what that key adds. For every key press **Esc** with nothing to close and click **See keybindings** (one section per mode, type to search, ←/→ change section), or read [the key list](../docs/keys.md).
 
 | Key | Action |
 |---|---|
@@ -14,7 +14,8 @@ The editor starts in **walk mode** at the map's spawn point. The HUD shows state
 | **F** | fly with no collision: Space up, Ctrl down, Shift ×4 |
 | **Tab** | spectator mode and back |
 | **1**–**6** | toggle volumetric fog, distance fog, SSAO, SSIL, bloom, sun (relative to what the map sets) |
-| **F1** / **F2** | hide the HUD / graphics settings |
+| **F1** | the HUD with key hints → without them → hidden → back |
+| **F2** | graphics settings |
 | **F3**, **Shift+F3**, **F4** | render inspector (below) |
 | **F5** / **F6** | id panel / groups panel (below) |
 | **F9** | export the open map to `export/<map>-<stamp>/` ([export](export.md)) |
@@ -91,7 +92,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 | medium | high + half the fog steps, 4096 shadow map |
 | low | no AO, no bloom, no SSR, half the fog steps, 2048 shadow map |
 
-**Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay** and **Notes overlay**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
+**Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
 ## The view-only build
 

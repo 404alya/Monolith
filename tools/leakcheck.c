@@ -836,6 +836,15 @@ int main(int argc, char **argv)
     RUN("apply-id-remove", 1, M, "--apply-edits", T("id.txt"), "--map", T("id-models"));
     RUN("id-panel", 0, M, "--shot", T("idpanel.png"), "--view", "1", "--shot-hud", "--id-panel");
     RUN("keys-panel", 0, M, "--shot", T("keys.png"), "--view", "1", "--shot-hud", "--keys-panel", "grab");
+    // the keybindings panel searching every section (wrapped rows, headings), and the HUD's key-hint
+    // strip (keyhints.c) in edit mode with a selection and CTRL held, then F1 stepping through the HUD
+    WriteText(T("keys-search.txt"), "wait 3\npress W\npress A\npress S\npress D\nwait 3\n", false);
+    RUN("keys-panel-search", 0, M, "--shot", T("keys2.png"), "--view", "1", "--shot-hud", "--keys-panel", "",
+        "--input-script", T("keys-search.txt"));
+    WriteText(T("key-hints.txt"), "wait 3\ndown CTRL\nwait 3\nup CTRL\npress F1\nwait 2\npress F1\nwait 2\npress F1\nwait 3\n",
+              false);
+    RUN("key-hints", 0, M, "--shot", T("keyhints.png"), "--view", "1", "--map", "tests/shapes", "--shot-hud", "--key-hints",
+        "--edit-mode", "--select", "139", "--input-script", T("key-hints.txt"));
 
     // The draw panel (docs/painting.md 13.2): drawn whole and one section; clicks through the input shim (the
     // hex field typed into, a number field applied by a click on the next one, a slider, buttons)

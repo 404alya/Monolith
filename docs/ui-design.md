@@ -122,6 +122,15 @@ weight sits on the grid; bolder weights are not used.
 - **Toast** (`UiToast`): the panel with its halo, faded as a whole. A status toast (error, done)
   adds a mark bar in its colour; the text stays Outfit (sentences with paths read badly in a
   pixel face).
+- **Key-hint strip** (`keyhints.c`): bottom left, its lower edge 6 px above the map message line
+  (`H - 42`), at most two `UI_HUD_LINE` lines 2 px apart in the left half of the screen (the bottom
+  centre stays free for toasts and the help bars), each on its `UI_BACKDROP` strip: `{KEY}` caps and
+  words in `UI_TEXT`, `|` separators as in hints. It makes way (isn't drawn) for the snip, pen,
+  volume and barrier help bars and for a toast.
+- **Keybindings panel rows**: keys as caps (`UiHints`, `UI_S`) in a 260 px column, the description
+  in `UI_BODY` wrapped to the row (`UiTextWrap`; rows grow only where they wrap); a sub-heading
+  above the first row of each group in Outfit SemiBold `UI_M` `UI_INK` (the panels' group header),
+  on a 34 px band the selection doesn't cover.
 - **HUD lines** (`UiHudText`): the `UI_BACKDROP` strip, text `UI_TEXT`. The mode name (EDIT,
   DRAW, SNIP, GRAB …) and status lines (coordinator, requests, edit failures) are marks
   (`UiMark`, `UiHudMark`): Outfit with a 2 px bar in the mode or status colour. Pixelify's one

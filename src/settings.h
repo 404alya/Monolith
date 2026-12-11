@@ -19,6 +19,7 @@ typedef struct {
     bool barrierOverlay;        // spectator mode shows the barriers (O; default on); never in walk mode
     bool notesOverlay;          // spectator and edit mode show the map's notes (U; default on); never in walk mode
     bool variationOverlay;      // spectator and edit mode tint what a map's variations change (SHIFT+O; default off)
+    bool keyHints;              // the HUD's key-hint strip (F1 steps through it; default on; keyhints.c)
 } GfxSettings;
 
 // Ultra (= the map exactly), no vsync, uncapped, frame reuse on, single-sampled window:

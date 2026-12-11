@@ -30,6 +30,7 @@
 #include "idpanel.h"
 #include "groupspanel.h"
 #include "keyspanel.h"
+#include "keyhints.h"
 #include "modelpicker.h"
 #include "drawpanel.h"
 #include "varview.h"
@@ -878,6 +879,7 @@ static int Run(int argc, char **argv)
     bool pickFlag = false, shotHud = false;
     bool showBarriersFlag = false;          // --show-barriers: the barrier overlay in a --shot
     bool showNotesFlag = false;             // --show-notes: the notes overlay in a --shot
+    bool keyHintsFlag = false;              // --key-hints: the key-hint strip in a --shot --shot-hud (keyhints.c)
     bool showVariationsFlag = false;        // --show-variations: the variation overlay (SHIFT+O) in a --shot
     bool editModeFlag = false;          // --edit-mode
     const char *editIdText = NULL;      // --edit-id
@@ -1206,6 +1208,7 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--shot-hud") == 0) shotHud = true;
         else if (strcmp(a, "--show-barriers") == 0) showBarriersFlag = true;
         else if (strcmp(a, "--show-notes") == 0) showNotesFlag = true;
+        else if (strcmp(a, "--key-hints") == 0) keyHintsFlag = true;
         else if (strcmp(a, "--show-variations") == 0) showVariationsFlag = true;
         else if (strcmp(a, "--edit-mode") == 0) editModeFlag = true;
         else if (strcmp(a, "--edit-id") == 0) { NEED(1); editIdText = argv[++i]; }
@@ -2297,7 +2300,19 @@ static int Run(int argc, char **argv)
         if (toggled) ApplyEnvironment(&effects);
         offApplied = true;
         R3D_Environment *env = R3D_GetEnvironment();
-        if (!typing && IsKeyPressed(KEY_F1))    hud = !hud;
+        // F1 steps through the HUD: with the key hints, without them, hidden, and back to all of it. The
+        // hints' state is kept in the settings file (key_hints); a --shot's is its own (--key-hints)
+        if (!typing && IsKeyPressed(KEY_F1)) {
+            bool *hints = shotPath ? &keyHintsFlag : &gfx.keyHints, was = *hints;
+            if (hud && *hints) *hints = false;
+            else if (hud) hud = false;
+            else hud = *hints = true;
+            if (!shotPath && *hints != was) {
+                gfxSaved.keyHints = gfx.keyHints;
+                if (settingsSaveFile && !GfxSave(&gfxSaved, settingsSaveFile))
+                    TraceLog(LOG_WARNING, "monolith: settings could not be saved to %s", settingsSaveFile);
+            }
+        }
         // O (spectator mode): the barrier overlay on / off, kept in the settings file (barrier_overlay)
         bool shiftDown = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
         if (spec.active && !typing && !shiftDown && IsKeyPressed(KEY_O)) {
@@ -2807,7 +2822,7 @@ static int Run(int argc, char **argv)
 #undef TOGGLE_TEXT
 
                 if (spec.active) {
-                    // (no key lists here: ESC opens the keybindings, keyspanel.c)
+                    // (the keys that work now: the key-hint strip at the bottom left, keyhints.c)
                     int y = 10 + UI_HUD_LINE + 8;
                     y += VarViewDrawHud(&varView, 12, y, varShown, GetFrameTime());     // (maps with variations)
                     if (!drawing) y += DesignerDrawHud(&designer, 12, y);
@@ -2830,6 +2845,31 @@ static int Run(int argc, char **argv)
                         UiToast(MsgText(&spec.message), GetScreenWidth() / 2, GetScreenHeight() - 76, UI_XL, UI_INK, fminf(spec.messageTime, 1.0f));
                 } else if (!shotPath) {
                     LauncherDrawHud(12, 10 + UI_HUD_LINE + 4);  // finished requests also show while walking
+                }
+                // The key-hint strip (keyhints.c): the keys that work now, above the map message line;
+                // it makes way for a toast at the bottom centre (spectator messages) until it fades
+                bool toastUp = spec.active && spec.messageTime > 0.0f && !designer.promptOpen;
+                if ((shotPath ? keyHintsFlag : gfx.keyHints) && !keys.open && !keys.menu && !toastUp) {
+                    Vector3 lastEye;
+                    float lastYaw, lastPitch;
+                    KeyHintsState ks = {
+                        .spectator = spec.active, .flying = player.fly, .typing = typing, .draw = drawMode.active,
+                        .settings = panel.open, .ids = idPanel.open, .groups = groupsPanel.open, .picker = picker.open,
+                        .varList = varView.listOpen, .inspector = inspector.panelOpen, .modal = EditModeModalRunning(&edit),
+                        .barrier = designer.barrierPlace, .snip = designer.snipping, .pen = designer.pen,
+                        .volume = designer.volumeMode, .edit = edit.active,
+                        .selection = designer.selectedCount > 0, .note = designer.noteSelected >= 0,
+                        .group = designer.selectedCount > 0 && MapEditWholeGroup(designer.selected, designer.selectedCount) >= 0,
+                        .variations = VarViewHas(), .barriers = barriersShown, .notes = notesShown, .varOverlay = varShown,
+                        .requests = LauncherNewestNumber() > 0, .lastRequest = LauncherLastDone(&lastEye, &lastYaw, &lastPitch),
+                        .failedEdits = edit.ed.failedCount > 0,
+                        .volumes = designer.volumeCount > 0 && designer.activeVolume >= 0, .strokes = designer.sketchCount > 0,
+                        .draft = designer.volumeStep != VOLUME_STEP_FIRST,
+                        .gizmo = edit.active && TransformGizmoShown(&edit.modal, &designer),
+                        .hasBarriers = scene->barrierCount > 0, .hasNotes = scene->noteCount > 0,
+                    };
+                    KeyContext kc = KeyHintsContext(&ks);
+                    KeyHintsDraw(&kc, GetScreenWidth(), GetScreenHeight() - 36 - 6);
                 }
             }
             if (drawPanelShown) DrawPanelDraw(&drawPanel, &drawMode, hudBottom);

@@ -64,6 +64,8 @@ int UiMeasureBold(const char *text, int size);
 void UiText(const char *text, int x, int y, int size, Color c);
 void UiTextBold(const char *text, int x, int y, int size, Color c);
 void UiTextShadow(const char *text, int x, int y, int size, Color c);  // 1 px dark drop shadow
+// Word-wrapped to `width` px, lines lineH apart; returns the line count (draw false: only counts)
+int UiTextWrap(const char *text, int x, int y, int width, int lineH, int size, Color c, bool draw);
 
 // Rounded panel with an optional 1 px border (border.a == 0: none)
 void UiPanel(Rectangle r, Color fill, Color border);
@@ -133,6 +135,14 @@ int UiListSelected(const UiList *l);
 // rows), scroll bar and the hints footer (UiHints markup). Returns the rows that fit.
 int UiListDraw(UiList *l, Rectangle r, const char *title, int rowH, UiListDrawRow drawRow, void *user,
                const char *hints);
+// The same with rows of their own heights (the keybindings panel: wrapped text, sub-headings):
+// height(pos) gives the row at rows[pos] its height, and *headH the part of it at the top that is a
+// heading (the selection doesn't cover it); drawRow gets pos, the whole row and headH. Returns the
+// rows that fit.
+typedef int (*UiListRowHeight)(int pos, int *headH, void *user);
+typedef void (*UiListDrawVarRow)(int pos, Rectangle row, int headH, bool selected, void *user);
+int UiListDrawVar(UiList *l, Rectangle r, const char *title, UiListRowHeight height, UiListDrawVarRow drawRow, void *user,
+                  const char *hints);
 void UiListClear(UiList *l);        // empty filter, first row
 void UiListFree(UiList *l);
 

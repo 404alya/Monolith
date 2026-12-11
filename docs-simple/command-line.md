@@ -12,6 +12,7 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--quality low\|medium\|high\|ultra` | graphics preset for this run |
 | Create | `--new-map <name>` | make `maps/<name>/` (ground, default material, two viewpoints, `MAP.md`, own git repository) |
 | Check, no window | `--shot <file>` | render a picture in a hidden window (`--shot-size w h` sets the size) |
+| | `--shot-hud`, `--key-hints` | the HUD in the picture; with `--key-hints` its key hints too |
 | | `--dump-boxes <file>` | every box, and a full check of the map (exit 1 with `file:line: message` on an error) |
 | | `--dump-scene <file>`, `--dump-entities <file>` | models, lights, materials; every object with its id |
 | | `--inspect-model <file>` | bounds, meshes, materials of a model file |

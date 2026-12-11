@@ -418,6 +418,14 @@ A game that wanted a winter version of a level had to ship a second map package 
 - **The environment is left to the caller after `MS_SetVariation`** (re-apply as after a reload), because programs layer quality settings and toggles on top; R3D can't compile a shader variant without drawing, so a prebuilt set that needs a new one draws one hidden frame at load.
 - **The format version stayed 3** (new statements and optional keys); compiled maps went to version 17.
 
+## Key hints on the HUD; one key table (2026-12-11)
+
+The rule "the HUD shows state only, no key lists" (the keybindings panel behind **ESC** had every key) is reversed. The developer found that most features stayed hidden: variations (**Y**, **ALT+Y**, **SHIFT+O**), barriers (**O**, **H**), notes (**U**, **SHIFT+U**), group selection (**CTRL+LMB**), ids (**CTRL+I**), pivots (**J**) were only in the panel, so nobody found them. Now a key-hint strip at the bottom left lists the keys that work in the current mode, with the current selection and map, and with a modifier held only that modifier's keys (as Blender's status bar). Decisions:
+- **One table** (`src/keytable.c`): each row has its modes, the facts it needs or must not have, its modifier, the panel's text and the strip's words. The panel, the strip and `docs/keys.md` (written by the unit test, which fails when it is out of step) read it, so they can't drift. Draw mode keeps its own tool table (`drawkeys.c`).
+- **The panel's text was rewritten** from a survey of the input code, not the old text, which disagreed with the code in 47 places. Each row starts with a verb, holds one key (SHIFT pairs split, so the SHIFT view is exact), and the condition moved into sub-headings. The rows wrap instead of running past the panel's edge.
+- **F1 steps through the HUD** (with the hints, without them, hidden): the developer's choice over a new SHIFT+F1 toggle. The hints' state is kept in the settings file (`key_hints`).
+- **The strip stays out of the way:** it shows only in walk, spectator, edit mode and the transform modal, in the left half of the screen, and makes way for the snip / pen / volume / barrier help bars and toasts, so their images are unchanged. It is in a `--shot` only with `--key-hints`, so other HUD shots stay as they were.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `CLAUDE.md` + `.claude/skills/` + `docs/`.

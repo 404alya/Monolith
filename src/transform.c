@@ -180,6 +180,8 @@ static bool GizmoSelection(TransformModal *t, const Designer *d)
     return t->gcan;
 }
 
+bool TransformGizmoShown(TransformModal *t, const Designer *d) { return GizmoSelection(t, d); }
+
 // #endregion
 
 // ======================================================================================

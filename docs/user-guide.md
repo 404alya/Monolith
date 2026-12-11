@@ -8,7 +8,7 @@ How to walk through a map, point at things, send requests to Claude Code and fol
 
 The editor starts in **walk mode** at the map's spawn point.
 
-The HUD at the top shows what is going on (the mode, the effects, the selection, edit mode and its unsaved edits), not the keys: press **Esc** for the keybindings (the tables below have them too).
+The HUD at the top shows what is going on (the mode, the effects, the selection, edit mode and its unsaved edits). The **key hints** at the bottom left show the keys that do something right now, in this mode, with this selection and on this map: a map without variations lists no **Y**, a selection adds what you can do with it. Hold **Shift**, **Ctrl** or **Alt** and the hints show only what that key adds (**Ctrl** in edit mode: save, duplicate, id, undo …). **F1** steps through the HUD: with the hints, without them (kept in the settings file as `key_hints`), hidden, and back. Every key is in the keybindings panel (**Esc**) and in [keys.md](keys.md), in the same words.
 
 | Key | Walk mode |
 |---|---|
@@ -16,7 +16,7 @@ The HUD at the top shows what is going on (the mode, the effects, the selection,
 | F | fly (no collision): Space up, Ctrl down, Shift ×4 |
 | TAB | switch to spectator mode and back |
 | 1–6 | toggle volumetric fog, distance fog, SSAO, SSIL, bloom, sun (relative to what the map sets; they survive reloads). The HUD's top line shows each one white when on and faint when off |
-| F1 | hide / show the HUD |
+| F1 | the HUD with the key hints → without them → hidden → back |
 | F2 | graphics settings panel |
 | F3 / Shift+F3 / F4 | render inspector (spectator mode): outlines, its panel, buffer views (*Render inspector* below) |
 | F5 | id panel (spectator mode): every line with an `id` (*Id panel* below) |
@@ -310,7 +310,7 @@ These are manual edits like any other: live, undoable with Ctrl+Z, counted as un
 
 ## Graphics settings (F2)
 
-The panel has a preset selector, rows for display, shadows, ambient occlusion, fog, post-processing and performance, the editor's **Save edits** row (manual / auto, see *Editing by hand*) **Barrier overlay** row (on / off, the **O** key; see *Barriers*), **Variation overlay** row (on / off, **Shift+O**; see *Variations*) and **Notes overlay** row (on / off, the **U** key; see *Notes*), on a map with variations a **Variation** row (the one on screen; never saved), none of them a graphics setting or part of a preset, and a live frame time readout. Use the arrow keys or the mouse; values that differ from the preset are pink, with a pink bar beside them. Heavy changes (shadow map size, AO mode, fog cache, preset) take a frame to apply; a new shadow map size reloads the map (about a second, your selection is kept). Esc or F2 closes and saves.
+The panel has a preset selector, rows for display, shadows, ambient occlusion, fog, post-processing and performance, the editor's **Save edits** row (manual / auto, see *Editing by hand*) **Barrier overlay** row (on / off, the **O** key; see *Barriers*), **Variation overlay** row (on / off, **Shift+O**; see *Variations*) **Notes overlay** row (on / off, the **U** key; see *Notes*) and **Key hints** row (on / off, **F1** steps through it; see *Getting around*), on a map with variations a **Variation** row (the one on screen; never saved), none of them a graphics setting or part of a preset, and a live frame time readout. Use the arrow keys or the mouse; values that differ from the preset are pink, with a pink bar beside them. Heavy changes (shadow map size, AO mode, fog cache, preset) take a frame to apply; a new shadow map size reloads the map (about a second, your selection is kept). Esc or F2 closes and saves.
 
 **The map is the source of the look.** Every setting is relative to the map: **ultra** shows exactly what the map describes, and an effect the map turns off stays off. The one exception is **Detail distance** (display rows, x1 in every preset): small objects far from the camera, whose boxes would cover a pixel or two, are not drawn (their shadows stay). x2 keeps them twice as far, x0.5 drops them earlier, off draws everything. A map can keep a material always drawn, or give it its own distance (`draw_distance`, [map-format.md](map-format.md)).
 

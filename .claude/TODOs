@@ -28,3 +28,6 @@
 3590122334302051657 - task: overlay outline of a varied object's base place Editor overlay can't draw where a moved/resized variant object stands in variation 0: needs base records kept
 6582894066632473045 - task: share variation sets on maps with a paint layer Maps with paint build each variation in full (no shared meshes, buffers, maps): docs/variations.md Stream B
 13993084987948114473 - task: stress-test cross-set mesh copy in MakeGroupMovable Same copy path as the fixed group-mix ground bug; only the pose test pairs cover it, no load loop yet
+12468964122884189233 - bug: 5 keys act twice in one frame (CTRL+K wait, volumes) docs/code/keyhints.md, Known key collisions: none changed, the developer decides
+10599400618495710780 - bug: settings panel rows run under its footer at 1280x720 settingspanel.c: left column overlaps the footer hints at 720 px (--settings-panel --shot-size 1280 720)
+16789878451796272509 - idea: --shot-hud images differ run to run (fps in the HUD) main.c status line prints GetFPS(), settings panel its frame times: a fixed value in shots would make HUD diffs exact

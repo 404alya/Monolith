@@ -17,6 +17,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [modelpicker.md](modelpicker.md) | `src/modelpicker.c`: the model picker's list and thumbnails |
 | [idpanel.md](idpanel.md) | `src/idpanel.c`: the id panel (F5) |
 | [groupspanel.md](groupspanel.md) | `src/groupspanel.c`: the groups panel (F6) |
+| [keyhints.md](keyhints.md) | `src/keytable.c`, `src/keyhints.c`: the one key table (panel, strip, [../keys.md](../keys.md)), the context, the HUD's key-hint strip |
 | [varview.md](varview.md) | `src/varview.c`: the editor's view of a map's variations (Y, ALT+Y, SHIFT+O, the HUD line, the overlay) |
 | [classifier.md](classifier.md) | `src/classifier.c`: the AI classifier that picks a request's model |
 | [input.md](input.md) | `src/input.c`: the keyboard / mouse shim and input scripts |

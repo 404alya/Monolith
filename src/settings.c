@@ -22,6 +22,7 @@ GfxSettings GfxDefaults(void)
     s.editSave = 0;
     s.barrierOverlay = true;
     s.notesOverlay = true;
+    s.keyHints = true;
     return s;
 }
 
@@ -162,6 +163,8 @@ static const Row ROWS[] = {
       "spectator and edit mode tint what the map's variations change (SHIFT+O toggles it)", V_BOOL, OFF(variationOverlay) },
     { GFX_GROUP_EDITOR, 0, "Notes overlay", "notes_overlay", "spectator and edit mode show the map's notes (U toggles it)",
       V_BOOL, OFF(notesOverlay) },
+    { GFX_GROUP_EDITOR, 0, "Key hints", "key_hints", "the HUD lists the keys that work now, at the bottom left (F1 steps through it)",
+      V_BOOL, OFF(keyHints) },
 };
 #define ROW_COUNT ((int)(sizeof(ROWS) / sizeof(ROWS[0])))
 

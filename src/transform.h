@@ -94,6 +94,9 @@ unsigned char TransformBegin(TransformModal *t, Designer *d, TransformKind kind)
 // calls TransformEnd (the commit's MS_EditSetText has ended the preview; a refused one is undone)
 TransformResult TransformUpdate(TransformModal *t, Designer *d, Camera3D cam, EditOp *op);
 bool TransformRunning(const TransformModal *t);
+// The selection can be turned with the gizmo (a box, block or model in it; cached per selection):
+// the key hints' "gizmo shown" (keyhints.c), read-only apart from that cache
+bool TransformGizmoShown(TransformModal *t, const Designer *d);
 // After TRANSFORM_CANCELLED: why nothing was written when LMB / ENTER asked for a commit (a
 // value that changes nothing: a static sentence for cancelWhy), NULL when it was a plain cancel
 // (RMB / ESC, no value)

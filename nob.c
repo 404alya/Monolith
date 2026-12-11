@@ -1313,6 +1313,15 @@ static const UnitTest UNIT_TESTS[] = {
         .includes = (const char *[]){"src", NULL},
     },
     {
+        // the editor's key table (src/keytable.c, tests/unit/keytable_test.c; docs/code/keyhints.md): sections,
+        // modes, descriptions, hint lengths, caps vs modifier, key conflicts, and docs/keys.md made from the table
+        // (`-- --write` writes it). Plain C: needs no ./build.sh first.
+        .name = "keytable",
+        .sources = (const char *[]){"tests/unit/keytable_test.c", "src/keytable.c", NULL},
+        .includes = (const char *[]){"src", NULL},
+        .args = (const char *[]){"{root}/docs/keys.md", NULL},
+    },
+    {
         // the runtime an export ships has no map-text parser (tests/unit/export_strip_test.c: a grep for
         // the parser's names in an export's monolith_scene.c / .h). Without an extra argument the test
         // exports tests/models with build/linux/monolith into build/unit/export_strip/ itself (and checks

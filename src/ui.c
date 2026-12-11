@@ -317,17 +317,17 @@ static int MeasureFace(Face f, const char *text)
 
 static int Measure(const char *text, int size, bool bold) { return MeasureFace(GetFace(size, bold), text); }
 
-// DrawTextEx's quads (DrawTextCodepoint for each glyph); text with line breaks goes to raylib,
-// which owns the line spacing
-static void TextFace(Face f, const char *text, int x, int y, Color c)
+// DrawTextEx's quads (DrawTextCodepoint for each glyph) for the first `len` bytes (-1: all); text
+// with line breaks goes to raylib, which owns the line spacing (only whole strings have them)
+static void TextFaceN(Face f, const char *text, int len, int x, int y, Color c)
 {
-    if (f.id < 0 || strchr(text, '\n')) {
+    if (len < 0 && (f.id < 0 || strchr(text, '\n'))) {
         DrawTextEx(f.font, text, (Vector2){ (float)x, (float)y }, f.px, f.spacing, c);
         return;
     }
     const Font *F = &f.font;
     float scale = f.px / F->baseSize, pad = (float)F->glyphPadding, offsetX = 0.0f;
-    for (int i = 0; text[i]; ) {
+    for (int i = 0; text[i] && (len < 0 || i < len); ) {
         int n = 0, cp = GetCodepointNext(&text[i], &n), g = GlyphOf(&f, cp);
         i += n;
         const GlyphInfo *gl = &F->glyphs[g];
@@ -342,6 +342,7 @@ static void TextFace(Face f, const char *text, int x, int y, Color c)
     }
 }
 
+static void TextFace(Face f, const char *text, int x, int y, Color c) { TextFaceN(f, text, -1, x, y, c); }
 static void Text(const char *text, int x, int y, int size, bool bold, Color c) { TextFace(GetFace(size, bold), text, x, y, c); }
 
 int UiMeasure(const char *text, int size) { return Measure(text, size, false); }
@@ -353,6 +354,43 @@ void UiTextShadow(const char *text, int x, int y, int size, Color c)
 {
     Text(text, x + 1, y + 1, size, false, (Color){ 0, 0, 0, (unsigned char)(c.a / 2) });
     Text(text, x, y, size, false, c);
+}
+
+// Word-wraps text into lines of at most `width` px (a word longer than that gets a line of its own)
+// and draws each line (draw false: only counts them). Lines are drawn from the string itself: no
+// copy, no buffer. Returns the number of lines; lineH apart.
+int UiTextWrap(const char *text, int x, int y, int width, int lineH, int size, Color c, bool draw)
+{
+    Face f = GetFace(size, false);
+    if (f.id < 0) {     // (raylib's font: no wrapping)
+        if (draw) TextFace(f, text, x, y, c);
+        return 1;
+    }
+    int lines = 0;
+    const char *line = text;
+    while (*line) {
+        // take words while they fit; `end` is the end of the last word that fit
+        const char *p = line, *end = NULL;
+        float w = 0.0f;
+        while (*p) {
+            const char *word = p;
+            float ww = 0.0f;
+            while (*p == ' ') { ww += UiAdvance(' ', size); p++; }
+            while (*p && *p != ' ') {
+                int n = 0, cp = GetCodepointNext(p, &n);
+                ww += UiAdvance(cp, size);
+                p += n;
+            }
+            if (end && w + ww > (float)width) { p = word; break; }
+            w += ww;
+            end = p;
+        }
+        if (draw) TextFaceN(f, line, (int)(end - line), x, y + lines * lineH, c);
+        lines++;
+        line = end;
+        while (*line == ' ') line++;
+    }
+    return lines;
 }
 
 // Rounded rectangle (filled, or its 1 px outline) as a nine-slice: corner quarters from a
@@ -668,9 +706,26 @@ int UiListSelected(const UiList *l)
     return l->rows && l->sel >= 0 && l->sel < l->rowCount ? l->rows[l->sel] : -1;
 }
 
-int UiListDraw(UiList *l, Rectangle r, const char *title, int rowH, UiListDrawRow drawRow, void *user, const char *hints)
+// The rows of UiListDraw / UiListDrawVar: fixed (rowH) or each its own (height, with a heading
+// band of headH px above the row that the selection doesn't cover)
+typedef struct {
+    int rowH;
+    UiListRowHeight height;
+    UiListDrawRow drawRow;
+    UiListDrawVarRow drawVarRow;
+    void *user;
+} ListRows;
+
+static int RowH(const ListRows *rows, int pos, int *headH)
 {
-    if (rowH < 1) rowH = 24;
+    *headH = 0;
+    if (!rows->height) return rows->rowH;
+    int h = rows->height(pos, headH, rows->user);
+    return h > 0 ? h : 1;
+}
+
+static int ListDraw(UiList *l, Rectangle r, const char *title, const ListRows *rows, const char *hints)
+{
     int x = (int)r.x, y = (int)r.y, w = (int)r.width, h = (int)r.height;
     UiSheet(r);
     int tx = x + LIST_PAD, inner = w - 2 * LIST_PAD;
@@ -690,32 +745,58 @@ int UiListDraw(UiList *l, Rectangle r, const char *title, int rowH, UiListDrawRo
     if (fmod(GetTime(), 1.0) < 0.6) DrawRectangle(tx + 10 + fw + 1, fy + 2, 2, UiLineHeight(UI_M) - 4, UI_HOT);
 
     // Rows: keep the selection visible
-    int top = (int)field.y + LIST_FIELD_H + 10, bottom = y + h - LIST_FOOTER_H - 6;
-    int visible = (bottom - top) / rowH;
-    if (visible < 1) visible = 1;
-    if (l->sel < l->scroll) l->scroll = l->sel;
-    if (l->sel >= l->scroll + visible) l->scroll = l->sel - visible + 1;
-    if (l->scroll > l->rowCount - visible) l->scroll = l->rowCount - visible;
-    if (l->scroll < 0) l->scroll = 0;
+    int top = (int)field.y + LIST_FIELD_H + 10, bottom = y + h - LIST_FOOTER_H - 6, avail = bottom - top;
+    int visible, head;
+    if (!rows->height) {
+        visible = avail / rows->rowH;
+        if (visible < 1) visible = 1;
+        if (l->sel < l->scroll) l->scroll = l->sel;
+        if (l->sel >= l->scroll + visible) l->scroll = l->sel - visible + 1;
+        if (l->scroll > l->rowCount - visible) l->scroll = l->rowCount - visible;
+        if (l->scroll < 0) l->scroll = 0;
+    } else {
+        // Variable heights: the last scroll position is the first row from which the rest fits
+        int maxScroll = l->rowCount, used = 0;
+        while (maxScroll > 0 && used + RowH(rows, maxScroll - 1, &head) <= avail) used += RowH(rows, --maxScroll, &head);
+        if (l->sel < l->scroll) l->scroll = l->sel;
+        for (;;) {      // scroll down until the selected row fits
+            int sum = 0;
+            for (int i = l->scroll; i <= l->sel && i < l->rowCount; i++) sum += RowH(rows, i, &head);
+            if (sum <= avail || l->scroll >= l->sel) break;
+            l->scroll++;
+        }
+        if (l->scroll > maxScroll) l->scroll = maxScroll;
+        if (l->scroll < 0) l->scroll = 0;
+        visible = 0;
+        for (int i = l->scroll, sum = 0; i < l->rowCount; i++) {
+            sum += RowH(rows, i, &head);
+            if (sum > avail && visible > 0) break;
+            visible++;
+        }
+        if (visible < 1) visible = 1;
+    }
     bool bar = l->rowCount > visible;
     int rowW = inner - (bar ? 10 : 0);
-    for (int k = 0; k < visible && l->scroll + k < l->rowCount; k++) {
-        int i = l->scroll + k;
-        Rectangle row = { (float)tx, (float)(top + k * rowH), (float)rowW, (float)rowH };
+    for (int k = 0, ry = top; k < visible && l->scroll + k < l->rowCount; k++) {
+        int i = l->scroll + k, rh = RowH(rows, i, &head);
+        Rectangle row = { (float)tx, (float)ry, (float)rowW, (float)rh };
         bool sel = i == l->sel;
         if (sel) {
-            // square-edged, with the 2 px bar of a mark in white
-            DrawRectangleRec(row, UI_ROW);
-            DrawRectangle(tx, (int)row.y, 2, rowH, UI_HOT);
+            // square-edged, with the 2 px bar of a mark in white (below a heading band)
+            DrawRectangle(tx, ry + head, rowW, rh - head, UI_ROW);
+            DrawRectangle(tx, ry + head, 2, rh - head, UI_HOT);
         }
-        drawRow(l->rows[i], row, sel, user);
+        if (rows->drawVarRow) rows->drawVarRow(i, row, head, sel, rows->user);
+        else rows->drawRow(l->rows[i], row, sel, rows->user);
+        ry += rh;
     }
+    int firstH = rows->height ? 26 : rows->rowH;
     if (l->rowCount == 0)
-        UiText(l->filterLen > 0 ? "nothing matches the filter" : "nothing to list", tx + 10, top + (rowH - UiLineHeight(UI_M)) / 2,
+        UiText(l->filterLen > 0 ? "nothing matches the filter" : "nothing to list", tx + 10, top + (firstH - UiLineHeight(UI_M)) / 2,
                UI_M, UI_DIM);
     if (bar) {
         // a thin track and a thumb of the visible share
-        int trackH = visible * rowH;
+        int trackH = rows->height ? avail : visible * rows->rowH;
         int thumbH = trackH * visible / l->rowCount;
         if (thumbH < 12) thumbH = 12;
         int thumbY = top + (trackH - thumbH) * l->scroll / (l->rowCount - visible);
@@ -727,6 +808,19 @@ int UiListDraw(UiList *l, Rectangle r, const char *title, int rowH, UiListDrawRo
     DrawRectangle(tx, footY, inner, 1, UI_LINE);
     if (hints) UiHints(hints, tx, footY + (LIST_FOOTER_H - UiLineHeight(UI_XS)) / 2, UI_XS, UI_DIM);
     return visible;
+}
+
+int UiListDraw(UiList *l, Rectangle r, const char *title, int rowH, UiListDrawRow drawRow, void *user, const char *hints)
+{
+    ListRows rows = { .rowH = rowH < 1 ? 24 : rowH, .drawRow = drawRow, .user = user };
+    return ListDraw(l, r, title, &rows, hints);
+}
+
+int UiListDrawVar(UiList *l, Rectangle r, const char *title, UiListRowHeight height, UiListDrawVarRow drawRow, void *user,
+                  const char *hints)
+{
+    ListRows rows = { .height = height, .drawVarRow = drawRow, .user = user };
+    return ListDraw(l, r, title, &rows, hints);
 }
 
 void UiListClear(UiList *l)

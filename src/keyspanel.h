@@ -1,6 +1,7 @@
 // The keybindings panel: every key of the editor, one section per mode (walking, spectator and
 // selection, requests, snip and volumes, edit mode, grab / rotate / scale, panels), reached
-// through the ESC menu (keyspanel.c). The HUD lists no keys itself.
+// through the ESC menu (keyspanel.c), from the key table (keytable.c); the HUD's key-hint strip
+// (keyhints.c) lists the keys that work now.
 #ifndef MONOLITH_KEYSPANEL_H
 #define MONOLITH_KEYSPANEL_H
 
@@ -14,7 +15,8 @@ typedef struct {
     int section;                // shown while nothing is typed
     int freezeFrames;           // editor keys and camera stay frozen this many frames after closing
     UiList list;
-    int visibleRows;            // the panel's rows (UiListDraw), for PGUP / PGDN
+    int visibleRows;            // the panel's rows (UiListDrawVar), for PGUP / PGDN
+    int textW;                  // the descriptions' wrap width (px; set each draw)
     Rectangle button;           // the menu's button (last draw), for the mouse
 } KeysPanel;
 

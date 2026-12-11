@@ -32,6 +32,10 @@ The launcher (`launcher.c`) is not in that build.
 
 ## Controls
 
+Every key, in the words people read, is one table: `src/keytable.c` ([keyhints.md](keyhints.md)), which the keybindings panel (ESC), the HUD's key-hint strip and [../keys.md](../keys.md) (made from it by `./build.sh test keytable -- --write`) all read. The tables below are the code's reference: where they and the table disagree, the code decides.
+
+**Key-hint strip** (`keyhints.c`): at the bottom left of the HUD, above the map message line, at most two lines in the left half of the screen, the keys that work in this frame's mode (walk, spectator, edit mode, the transform modal) with the current selection and map (`KeyHintsContext`: one mode, facts, the modifiers held); with SHIFT, CTRL or ALT held only that modifier's keys. It is not drawn while typing, in a panel, in draw mode, in snip / volume mode or barrier placement (their help bars), while a spectator toast is up, or with the keybindings menu open. Its state is `gfx.keyHints` (settings `key_hints`, default on); in a `--shot` only with `--key-hints`.
+
 | Key | Action |
 |---|---|
 | WASD / mouse | walk & look |
@@ -39,7 +43,7 @@ The launcher (`launcher.c`) is not in that build.
 | SPACE | jump |
 | F | toggle fly (noclip) |
 | 1..6 | toggle effects (volumetric fog, fog, SSAO, SSIL, bloom, sun): each key flips that effect relative to the map's setting; flips survive hot reloads |
-| F1 | toggle HUD (also hides the crosshair and selection overlay) |
+| F1 | steps through the HUD: with the key hints → without them (saves `key_hints`) → hidden (also hides the crosshair and selection overlay) → all of it again; in a `--shot` the hints' state is the run's own (`--key-hints`) |
 | F2 | graphics settings panel (see below) |
 | F3 | render inspector (see below) |
 | SHIFT+F3 | the inspector panel (see below) |
@@ -63,7 +67,7 @@ The launcher (`launcher.c`) is not in that build.
 
 **F5, the id panel** (spectator mode; `idpanel.c`): every `id N` line of the map (id, line, kind, objects, file or material, group; on a map with variations a column naming the variations that change the line and how). Type to filter, UP/DOWN select, ENTER fly there and select, DELETE remove the id prefix (the objects stay), SHIFT+DELETE remove the objects, CTRL+I id for the selection's line, ESC / F5 close. Edits are live and undoable (CTRL+S saves). It takes the keys while open.
 
-**ESC menu:** with nothing to close, ESC shows the menu with one "See keybindings" button. ENTER or a click opens the keybindings panel (`keyspanel.c`): one section per mode, LEFT / RIGHT or a tab change the section, typing searches all of them, ESC / F1 close. The HUD shows state only, no key lists.
+**ESC menu:** with nothing to close, ESC shows the menu with one "See keybindings" button. ENTER or a click opens the keybindings panel (`keyspanel.c`): one section per mode with sub-headings for the state a key needs, the keys as caps and the descriptions wrapped (`UiListDrawVar`, `UiTextWrap`); LEFT / RIGHT or a tab change the section, typing searches all of them (keys, text, sub-headings, strip words and each row's extra search words), ESC / F1 close. The HUD's key-hint strip lists the keys that work now (above).
 
 **Reload line:** the HUD's bottom line shows "map reloaded (N boxes)" after an edit to any file of the map package (map, shaders, textures), or the error (`file:line: message`) in red while the package is broken (the old map stays loaded).
 
@@ -251,6 +255,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--show-barriers` | with `--shot`: the barrier overlay in the shot (and barriers pickable); without it no shot shows barriers |
 | `--show-variations` | with `--shot`: the variation overlay (SHIFT+O; `varview.c`) in the shot, and absent objects pickable; its label and legend with `--shot-hud`. SHIFT+O in an `--input-script` toggles it. Nothing on a map without variations |
 | `--show-notes` | with `--shot`: the notes overlay in the shot (and notes clickable in edit mode); without it no shot shows notes |
+| `--key-hints` | with `--shot --shot-hud`: the HUD's key-hint strip (`keyhints.c`) in the shot; without it no shot shows it, so other HUD shots stay as they were. F1 in an `--input-script` steps through it |
 
 ### Graphics settings
 
