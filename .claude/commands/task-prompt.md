@@ -11,12 +11,14 @@ Read `CLAUDE.md` and the `large-engine-work` skill (`.claude/skills/large-engine
 
 **Always store the draft in a file** as well: write it (Markdown, exactly the text shown) to `/tmp/monolith-task-prompts/<YYYY-MM-DD>_<short-slug>.md` (create the folder when missing; a revised draft of the same task updates that same file in place, never a new `…-v2.md`; never delete one) and give the developer the full path. The file is a hand-off copy outside the repo, not an instruction file.
 
+**The time estimate is part of the draft** (the developer, 2026-12-11: they want it before the round starts). Once the draft file is written, run the **`time-estimator` subagent** (`Agent` with `subagent_type: "time-estimator"`, in the background while you show the draft) with the draft file's path and the plan it names (phases, agents, how often each check runs). It reads `.claude/skills/time-estimation/rounds.md` itself. Add its table as the draft's **last section, *Time estimate***, both in the file and in what you show: the date, its table (step, minutes, tool waits, basis, with *guess* where no measured row exists), the decision points, the total, the leaner and faster plans and the biggest uncertainty. When a revised draft changes its phases, agents or checks, run the estimator again and replace the section; a change of wording only keeps it. `/simple-task-prompt` drafts get no estimate.
+
 A task prompt for a new round only needs what is new; the `large-engine-work` skill, the hard rules (`CLAUDE.md`), the other skills and the documentation (`docs/`) are already the agent's knowledge. A good task prompt has:
 
 1. **Goal**: what the developer wants, as numbered outcomes, and why.
 2. **Scope**: what may change (files, R3D, a map's look: normally not) and what must not.
 3. **Phases** with their own "verify" step, in dependency order; the interfaces the phases share.
-4. **Agents** (if wanted): the suggested split and which streams must be sequential. The session that runs the prompt starts with the `time-estimator` subagent (the `time-estimation` skill); the prompt needn't ask for an estimate, only name the plan precisely enough to estimate (phases, how often each check runs).
+4. **Agents** (if wanted): the suggested split and which streams must be sequential. Name the plan precisely enough to estimate (phases, how often each check runs): the estimate is made from it while drafting (above) and becomes the prompt's last section, *Time estimate*. The session that runs the prompt shows that section with its plan and doesn't run the estimator again; it records the real times at the end (the `time-estimation` skill).
 5. **Done**: the deliverables and the evidence that proves each (shots, dumps, benches, leak check).
 6. **The developer's calls**: which choices to make with a default and report, and which to ask about.
 

@@ -1377,6 +1377,16 @@ static const UnitTest UNIT_TESTS[] = {
         .args = (const char *[]){"{root}", "{out}", NULL},
     },
     {
+        // the edit-script command move-to-file (tests/unit/move_to_file_test.c; docs/code/mapedit.md
+        // "move-to-file"): each tests/move-to-file-cases/<name>.edits with --apply-edits on a fresh copy of
+        // tests/move-to-file (in a new folder under /tmp), the map-text files against the whole files of
+        // tests/move-to-file-cases/<name>/. Plain C + libc; needs build/linux/monolith
+        .name = "move_to_file",
+        .sources = (const char *[]){"tests/unit/move_to_file_test.c", NULL},
+        .game = true,
+        .args = (const char *[]){"{root}", NULL},
+    },
+    {
         // tools/run-sh.c: every rule of its table through --check, -c's exit codes / stdin / signals, the
         // benchmark lock, the hook's JSON answers
         .name = "run_sh",

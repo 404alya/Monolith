@@ -1,0 +1,4 @@
+# The comment above a note inside the block stays with the note; the blank line after the note (between
+# two moved lines) and the comment above id 14 go
+select group "docks"
+move-to-file "parts/docks.map"

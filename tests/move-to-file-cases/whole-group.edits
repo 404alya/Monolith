@@ -1,0 +1,4 @@
+# A whole group with a comment block (two lines, one indented) directly above its `group` line: the
+# block goes in front of `group "rocks"` in the new part; the comment inside the group stays
+select group "rocks"
+move-to-file "parts/rocks.map"

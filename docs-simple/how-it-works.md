@@ -38,6 +38,8 @@ Panels (F2 to F6) show settings, inspectors, ids and groups. The editor runs on 
 
 **Every request is a commit.** When a request finishes, the queue commits the change in the map package's own git repository: `<slug>: <summary>`, with the request id and its final state. The bundle also gets `map.patch`, the same change as a file. To take a change back, `git revert` that commit in the package. Edits you made by hand before the request are committed first. Without git or a git identity nothing is committed, and the change simply stays in the package. A package that lives inside another git repository gets only a `map.patch`.
 
+**Large maps are split by themselves.** When a request finishes on a map whose text file has grown over 1 500 lines, the coordinator queues an *organize* request for that map and says so in one line (`Organizing maps/<name>: …`). A helper agent moves whole areas of the map into files under `parts/`, proves that the map is exactly the same (box list, every viewpoint shot pixel for pixel), and notes in `MAP.md` which file holds which groups. It runs like any request, so **Ctrl+K** cancels it, and it is one commit in the map's repository. `MONOLITH_ORGANIZE_LINES=<n>` changes the limit (`0` turns it off), and a file named `.organize-off` in a map package keeps that map as it is.
+
 **Usage limit.** When your Claude account reaches its limit, requests wait until it resets, or continue on a second account you named in `MONOLITH_CLAUDE_FALLBACK` ([command line](command-line.md)).
 
 ## The guard rails

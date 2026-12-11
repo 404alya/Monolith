@@ -1,0 +1,7 @@
+# Three blocks in a row in one call: the blank lines between them go with them (the part keeps the
+# paragraphs, the main file keeps no run of blank lines); the `group` line's end-of-line comment goes
+# with the `group` line written in the part
+select group "run a"
+also group "run b"
+also group "run c"
+move-to-file "parts/run.map"

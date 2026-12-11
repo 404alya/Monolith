@@ -1,0 +1,4 @@
+monolith 3
+group "docks"
+use "stone"
+id 14 box 2 0 24 3 1 25

@@ -1,0 +1,12 @@
+monolith 3
+# The piers: a group with comments and blank lines inside its block
+group "piers"
+# the first pier
+id 9 box 0 0 20 1 1 21
+id 10 box 2 0 20 3 1 21
+
+  # the second pier (indented, then a use line)
+use "stone"
+id 11 box 4 0 20 5 1 21
+# the last pier
+id 12 box 6 0 20 7 1 21

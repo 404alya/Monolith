@@ -1,0 +1,5 @@
+monolith 3
+# right after the rocks' last line: directly above "posts", so it goes with them
+id 20 group "posts"
+id 4 box 0 0 4 1 2 5
+id 5 box 2 0 4 3 2 5

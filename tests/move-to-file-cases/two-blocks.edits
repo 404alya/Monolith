@@ -1,0 +1,6 @@
+# Two calls into one existing part, each with a group whose comments go: the second group's comments go
+# in front of its own `group` line, after the first group's lines
+select group "rocks"
+move-to-file "parts/stuff.map"
+select group "posts"
+move-to-file "parts/stuff.map"

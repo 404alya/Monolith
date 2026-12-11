@@ -17,6 +17,7 @@ The workflows are project skills in `.claude/skills/<name>/SKILL.md`. They load 
 |---|---|
 | `map-request` | a request bundle `requests/<id>/request.md`; its first section lists the files to read before any edit |
 | `map-editing` | any change to a map package, by hand or for a request: rules and verification |
+| `organize-map` | an organize request (`"kind": "organize"`), or splitting a map into parts by area: `move-to-file`, the identity proof, `MAP.md` |
 | `new-map` | creating a new map package: `/new-map <name> [description]` |
 | `migrate-map` | a map whose format is older than this monolith: `/migrate-map <package>` rewrites it to the current format, proven against a build of the last reader |
 | `assets-and-licences` | a model or texture: sources, licences, download, Blender, `ASSETS.md`, restyling |
@@ -28,7 +29,7 @@ The workflows are project skills in `.claude/skills/<name>/SKILL.md`. They load 
 | `delegated-perf-work` | a performance investigation or optimisation handed to subagents (models, phases, briefs, checks) |
 | `leak-check` | `build/tools/leakcheck`, after every code change |
 | `large-engine-work` | engine work across modules or with several agents; `/task-prompt` drafts a task prompt |
-| `time-estimation` | when a task prompt or any multi-step task starts: run the `time-estimator` subagent, show its estimate; record the real times at the end |
+| `time-estimation` | when a task prompt or any multi-step task starts: show the prompt's *Time estimate* (`/task-prompt` makes it), or run the `time-estimator` subagent when there is none; record the real times at the end |
 | `project-history` | why something is built the way it is, before changing a rule or design; old bundles or notes naming files that no longer exist |
 | `coordinator` | only if your start prompt says you are the request coordinator (Read its file; it can't be loaded with the Skill tool) |
 
@@ -48,6 +49,6 @@ The workflows are project skills in `.claude/skills/<name>/SKILL.md`. They load 
 
 **`.slop/` is not project content:** it holds markers written by the developer's slop.nvim editor extension (`.slop/<path>.slop` mirrors a repo file). Don't read, search, edit or reason about it; leave its changes out of your own diffs and summaries. Every commit includes them: run `git add .slop` before each commit, without asking.
 
-**Paths written into bundles** (`CLAUDE.md`, `.claude/skills/map-request/SKILL.md` and its section 3, `coordinator`) are named in `src/launcher.c`: change those strings whenever such a file moves.
+**Paths written into bundles** (`CLAUDE.md`, `.claude/skills/map-request/SKILL.md` and its section 3, `coordinator`) are named in `src/launcher.c` (an organize bundle's, `.claude/skills/organize-map/SKILL.md`, in `tools/request-queue.c`): change those strings whenever such a file moves.
 
 **Keep this file short and map-agnostic:** it is loaded into every session. Rules go here only if every session needs them. Workflows, lessons and AI-facing reference go into a skill (or a file in its folder); `README.md`, `docs/` (the complete reference, for sessions and for people who want every detail) and `docs-simple/` (the short pages for people) describe the software: keep instructions to Claude out of all three. Measurements go into `.claude/skills/benchmarking/measurements.md`. Never name a map in this file or in a skill's rules: say "every map in `maps/`"; anything about one map goes into that map's `MAP.md`. Facts, measurements and history may say which map they come from. Project knowledge goes into the repo, not into a personal memory: teammates don't have yours. Machine-specific settings (tool paths such as `BLENDER`) go into your own gitignored `.claude/settings.local.json` (`"env": {…}`).

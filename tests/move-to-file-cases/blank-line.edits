@@ -1,0 +1,3 @@
+# A comment separated from its group by a blank line stays in the main file
+select group "crates"
+move-to-file "parts/crates.map"

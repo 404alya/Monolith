@@ -21,6 +21,7 @@ It applies the scheduling rules of the coordinator skill (`.claude/skills/coordi
 - A queued request starts only if no claimed request uses the same map package, and an older queued one on that package goes first.
 - A code request runs alone: it starts only when nothing else runs, and while it waits or runs nothing newer starts.
 - At most 3 run at once.
+- After every `finish <id> done` (a worker's `result.md`), the organize step ([request-queue.md §5a](../request-queue.md#5a-organize-requests-map-files-that-grow-too-large)): `request-queue organize <id>`, which makes an organize bundle when a map-text file of the package grew over the limit and checks on its own that the bundle is done and not itself an organize bundle. Never after a cancel. The organize bundle is then scheduled like any bundle of its package (it is queued, its `package=` is the package's); its "work" is the same as an edit bundle's (its prompt has no marker).
 
 These rules are kept in step with the skill (the `large-engine-work` skill, §5): when the skill's rules change, this program changes with them.
 
@@ -46,6 +47,8 @@ HH:MM:SS.mmm stub-coordinator: --settings <json>          (only when it was give
 (request-queue start's own output)
 HH:MM:SS.mmm start <id> <package>[ [code]]
 HH:MM:SS.mmm end <id>
+HH:MM:SS.mmm organize <id>: organize: <new-id> <package> | organize: not needed (<why>)   (after every end)
+HH:MM:SS.mmm Organizing <package>: <n> file(s) over <limit> lines (CTRL+K to cancel).   (when it made one)
 HH:MM:SS.mmm cancelled <id>[ (queued)]
 HH:MM:SS.mmm wait <id> (code request: waits until it is alone)
 HH:MM:SS.mmm stub-coordinator: usage limit reached (account <label>)

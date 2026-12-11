@@ -1,0 +1,6 @@
+# The same into a part that is in `use "stone"` already, so no `use` line is written for id 15: the
+# comment goes in front of id 15 as a comment line
+select id 11
+move-to-file "parts/yard.map"
+select group "yard"
+move-to-file "parts/yard.map"

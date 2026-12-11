@@ -1,0 +1,3 @@
+# A partly moved group: its `group` line stays, so the comment and the blank line above id 14 stay too
+select id 14
+move-to-file "parts/docks.map"

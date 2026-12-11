@@ -1,0 +1,5 @@
+monolith 3
+# the second "crates" block
+group "crates"
+id 6 box 0 0 8 1 1 9
+id 8 box 0 0 16 1 1 17

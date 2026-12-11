@@ -1,0 +1,9 @@
+monolith 3
+# The rocks: three stones by the path
+  # (an indented second line)
+group "rocks"
+use "stone"
+id 1 box 0 0 0 1 1 1
+id 2 box 2 0 0 3 1 1
+# inside the group: stays
+id 3 box 4 0 0 5 1 1

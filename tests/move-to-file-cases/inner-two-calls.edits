@@ -1,0 +1,10 @@
+# A group moved in two calls: the first (id 11 only) leaves the group, so the indented comment and the
+# blank line above id 11 stay; the second removes the `group` line and takes the comments and blank
+# lines before the lines it moves. The indented comment, whose line moved in the first call, now comes
+# before the note's comment and the note: it stays
+select id 11
+move-to-file "parts/piers.map"
+select id 9
+also id 10
+also id 12
+move-to-file "parts/piers.map"

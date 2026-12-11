@@ -680,6 +680,133 @@ static bool LockHeld(void)
 
 // #endregion
 
+// #region Organize requests (docs/request-queue.md section 5a)
+
+// Appends `count` lines to a map-text file: `groups` group statements (the first line, then evenly spread), the
+// rest boxes (valid map text, so an editor can load it).
+static void AppendMapLines(const char *path, long count, long groups)
+{
+    FILE *f = fopen(path, "ab");
+    if (!f) {
+        Bad("can't write %s: %s", path, strerror(errno));
+        return;
+    }
+    long every = groups > 0 ? count / groups : 0;
+    for (long i = 0; i < count; i++) {
+        if (groups > 0 && every > 0 && i % every == 0 && i / every < groups) fprintf(f, "group \"g%ld\"\n", i / every);
+        else fprintf(f, "box %ld 0 0 %ld 1 1\n", i, i + 1);
+    }
+    if (fclose(f) != 0) ToolErr("%s: %s", path, strerror(errno));
+}
+
+// A scratch package <scratch>/<name> for the organize cases: <name>.map with `mainLines` lines in all (the
+// format line, an import line when there is a part, then AppendMapLines with `mainGroups` groups) and, when
+// partLines > 0, parts/part.map with `partLines` lines (`partGroups` groups). Returns its path (heap string).
+static char *OrganizePackage(const char *name, long mainLines, long mainGroups, long partLines, long partGroups)
+{
+    char *dir = strdup(nob_temp_sprintf("%s/%s", gT, name));
+    ToolMkdirP(nob_temp_sprintf("%s/parts", dir));
+    const char *main = nob_temp_sprintf("%s/%s.map", dir, name);
+    char *mainPath = strdup(main);
+    AppendLine(mainPath, "monolith 3");
+    long header = 1;
+    if (partLines > 0) {
+        AppendLine(mainPath, "import \"parts/part.map\"");
+        header++;
+        const char *part = nob_temp_sprintf("%s/parts/part.map", dir);
+        char *partPath = strdup(part);
+        AppendLine(partPath, "monolith 3");
+        AppendMapLines(partPath, partLines - 1, partGroups);
+        free(partPath);
+    }
+    AppendMapLines(mainPath, mainLines - header, mainGroups);
+    free(mainPath);
+    return dir;
+}
+
+// Runs request-queue with the words (NULL-terminated) and returns its stdout and stderr (heap string); the same
+// text is appended to <scratch>/queue-direct.out.
+static char *QueueOut(const char *first, ...)
+{
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, ToolProgram("request-queue"));
+    va_list ap;
+    va_start(ap, first);
+    for (const char *a = first; a; a = va_arg(ap, const char *)) nob_cmd_append(&cmd, a);
+    va_end(ap);
+    Nob_String_Builder out = {0};
+    ToolCapture(&cmd, &out, (ToolIo){.errToOut = true});
+    nob_cmd_free(cmd);
+    nob_sb_append_null(&out);
+    AppendLine(nob_temp_sprintf("%s/queue-direct.out", gT), out.items);
+    return out.items;
+}
+
+// The last line of a text that starts with `prefix` (heap string; "" when none).
+static char *LastLineWith(const char *text, const char *prefix)
+{
+    Search s = {prefix, StartsWith, NULL, true};
+    EachLine(text, SearchLine, &s);
+    return s.found ? s.found : strdup("");
+}
+
+// A bundle finished by hand on the package (no claim, no coordinator): MakeBundle, then `finish <id> done` with a
+// result.md, or `finish <id> failed|cancelled`.
+static void FinishedBundle(const char *id, const char *pkg, const char *state)
+{
+    MakeBundle(id, pkg);
+    if (strcmp(state, "done") == 0) AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, id), "Stub result");
+    QueueT("finish", id, state, NULL);
+}
+
+// The organize bundles in the requests folder: folders whose request.json has the line `  "kind": "organize",`.
+static int CountOrganize(void)
+{
+    int n = 0;
+    DIR *d = opendir(gR);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        n += FileHas(nob_temp_sprintf("%s/%s/request.json", gR, e->d_name), Exactly, "  \"kind\": \"organize\",");
+    }
+    if (d && closedir(d) != 0) ToolErr("%s: %s", gR, strerror(errno));
+    return n;
+}
+
+// `organize <id>` after a finished bundle: checks that its answer is exactly `want` (and, when `size` isn't NULL,
+// that the output has that size line) and that the number of organize bundles is `count` afterwards.
+static void OrganizeExpect(const char *id, const char *want, const char *size, int count, const char *what)
+{
+    char *out = QueueOut("organize", id, NULL);
+    char *last = LastLineWith(out, "organize: ");
+    int n = CountOrganize();
+    bool sized = !size || strstr(out, size) != NULL;
+    if (strcmp(last, want) == 0 && sized && n == count) Ok("%s: \"%s\"", what, last);
+    else Bad("%s: \"%s\" (want \"%s\"%s), %d organize bundle(s) (want %d)", what, last, want, sized ? "" : ", a size line missing", n, count);
+    free(last);
+    free(out);
+}
+
+// Whether a file parses as JSON: python3's json module when python3 is in PATH (run with -I, the file as an
+// argument), else only the outer braces and the organize line (no python3: a plain check, said in the output).
+static bool JsonParses(const char *path, bool *strict)
+{
+    *strict = ToolInPath("python3");
+    if (*strict) {
+        Nob_Cmd cmd = {0};
+        nob_cmd_append(&cmd, "python3", "-I", "-c", "import json,sys; json.load(open(sys.argv[1], encoding='utf-8'))", path);
+        int status = ToolRun(&cmd, (ToolIo){.out = "/dev/null", .err = "/dev/null"});
+        nob_cmd_free(cmd);
+        return status == 0;
+    }
+    char *text = Slurp(path);
+    size_t len = strlen(text);
+    bool ok = len > 2 && text[0] == '{' && strcmp(text + len - 2, "}\n") == 0;
+    free(text);
+    return ok;
+}
+
+// #endregion
+
 // #region main
 
 // Sets an environment variable for one call (the script's `VAR=value Submit ...`), remembering the old
@@ -1727,6 +1854,234 @@ int main(int argc, char **argv)
         RestoreEnv(cm);
         RestoreEnv(co);
         RestoreEnv(rd);
+        free((char *)gR);
+        gR = R1;
+    }
+
+    // 11. organize requests (docs/request-queue.md section 5a): run directly on hand-finished bundles, then end to
+    // end with the stub coordinator and an editor that picks the organize bundle up and cancels it (CTRL+K n)
+    Echo("11. organize requests: one organize bundle for a map-text file over the limit after a finished request");
+    {
+        const char *R1 = gR;
+        gR = strdup(nob_temp_sprintf("%s/requests-organize", gT));
+        ToolMkdirP(gR);
+        SavedEnv rd = SetEnvFor("MONOLITH_REQUESTS_DIR", gR);
+        SavedEnv ol = SetEnvFor("MONOLITH_ORGANIZE_LINES", "");
+        unsetenv("MONOLITH_ORGANIZE_LINES");  // (the default, 1500)
+        // the whole stub environment for the editor runs of this section: the stub classifier answers "default"
+        SavedEnv cl = SetEnvFor("MONOLITH_CLASSIFIER", ToolProgram("stub-classifier"));
+        SavedEnv cm = SetEnvFor("MONOLITH_STUB_CLASSIFIER", "default");
+        SavedEnv cg = SetEnvFor("MONOLITH_STUB_CLASSIFIER_LOG", nob_temp_sprintf("%s/classifier-organize.log", gT));
+
+        // over the limit: 1600 lines, 2 groups; a finished request makes exactly one organize bundle
+        char *O = OrganizePackage("org_over", 1600, 2, 0, 0);
+        const char *ORel = O + rootLen;
+        FinishedBundle("2026-01-01_000001_org-x1", O, "done");
+        char *out = QueueOut("organize", "2026-01-01_000001_org-x1", NULL);
+        char *last = LastLineWith(out, "organize: ");
+        char *org = NULL;
+        if (strncmp(last, "organize: ", 10) == 0 && strncmp(last, "organize: not needed", 20) != 0) {
+            org = strndup(last + 10, strcspn(last + 10, " "));
+        }
+        bool shape = org && strcmp(last + 10 + strlen(org), nob_temp_sprintf(" %s", ORel)) == 0 &&
+                     strstr(org, "_organize-org_over") && strstr(out, "size org_over.map lines=1600 groups=2 over=yes\n");
+        if (shape && CountOrganize() == 1) Ok("over the limit: \"%s\", one size line, one organize bundle", last);
+        else Bad("over the limit: \"%s\", %d organize bundle(s) (see queue-direct.out)", last, CountOrganize());
+        free(last);
+        free(out);
+        const char *orgId = org ? org : "none";
+        {
+            // the bundle: request.json parses, has the kind line, after and the files; request.md; state queued last
+            const char *json = nob_temp_sprintf("%s/%s/request.json", gR, orgId);
+            char *jsonPath = strdup(json);
+            bool strict;
+            bool parses = JsonParses(jsonPath, &strict);
+            bool keys = FileHas(jsonPath, Exactly, "  \"kind\": \"organize\",") &&
+                        FileHas(jsonPath, Exactly, "  \"after\": \"2026-01-01_000001_org-x1\",") &&
+                        FileHas(jsonPath, Contains, "\"organize\": { \"limit\": 1500, \"files\": [ { \"path\": \"org_over.map\", \"lines\": 1600, \"groups\": 2, \"over\": true } ] }") &&
+                        FileHas(jsonPath, Exactly, "  \"slug\": \"organize-org_over\",") &&
+                        FileHas(jsonPath, Exactly, nob_temp_sprintf("    \"package\": \"%s\"", O));
+            bool md = FileHas(nob_temp_sprintf("%s/%s/request.md", gR, orgId), Contains, ".claude/skills/organize-map/SKILL.md") &&
+                      FileHas(nob_temp_sprintf("%s/%s/request.md", gR, orgId), Contains, "org_over.map  lines=1600 groups=2 over=yes");
+            if (parses && keys && md && StateIs(orgId, "queued"))
+                Ok("the bundle: request.json %s, kind/after/organize/package lines, request.md names the skill and the file, queued",
+                   strict ? "parses (python3 json)" : "looks whole (no python3: braces only)");
+            else Bad("the organize bundle %s: parses %d, keys %d, request.md %d (see %s)", orgId, parses, keys, md, jsonPath);
+            free(jsonPath);
+            // the listing: kind=organize on its row, kind=edit on the others
+            char *listed = QueueOut("list", "--all", NULL);
+            const char *row = strstr(listed, nob_temp_sprintf("%s state=queued ", orgId));
+            const char *rowEnd = row ? strchr(row, '\n') : NULL;
+            char *orgRow = row && rowEnd ? strndup(row, (size_t)(rowEnd - row)) : strdup("");
+            if (strstr(orgRow, " classifier=override kind=organize cancel=no ") && strstr(orgRow, " tier=default ") &&
+                strstr(listed, "2026-01-01_000001_org-x1 state=done ") && strstr(listed, " kind=edit "))
+                Ok("list: kind=organize on its row (tier=default, classifier=override), kind=edit on the edit request's");
+            else Bad("list: the organize row \"%s\"", orgRow);
+            free(orgRow);
+            free(listed);
+        }
+
+        // a second finish while the organize bundle is open: none
+        FinishedBundle("2026-01-01_000002_org-x2", O, "done");
+        OrganizeExpect("2026-01-01_000002_org-x2", nob_temp_sprintf("organize: not needed (organize bundle %s is open)", orgId), NULL,
+                       1, "a second finish while one is open");
+        // failed and cancelled requests: none
+        FinishedBundle("2026-01-01_000003_org-x3", O, "failed");
+        OrganizeExpect("2026-01-01_000003_org-x3", "organize: not needed (2026-01-01_000003_org-x3 is failed)", NULL, 1,
+                       "a failed request");
+        FinishedBundle("2026-01-01_000004_org-x4", O, "cancelled");
+        OrganizeExpect("2026-01-01_000004_org-x4", "organize: not needed (2026-01-01_000004_org-x4 is cancelled)", NULL, 1,
+                       "a cancelled request");
+        // the restarted editor lists the queued organize bundle (no camera, no view.png): restored, a shot, no crash
+        {
+            char *run = EditorRun("organize-restore", A);
+            struct stat sp;
+            if (FileHas(run, Contains, nob_temp_sprintf("monolith: request %s restored [", orgId)) &&
+                FileHas(run, Contains, nob_temp_sprintf("monolith: request %s restored", orgId)) &&
+                stat(nob_temp_sprintf("%s/organize-restore.png", gT), &sp) == 0 && sp.st_size > 0) {
+                char *line = FindLine(run, Contains, nob_temp_sprintf("monolith: request %s restored", orgId), false);
+                Ok("a restarted editor lists the organize bundle (no camera, no view.png): \"%s\", shot written", line ? strstr(line, "request ") : "");
+                free(line);
+            } else {
+                Bad("a restarted editor and the organize bundle (see %s)", run);
+            }
+            free(run);
+        }
+        // the organize bundle's own finish: none
+        AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, orgId), "Organized org_over into two parts");
+        QueueT("finish", orgId, "done", NULL);
+        OrganizeExpect(orgId, nob_temp_sprintf("organize: not needed (%s is an organize request)", orgId), NULL, 1,
+                       "the organize bundle's own finish");
+        // the check off: MONOLITH_ORGANIZE_LINES=0
+        {
+            SavedEnv zero = SetEnvFor("MONOLITH_ORGANIZE_LINES", "0");
+            FinishedBundle("2026-01-01_000005_org-x5", O, "done");
+            OrganizeExpect("2026-01-01_000005_org-x5", "organize: not needed (MONOLITH_ORGANIZE_LINES=0)", NULL, 1,
+                           "MONOLITH_ORGANIZE_LINES=0");
+            RestoreEnv(zero);
+        }
+        // --package --check: says needed (the organize bundle finished), makes nothing
+        {
+            char *chk = QueueOut("organize", "--package", ORel, "--check", NULL);
+            char *l = LastLineWith(chk, "organize: ");
+            if (strcmp(l, "organize: needed") == 0 && CountOrganize() == 1) Ok("--package %s --check: \"%s\", no bundle made", ORel, l);
+            else Bad("--package --check: \"%s\"", l);
+            free(l);
+            free(chk);
+        }
+        // under the limit: none
+        char *U = OrganizePackage("org_under", 100, 5, 0, 0);
+        FinishedBundle("2026-01-01_000006_org-x6", U, "done");
+        OrganizeExpect("2026-01-01_000006_org-x6", "organize: not needed (no file over 1500 lines)", "size org_under.map lines=100 groups=5 over=no\n",
+                       1, "under the limit (100 lines)");
+        // imports, each file counted on its own: main 800 + part 900 lines, both two groups: none
+        char *I1 = OrganizePackage("org_parts_ok", 800, 2, 900, 2);
+        FinishedBundle("2026-01-01_000007_org-x7", I1, "done");
+        OrganizeExpect("2026-01-01_000007_org-x7", "organize: not needed (no file over 1500 lines)",
+                       "size org_parts_ok.map lines=800 groups=2 over=no\nsize parts/part.map lines=900 groups=2 over=no\n", 1,
+                       "main 800 + part 900 lines (1700 in all, each under)");
+        // a part of 1600 lines with two groups: one
+        char *I2 = OrganizePackage("org_parts_big", 800, 2, 1600, 2);
+        FinishedBundle("2026-01-01_000008_org-x8", I2, "done");
+        {
+            char *o8 = QueueOut("organize", "2026-01-01_000008_org-x8", NULL);
+            char *l8 = LastLineWith(o8, "organize: ");
+            if (strstr(o8, "size org_parts_big.map lines=800 groups=2 over=no\nsize parts/part.map lines=1600 groups=2 over=yes\n") &&
+                strstr(l8, "_organize-org_parts_big ") && CountOrganize() == 2)
+                Ok("a part of 1600 lines with two groups: \"%s\"", l8);
+            else Bad("a part over the limit: \"%s\", %d organize bundle(s)", l8, CountOrganize());
+            free(l8);
+            free(o8);
+        }
+        // a file over the limit holding one group: none
+        char *S = OrganizePackage("org_one_group", 2000, 1, 0, 0);
+        FinishedBundle("2026-01-01_000009_org-x9", S, "done");
+        OrganizeExpect("2026-01-01_000009_org-x9", "organize: not needed (no file over 1500 lines)",
+                       "size org_one_group.map lines=2000 groups=1 over=no\n", 2, "2000 lines in a single group");
+        // the package's opt-out file: none
+        char *F = OrganizePackage("org_off", 1600, 2, 0, 0);
+        AppendLine(nob_temp_sprintf("%s/.organize-off", F), "test: this package is never organized");
+        FinishedBundle("2026-01-01_000010_org-x10", F, "done");
+        OrganizeExpect("2026-01-01_000010_org-x10", nob_temp_sprintf("organize: not needed (%s/.organize-off)", F + rootLen), NULL, 2,
+                       ".organize-off in the package");
+        free(F);
+        free(S);
+        free(I2);
+        free(I1);
+        free(U);
+        free(org);
+
+        // end to end: a request on a package over the limit; the stub coordinator finishes it and runs organize,
+        // the organize bundle is scheduled; the submitting editor (still polling, --submit-wait) picks it up
+        // and its CTRL+K n (--close-submitted: the newest listed request) cancels it while it runs
+        Echo("11b. end to end: the coordinator's organize step, the editor picks the bundle up, CTRL+K n cancels it");
+        free((char *)gR);
+        gR = strdup(nob_temp_sprintf("%s/requests-organize-e2e", gT));
+        ToolMkdirP(gR);
+        SavedEnv rd2 = SetEnvFor("MONOLITH_REQUESTS_DIR", gR);
+        const char *outE = strdup(nob_temp_sprintf("%s/coordinator-organize.out", gT));
+        SavedEnv run = SetEnvFor("MONOLITH_STUB_RUN", outE);
+        SavedEnv wk = SetEnvFor("MONOLITH_STUB_WORK", "10");
+        const char *E = strdup(nob_temp_sprintf("%s/org_e2e", gT));
+        {
+            Nob_Cmd cmd = {0};
+            nob_cmd_append(&cmd, gGame, "--new-map", E);
+            ToolRun(&cmd, (ToolIo){.out = nob_temp_sprintf("%s/newmap-org.out", gT), .errToOut = true});
+            nob_cmd_free(cmd);
+        }
+        AppendMapLines(nob_temp_sprintf("%s/org_e2e.map", E), 1600, 2);
+        // (the edit claimed at ~1 s and done at ~11 s, the organize bundle made then and claimed, done at ~22 s; the
+        // editor tests every 2 s: picked up by ~14 s; the close at 16 s finds it running)
+        const char *waitE[] = {"--submit-wait", "16", "--close-submitted"};
+        char *E1 = Submit(E, "test organize end to end", waitE, 3);
+        const char *subOut = strdup(nob_temp_sprintf("%s/submit-%d.out", gT, gN));
+        char *made = FindLine(outE, Contains, nob_temp_sprintf("organize %s: organize: ", E1 ? E1 : "none"), false);
+        char *eOrg = NULL;
+        if (made) {
+            const char *p = strstr(made, ": organize: ");
+            p = p ? p + 12 : "";
+            if (strncmp(p, "not needed", 10) != 0) eOrg = strndup(p, strcspn(p, " "));
+        }
+        const char *eId = eOrg ? eOrg : "none";
+        if (eOrg && FileHas(outE, Contains, "Organizing ") && FileHas(outE, Contains, ": 1 file over 1500 lines (CTRL+K to cancel)."))
+            Ok("the stub coordinator after finish done: \"%s\" and its \"Organizing ...\" line", strstr(made, "organize: "));
+        else Bad("no organize bundle after the finished request (see %s)", outE);
+        const char *e1[] = {eId};
+        bool finished = WaitFor(30, AllFinal, e1, 1);
+        char *picked = FindLine(subOut, Contains, nob_temp_sprintf("monolith: request %s picked up [", eId), false);
+        if (picked) Ok("the running editor picked it up: \"%s\"", strstr(picked, "request "));
+        else Bad("the running editor did not pick up %s (see %s)", eId, subOut);
+        if (finished && StateIs(eId, "cancelled") && FileHas(subOut, Contains, "cancelling organize-org_e2e") &&
+            FileHas(outE, Contains, nob_temp_sprintf("cancelled %s", eId)))
+            Ok("CTRL+K n on it (--close-submitted): \"cancelling organize-org_e2e\", the coordinator cancelled it");
+        else {
+            char *state = StateOf(eId);
+            Bad("cancelling the organize bundle: state %s (see %s, %s)", state, subOut, outE);
+            free(state);
+        }
+        if (!FileHas(outE, Contains, nob_temp_sprintf("organize %s:", eId)))
+            Ok("its cancel ran no organize step (only finish done does)");
+        else Bad("the cancelled organize bundle ran an organize step (see %s)", outE);
+        free(picked);
+        free(made);
+        free(eOrg);
+        free(E1);
+        char *pgO = LastGroup();
+        KillGroup(pgO);
+        free(pgO);
+        free((char *)subOut);
+        free((char *)E);
+        free((char *)outE);
+
+        RestoreEnv(wk);
+        RestoreEnv(run);
+        RestoreEnv(rd2);
+        RestoreEnv(cg);
+        RestoreEnv(cm);
+        RestoreEnv(cl);
+        RestoreEnv(ol);
+        RestoreEnv(rd);
+        free(O);
         free((char *)gR);
         gR = R1;
     }

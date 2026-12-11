@@ -1,0 +1,8 @@
+# A group moved in two calls: the first leaves `group "rocks"` (id 3 is still in it) and its comments
+# in the main file; the second removes the `group` line, so the comments go then, in front of the
+# part's `group "rocks"` (the one the first call wrote)
+select id 1
+also id 2
+move-to-file "parts/rocks.map"
+select id 3
+move-to-file "parts/rocks.map"

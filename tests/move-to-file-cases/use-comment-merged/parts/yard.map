@@ -1,0 +1,10 @@
+monolith 3
+group "piers"
+use "stone"
+id 11 box 4 0 20 5 1 21
+# The yard: a `use` line with an end-of-line comment
+group "yard"
+# the yard's paving (this comment must never be lost)
+id 15 box 0 0 28 1 1 29
+use "default"
+id 16 box 2 0 28 3 1 29

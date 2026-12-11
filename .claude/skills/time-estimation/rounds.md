@@ -10,11 +10,13 @@ What tasks really took, on the developer's machine, for the `time-estimator` sub
 | Regression of every package (11 packages: dumps, compile, 47 viewpoint shots) | ~2–3 min per run | `--show-notes`-style variants are a second run |
 | `./build.sh` after a change | < 1 min | incremental |
 | `./build.sh --win` + `./build.sh examples` | ~2–3 min | |
-| `./build.sh test` (all 12 unit tests) | ~10–15 min | the paint-grid test is most of it; run single tests (`./build.sh test parse_error`) while working |
+| `./build.sh test` (all 12–16 unit tests) | ~10–15 min (11 min for 16 on 2026-12-11; 24 min once) | the paint-grid test is most of it; run single tests (`./build.sh test parse_error`) while working |
 | `--export` of a small package + `./build.sh` in it | ~2 min | prebuilt libraries |
 | `build/tools/leakcheck` | ~9 min | once, at the end |
 | Independent verifier agent (dumps, shots, scripts, export) | ~5 min | it re-renders its own baseline |
 | Writing code for a new map statement end to end (parser, dumps, drawing, edit ops, keys) | ~15–20 min | the edit-mode keys and `mapedit.c` ops were the largest part |
+| Agent stream: ~500–1000 lines of C plus tests and docs, in a worktree | ~20 min | 2026-12-11, streams A and B |
+| A map split by `move-to-file` (organize request) plus its proof | ~3 min | 2026-12-11, one 4 329-line map |
 | Docs and skills for a user-visible feature (`docs/` + `docs-simple/` + skills) | ~10 min | |
 
 ## 2026-12-06: editor-only notes (`note` statement)
@@ -90,3 +92,47 @@ Task prompt: `/tmp/monolith-task-prompts/2026-12-11_key-hints.md`. Plan: the lea
 | **Total** | **~2–2.5 h** | **~1 h 10 min** wall (12:18–13:57) minus the 29 min wait ≈ **~70 min** of work and tool waits | |
 
 Why it was off: as on 2026-12-06/09, the writing and code steps took a fraction of the guess; the full unit-test run (24 min, longer than the ~15 min row) and the leak check were most of the tail. The `--shot-hud` fps line makes HUD shots non-deterministic: mask the top 40 px when comparing.
+
+## 2026-12-11: organize requests (the queue splits large maps), comments move with a group, the estimate moves into `/task-prompt`
+
+Task prompt: `/tmp/monolith-task-prompts/2026-12-11_organize-large-maps.md` (the first with a *Time estimate* section made while drafting). Plan:
+- the lead: the design note and the skills and docs;
+- agents A (queue, stub, test, HUD) and B (`move-to-file` comments) in worktrees, in parallel;
+- agent C (Sonnet, only the organize prompt) splits hysteria-whitespace;
+- agent D verifies the split while the leak check runs (the "faster plan").
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Reading, plan + estimate shown | 8–10 min | ~1 min (15:00) | — |
+| Phase 1: design note, briefs A and B | 10–15 min | ~3 min (to ~15:03) | — |
+| Phase 4: skills, docs, time-estimate move (while A and B ran) | 10–15 + 5 min | ~8 min (to ~15:11) | — |
+| Phase 2 (agent A) | 20–30 min | ~18 min (to 15:20; its own estimate ~105 min of parts) | `test-coordinator` ~3.5 min, ×2 (first run broken by its own edits during the run) |
+| Phase 3 (agent B, parallel) | 15–25 min | ~19 min (to ~15:22) | box dumps of 5 maps ×2, `./build.sh test` |
+| Merge A: builds, `--win`, `test-coordinator` | 5–8 min | 15:20–15:25 | `test-coordinator` ~3 min |
+| Merge B: builds, `./build.sh test` (16 tests), box dumps of every map | 5–8 min | 15:26–15:37 | `./build.sh test` ~11 min |
+| Phase 5 prep (status, bundle, claim) | 3 min | ~1 min | — |
+| Agent C: the split (8 parts, 17 views × 2 variations) | 20–30 min | **~3 min** (15:38–15:40) | its own shots < 1 min |
+| Agent D: fresh baseline + 34 shots + dumps | 8–12 min | ~3 min (15:41–15:43) | baseline build 19 s, shots and dumps 80 s |
+| Leak check, then `./build.sh test run_sh` | 11–12 min | 15:41–15:50 leak check (8 min 44 s, beside D), run_sh 20 s | |
+| **Total** | **2 h 05 – 2 h 50** (faster plan 1 h 50 – 2 h 15) | **~52 min** (15:00–15:52), no developer waits | |
+
+Why it was off: the work steps were again a fraction of the guess.
+- The design note and the docs took minutes.
+- The map split took 3 min instead of 20–30: `move-to-file` and its self-check did the work, and the subagent wrote one edit script.
+- The verifier took 3 min instead of 8–12, because its baseline build was incremental (19 s).
+- The wall time was the two agent streams (~20 min each, in parallel), the full unit-test run (11 min) and the leak check (9 min, run beside the verifier).
+
+Rules for next time:
+- An agent stream that writes ~500–1000 lines of C with tests takes ~20 min.
+- A map split by `move-to-file` takes ~3 min plus its proof.
+
+Follow-up on the same day (the developer: comments inside a group move too, redo the split), 16:55–~17:25 (~30 min, not estimated):
+- agent B extended `move-to-file`: ~5 min;
+- revert and split run 2, with Sonnet: ~3 min;
+- the verifier found two end-of-line comments of removed `use` lines lost (an older bug) and runs of blank lines: ~3 min;
+- B fixed both and added a comment-count guard: ~4 min;
+- split run 3: ~2.5 min;
+- the verifier: ~2 min;
+- the `--win` build and the leak check in the background.
+
+Lesson: the verifier's strict comment check (the multiset of comment texts before and after) found what the dumps can't see. Keep it in every split's verification.

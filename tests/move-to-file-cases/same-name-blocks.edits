@@ -1,0 +1,5 @@
+# Two `group "crates"` blocks, each taken separately: the first (a blank line above its `group` line)
+# takes no comment; the second's comment goes in front of the `group "crates"` its lines come under in
+# the new part, the one written for the first block
+select group "crates"
+move-to-file "parts/crates.map"

@@ -1,0 +1,12 @@
+monolith 3
+# The run: three groups in a row with blank lines between them
+group "run a"   # the first of the run
+id 17 box 0 0 32 1 1 33
+
+
+# the second of the run
+group "run b"
+id 18 box 2 0 32 3 1 33
+
+group "run c"
+id 19 box 4 0 32 5 1 33

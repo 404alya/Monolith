@@ -1,0 +1,5 @@
+# A whole group with comments and blank lines inside its block: each comment and each blank line between
+# two moved lines goes in front of the moved line after it (the indented comment before the `use` line
+# too); the comment above the note and the comment at the block's end stay
+select group "piers"
+move-to-file "parts/piers.map"

@@ -1,0 +1,4 @@
+# A `note` line between a comment and the `group` line: the note is a statement, not a comment, so
+# neither the note nor the comment above it moves
+select group "lamps"
+move-to-file "parts/lamps.map"

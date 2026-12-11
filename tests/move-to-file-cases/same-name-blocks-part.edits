@@ -1,0 +1,4 @@
+# The same into parts/tail.map, whose last line is `group "crates"`: both blocks' lines come under it,
+# and the second block's comment goes in front of it (the part's own line)
+select group "crates"
+move-to-file "parts/tail.map"

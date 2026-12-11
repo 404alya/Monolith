@@ -16,6 +16,7 @@
 #include "dirscan.h"
 #include <assert.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -2717,6 +2718,8 @@ typedef struct {
     char summary[160];          // first line of result.md (queue: of question.md while asking)
     Vector3 eye;
     float yaw, pitch;
+    bool hasView;               // eye / yaw / pitch are the request's view (R flies there when it is done); false for a
+                                // bundle without a camera, such as an organize request the queue made
     TermWindow term;            // per-request mode: its terminal
 } OpenRequest;
 
@@ -2732,6 +2735,8 @@ static float lastDoneYaw, lastDonePitch;
 static bool launcherActive;     // this run restored the list or submitted: only then may it close the coordinator on exit
 static long confirmSeq;         // running request whose close waits for a second key press
 static double confirmUntil;     // ... until this clockTime
+static char **organizeSettled;  // bundle ids PickUpOrganize has settled (region "Coordinator and queue"); heap strings
+static int organizeSettledCount, organizeSettledCap;
 
 // The coordinator (coordinator mode, region "Coordinator and queue")
 static struct {
@@ -2840,6 +2845,10 @@ void LauncherShutdown(void)
     free(children);
     children = NULL;
     childCount = childCap = 0;
+    for (int i = 0; i < organizeSettledCount; i++) free(organizeSettled[i]);
+    free(organizeSettled);
+    organizeSettled = NULL;
+    organizeSettledCount = organizeSettledCap = 0;
     AccountsFree();
 }
 
@@ -2960,8 +2969,8 @@ void LauncherUpdate(float dt)
         if (!result) snprintf(q->summary, sizeof(q->summary), "%s (no result.md)", q->state);
         q->done = true;
         q->doneTime = clockTime;
-        // R flies back to requests that ended with a result (not to cancelled ones)
-        if (result && strcmp(q->state, "cancelled") != 0) {
+        // R flies back to requests that ended with a result (not to cancelled ones, nor to those without a view)
+        if (result && strcmp(q->state, "cancelled") != 0 && q->hasView) {
             lastDoneSeq = ++doneCounter;
             lastDoneEye = q->eye;
             lastDoneYaw = q->yaw;
@@ -3934,8 +3943,9 @@ static time_t IdStamp(const char *id)
     return ParseStamp(iso);
 }
 
-// Adds the bundle `id` to the list if it is unfinished, or finished less than DONE_SHOW_TIME s ago. now: time(NULL)
-static void RestoreBundle(const char *id, time_t now)
+// Adds the bundle `id` to the list if it is unfinished, or finished less than DONE_SHOW_TIME s ago. now: time(NULL);
+// how: the log's word ("restored" at startup, "picked up" for an organize bundle found while running)
+static void RestoreBundle(const char *id, time_t now, const char *how)
 {
     char dir[1300];
     if (snprintf(dir, sizeof(dir), "%s%s/", requestsDir, id) >= (int)sizeof(dir)) return;
@@ -3960,6 +3970,7 @@ static void RestoreBundle(const char *id, time_t now)
         q->eye = info.eye;
         q->yaw = info.yawDeg * DEG2RAD;
         q->pitch = info.pitchDeg * DEG2RAD;
+        q->hasView = true;
     }
     // The timer counts from the real submit: its stamp (the id's), mapped onto clockTime
     time_t submitted = IdStamp(id);
@@ -3976,7 +3987,7 @@ static void RestoreBundle(const char *id, time_t now)
             snprintf(q->summary, sizeof(q->summary), "%s (no result.md)", word);
     } else if (strcmp(word, "question") == 0 && !ReadFirstLine(q, "question.md", NULL, q->summary, (int)sizeof(q->summary)))
         snprintf(q->summary, sizeof(q->summary), "see the coordinator terminal");
-    TraceLog(LOG_INFO, "monolith: request %s restored [%d]: %s%s", q->id, q->number, word, q->cancelAsked ? " (cancel asked)" : "");
+    TraceLog(LOG_INFO, "monolith: request %s %s [%d]: %s%s", q->id, how, q->number, word, q->cancelAsked ? " (cancel asked)" : "");
 }
 
 void LauncherRestore(void)
@@ -3989,7 +4000,7 @@ void LauncherRestore(void)
     time_t now = time(NULL);
     int before = 0, after = 0;
     for (int i = 0; i < reqCount; i++) before += Listed(&reqs[i]);
-    for (int i = 0; i < b.count; i++) RestoreBundle(b.ids[i], now);
+    for (int i = 0; i < b.count; i++) RestoreBundle(b.ids[i], now, "restored");
     for (int i = 0; i < reqCount; i++) after += Listed(&reqs[i]);
     FreeBundleIds(&b);
     // The coordinator line needs the lock's state now, not at the first poll (a --shot run polls never)
@@ -4136,6 +4147,81 @@ static void CoordinatorLimitCheck(int alive)
     coord.switchTime = clockTime;
 }
 
+// Organize bundles (docs/request-queue.md section 5a) are written by build/tools/request-queue, not by the editor,
+// so a running editor learns of them from disk: every lock test (CoordinatorCheck, every COORD_CHECK_INTERVAL s
+// while the queue is in use) lists the requests folder (one level, no recursion) and adds each open (queued,
+// claimed, question) bundle whose request.json has the line ORGANIZE_KIND_LINE and that isn't listed yet, as
+// LauncherRestore does, so the HUD shows it and CTRL+K n cancels it. Open, not only queued: the coordinator may
+// claim it before the next test. Every id looked at once and settled (finished, not an organize bundle, or
+// picked up) goes into `organizeSettled` (a heap list, freed by LauncherShutdown) and is never read again, so a
+// test costs one readdir plus a few reads for new bundles, and a cancelled one that left the list isn't added
+// twice. An id without a state file yet (still being written) is looked at again next time, for a minute.
+static const char ORGANIZE_KIND_LINE[] = "  \"kind\": \"organize\",";
+
+// Whether <dir>request.json has the organize line (read line by line; it is the file's third line, but the
+// whole file is searched, up to REQUEST_JSON_READ_MAX bytes)
+static bool BundleIsOrganize(const char *dir)
+{
+    char *path = MonoStrf("%srequest.json", dir);
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    free(path);
+    if (!f) return false;
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    long total = 0;
+    bool found = false;
+    while (!found && total < REQUEST_JSON_READ_MAX && (len = getline(&line, &cap, f)) > 0) {
+        total += (long)len;
+        if (line[len - 1] == '\n') line[--len] = 0;
+        found = strcmp(line, ORGANIZE_KIND_LINE) == 0;
+    }
+    free(line);
+    if (fclose(f) != 0) TraceLog(LOG_WARNING, "monolith: %srequest.json: %s", dir, strerror(errno));
+    return found;
+}
+
+// Remembers an id as settled (out of memory: it is only looked at again)
+static void OrganizeSettle(const char *id)
+{
+    char *copy = MonoStrf("%s", id);
+    char **slot = copy ? MS_PUSH(organizeSettled, organizeSettledCount, organizeSettledCap) : NULL;
+    if (slot) *slot = copy;
+    else free(copy);
+}
+
+// Adds the open organize bundles that aren't listed yet (the comment above ORGANIZE_KIND_LINE); from CoordinatorCheck
+static void PickUpOrganize(void)
+{
+    DIR *d = opendir(requestsDir);
+    if (!d) return;
+    time_t now = time(NULL);
+    for (struct dirent *e; (e = readdir(d)); ) {
+        const char *id = e->d_name;
+        if (id[0] == '.') continue;
+        bool known = false;
+        for (int i = 0; i < reqCount && !known; i++) known = Listed(&reqs[i]) && strcmp(reqs[i].id, id) == 0;
+        for (int i = 0; i < organizeSettledCount && !known; i++) known = strcmp(organizeSettled[i], id) == 0;
+        if (known) continue;
+        char *dir = MonoStrf("%s%s/", requestsDir, id);
+        char word[16];
+        time_t at;
+        unsigned char r = dir ? ReadStateFile(dir, word, (int)sizeof(word), &at) : 1;
+        struct stat st;
+        if (r == 0) {
+            // (a state: decided now, whatever it is)
+            if (StateOpen(word) && BundleIsOrganize(dir)) RestoreBundle(id, now, "picked up");
+            OrganizeSettle(id);
+        } else if (r == 1 && dir && stat(dir, &st) == 0 && difftime(now, st.st_mtime) > 60.0) {
+            // no state file a minute after the folder last changed: not a bundle being written (a per-request
+            // bundle, or not a bundle at all), so not looked at again
+            OrganizeSettle(id);
+        }
+        free(dir);
+    }
+    if (closedir(d) != 0) TraceLog(LOG_WARNING, "monolith: %s: %s", requestsDir, strerror(errno));
+}
+
 static void CoordinatorCheck(void)
 {
     if (!QueueMode()) return;
@@ -4148,6 +4234,7 @@ static void CoordinatorCheck(void)
     int alive = CoordinatorAlive();
     if (alive != coord.alive) TraceLog(LOG_INFO, "monolith: coordinator %s", alive ? "running" : "not running");
     coord.alive = alive;
+    PickUpOrganize();
     AccountsInit();
     if (AccountsActive()) CoordinatorLimitCheck(alive);
 }
@@ -4703,6 +4790,7 @@ unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked,
     q->eye = req->eye;
     q->yaw = req->yaw;
     q->pitch = req->pitch;
+    q->hasView = true;
 
     // No override: the AI classifier decides, and LauncherUpdate finishes the bundle when it has
     mq.package = BaseName(B.package);

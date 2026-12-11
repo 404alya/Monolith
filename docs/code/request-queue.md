@@ -11,7 +11,7 @@ All are `build/tools/request-queue <subcommand>`.
 | Subcommand | What it does |
 |---|---|
 | `start` | Coordinator startup: empties the seen list, recovers bundles a dead coordinator had claimed (`recover` below), prints the queue. |
-| `list [--all]` | The open bundles (state not `done` / `failed` / `cancelled`), oldest first, with their prompts; then `(N open)`. Each row ends `commit=<short sha>\|none\|failed patch=map\|map+code\|code\|none` (from `commit.txt`; `none` until the bundle finishes). `--all`: the finished bundles too, then `(N open, M finished)`. |
+| `list [--all]` | The open bundles (state not `done` / `failed` / `cancelled`), oldest first, with their prompts; then `(N open)`. After `classifier=` each row has `kind=edit\|organize` (`organize` when `request.json` has the exact line `  "kind": "organize",`). Each row ends `commit=<short sha>\|none\|failed patch=map\|map+code\|code\|none` (from `commit.txt`; `none` until the bundle finishes). `--all`: the finished bundles too, then `(N open, M finished)`. |
 | `wait [--timeout s]` | Blocks (polling once a second) until a queued bundle or a cancel file appears that it has not reported before; prints `event: ...` lines, `--- queue` and the listing, and exits 0. The coordinator runs it in the background: its exit wakes the session. With `--timeout`: prints `event: none (timeout)` and exits 3 after `s` seconds without an event. |
 | `claim <id>` | `queued` → `claimed`. First the package's repository ([request-queue.md §4a](../request-queue.md#4a-the-maps-history-one-commit-and-one-patch-per-request)): a plain folder gets `git init`, the package `.gitignore` and a first commit; uncommitted hand edits are committed as `Hand edits before request <slug>`; each step is a `<id>: map history: …` line (also in the log). Then `claim.txt`: the fingerprint and the baseline lines. |
 | `set <id> question\|claimed` | Sets the state. |
@@ -19,6 +19,8 @@ All are `build/tools/request-queue <subcommand>`.
 | `changed <id>` | The files changed since the claim; exit 1 if any. |
 | `finish <id> done\|failed\|cancelled [summary words]` | `done` needs `result.md`; `failed` / `cancelled` write one (summary + what changed) if there is none. Then the map's history: the commit in the package's repository (`State:` the final state, `interrupted` from `recover`), `map.patch`, `code.patch`, `commit.txt`, and the line `<id>: map history: commit=… patch=…` before the state line. A bundle without a `map-repo` line in `claim.txt` (claimed by an older `request-queue`) gets no commit and no patch, and a line saying so. |
 | `recover` | (Part of `start`.) Claimed bundles without `result.md`: nothing changed since the claim → queued again; else failed and reported (with the usage-limit wording `Interrupted: the account's usage limit was reached; restarted on <MONOLITH_ACCOUNT>; …` when the newest `.coordinator/limit` line is newer than the claim). |
+| `organize <finished-id>` | For the coordinator, right after `finish <id> done` ([request-queue.md §5a](../request-queue.md#5a-organize-requests-map-files-that-grow-too-large)). Measures the bundle's package: the main file (`<package>/<folder name>.map`, else the bundle's `map.path`) and every file it imports (`import "…"`, package-relative, followed recursively, each file read once by device and inode), one line each, `size <package-relative path> lines=<n> groups=<n> over=yes\|no` (lines as `wc -l` plus a last line without a newline; groups: lines whose first word is `group`, or `id <n> group`; over: more lines than the limit and more than one group). A missing or unreadable file, or an import that would leave the package (absolute, or with a `..` part), is a line `skip <path> (<why>)`. Then one line: `organize: <new-id> <package>` when it made a bundle (the package relative to the repo when inside it; logged as `organize <new-id> <package>`), else `organize: not needed (<why>)`, `<why>` one of `<id> is failed`, `<id> is cancelled`, `<id> is <state>` (not finished), `<id> is an organize request`, `<id> names no package`, `MONOLITH_ORGANIZE_LINES=0`, `<package>/.organize-off`, `no file over <n> lines`, `organize bundle <id> is open` (an open organize bundle on the same package, its `"package"` line compared byte for byte). The size lines are printed only when the check runs (the bundle is `done`, not an organize bundle, the limit isn't 0 and there is no `.organize-off`). Exit 0; 2 for a bad id. |
+| `organize --package <dir> [--check]` | The same check on a package folder (relative to the repo root, or absolute), for the developer and the tests, never the coordinator; the bundle-state rules don't apply (`after` is `null`). `--check` only prints the size lines and `organize: needed` or `organize: not needed (<why>)`. |
 | `limit [--hook]` | The account's usage limit: appends `<time> account=<MONOLITH_ACCOUNT> reset=<time\|unknown> error=<word>` to `.coordinator/limit`, logs it, says what happens next. `--hook`: from Claude Code's `StopFailure` hook, its JSON on stdin (`error`, the error word, `[a-z_]` only, else `unknown`; the reset time from `resets …` in `last_assistant_message` or `error_details`). Without: the coordinator reports a subagent stopped at the limit (`error=subagent`). Without `MONOLITH_ACCOUNT` (no fallback configured): exit 1. |
 | `switch` | The developer's manual switch: as `limit` with `error=manual`. Exit 1 without `MONOLITH_ACCOUNT`. |
 | anything else (or nothing) | The usage text on stdout, exit 2. |
@@ -36,6 +38,7 @@ They live in the requests folder: `$MONOLITH_REQUESTS_DIR` (tests) or `<repo>/re
 | `<id>/commit-msg.txt`, `<id>/git.log` | The commit message (given to `git commit -F`), git's own output. |
 | `<id>/patch-index`, `<id>/map-index` | The private git indexes the code tree and a patch-only package's tree are built in (`GIT_INDEX_FILE`); overwritten, never deleted. |
 | `<id>/result.md` | Written here only by `finish failed` / `cancelled` when the subagent left none. |
+| `<id>/request.json`, `<id>/request.md`, `<id>/state` of an organize bundle | Written by `organize` (in that order, `state` = `queued <time> coordinator` last, each by rename) in a new folder `<YYYY-MM-DD_HHMMSS>_organize-<name>` (`-2`, `-3`, … when it exists; `mkdir` claims the id). `<name>` is the package folder's name with every byte but letters, digits, `.`, `_` and `-` made a `-`, at most 31 bytes, so the slug `organize-<name>` fits the editor's 40. `request.json` is format 10 with the top-level line `  "kind": "organize",` and the keys of §5a (`model` with the default tier, `classifier: "override"`, `source: "organize"`; `after`; `organize` with the limit and the measured files; `map.path` and `map.package` absolute). Every string is JSON-escaped like the editor's (`"` `\` `\n` `\r` `\t`, other control bytes `\u00XX`, bytes that aren't valid UTF-8 `\ufffd`), so it parses whatever bytes a path holds. `request.md` is the fixed task (the skill `.claude/skills/organize-map/SKILL.md`, the package, the files with their lines and groups, the limit, where `result.md` and `question.md` go, the `DONE:` / `FAILED:` / `QUESTION` replies): only numbers, the measured paths and the folder name, with control bytes shown as `?` and the paths inside code fences longer than any backtick run in them. |
 | `.coordinator/` | The coordinator's own files: `lock` (held by the editor's wrapper, not touched here), `pid` (the wrapper's), `seen` (the events `wait` has reported in this coordinator's life), `log` (one line per event, with milliseconds), `limit` (the usage-limit marker, appended by `limit` / `switch` and the editor) and `account` (the editor's: the running coordinator's account). |
 
 It never deletes anything (no `rm`): every file is written whole into `<file>.tmp` and renamed over the old one.
@@ -46,6 +49,8 @@ It never deletes anything (no `rm`): every file is written whole into `<file>.tm
 |---|---|
 | `MONOLITH_REQUESTS_DIR` | The requests folder (tests); default `<repo>/requests`. |
 | `MONOLITH_CODE_REPO` | Tests only: the repository `base-code` and `code.patch` are taken from; default the repo root. |
+| `MONOLITH_ORGANIZE_LINES` | `organize`: the lines a map-text file may have (default 1500; `0` turns the check off; anything but a whole number >= 0 is said on stderr and the default used). |
+| `MONOLITH_MODEL_DEFAULT` | `organize`: the model name of the default tier written into the organize bundle (default `sonnet`). |
 | `MONOLITH_ACCOUNT` | The session's account label (set by the editor while `MONOLITH_CLAUDE_FALLBACK` is set): the account `limit` / `switch` mark, and the one `recover` names. |
 | `LC_ALL` / `LC_CTYPE` / `LC_COLLATE` | As for the script's tools: the prompt is cut at 300 characters of the locale (bash's `${#prompt}`), bundles are listed in the locale's order (bash's glob), the package's files are sorted like `sort -z` and the changes like `sort -u`. |
 
@@ -54,15 +59,16 @@ It never deletes anything (no `rm`): every file is written whole into `<file>.tm
 | Code | Meaning |
 |---|---|
 | 0 | Done. |
-| 1 | `changed` found changes (or there is no `claim.txt`); `limit` / `switch` without `MONOLITH_ACCOUNT`. |
-| 2 | A bad id, a bundle in the wrong state, a bad argument (the script's `Die`), or the usage text. |
+| 1 | `changed` found changes (or there is no `claim.txt`); `limit` / `switch` without `MONOLITH_ACCOUNT`; `organize` could not make the bundle's folder. |
+| 2 | A bad id, a bundle in the wrong state, a bad argument (the script's `Die`), or the usage text. (`organize` answers a bundle in any state with exit 0 and `not needed (<id> is <state>)`.) |
 | 3 | `wait --timeout` ran out. |
 
 ## Callers
 
 - The coordinator session (the `coordinator` skill); `src/launcher.c`'s start prompt names the skill.
 - Claude Code's `StopFailure` hook (`limit --hook`), added by the editor with `--settings` while a fallback is configured; the developer (`! build/tools/request-queue switch`).
-- `build/tools/stub-coordinator` (the coordinator's rules without Claude, for `build/tools/test-coordinator`).
+- `build/tools/stub-coordinator` (the coordinator's rules without Claude, for `build/tools/test-coordinator`), `organize <id>` after each `finish <id> done` included.
+- The developer and `build/tools/test-coordinator`: `organize --package <dir> [--check]`.
 
 ## External programs
 

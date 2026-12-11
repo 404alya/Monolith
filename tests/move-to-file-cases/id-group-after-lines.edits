@@ -1,0 +1,4 @@
+# `id 20 group "posts"` (written whole into the part): the comment right after the previous group's last
+# object line, with no blank line before `id 20 group`, is directly above it and goes with it
+select group "posts"
+move-to-file "parts/posts.map"

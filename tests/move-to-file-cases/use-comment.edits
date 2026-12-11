@@ -1,0 +1,4 @@
+# A `use` line with an end-of-line comment goes (no other object in its scope): the `use` line written in
+# the part carries the comment
+select group "yard"
+move-to-file "parts/yard.map"

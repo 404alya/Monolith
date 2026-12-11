@@ -1,6 +1,7 @@
 // tools/stub-coordinator.c -> build/tools/stub-coordinator: a fake request coordinator for tests (no Claude,
-// no window). It applies the coordinator skill's scheduling rules (§4) through build/tools/request-queue;
-// keep them in step with the skill. Its "subagents" are child processes that sleep and write result.md.
+// no window). It applies the coordinator skill's scheduling rules (§4) through build/tools/request-queue,
+// and after every finished (done) request its organize step (docs/request-queue.md section 5a); keep them in
+// step with the skill. Its "subagents" are child processes that sleep and write result.md.
 // Reference: docs/code/stub-coordinator.md
 
 #include "tool.h"
@@ -36,6 +37,46 @@ static int Queue(bool quiet, const char *a, const char *b, const char *c, const 
     int status = ToolRun(&cmd, (ToolIo){.out = quiet ? "/dev/null" : NULL});
     nob_cmd_free(cmd);
     return status;
+}
+
+// The coordinator's step after every `finish <id> done` (the coordinator skill; docs/request-queue.md section
+// 5a): `request-queue organize <id>`, which makes an organize bundle when a map-text file of the package grew
+// over the limit (and checks on its own that the bundle is done and not itself an organize bundle). Prints
+// "<time> organize <id>: <its last line>" and, when it made one, the coordinator's line for the developer,
+// "<time> Organizing <package>: <n> files over <limit> lines (CTRL+K to cancel)." The new bundle is scheduled
+// like any other one of its package by the next pass.
+static void Organize(const char *id)
+{
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, gQueue, "organize", id);
+    Nob_String_Builder out = {0};
+    ToolCapture(&cmd, &out, (ToolIo){0});
+    nob_cmd_free(cmd);
+    nob_sb_append_null(&out);
+    // the size lines (those with over=yes counted) and the last "organize: " line
+    int over = 0;
+    char *last = NULL;
+    for (char *line = out.items; *line;) {
+        char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        if (strncmp(line, "size ", 5) == 0 && len >= 9 && strncmp(line + len - 9, " over=yes", 9) == 0) over++;
+        if (strncmp(line, "organize: ", 10) == 0) {
+            free(last);
+            last = strndup(line, len);
+        }
+        line += len + (nl ? 1 : 0);
+    }
+    char t[32];
+    printf("%s organize %s: %s\n", T(t), id, last ? last : "(no answer)");
+    // "organize: <new-id> <package>": a bundle was made
+    if (last && strncmp(last, "organize: not needed", 20) != 0) {
+        const char *pkg = strchr(last + 10, ' ');
+        const char *limit = ToolEnv("MONOLITH_ORGANIZE_LINES", "1500");
+        printf("%s Organizing %s: %d file%s over %s lines (CTRL+K to cancel).\n", T(t), pkg ? pkg + 1 : "?", over,
+               over == 1 ? "" : "s", limit);
+    }
+    free(last);
+    nob_sb_free(out);
 }
 
 // One worker: the bundle id and the pid of the child doing its "work" (0 = none).
@@ -311,7 +352,10 @@ int main(int argc, char **argv)
             const char *prompt = i < promptCount ? prompts[i] : "";
             if (strcmp(state, "claimed") == 0 || strcmp(state, "question") == 0) {
                 if (strstr(rows[i].rest, " result=yes")) {
-                    if (Queue(true, "finish", id, "done", NULL) == 0) printf("%s end %s\n", T(t), id);
+                    if (Queue(true, "finish", id, "done", NULL) == 0) {
+                        printf("%s end %s\n", T(t), id);
+                        Organize(id);
+                    }
                     ForgetWorker(id);
                 } else if (strstr(rows[i].rest, " cancel=yes")) {
                     Worker *w = FindWorker(id);

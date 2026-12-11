@@ -3344,6 +3344,42 @@ static int ScopeLine(const PFile *F, int l, Stmt *st, Span *name)
     return 2;
 }
 
+// Line l (0-based) of F: only blanks (or nothing)
+static bool BlankLine(const PFile *F, int l)
+{
+    for (int i = F->lines[l].start; i < F->lines[l].contentEnd; i++)
+        if (F->text[i] != ' ' && F->text[i] != '\t') return false;
+    return true;
+}
+
+// Line l (0-based) of F is a comment line (its first non-blank character is '#')
+static bool CommentLine(const PFile *F, int l)
+{
+    int i = F->lines[l].start;
+    while (i < F->lines[l].contentEnd && (F->text[i] == ' ' || F->text[i] == '\t')) i++;
+    return i < F->lines[l].contentEnd && F->text[i] == '#';
+}
+
+// The first line of the comment block directly above line l of F (the full-line comments up to the
+// nearest line that is none: blank, a statement, the format line); l when there is none
+static int CommentsAbove(const PFile *F, int l)
+{
+    int k = l;
+    while (k > 0 && CommentLine(F, k - 1)) k--;
+    return k;
+}
+
+// n bytes of p into b at byte offset at
+static void SbInsert(StrBuf *b, int at, const char *p, int n)
+{
+    if (b->oom || n <= 0) return;
+    if (!MS_RESERVE(b->s, b->cap, b->len + n + 1)) { b->oom = true; return; }
+    memmove(b->s + at + n, b->s + at, (size_t)(b->len - at));
+    memcpy(b->s + at, p, (size_t)n);
+    b->len += n;
+    b->s[b->len] = '\0';
+}
+
 // The line break F uses ("\r\n" or "\n": its first line's)
 static const char *LineBreak(const PFile *F)
 {
@@ -3376,12 +3412,107 @@ static char *TargetPath(const char *s)
     return out;
 }
 
+// The comment and blank lines that move with the lines of F's `group` lines that go (movedIn > 0,
+// otherIn 0; a block: the `group` line up to the next `group` statement or the end of the file), per line
+// of F (heap, F->lineCount + 1 entries), -1 for none:
+//   carryTo: inside such a block, the moved line it goes in front of: a comment or blank line goes with
+//     the next line of its block that is no comment, blank line or `use` line, when that line moves. So
+//     the comment and blank lines at the block's end (the next group's header) and those before a
+//     statement that stays (a `note`, a `material`, a `paint` line) stay;
+//   runTo: the blank lines between two such blocks (a run moved in one call: after a line that goes of
+//     the first block, before the second's `group` line or the comments directly above it), the second
+//     block's `group` line: they go in front of that block in the target, so the source keeps no run of
+//     blank lines where the run was.
+// False: out of memory
+static bool CarriedLines(const PFile *F, Stmt *st, const bool *moved, const int *movedIn, const int *otherIn,
+                         int **carryOut, int **runOut)
+{
+    int *carryTo = malloc(sizeof(int) * (size_t)(F->lineCount + 1));
+    int *runTo = malloc(sizeof(int) * (size_t)(F->lineCount + 1));
+    unsigned char *kind = malloc((size_t)F->lineCount + 1);     // (ScopeLine's kind of each line)
+    int *groupAt = malloc(sizeof(int) * (size_t)(F->lineCount + 1));   // (the `group` line in effect, -1 none)
+    if (!carryTo || !runTo || !kind || !groupAt) { free(carryTo); free(runTo); free(kind); free(groupAt); return false; }
+    Span name;
+    for (int l = 0, cur = -1; l < F->lineCount; l++) {
+        carryTo[l] = runTo[l] = -1;
+        kind[l] = (unsigned char)ScopeLine(F, l, st, &name);
+        if (kind[l] == 1) cur = l;
+        groupAt[l] = cur;
+    }
+#define GONE(l) (movedIn[l] > 0 && otherIn[l] == 0)
+    for (int gl = 0; gl < F->lineCount; gl++) {
+        if (kind[gl] != 1 || !GONE(gl)) continue;
+        int end = gl + 1;
+        while (end < F->lineCount && kind[end] != 1) end++;
+        int next = -1;      // (the next line of the block that is none of those, -1 for none)
+        for (int k = end - 1; k > gl; k--) {
+            if (CommentLine(F, k) || BlankLine(F, k)) { if (next >= 0 && moved[next]) carryTo[k] = next; }
+            else if (kind[k] != 2) next = k;
+        }
+        // A run: the blank lines above this block's header after a line that goes of a block that goes
+        int h = CommentsAbove(F, gl), p = h - 1;
+        while (p >= 0 && BlankLine(F, p)) p--;
+        if (p >= 0 && p < h - 1 && groupAt[p] >= 0 && GONE(groupAt[p]) &&
+            (moved[p] || (kind[p] != 0 && GONE(p))))
+            for (int k = p + 1; k < h; k++) runTo[k] = gl;
+        gl = end - 1;
+    }
+#undef GONE
+    free(kind);
+    free(groupAt);
+    *carryOut = carryTo;
+    *runOut = runTo;
+    return true;
+}
+
+// The offset in s[0, len) of the line's comment ('#' outside "quotes", as Tokenize reads it), -1 for none
+static int CommentAt(const char *s, int len)
+{
+    for (int p = 0; p < len; p++) {
+        if (s[p] == '#') return p;
+        if (s[p] == '"') {
+            const char *close = memchr(s + p + 1, '"', (size_t)(len - p - 1));
+            if (!close) return -1;
+            p = (int)(close - s);
+        }
+    }
+    return -1;
+}
+
+// The comments in text[0, len) (one per line at most)
+static int CountComments(const char *text, int len)
+{
+    int n = 0;
+    for (int a = 0; a < len; ) {
+        const char *nl = memchr(text + a, '\n', (size_t)(len - a));
+        int e = nl ? (int)(nl - text) : len;
+        n += CommentAt(text + a, e - a) >= 0;
+        a = e + 1;
+    }
+    return n;
+}
+
+// Line l of F's comment with the blanks before it ([*from, contentEnd)); false for none
+static bool TrailingComment(const PFile *F, int l, int *from)
+{
+    const char *s = F->text + F->lines[l].start;
+    int c = CommentAt(s, F->lines[l].contentEnd - F->lines[l].start);
+    if (c < 0) return false;
+    while (c > 0 && (s[c - 1] == ' ' || s[c - 1] == '\t')) c--;
+    *from = F->lines[l].start + c;
+    return true;
+}
+
 // EDIT_MOVE_TO_FILE on whole statements (ss: every copy selected; a split copy is a line of its own by
 // now, MoveStep): their lines move, in their order, to C->op->filePath. A new file gets the format
 // line and the lines, and an `import` line takes the place of the first moved line; an existing part
 // gets them at its end. Before each moved line the target gets the `group` / `use` that line had where
 // the target's own differ there. A `group` / `use` line of the source whose scope (to the next line of
-// its kind) held moved objects and holds no other object any more goes too. Everything else stays.
+// its kind) held moved objects and holds no other object any more goes too; so does the comment block
+// directly above a `group` line that goes, in front of the `group` statement its lines end up under in
+// the target (the one written for them, or the target's own), and inside that group's block (to the
+// next `group` statement) every comment and blank line that comes before a moved line (CarriedLines).
+// Everything else stays.
 static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
 {
     const EditOp *op = C->op;
@@ -3392,9 +3523,9 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         return false;
     }
     bool ok = false;
-    bool *moved = NULL;
-    int *movedIn = NULL, *otherIn = NULL;
-    StrBuf body = { 0 };
+    bool *moved = NULL, *cmtGone = NULL;
+    int *movedIn = NULL, *otherIn = NULL, *carryTo = NULL, *runTo = NULL;
+    StrBuf body = { 0 }, preT = { 0 };     // (preT: comments in front of the target's own `group` line tgLine)
     int src = ss[0].file, tf = MS_MapFileFind(scene, target);
     const char *mainPath = MS_MapFileAt(scene, 0)->path;
     for (int k = 1; k < ssCount; k++)
@@ -3424,7 +3555,8 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
     moved = calloc((size_t)F->lineCount + 1, sizeof(bool));
     movedIn = calloc((size_t)F->lineCount + 1, sizeof(int));
     otherIn = calloc((size_t)F->lineCount + 1, sizeof(int));
-    if (!moved || !movedIn || !otherIn) { Refuse(C, "out of memory"); goto done; }
+    cmtGone = calloc((size_t)F->lineCount + 1, sizeof(bool));
+    if (!moved || !movedIn || !otherIn || !cmtGone) { Refuse(C, "out of memory"); goto done; }
     for (int k = 0; k < ssCount; k++) {
         if (ss[k].line < 1 || ss[k].line > F->lineCount) { Refuse(C, "line %s%s%d is not in the file", LINE_AT(src, ss[k].line)); goto done; }
         moved[ss[k].line - 1] = true;
@@ -3432,10 +3564,12 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
 
     // The target's scope where the lines go: a new file starts with no group and "default", an existing
     // part has what its own lines leave at its end (an import in it gives its scope back after it)
+    // (where the `group` statement of that scope is: tgLine its line in T, or tgPos its offset in body)
     Span tg = { NULL, -1 }, tu = { NULL, -1 }, g = { NULL, -1 }, u = { NULL, -1 }, name;
+    int tgLine = -1, tgPos = -1;
     for (int l = 0; T && l < T->lineCount; l++) {
         int kind = ScopeLine(T, l, st, &name);
-        if (kind == 1) tg = name;
+        if (kind == 1) { tg = name; tgLine = l; }
         else if (kind == 2) tu = name;
     }
     // Per scope line of the source: the moved and the other objects in its scope (the object lines
@@ -3459,11 +3593,16 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         }
         free(objLine);
     }
+    if (!CarriedLines(F, st, moved, movedIn, otherIn, &carryTo, &runTo)) { Refuse(C, "out of memory"); goto done; }
     // The source in order: the scope at each moved line, written before it where the target's differs. A
     // `group` statement that goes (no other object in its scope) and writes an id or a pivot is written
-    // whole, so the group keeps them (docs/movable-objects.md 1.3)
+    // whole, so the group keeps them (docs/movable-objects.md 1.3). The comment block directly above a
+    // `group` line that goes goes with it, in front of the `group` statement its lines come under
     curGroup = curUse = -1;
     int keysWritten = -1;       // (the statement written whole last)
+    int cmtDone = -1;           // (the `group` line whose comments were taken last)
+    int groupTail = -1, useTail = -1;   // (the scope lines whose end-of-line comment was placed last)
+    int movedComments = 0, movedBlanks = 0;
     for (int l = 0; l < F->lineCount; l++) {
         int kind = ScopeLine(F, l, st, &name);
         if (kind == 1) { g = name; curGroup = l; }
@@ -3472,14 +3611,44 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         if (firstMoved < 0) firstMoved = l;
         movedLines++;
         GLine gl;
-        bool keys = curGroup >= 0 && curGroup != keysWritten && movedIn[curGroup] > 0 && otherIn[curGroup] == 0 &&
+        bool groupGone = curGroup >= 0 && movedIn[curGroup] > 0 && otherIn[curGroup] == 0;
+        bool keys = groupGone && curGroup != keysWritten &&
                     GroupLineOf(F, curGroup, st, &gl) && (gl.idTok >= 0 || gl.pivotTok >= 0);
-        if (!SpanEq(g, tg) || keys) {
-            if (g.n < 0) {
-                Refuse(C, "move-to-file: line %s%s%d is in no group, but the end of %s is in group \"%.*s\" (a line can't "
-                          "leave a group there)", LINE_AT(src, l + 1), target, tg.n, tg.s);
-                goto done;
+        bool writeGroup = !SpanEq(g, tg) || keys;
+        if (writeGroup && g.n < 0) {
+            Refuse(C, "move-to-file: line %s%s%d is in no group, but the end of %s is in group \"%.*s\" (a line can't "
+                      "leave a group there)", LINE_AT(src, l + 1), target, tg.n, tg.s);
+            goto done;
+        }
+        // The comments above a `group` line that goes: in front of the statement written now, else in front
+        // of the target's statement of this scope (written earlier in body, or the target's own line)
+        if (groupGone && curGroup != cmtDone) {
+            cmtDone = curGroup;
+            // (first the blank lines before it when it follows another block that goes: a run)
+            for (int k = 0; k < curGroup; k++) {
+                if (runTo[k] != curGroup) continue;
+                SbAdd(&body, F->text + F->lines[k].start, F->lines[k].contentEnd - F->lines[k].start);
+                SbStr(&body, "\n");
+                movedBlanks++;
             }
+            StrBuf cm = { 0 };
+            for (int k = CommentsAbove(F, curGroup); k < curGroup; k++) {
+                SbAdd(&cm, F->text + F->lines[k].start, F->lines[k].contentEnd - F->lines[k].start);
+                SbStr(&cm, "\n");
+                cmtGone[k] = true;
+                movedComments++;
+            }
+            if (cm.oom) { free(cm.s); Refuse(C, "out of memory"); goto done; }
+            if (cm.len > 0) {
+                if (writeGroup || (tgPos < 0 && tgLine < 0)) SbAdd(&body, cm.s, cm.len);
+                else if (tgPos >= 0) { SbInsert(&body, tgPos, cm.s, cm.len); tgPos += cm.len; }
+                else SbAdd(&preT, cm.s, cm.len);
+            }
+            free(cm.s);
+        }
+        if (writeGroup) {
+            tgPos = body.len;
+            tgLine = -1;
             if (keys) {
                 SbAdd(&body, F->text + F->lines[curGroup].start, F->lines[curGroup].contentEnd - F->lines[curGroup].start);
                 SbStr(&body, "\n");
@@ -3487,30 +3656,70 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
             } else {
                 SbStr(&body, "group \"");
                 SbAdd(&body, g.s, g.n);
-                SbStr(&body, "\"\n");
+                SbStr(&body, "\"");
+                // (the end-of-line comment of the source's `group` line, when that line goes)
+                int c;
+                if (groupGone && groupTail != curGroup && TrailingComment(F, curGroup, &c))
+                    SbAdd(&body, F->text + c, F->lines[curGroup].contentEnd - c);
+                SbStr(&body, "\n");
             }
+            if (groupGone) groupTail = curGroup;
             tg = g;
         }
+        // The comment and blank lines of the block that come before this line (after the `group`
+        // statement, before the `use` line written for it)
+        int from = l;
+        while (from - 1 > curGroup && (CommentLine(F, from - 1) || BlankLine(F, from - 1) ||
+                                        ScopeLine(F, from - 1, st, &name) == 2)) from--;
+        for (int k = from; k < l; k++) {
+            if (carryTo[k] != l) continue;
+            SbAdd(&body, F->text + F->lines[k].start, F->lines[k].contentEnd - F->lines[k].start);
+            SbStr(&body, "\n");
+            if (CommentLine(F, k)) movedComments++;
+            else movedBlanks++;
+        }
+        bool useGone = curUse >= 0 && movedIn[curUse] > 0 && otherIn[curUse] == 0;
+        int c;
         if (!SpanEq(u, tu)) {
             SbStr(&body, "use \"");
             if (u.n < 0) SbStr(&body, "default");
             else SbAdd(&body, u.s, u.n);
-            SbStr(&body, "\"\n");
+            SbStr(&body, "\"");
+            // (the end-of-line comment of the source's `use` line, when that line goes)
+            if (useGone && useTail != curUse && TrailingComment(F, curUse, &c))
+                SbAdd(&body, F->text + c, F->lines[curUse].contentEnd - c);
+            SbStr(&body, "\n");
             tu = u;
+            if (useGone) useTail = curUse;
+        }
+        // The end-of-line comment of a scope line that goes where no line was written for it here: a
+        // comment line in front of the first line it scoped
+        for (int k = 0; k < 2; k++) {
+            int sl = k == 0 ? curGroup : curUse;
+            int *done = k == 0 ? &groupTail : &useTail;
+            bool gone = k == 0 ? groupGone : useGone;
+            if (!gone || *done == sl) continue;
+            *done = sl;
+            if (!TrailingComment(F, sl, &c)) continue;
+            while (F->text[c] != '#') c++;
+            SbAdd(&body, F->text + c, F->lines[sl].contentEnd - c);
+            SbStr(&body, "\n");
         }
         SbAdd(&body, F->text + F->lines[l].start, F->lines[l].contentEnd - F->lines[l].start);
         SbStr(&body, "\n");
     }
     for (int k = 0; k < ssCount; k++) objects += ss[k].entityCount;
-    if (body.oom) { Refuse(C, "out of memory"); goto done; }
+    if (body.oom || preT.oom) { Refuse(C, "out of memory"); goto done; }
     if (body.len > 0) body.s[--body.len] = '\0';        // (the last line's break: the hunks add it)
 
     // The source: the import (a new file) where the first moved line stood, the moved lines and the
-    // scope lines left without objects gone
-    int removedScope = 0;
+    // scope lines left without objects gone. No comment may be lost or doubled on the way: the comments of
+    // the lines that leave the source are the comments of the lines the target gets
+    int removedScope = 0, removedComments = 0;
     for (int l = 0; l < F->lineCount; l++) {
         bool scopeGone = movedIn[l] > 0 && otherIn[l] == 0 && ScopeLine(F, l, st, &name) != 0;
-        if (!moved[l] && !scopeGone) continue;
+        if (!moved[l] && !scopeGone && !cmtGone[l] && carryTo[l] < 0 && runTo[l] < 0) continue;
+        removedComments += CommentAt(F->text + F->lines[l].start, F->lines[l].contentEnd - F->lines[l].start) >= 0;
         LineOut *o = OutFor(F, l + 1);
         if (!o) { Refuse(C, "out of memory"); goto done; }
         if (l == firstMoved && tf < 0) SbFmt(&o->text, "import \"%s\"", target);
@@ -3518,11 +3727,28 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         if (o->text.oom) { Refuse(C, "out of memory"); goto done; }
         removedScope += scopeGone;
     }
-    // The target: a new file, or the lines after the last line of the part
+    int addedComments = CountComments(body.s, body.len) + CountComments(preT.s, preT.len);
+    if (addedComments != removedComments) {
+        Refuse(C, "move-to-file refused: the lines that leave %s hold %d comment%s, the lines %s would get %d "
+                  "(a comment would be lost or doubled)", src > 0 ? MapEditFilePath(src) : mainPath, removedComments,
+               removedComments == 1 ? "" : "s", target, addedComments);
+        goto done;
+    }
+    // The target: a new file, or the lines after the last line of the part (and the comments in front of
+    // its last `group` line)
+    if (T && preT.len > 0 && tgLine < T->lineCount - 1) {
+        LineOut *o = OutFor(T, tgLine + 1);
+        if (!o) { Refuse(C, "out of memory"); goto done; }
+        const LineSpan *ls = &T->lines[tgLine];
+        SbAdd(&o->text, preT.s, preT.len);
+        SbAdd(&o->text, T->text + ls->start, ls->contentEnd - ls->start);
+        if (o->text.oom) { Refuse(C, "out of memory"); goto done; }
+    }
     if (T) {
         LineOut *o = OutFor(T, T->lineCount);
         if (!o) { Refuse(C, "out of memory"); goto done; }
         const LineSpan *ls = &T->lines[T->lineCount - 1];
+        if (preT.len > 0 && tgLine == T->lineCount - 1) SbAdd(&o->text, preT.s, preT.len);
         SbAdd(&o->text, T->text + ls->start, ls->contentEnd - ls->start);
         SbStr(&o->text, "\n");
         SbAdd(&o->text, body.s, body.len);
@@ -3549,17 +3775,24 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
             if (e) *e = scene->entityIds[ss[k].firstEntity + i];
         }
     const char *dest = tf >= 0 ? MapEditFilePath(tf) : P->files[P->fileCount - 1].path;
-    PatchWhat(P, "moved %d line%s (%d object%s) from %s to %s%s%s", movedLines, movedLines == 1 ? "" : "s", objects,
+    PatchWhat(P, "moved %d line%s (%d object%s) from %s to %s%s%s%s", movedLines, movedLines == 1 ? "" : "s", objects,
               objects == 1 ? "" : "s", src > 0 ? MapEditFilePath(src) : mainPath, dest, tf < 0 ? " (a new part)" : "",
               removedScope ? TextFormat(", %d group / use line%s left without objects removed", removedScope,
-                                        removedScope == 1 ? "" : "s") : "");
+                                        removedScope == 1 ? "" : "s") : "",
+              movedComments || movedBlanks
+                  ? TextFormat(", %d comment line%s and %d blank line%s moved with their group", movedComments,
+                               movedComments == 1 ? "" : "s", movedBlanks, movedBlanks == 1 ? "" : "s") : "");
     ok = true;
 done:
     free(target);
     free(moved);
     free(movedIn);
     free(otherIn);
+    free(cmtGone);
+    free(carryTo);
+    free(runTo);
     free(body.s);
+    free(preT.s);
     return ok;
 }
 
@@ -3936,21 +4169,6 @@ static bool SpanIs(Span a, const char *s)
     return a.n >= 0 && (size_t)a.n == n && memcmp(a.s, s, n) == 0;
 }
 
-// Line l (0-based) of F: only blanks (or nothing)
-static bool BlankLine(const PFile *F, int l)
-{
-    for (int i = F->lines[l].start; i < F->lines[l].contentEnd; i++)
-        if (F->text[i] != ' ' && F->text[i] != '\t') return false;
-    return true;
-}
-
-// Line l (0-based) of F is a comment line (its first non-blank character is '#')
-static bool CommentLine(const PFile *F, int l)
-{
-    int i = F->lines[l].start;
-    while (i < F->lines[l].contentEnd && (F->text[i] == ' ' || F->text[i] == '\t')) i++;
-    return i < F->lines[l].contentEnd && F->text[i] == '#';
-}
 
 // The `group` and `use` in effect at each line of F (0-based; a scope line's own name from itself on;
 // use: n < 0 for none / "default"): heap arrays of F->lineCount + 1 entries. False: out of memory

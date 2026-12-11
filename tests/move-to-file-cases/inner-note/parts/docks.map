@@ -1,0 +1,8 @@
+monolith 3
+# The docks
+group "docks"
+use "stone"
+id 13 box 0 0 24 1 1 25
+
+# the second dock
+id 14 box 2 0 24 3 1 25

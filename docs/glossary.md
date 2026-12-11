@@ -44,6 +44,8 @@ Terms used across these pages, in alphabetical order.
 
 **Import, part:** a map's text can be split over several files: the main `<name>.map` names the others with `import "parts/<name>.map"`, and each is read in place of its import line. An imported file is a *part*; it starts with its own `monolith N` line, with no `use` and no `group`, and may not hold `env`, `spawn` or `viewpoint` lines. Edits land in the file that holds the line, and the compiled map is still one `<name>.mapb`. Only the AI splits a map, with the edit script's `move-to-file` ([map-format.md](map-format.md) §2.10)
 
+**Organize request:** a bundle the request queue makes by itself, not the developer. When a request on a map package finishes and one of the package's map-text files has more than 1 500 lines and more than one group, the queue asks a subagent to split the map into parts by area (`move-to-file`) and to prove that nothing changed. `MONOLITH_ORGANIZE_LINES` sets the limit (`0` turns it off), and a `.organize-off` file in the package opts it out ([request-queue.md](request-queue.md) §5a).
+
 **Map package:** a folder `maps/<name>/` with the `.map` file, `MAP.md`, `ASSETS.md` and the map's shaders, models and textures. Paths inside it are relative, so it can be copied or exported as a whole.
 
 **Movable object, movable line, movable unit:** objects game code moves and turns at run time about their pivot (`MS_SetMovablePose`, `MS_SetGroupPose`): each copy of a line marked `movable`, and any group once a game turns it. They stay out of the merged box meshes and the static caches and cast their shadows dynamically ([movable-objects.md](movable-objects.md)).

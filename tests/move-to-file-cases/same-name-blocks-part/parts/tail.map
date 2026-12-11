@@ -1,0 +1,7 @@
+monolith 3
+# tail.map -- a part that ends in group "crates" with no line after it: lines move-to-file appends
+# come under that `group` line (tests/move-to-file-cases/same-name-blocks-part.edits)
+# the second "crates" block
+group "crates"
+id 6 box 0 0 8 1 1 9
+id 8 box 0 0 16 1 1 17

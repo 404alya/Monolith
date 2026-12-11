@@ -426,6 +426,18 @@ The rule "the HUD shows state only, no key lists" (the keybindings panel behind 
 - **F1 steps through the HUD** (with the hints, without them, hidden): the developer's choice over a new SHIFT+F1 toggle. The hints' state is kept in the settings file (`key_hints`).
 - **The strip stays out of the way:** it shows only in walk, spectator, edit mode and the transform modal, in the left half of the screen, and makes way for the snip / pen / volume / barrier help bars and toasts, so their images are unchanged. It is in a `--shot` only with `--key-hints`, so other HUD shots stay as they were.
 
+## Organize requests: the queue splits maps that grow too large (2026-12-11)
+
+Request subagents spent much of their time reading and rewriting one large map text: `maps/hysteria-whitespace` had grown to 4 329 lines (389 KB) in a single file. Splitting already worked (`import`, and `move-to-file` with its self-check), but the rule "only when the developer asks" meant nothing ever started one. The queue now measures each map-text file of a package after a request on it finishes (`done`). When a file has more than 1 500 lines and more than one group, it makes an **organize bundle**: a fixed prompt the program writes, never text the coordinator writes (`docs/request-queue.md` §5a, the `organize-map` skill).
+- **The limit is lines only** (the developer's choice). Bytes would also count long generated lines, which are not what slows an edit.
+- **A single-group file never counts:** splitting it would cut a group at arbitrary lines or rename groups (`… 1`, `… 2`) that game code and `MAP.md` refer to, and without the rule `maps/hysteria`'s one-group grass parts would get an organize bundle after every request.
+- **After the request, not before:** a developer's request never waits for a split.
+- **The opt-out is a file** (`.organize-off`) and not a line in `MAP.md`, so the queue needs no parser for prose.
+- **`move-to-file` now takes a whole group's comments along**, so the main file isn't left with descriptions of groups it no longer holds. First only the block above the `group` line moved. The first split of hysteria-whitespace then left ~17 section comments from inside groups stranded next to the import lines, so the developer had the comments and blank lines inside the group move too, and the split was redone.
+- **Parts are contiguous runs of the text:** the import line takes the place of the first moved line, so the order of objects and materials, and with it the box dump, stays byte-identical.
+
+The same day, **the time estimate moved into `/task-prompt`**: the developer wanted it before starting a round, so the drafting session runs the `time-estimator` and writes the table into the draft's last section. The session that runs the prompt shows that section and records the real times. A task without such a section still runs the estimator when it starts.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `CLAUDE.md` + `.claude/skills/` + `docs/`.

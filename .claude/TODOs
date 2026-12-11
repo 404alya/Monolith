@@ -31,3 +31,4 @@
 12468964122884189233 - bug: 5 keys act twice in one frame (CTRL+K wait, volumes) docs/code/keyhints.md, Known key collisions: none changed, the developer decides
 10599400618495710780 - bug: settings panel rows run under its footer at 1280x720 settingspanel.c: left column overlaps the footer hints at 720 px (--settings-panel --shot-size 1280 720)
 16789878451796272509 - idea: --shot-hud images differ run to run (fps in the HUD) main.c status line prints GetFPS(), settings panel its frame times: a fixed value in shots would make HUD diffs exact
+16248964309041913774 - task: move-to-file should move a moved group's notes Notes stay behind and join the group above; hysteria-whitespace kept its door groups in main for that (mapedit.c)

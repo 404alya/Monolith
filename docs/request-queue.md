@@ -200,6 +200,82 @@ The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00
 
 **What the tests can't show.** No test meets a real limit, so the hook's firing and Claude Code's exact texts are taken from the documentation. Checking it on a real limit: `docs/troubleshooting.md`, "The queue stopped: usage limit".
 
+## 5a. Organize requests: map files that grow too large
+
+*(2026-12-11.)* Request subagents spend much of their time reading and rewriting large map texts. When a request on a package finishes and one of the package's map-text files has grown over a limit, the queue makes an **organize request** for that package by itself. This is a bundle whose fixed task is to split the map into parts by area, with `move-to-file` and the procedure in `.claude/skills/organize-map/SKILL.md`, and to prove that nothing changed.
+
+**The limit.** The limit is **1 500 lines per map-text file** (the developer, 2026-12-11). Only lines count, never bytes. A file is *over* when it has more than that many lines and holds **more than one `group` statement**: a line whose first word is `group`, or `id <n> group`, after leading blanks. A file with at most one group statement is already one area, and splitting it further would cut a group at arbitrary lines, so it never counts. `MONOLITH_ORGANIZE_LINES=<n>` sets the limit, and `0` turns the check off. A package opts out with a file **`<package>/.organize-off`**: its content is ignored, and a line in it saying why is good practice. The opt-out is a file in the package, so it travels with the map, is read without parsing `MAP.md`, and the procedure needs no rule of its own.
+
+**What is measured.** The measured files are the package's **main file** and every file it imports. The main file is `<package>/<package folder name>.map` (the `--new-map` layout), or the bundle's `map.path` when that file doesn't exist. The imports are followed from the `import "…"` lines of each file read (first word `import`; the path is package-relative, §2.10 of `map-format.md`), recursively, and each file is read once. Other `.map` files in the folder are never counted. A missing or unreadable import is skipped and named in the output; the map's loader reports it, not the queue. Lines are counted like `wc -l`, plus a last line without a newline.
+
+**The commands.**
+- **`request-queue organize <finished-id>`** is for the coordinator. It takes only a bundle id, never a path or text. It prints either `organize: <new-id> <package>` (and makes the bundle) or one line `organize: not needed (<why>)`, always with exit 0. Before that line come one size line per measured file, `size <package-relative path> lines=<n> groups=<n> over=yes|no`. It makes a bundle only when **all** of these hold:
+  - the bundle is `done`;
+  - the bundle is not itself an organize bundle;
+  - the check is on (the limit is not 0, and there is no `.organize-off`);
+  - some file is over the limit;
+  - no open (`queued`, `claimed`, `question`) organize bundle has the same package.
+
+  The `<why>` is one of: `<id> is failed`, `<id> is cancelled`, `<id> is an organize request`, `MONOLITH_ORGANIZE_LINES=0`, `<package>/.organize-off`, `no file over <n> lines`, `organize bundle <id> is open`.
+- **`request-queue organize --package <dir> [--check]`** is for the developer and the tests, never the coordinator. It runs the same check on a package folder (relative to the repo root or absolute). With `--check` it only prints the size lines and `organize: needed` or `organize: not needed (<why>)`. Without `--check` it makes the bundle as above. In both forms the bundle-state rules don't apply.
+- **The listing** gets one more field on each row, after `classifier=`: **`kind=edit|organize`**. The coordinator needs nothing else, because an organize bundle carries the usual `package=`, and the sizes are in the bundle and in the command's output.
+
+**The bundle.**
+- **The id** is `<YYYY-MM-DD_HHMMSS>_organize-<package folder name>` (slug `organize-<name>`). Two in the same second get `-2`, `-3` and so on.
+- **The files** are `request.json`, `request.md` and then `state` (`queued <time> coordinator`), written last as the editor does, so no reader sees a half-written bundle. There is no `view.png`, selection, region or camera.
+- **`request.json`** (format 10, with one extra top-level key):
+  ```
+  {
+    "format": 10,
+    "kind": "organize",
+    "id": "<id>",
+    "slug": "organize-<name>",
+    "created": "<YYYY-MM-DD HH:MM:SS>",
+    "instructions": "Read CLAUDE.md and .claude/skills/organize-map/SKILL.md in the repository root first, then carry out request.md. When done, write <requests>/<id>/result.md; its first line is a one-line summary.",
+    "resultFile": "<requests>/<id>/result.md",
+    "prompt": "Organize <name>: split its map-text files over <n> lines into parts by area (fixed task, written by request-queue)",
+    "model": { "tier": "default", "name": "<MONOLITH_MODEL_DEFAULT or sonnet>", "reason": "organize request: fixed tier", "override": true, "source": "organize", "classifier": "override", "classifierModel": null, "classifierAccount": null, "seconds": null },
+    "after": "<the finished bundle's id, or null for --package>",
+    "organize": { "limit": <n>, "files": [ { "path": "<package-relative>", "lines": <n>, "groups": <n>, "over": true|false }, … ] },
+    "map": {
+      "path": "<absolute main file>",
+      "package": "<absolute package folder>"
+    }
+  }
+  ```
+  `"kind"` sits at the top level with **two spaces of indent** on its own line. Readers match exactly the line `  "kind": "organize",`, because an edit bundle's `hit` has a nested `"kind"` of its own (four spaces). A bundle without that line is an edit request, as before. The first `"package":` line is the one the queue already reads.
+- **`request.md`** is the fixed task. It names the package, the measured files with their lines and groups, the limit and the skill to follow, `.claude/skills/organize-map/SKILL.md`, and gives the same `DONE:` / `FAILED:` / `QUESTION` reply rules as an edit request. No text in it comes from a prompt, a coordinator or a subagent: only numbers, paths the queue measured and the package folder's name.
+- **Tier and model:** the default tier, by name `MONOLITH_MODEL_DEFAULT` (`sonnet`). The listing's `agent-model=` follows from it as for any bundle.
+
+**When it is made.** The coordinator runs `organize <id>` right after `finish <id> done`, and only then: never after a failed or cancelled request, never after an organize bundle (the command checks all three on its own), and never before a request starts, so a developer's request never waits for it. A request already queued on the package runs first (oldest first, one bundle per package at a time), and the organize bundle runs after it. The bundle is scheduled like every other bundle (§5: one bundle per package at a time, at most 3 subagents, code requests alone), and it is a map bundle of its package. The coordinator tells the developer in one line: `Organizing <package>: <n> files over <limit> lines (CTRL+K to cancel).` It is claimed, finished, committed in the package's repository and cancelled like any bundle. Its `finish` commits the whole split as one commit (§4a), so `git revert` takes it back.
+
+**The subagent's prompt** is coordinator §7's second template, for a bundle with `kind=organize`. It has the same guard rails and reply rules, but it reads `.claude/skills/organize-map/SKILL.md` in place of `map-request`, and it may run only the edit language's `move-to-file` and the checks listed there.
+
+**The editor.** The queue writes the bundle, not the editor, so the editor learns of it from disk. It shows it in the list (number, slug, state) and lets CTRL+K cancel it like a request it submitted (`src/launcher.c`).
+
+**Implementation notes** (merged 2026-12-11):
+- **The editor** picks up the bundle in `PickUpOrganize()`. `CoordinatorCheck` calls it after each lock test (every 2 s while the queue is in use). It reads the requests folder one level deep and adds every open bundle (`queued`, `claimed`, `question`) with the exact kind line through `RestoreBundle`. Open rather than only queued, because the coordinator usually claims it before the next check. The log says `request <id> picked up [n]: <state>`. Each id is decided once, and a heap list freed in `LauncherShutdown` remembers them, so a cancelled and closed bundle is never added back.
+- **R in the list** flies to a finished request's view only when it has one (`hasView`): an organize bundle has no camera.
+- **Output** not named above:
+  - `skip <path> (<why>)` for an import that is missing or leaves the package;
+  - `not needed (<id> is <state>)` for a bundle that isn't finished;
+  - `<id> names no package`;
+  - a bad or missing id exits 2, like the other subcommands.
+- **The id and slug:** the package name keeps letters, digits, `.`, `_` and `-` (other bytes become `-`), at most 31 bytes, so `organize-<name>` fits the editor's 40-character slug. The `-2` / `-3` suffix goes on the id only.
+- **`instructions` / `resultFile`** name the requests folder repo-relative, or absolute when it is outside the repo.
+- **The open-bundle check** compares the `"package"` line as written (JSON-escaped the editor's way; invalid UTF-8 becomes `\ufffd`).
+
+**The developer's calls** (defaults taken; each can be changed later):
+
+| Call | Default | Other way |
+|---|---|---|
+| Ask before organizing | no: the coordinator only tells the developer in one line | the coordinator asks `Organize <package>? yes/no` in its terminal first |
+| When | after a finished (`done`) request on that package | before the next request on it starts (that request would then wait) |
+| `maps/monolith`, `maps/voxel-test`, `maps/hysteria` (several-group parts) | organized on their next request | excluded with a `.organize-off` file in the package |
+| Single-group files | don't count | they count, and the procedure splits one group into several (`… 1`, `… 2`), which renames groups |
+| Model | the default tier's | `@heavy` (opus) for every organize bundle |
+| The procedure | its own skill, `organize-map` (longer than ~40 lines) | a section of `map-editing` |
+
 ## 6. Closing and cancelling
 
 A cancel writes `requests/<id>/cancel`; the coordinator stops the subagent and the request's `result.md` lists what had changed. With no coordinator running the editor cancels a queued request itself. On i3 / sway the editor marks the coordinator's terminal `_monolith_coordinator` (per-request mode: each terminal `_monolith_<id>`) and closes it with `i3-msg '[con_mark=…] kill'` (that window only, no focus change); if the process is still alive 3 s later or there is no mark, it sends SIGTERM to the process group (started with `setsid`) and SIGKILL after 3 s, only while it is the editor's own child. kitty `--single-instance` and wezterm mux exit at once, so only the i3 route reaches them. 
@@ -220,3 +296,9 @@ A cancel writes `requests/<id>/cancel`; the coordinator stops the subagent and t
 - `build/tools/stub-terminal` with `MONOLITH_STUB_RUN=<log>` runs the command after `-e` like a terminal would (no window) and appends one line per "window" to `$MONOLITH_STUB_OPENED`.
 - `MONOLITH_CODE_REPO` (tests only) names the repository `base-code` and `code.patch` are taken from (default: the repo), so a test can change code without touching the repo.
 - `build/tools/test-coordinator` proves: `--new-map` makes a repository with one commit (a plain folder and a warning without git); three submits open one terminal; same-package requests never overlap, different packages overlap; a code request runs alone; killing the coordinator mid-run requeues untouched requests and reports touched ones on the next start. Then the usage limit (§5): a coordinator on main that hits it is stopped and a second one starts with the fallback's `CLAUDE_CONFIG_DIR` and the StopFailure hook; the claimed-and-changed request is reported with the limit's `Interrupted:` text, the claimed-and-unchanged one re-runs there, a queued one runs; after main's reset time the next start is on main again; the hook's "resets 3:45pm" becomes the marker's reset time. And the classifier: a limit on main answers on the fallback, one, two or every account limited, another error not retried, no fallback = as before, and a submit's bundle records the account. And the map history (§4a): one commit per request that changed its package (`done`, `cancelled`, `interrupted`), with the message's shape and on `base-map`; hand edits as their own commit first; a plain folder made a repository at its claim; `map.patch` in every finished bundle, reverting (`apply -R --check`) and replaying (`am` at `base-map` gives the commit's tree); no commit and `no changes` when nothing changed; clean package status; run directly: a code request's `code.patch`, a tracked package's patch-only history, no identity (`commit=failed` in `list --all`, the patch still written), a bundle without a `map-repo` line; and the main repo's `HEAD`, index and status unchanged by the whole test. Last, on a requests folder of its own (sections 1–9 run with `MONOLITH_CLOSE_ON_EXIT=0`), the restart and closing on exit: an editor quitting with work open leaves the coordinator running; a restarted `--shot --shot-hud` run lists a claimed and a queued request and a bundle done 5 s ago with their numbers, and leaves out one done an hour ago; `MONOLITH_CLOSE_ON_EXIT=0` keeps an idle coordinator; the default closes an idle one an earlier run started, and one the same run started (lock free, wrapper gone).
+- **Organize requests** (§5a; section 11 directly, 11b end to end):
+  - over the limit: exactly one bundle after a finished request, with valid JSON, `kind=organize` in the listing and the skill named in `request.md`;
+  - none for a second finish while one is open, for a failed, cancelled or organize request, with `MONOLITH_ORGANIZE_LINES=0`, under the limit, for a single-group file and with `.organize-off`;
+  - imports counted per file;
+  - `--package --check`;
+  - a restarted editor lists the bundle, and a running editor picks it up and cancels it with CTRL+K.
