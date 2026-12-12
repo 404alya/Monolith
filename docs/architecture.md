@@ -163,8 +163,9 @@ Rendering per frame (`DrawScene()`, the same as `MS_Draw`; shots and request ima
 ```c
 R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
     MS_PushLights(scene, camera, aspect);
-        // sun: tile = SunShadowTileSelect(..., camera.position, scene->version, &update);
-        //      R3D_PushLightFixedShadow(sun, sunShadow[tile], tiles.tile[tile].viewProj, update); // once per map load
+        // sun, per cascade k (env shadow.cascades, default 4): tile = SunShadowTileSelect(..., k, camera.position, scene->version, &update);
+        //      R3D_SetPushCascade(k, end_k); R3D_PushLightFixedShadow(sun, sunShadow[tile], tiles.tile[tile].viewProj, update);
+        //      (cascade 0 pushes the light, k >= 1 adds a tile to it; each tile is drawn once per map load)
         //      (--shadow-camera: update = SunShadowNeedsUpdate(...); R3D_PushLightEx(sun, sunShadow[0], update))
         // then the map's point / spot / dir lights
     MS_DrawGeometry(scene);    // per 32 m cell: R3D cluster + R3D_DrawMeshInstancedEx (boxes, per material: the faces no box hides as one
@@ -188,7 +189,7 @@ A separately compilable C11 module depending only on raylib (raymath, rlgl) and 
 **What it owns** (all freed by `MS_Unload`):
 - the parsed package: boxes (`scene->boxes`, `boxRefs[]`: source line, statement index, group, material, `repeat` copy and part), `modelFiles[]`, `models[]` (transform, world bounds, collide mode, slot overrides), colliders (boxes first), materials (`[0]` = `"default"`), groups, lights, sun, spawn, viewpoints, bounds, path, package root, a **`version`** that goes up on every successful (re)load (static caches key on it); editor builds also the map text (`MS_GetLine` / `MS_LineText`), `brief`, FNV-1a hash and mtime;
 - GPU: one compiled surface shader per shader file, and per material an alias of it (`R3D_LoadSurfaceShaderAlias`: its own uniforms and samplers, the shared program and shader variants; made from a copy no material draws with, so a material that leaves a uniform unset gets the shader's default, not another material's value; R3D pitfall 4), textures (`wrap repeat`, trilinear + mipmaps), per material and 32 m cell, the faces of its boxes that no opaque box hides as one static mesh, or with `instanced on` one instance buffer of unit cubes (R3D pitfall 4), each a clustered draw (frustum culling); one instanced draw per (model file, slot materials, shadow flag), split into one clustered draw per cell, the visible sky and the ambient map (R3D pitfall 5);
-- the sun shadow (`MS_SHADOW_TILES`, or `MS_SHADOW_CAMERA` / `MS_SHADOW_ALWAYS`), extra lights' shadow maps, the fog cache and AO volume, all placed by the map's bounds (R3D pitfall 3);
+- the sun shadow (`MS_SHADOW_TILES` with one tile pair per cascade, or `MS_SHADOW_CAMERA` / `MS_SHADOW_ALWAYS`: one map), extra lights' shadow maps, the fog cache and AO volume, all placed by the map's bounds (R3D pitfall 3);
 - **entities** (`BuildEntities`, after every load): every box, model instance, light and barrier in map order, with its components in parallel heap arrays (`entityIds`, `entityObjects`, `entityTransforms`, `entitySources`, `entityModels`), object → entity per kind, and an id → entity hash (`MS_FindEntity`). The id is the statement's key (its `id n`, else a hash of its tokens with bit 31 set, the next free key for identical statements; `AddStatement`) plus the object's index in the statement. New components are new arrays next to these; systems (per-object updates, animation) are not built yet;
 - picking (`MS_Raycast`, `MS_RaycastModel`: BVH over a CPU copy of the triangles), collision (`MS_Collides`, strict), hot reload (`MS_Poll`, editor builds).
 
@@ -271,7 +272,7 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 
 | What | Where | Format and size | Lifetime |
 |---|---|---|---|
-| Sun shadow maps (2 static tiles) | `MS_Load` (`R3D_LoadShadowMap(R3D_LIGHT_DIR)` × 2); R3D `r3d_light.c` (DIR growth 2) | 2 layers × S² × 2 B (DEPTH16) + min/max tiles and mid map (RG32F): **~268 MiB at 8192**, ~67 MiB at 4096, ~1 GiB at 16384 | Scene lifetime; the size is an init hint, so changing it restarts the renderer (`RestartRenderer` in `main.c`) |
+| Sun shadow maps (2 static tiles per cascade, 4 cascades by default) | `MS_Load` (`R3D_LoadShadowMap(R3D_LIGHT_DIR)` × 2C layers); R3D `r3d_light.c` (DIR growth 2) | 2C layers × M² × 2 B (DEPTH16), M = round16(S / sqrt(C)): the same 2 S² as the old two maps, so **~268 MiB at 8192** (any C), ~67 MiB at 4096, ~1 GiB at 16384; plus min/max tiles and mid map (RG32F) | Scene lifetime; the size is an init hint, so changing it restarts the renderer (`RestartRenderer` in `main.c`) |
 | Shadowed point light | `UploadGpu` (`OmniShadowSizes`, `R3D_LoadShadowMapSized`); R3D omni cube arrays, one per size tier (2048, 1024, 512, 256), growth 1 (patches 21, 34) | 6 × size² × 2 B: **48 MiB at 2048**, 12 / 3 / 0.75 MiB; full size while all of them fit in 512 MiB, else sized by reach (2 cm per texel) and halved to fit | Per load; the arrays never shrink, and after a hot reload they hold the old and new layers (96 MiB for one full-size light) |
 | Shadowed spot light | same; R3D spot array, growth 4 | 2048² × 2 B = 8 MiB per layer, **32 MiB on the first** | Per load; never shrinks |
 | Render targets (G-buffer, lighting, scene ping-pong, HW depth) | R3D `r3d_target.c` (table at the top) | ~109 MiB at 1080p; scales with the render resolution | Allocated on first use, resized with the resolution |
@@ -302,8 +303,8 @@ above are held twice.
 What the code allocates beyond what it uses, largest first. None of these is fixed yet, except
 the omni growth (R3D patch 21: one shadowed point light used to reserve 192 MiB).
 
-- **Sun shadow maps with the sun shadow off.** `MS_Load` allocates both tiles unconditionally;
-  with `sun.shadow off` or the panel's sun shadow off they are never drawn. ~268 MiB at 8192.
+- **Sun shadow maps with the sun shadow off.** `MS_Load` allocates all the sun's tiles (both per cascade)
+  unconditionally; with `sun.shadow off` or the panel's sun shadow off they are never drawn. ~268 MiB at 8192.
 - **Model textures under map materials.** R3D uploads every texture of a model file; a slot
   the map overrides with its own material (or `inherit albedo`, which keeps only the albedo)
   leaves the file's other textures unused on the GPU. R3D has no import flag to skip them.

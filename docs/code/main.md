@@ -280,6 +280,8 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--no-frame-reuse` | always render with R3D. By default the interactive window reuses the last R3D image while nothing that affects it changed (camera, effect toggles, sun, map version, window size): the frame is then only the cached image + HUD/overlay, and the HUD fps line says "(cached)". See the region "Frame reuse" in `src/main.c` |
 | `--frame-reuse` | turn frame reuse on where it is off by default: `--shot` (to check that a reused frame equals a fresh one; logs how many frames were reused) and `--bench-still` (times a reused frame; report suffix `_reuse`, no GPU profile) |
 
+The two camera-fitted modes use one map: with `shadow.cascades` 2 or more it has the cascade layer size (a quarter of the area at 4), so it is coarser than the cascaded tiles.
+
 The flags `--ao`, `--ao-volume`, `--bloom`, `--shadow`, `--shadow-camera`/`-always`, `--fog-cache`, `--render-scale`, `--upscale`, `--window-msaa`, `--no-prepass` and `--(no-)frame-reuse` are graphics settings too: given, each overrides that one setting for this run (after `--quality`). None of them is saved.
 
 Only the interactive editor reads the default settings file: `--shot`, `--bench`, `--dump-*` (`--dump-collision` too), `--apply-edits`, `--export`, `--compile`, `--classify`, `--bake-surface` and `--tri-report` (the `automated` runs in `main()`) never read or save settings unless `--settings` names a file, so their images and numbers stay deterministic.

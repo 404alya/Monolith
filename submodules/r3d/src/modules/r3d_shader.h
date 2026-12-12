@@ -683,8 +683,17 @@ typedef struct {
   alignas(4) int32_t type;
   alignas(4) int32_t
       shadowTier;              // local patch 34: omni cube tier (0 = full size)
+  alignas(4) int32_t shadowCascades; // local patch 41: cascades of a sun (0 = not cascaded)
   alignas(16) Vector3 clipMin; // local patch 16
   alignas(16) Vector3 clipMax;
+  // Local patch 41: cascade k (1..3) = [k - 1] of the matrices; cascade 0 is viewProj. The
+  // int/float arrays are packed: each is one ivec4 / vec4 in the shader
+  alignas(16) Matrix cascadeViewProj[3];
+  alignas(16) int32_t cascadeLayer[4];
+  alignas(16) float cascadeEnd[4];       // eye distance (m) up to which cascade k is used
+  alignas(16) float cascadeDepthBias[4];
+  alignas(16) float cascadeSlopeBias[4];
+  alignas(16) float cascadeSoftness[4];  // PCF radius of cascade k (uv units of the layer)
 } r3d_shader_block_light_t;
 
 typedef struct {
@@ -692,6 +701,10 @@ typedef struct {
       r3d_shader_block_light_t uLights[R3D_SHADER_LIGHT_FORWARD_UBO_CAP];
   alignas(4) int32_t uNumLights;
 } r3d_shader_block_light_array_t;
+
+// Local patch 41: the light array must stay within the minimum UBO size (16 KiB)
+_Static_assert(sizeof(r3d_shader_block_light_array_t) <= 16384,
+               "light UBO array exceeds 16 KiB");
 
 // ========================================
 // UNIFORM BLOCK SIZES AND SLOTS

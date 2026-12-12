@@ -299,6 +299,7 @@ typedef struct {
     R3D_Light light;            // light.direction = direction the light travels; light.range = shadow distance
     float softness, depthBias, slopeBias;
     int shadowSize;             // px (env shadow.size, or MS_LoadOptions.shadowSizeOverride)
+    int shadowCascades;         // 1..4 (env shadow.cascades, read at R3D init like shadowSize); 1 = one shadow map
 } MS_Sun;
 
 // A variation of the map (`variation <n> "<name>"`; monolith's docs/variations.md): another look of
@@ -528,8 +529,8 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt);
 void MS_Unload(MS_Scene *scene);
 
 // R3D hints that only take effect before R3D_Init (today: the sun's shadow map size, from
-// env shadow.size or MS_LoadOptions.shadowSizeOverride). Call it after InitWindow (R3D_SetHint
-// queries GL) and before R3D_Init, e.g. with a noGpu scene.
+// env shadow.size or MS_LoadOptions.shadowSizeOverride, and its cascade count, env shadow.cascades).
+// Call it after InitWindow (R3D_SetHint queries GL) and before R3D_Init, e.g. with a noGpu scene.
 void MS_SetInitHints(const MS_Scene *scene);
 
 // GL state the scene needs that R3D doesn't set. Call once right after R3D_Init (before or
@@ -573,7 +574,8 @@ typedef enum {
 
 // Hot reload: call once per frame. About twice a second it checks every file the scene
 // depends on (map, shaders, models, textures) and reloads the package when one changed.
-// A reload that changes shadow.size keeps the old shadow map size until a restart.
+// A reload that changes shadow.size or shadow.cascades keeps the old shadow map size and cascade
+// count until a restart.
 // MS_RELOAD_FAILED: the reason in MS_LastError() and MS_Error(scene).
 MS_ReloadResult MS_Poll(MS_Scene *scene, float dt);
 
@@ -818,8 +820,8 @@ void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
 //     MS_ApplyEnvironment(scene);
 //     MS_ApplyQuality(scene, &q);                  // right after every MS_ApplyEnvironment
 //     MS_ApplyRenderResolution(scene, w, h);
-// Changing shadowSize later needs R3D_Close / R3D_Init (and a new MS_Load); everything else
-// applies live with MS_ApplyEnvironment + MS_ApplyQuality + MS_ApplyRenderResolution.
+// Changing shadowSize or shadowCascades later needs R3D_Close / R3D_Init (and a new MS_Load);
+// everything else applies live with MS_ApplyEnvironment + MS_ApplyQuality + MS_ApplyRenderResolution.
 
 typedef enum { MS_QUALITY_LOW = 0, MS_QUALITY_MEDIUM, MS_QUALITY_HIGH, MS_QUALITY_ULTRA, MS_QUALITY_CUSTOM } MS_QualityLevel;
 
@@ -1267,8 +1269,8 @@ void MS_PaintUnwrapFree(MS_PaintUnwrap *u);
 // ======================================================================================
 
 // Writes the scene's environment as format-2 `env` lines: every R3D_Environment field,
-// sky.*, the ambientSky.* keys that are set, sun.*, shadow.size and the cache hints that are
-// set. scene NULL = the built-in defaults (BuiltinEnvironment(), docs/map-format.md 2.5). For --new-map
+// sky.*, the ambientSky.* keys that are set, sun.*, shadow.size, shadow.cascades and the cache hints
+// that are set. scene NULL = the built-in defaults (BuiltinEnvironment(), docs/map-format.md 2.5). For --new-map
 // and export. Values are written so that they read back as the same floats.
 bool MS_WriteEnvironment(const MS_Scene *scene, FILE *f);
 

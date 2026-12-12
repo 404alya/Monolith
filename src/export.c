@@ -863,7 +863,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "The R3D in `r3d/` carries monolith's local patches (`r3d/patches.md`: symptom, cause, diff and verification of "
         "each). The runtime compiles against both:\n\n"
         "| | `-DMS_PATCHED_R3D` (`r3d/`) | upstream R3D |\n|---|---|---|\n"
-        "| Sun shadow | static world-fixed shadow tiles, drawn once per map load (`R3D_PushLightFixedShadow`, patch 7) | "
+        "| Sun shadow | static world-fixed shadow tiles, one pair per cascade (`env shadow.cascades`, default 4), drawn once per map load (`R3D_PushLightFixedShadow`, patches 7, 41) | "
         "R3D's camera-fitted map, re-rendered when it no longer covers the view (`R3D_PushLightEx`) |\n"
         "| Depth pre-pass | on (`MS_RenderSettings.depthPrepass`, patch 6): expensive surface shaders run once per pixel | "
         "not available: same image, more GPU time with overdraw |\n"

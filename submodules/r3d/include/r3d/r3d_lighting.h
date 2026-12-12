@@ -108,7 +108,8 @@ R3DAPI R3D_Light R3D_CreateOmniLight(Vector3 pos, float range, Color color, floa
  *
  * The shadow map resolution is fixed per light type and configured via
  * R3D_HINT_SHADOW_DIR_SIZE, R3D_HINT_SHADOW_SPOT_SIZE and R3D_HINT_SHADOW_OMNI_SIZE
- * before R3D is initialized.
+ * before R3D is initialized (a directional layer is smaller with R3D_HINT_SHADOW_DIR_CASCADES > 1,
+ * see R3D_GetShadowMapSize()).
  *
  * @param type The light type this shadow map will be used with (must match
  *             the type of the light it is later passed to via R3D_PushLight()).

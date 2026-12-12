@@ -1726,8 +1726,8 @@ static int Run(int argc, char **argv)
     // context). Static tiles and R3D's camera-fitted map both cover a sphere of radius
     // ~1.5x range (70 deg fov / 16:9; the fitted map grows with wider aspects), so texel
     // size = 2 * radius / shadow map size: range 100 m @ 8192 px -> ~3.7 cm texels. VRAM:
-    // 16-bit depth, R3D allocates 2 layers -> 8192^2 * 2 B * 2 = 256 MB (the two tiles use
-    // exactly these two layers), plus the min/max tiles (2 x 512^2 RG32F, 4 MB).
+    // 16-bit depth, R3D allocates 2 layers (with C sun cascades 2C layers of 1/sqrt(C) the side: the
+    // same memory) -> 8192^2 * 2 B * 2 = 256 MB (each cascade's two tiles use two of them), plus the min/max tiles (2 x 512^2 RG32F, 4 MB).
     MS_SetInitHints(peek);
     MS_Unload(peek);
 

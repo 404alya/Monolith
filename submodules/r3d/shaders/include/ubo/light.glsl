@@ -30,8 +30,15 @@ struct Light {
     int shadowLayer;        //< less than zero if no shadows
     int type;
     int shadowTier;         //< omni cube tier, 0 = full size (local patch 34)
+    int shadowCascades;     //< cascades of a sun, 0 or 1 = not cascaded (local patch 41)
     vec3 clipMin;           //< world-space clip box (local patch 16); +-1e30 without one
     vec3 clipMax;
+    mat4 cascadeViewProj[3]; //< cascade k (1..3) = [k-1]; cascade 0 is viewProj
+    ivec4 cascadeLayer;      //< array layer of cascade k
+    vec4 cascadeEnd;         //< cascade k is used up to this eye distance (m)
+    vec4 cascadeDepthBias;
+    vec4 cascadeSlopeBias;
+    vec4 cascadeSoftness;    //< PCF radius of cascade k (uv units of the layer)
 };
 
 #ifdef MAX_LIGHTS_FORWARD

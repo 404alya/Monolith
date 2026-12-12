@@ -39,6 +39,15 @@ vec3 L_Specular(vec3 F0, float roughness, float NoV, float NoL, float NoH, float
 // the fade is exactly 1 there either way and the image doesn't change.
 #define SHADOW_DIR_EDGE_FADE 0.01
 
+// Local patch 41: cascades of a sun blend over the outer fraction of each cascade's range
+#define SHADOW_CASCADE_BAND 0.15
+// Local patch 41: the includer may turn the cascade blend band off (the fog march does:
+// it integrates many steps, so a hard cascade change is invisible there, and the band's
+// second projection and tap set cost the march about 13 % of its time)
+#ifndef L_SUN_CASCADE_BLEND
+#define L_SUN_CASCADE_BLEND true
+#endif
+
 const vec2 VOGEL_DISK[8] = vec2[8](
     vec2(0.250000, 0.000000),
     vec2(-0.319290, 0.292496),
@@ -50,6 +59,72 @@ const vec2 VOGEL_DISK[8] = vec2[8](
     vec2(-0.446271, -0.859268)
 );
 
+// Local patch 43: a sun cascade whose PCF radius is wide in its own texels (patch 42 keeps the
+// radius in metres, so a near cascade's is ~12 texels) takes L_SUN_WIDE_TAPS taps from a
+// larger Vogel disk: 8 taps that far apart leave the texel steps and the per-pixel rotation's
+// cross-hatch in the penumbra. 32 (the developer's choice, 2026-12-12) or 16 (half the cost,
+// some grain left); 0 = off (the fog march: its many steps average the taps).
+#ifndef L_SUN_WIDE_TAPS
+#define L_SUN_WIDE_TAPS 32
+#endif
+#define SHADOW_WIDE_TEXELS 3.0      // radii (texels of the layer) above this take the wide disk
+
+#if L_SUN_WIDE_TAPS == 16
+const vec2 VOGEL_WIDE[16] = vec2[16](
+    vec2(0.176777, 0.000000),
+    vec2(-0.225780, 0.206818),
+    vec2(0.034587, -0.393769),
+    vec2(0.284530, 0.371204),
+    vec2(-0.522210, -0.092451),
+    vec2(0.494753, -0.314594),
+    vec2(-0.165602, 0.615488),
+    vec2(-0.315405, -0.607676),
+    vec2(0.684569, 0.250232),
+    vec2(-0.712353, 0.293773),
+    vec2(0.343624, -0.733602),
+    vec2(0.253403, 0.809035),
+    vec2(-0.764550, -0.443523),
+    vec2(0.897228, -0.196804),
+    vec2(-0.547908, 0.778490),
+    vec2(-0.125948, -0.976159)
+);
+#elif L_SUN_WIDE_TAPS == 32
+const vec2 VOGEL_WIDE[32] = vec2[32](
+    vec2(0.125000, 0.000000),
+    vec2(-0.159650, 0.146242),
+    vec2(0.024457, -0.278436),
+    vec2(0.201193, 0.262481),
+    vec2(-0.369258, -0.065373),
+    vec2(0.349843, -0.222451),
+    vec2(-0.117098, 0.435216),
+    vec2(-0.223025, -0.429692),
+    vec2(0.484063, 0.176940),
+    vec2(-0.503710, 0.207729),
+    vec2(0.242979, -0.518735),
+    vec2(0.179183, 0.572074),
+    vec2(-0.540619, -0.313618),
+    vec2(0.634436, -0.139161),
+    vec2(-0.387429, 0.550476),
+    vec2(-0.089059, -0.690249),
+    vec2(0.548799, 0.463081),
+    vec2(-0.738897, 0.030093),
+    vec2(0.539310, -0.535976),
+    vec2(-0.036603, 0.779766),
+    vec2(-0.512365, -0.614904),
+    vec2(0.812275, 0.109929),
+    vec2(-0.688698, 0.478352),
+    vec2(0.188793, -0.835902),
+    vec2(0.434363, 0.759575),
+    vec2(-0.850199, -0.272098),
+    vec2(0.826467, -0.380890),
+    vec2(-0.358737, 0.854800),
+    vec2(-0.318493, -0.888362),
+    vec2(0.849432, 0.447594),
+    vec2(-0.944309, 0.247803),
+    vec2(0.537547, -0.833918)
+);
+#endif
+
 mat2 L_ShadowDebandingMatrix(vec2 fragCoord)
 {
     float r = M_TAU * M_HashIGN(fragCoord);
@@ -57,26 +132,199 @@ mat2 L_ShadowDebandingMatrix(vec2 fragCoord)
     return mat2(vec2(cr, -sr), vec2(sr, cr));
 }
 
-float L_SampleShadowDir(Light light, vec3 Pws, float Zvs, float NoL, mat2 diskRot)
+// Min/max early-out (see patches.md) of one layer, when the including shader defines
+// L_SHADOW_DIR_MINMAX and L_SUN_MINMAX_ON is true: where the reference depth is in front
+// of (or behind) every texel the PCF taps can touch, each tap returns exactly 1 (or 0),
+// so the taps are skipped. The texels come from the min/max depth tiles of
+// uShadowDirMinMaxTex; 2x2 tiles cover the footprint. done = false: the taps are needed.
+float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float softness, out bool done)
 {
-    vec4 Pls = light.viewProj * vec4(Pws, 1.0);
-    vec3 projCoords = Pls.xyz / Pls.w * 0.5 + 0.5;
-    float bias = light.shadowDepthBias + light.shadowSlopeBias * (1.0 - NoL);
-    float compareDepth = projCoords.z - bias;
+    done = false;
+#ifdef L_SHADOW_DIR_MINMAX
+    if (!L_SUN_MINMAX_ON) return 0.0;
 
+    const int TILE_SIZE = 16;   // must match R3D_SHADOW_MINMAX_TILE
+    float mapSize = float(textureSize(uShadowDirTex, 0).x);
+    float radius = softness * mapSize + 2.0;
+    vec2 center = projCoords.xy * mapSize - 0.5;
+    ivec2 last = ivec2(textureSize(uShadowDirTex, 0).xy) - 1;
+    ivec2 t0 = clamp(ivec2(floor(center - radius)), ivec2(0), last) / TILE_SIZE;
+    ivec2 t1 = clamp(ivec2(floor(center + radius)) + 1, ivec2(0), last) / TILE_SIZE;
+
+    vec2 a = texelFetch(uShadowDirMinMaxTex, ivec3(t0.x, t0.y, layer), 0).rg;
+    vec2 b = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, t0.y, layer), 0).rg;
+    vec2 c = texelFetch(uShadowDirMinMaxTex, ivec3(t0.x, t1.y, layer), 0).rg;
+    vec2 d = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, t1.y, layer), 0).rg;
+    float dMin = min(min(a.x, b.x), min(c.x, d.x));
+    float dMax = max(max(a.y, b.y), max(c.y, d.y));
+
+    const float EPS = 2.0 / 65535.0;
+    float ref = clamp(compareDepth, 0.0, 1.0);
+    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
+
+    if (covered && ref <= dMin - EPS) { done = true; return 1.0; }
+    if (covered && ref > dMax + EPS) { done = true; return 0.0; }
+#endif
+    return 0.0;
+}
+
+// The plain PCF loop of one layer (SHADOW_SAMPLES taps)
+float L_ShadowDirTaps(vec3 projCoords, float compareDepth, int layer, float softness, mat2 diskRot)
+{
     float shadow = 0.0;
     for (int i = 0; i < SHADOW_SAMPLES; ++i)
     {
-        vec2 offset = diskRot * VOGEL_DISK[i] * light.shadowSoftness;
-        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, light.shadowLayer, compareDepth));
+        vec2 offset = diskRot * VOGEL_DISK[i] * softness;
+        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, layer, compareDepth));
     }
-    shadow /= float(SHADOW_SAMPLES);
+    return shadow / float(SHADOW_SAMPLES);
+}
 
+// Local patch 43: the taps first, first + stride, ... of the wide disk (stride 2: one half, the band)
+float L_ShadowDirTapsWide(vec3 projCoords, float compareDepth, int layer, float softness, mat2 diskRot, int first, int stride)
+{
+#if L_SUN_WIDE_TAPS > 0
+    float shadow = 0.0;
+    float n = 0.0;
+    for (int i = first; i < L_SUN_WIDE_TAPS; i += stride)
+    {
+        vec2 offset = diskRot * VOGEL_WIDE[i] * softness;
+        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, layer, compareDepth));
+        n += 1.0;
+    }
+    return shadow / n;
+#else
+    return 1.0;     // (never called: L_SunWide is false)
+#endif
+}
+
+// Local patch 43: does a cascade's radius (uv units) take the wide disk
+bool L_SunWide(float softness)
+{
+    return L_SUN_WIDE_TAPS > 0 && softness * float(textureSize(uShadowDirTex, 0).x) > SHADOW_WIDE_TEXELS;
+}
+
+// Local patch 41: the two halves of the taps, a 4-tap mean each (the cascade blend band)
+float L_ShadowDirTapsEven(vec3 projCoords, float compareDepth, int layer, float softness, mat2 diskRot)
+{
+    float shadow = 0.0;
+    for (int i = 0; i < SHADOW_SAMPLES; i += 2)
+    {
+        vec2 offset = diskRot * VOGEL_DISK[i] * softness;
+        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, layer, compareDepth));
+    }
+    return shadow / 4.0;
+}
+
+float L_ShadowDirTapsOdd(vec3 projCoords, float compareDepth, int layer, float softness, mat2 diskRot)
+{
+    float shadow = 0.0;
+    for (int i = 1; i < SHADOW_SAMPLES; i += 2)
+    {
+        vec2 offset = diskRot * VOGEL_DISK[i] * softness;
+        shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, layer, compareDepth));
+    }
+    return shadow / 4.0;
+}
+
+// Local patch 41: cascade c's matrix (c = 0: viewProj), its projected coords and its
+// reference depth (its own biases)
+int L_CascadeLayer(Light light, int c)
+{
+    return c == 0 ? light.cascadeLayer.x : (c == 1 ? light.cascadeLayer.y : (c == 2 ? light.cascadeLayer.z : light.cascadeLayer.w));
+}
+
+// Local patch 42: cascade c's PCF radius (uv units of its layer; the app keeps it constant in metres)
+float L_CascadeSoftness(Light light, int c)
+{
+    return c == 0 ? light.cascadeSoftness.x : (c == 1 ? light.cascadeSoftness.y : (c == 2 ? light.cascadeSoftness.z : light.cascadeSoftness.w));
+}
+
+float L_CascadeEnd(Light light, int c)
+{
+    return c == 0 ? light.cascadeEnd.x : (c == 1 ? light.cascadeEnd.y : (c == 2 ? light.cascadeEnd.z : light.cascadeEnd.w));
+}
+
+vec3 L_CascadeProj(Light light, int c, vec3 Pws, float NoL, out float compareDepth)
+{
+    // Constant indices only: no dynamic indexing of the UBO arrays (the fog march runs this per step)
+    vec4 Pls;
+    float db, sb;
+    if (c == 0)      { Pls = light.viewProj * vec4(Pws, 1.0);                  db = light.cascadeDepthBias.x; sb = light.cascadeSlopeBias.x; }
+    else if (c == 1) { Pls = light.cascadeViewProj[0] * vec4(Pws, 1.0);        db = light.cascadeDepthBias.y; sb = light.cascadeSlopeBias.y; }
+    else if (c == 2) { Pls = light.cascadeViewProj[1] * vec4(Pws, 1.0);        db = light.cascadeDepthBias.z; sb = light.cascadeSlopeBias.z; }
+    else             { Pls = light.cascadeViewProj[2] * vec4(Pws, 1.0);        db = light.cascadeDepthBias.w; sb = light.cascadeSlopeBias.w; }
+    vec3 projCoords = Pls.xyz / Pls.w * 0.5 + 0.5;
+    compareDepth = projCoords.z - (db + sb * (1.0 - NoL));
+    return projCoords;
+}
+
+// Edge and distance fades of the sun shadow, then the blend with the lit value (1)
+float L_ShadowDirFade(Light light, vec3 projCoords, float fadeDist, float shadow)
+{
     vec3 distToBorder = min(projCoords, 1.0 - projCoords);
     float edgeFade = smoothstep(0.0, SHADOW_DIR_EDGE_FADE, min(distToBorder.x, min(distToBorder.y, distToBorder.z)));
-    float distFade = smoothstep(light.range, light.range * 0.75, Zvs);
+    float distFade = smoothstep(light.range, light.range * 0.75, fadeDist);
 
     return mix(1.0, shadow, edgeFade * distFade * light.shadowOpacity);
+}
+
+// Sun shadow at Pws, shared by every caller. fadeDist: the distance of the range fade.
+// eyeDist: the distance from the eye to Pws, which picks the cascade. Cascades are
+// spherical shells around the eye, so the choice doesn't depend on the view direction:
+// a camera turn doesn't move the cascade borders or the shadow in them. Across the outer
+// SHADOW_CASCADE_BAND of a cascade the two cascades are mixed, each side a 4-tap mean,
+// so the pixel still fetches 8 taps (L_SUN_CASCADE_BLEND false: no band, cascade k alone). The band skips the min/max early-out: it would need
+// extra tile fetches. Unless cascaded (shadowCascades <= 1), the old single-map path.
+float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
+{
+    if (light.shadowCascades <= 1)
+    {
+        vec4 Pls = light.viewProj * vec4(Pws, 1.0);
+        vec3 projCoords = Pls.xyz / Pls.w * 0.5 + 0.5;
+        float bias = light.shadowDepthBias + light.shadowSlopeBias * (1.0 - NoL);
+        float compareDepth = projCoords.z - bias;
+
+        bool done;
+        float shadow = L_ShadowDirMinMax(projCoords, compareDepth, light.shadowLayer, light.shadowSoftness, done);
+        if (!done) shadow = L_ShadowDirTaps(projCoords, compareDepth, light.shadowLayer, light.shadowSoftness, diskRot);
+        return L_ShadowDirFade(light, projCoords, fadeDist, shadow);
+    }
+
+    // Cascade k: the number of cascades j (0 .. C-2) whose end is closer than eyeDist
+    int k = 0;
+    for (int j = 0; j < 3; ++j)
+    {
+        if (j <= light.shadowCascades - 2 && eyeDist > light.cascadeEnd[j]) k++;
+    }
+
+    float compareA;
+    vec3 projA = L_CascadeProj(light, k, Pws, NoL, compareA);
+    float shadow;
+
+    float bandStart = L_CascadeEnd(light, k) * (1.0 - SHADOW_CASCADE_BAND);
+    if (L_SUN_CASCADE_BLEND && k < light.shadowCascades - 1 && eyeDist > bandStart)
+    {
+        float b = smoothstep(bandStart, L_CascadeEnd(light, k), eyeDist);
+        float compareB;
+        vec3 projB = L_CascadeProj(light, k + 1, Pws, NoL, compareB);
+        float softA = L_CascadeSoftness(light, k), softB = L_CascadeSoftness(light, k + 1);
+        float visA = L_SunWide(softA) ? L_ShadowDirTapsWide(projA, compareA, L_CascadeLayer(light, k), softA, diskRot, 0, 2)
+                                      : L_ShadowDirTapsEven(projA, compareA, L_CascadeLayer(light, k), softA, diskRot);
+        float visB = L_SunWide(softB) ? L_ShadowDirTapsWide(projB, compareB, L_CascadeLayer(light, k + 1), softB, diskRot, 1, 2)
+                                      : L_ShadowDirTapsOdd(projB, compareB, L_CascadeLayer(light, k + 1), softB, diskRot);
+        shadow = mix(visA, visB, b);
+    }
+    else
+    {
+        bool done;
+        float softness = L_CascadeSoftness(light, k);
+        shadow = L_ShadowDirMinMax(projA, compareA, L_CascadeLayer(light, k), softness, done);
+        if (!done) shadow = L_SunWide(softness) ? L_ShadowDirTapsWide(projA, compareA, L_CascadeLayer(light, k), softness, diskRot, 0, 1)
+                                                : L_ShadowDirTaps(projA, compareA, L_CascadeLayer(light, k), softness, diskRot);
+    }
+
+    return L_ShadowDirFade(light, projA, fadeDist, shadow);
 }
 
 float L_SampleShadowSpot(Light light, vec3 Pws, float NoL, mat2 diskRot)

@@ -38,6 +38,7 @@ static const int R3D_HINT_DEFAULTS[R3D_HINT_COUNT] = {
     [R3D_HINT_SHADOW_OMNI_SIZE]              = 2048,
     [R3D_HINT_IBL_IRRADIANCE_SIZE]           = 32,
     [R3D_HINT_IBL_PREFILTER_SIZE]            = 128,
+    [R3D_HINT_SHADOW_DIR_CASCADES]           = 1,
 };
 
 // ========================================
@@ -105,6 +106,9 @@ void R3D_SetHint(R3D_Hint hint, int value)
         break;
     case R3D_HINT_IBL_PREFILTER_SIZE:
         value = R3D_CLAMP(value, MIN_TEXMAP_SIZE, maxTexSize);
+        break;
+    case R3D_HINT_SHADOW_DIR_CASCADES:
+        value = R3D_CLAMP(value, 1, R3D_LIGHT_CASCADE_MAX); // local patch 41
         break;
     case R3D_HINT_COUNT:
         break;

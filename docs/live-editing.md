@@ -171,7 +171,7 @@ edit (which also bumps `s->version`, §3.5) an editor-only step **re-stamps** ea
 new version after invalidating only what the dirty regions reach, so the shared code in the
 game build stays as it is:
 
-- **Sun shadow tiles** (`SunShadowTiles`): a tile is invalidated when a dirty box, projected into
+- **Sun shadow tiles** (`SunShadowTiles`; one pair per cascade, each with its own tile square): a tile is invalidated when a dirty box, projected into
   light space, overlaps the tile's ortho square (centre ± radius in light-space x / y). Depth is
   ignored: depth clamp flattens casters toward the sun onto the near plane, so anything in the
   column counts. An invalid current tile is drawn again on the next frame by the existing LRU

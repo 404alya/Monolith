@@ -20,8 +20,8 @@ Keys: WASD move, LEFT/RIGHT or the mouse turn, SPACE jumps.
    (depth clamp for the sun's shadow), then `MS_Load` + `MS_ApplyEnvironment`.
 2. **Remove what the scene now provides:** the floor mesh, the game's own sky, ambient map,
    tonemap setting and sun (with its shadow map). Keep your own lights for your own things (the
-   lamp stays). R3D has two directional shadow layers and the scene's sun uses them, so a
-   second shadowed sun of your own would compete for them.
+   lamp stays). R3D has a fixed number of directional shadow layers (two per sun cascade) and the scene's sun uses
+   them, so a second shadowed sun of your own would compete for them.
 3. **Draw inside your own frame.** Between your `R3D_Begin*` and `R3D_End`:
    `MS_PushLights(scene, camera, aspect)` and `MS_DrawGeometry(scene)`, next to your draws.
 4. **Collision.** `MS_Collides(scene, box)` (strict AABB overlap with every box and model
