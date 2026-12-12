@@ -36,7 +36,7 @@ build/tools/web-shot <export>/build/web --all [--out <folder>]
 | `_shot/frame?variation=<v>&view=<n>` | a picture (PNG) |
 | `_shot/done` | the end |
 
-4. WebGL's own messages about rejected calls reach only the browser's console; they are read from its output and fail the run too.
+4. WebGL's own messages about rejected calls reach only the browser's console; they are read from its output and fail the run too. Firefox's advice (pipeline stalls, lazy initialization, depth filtering) is only logged.
 5. The run ends at `_shot/done` (the page also sends it after its plain message), when the browser ends, at the timeout, or after 10 s of silence that follow an error. Then the browser's process group is stopped and the profile removed.
 
 The line `renderer: …` names the GPU. For a software renderer (SwiftShader, llvmpipe ...) a warning follows the log: its pictures and times say little about a real GPU.

@@ -41,7 +41,7 @@ An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscript
 | No threads | The texture importer loads the images itself when no thread starts; the hidden-face pass already did |
 | C++ exceptions (assimp) | `-fwasm-exceptions` (§5) |
 
-raylib is used unchanged (`PLATFORM=Web`, `OPENGL_VERSION="ES 3.0"`), compiled as gnu11.
+raylib is built with `PLATFORM=Web` and `OPENGL_VERSION="ES 3.0"`, as gnu11. One local change (R3D patch 39, `rlgl.h`): its default vertex shader computes in `highp`. With raylib's `mediump`, which some GPUs run in 16 bits, lines and shapes drawn with raylib away from the map's origin were bent or vanished.
 
 ## 3. Cube map arrays: 2D arrays with seamless edges
 

@@ -67,11 +67,20 @@ static void LogLine(Run *run, const char *text, size_t length, bool error)
 // WebGL's messages about rejected calls, and those fail the run
 static void BrowserLine(Run *run, const char *line, size_t length)
 {
-    if (!memmem(line, length, "CONSOLE", 7) && !memmem(line, length, "console.", 8)) return;
+    if (!memmem(line, length, "CONSOLE", 7) && !memmem(line, length, "console.", 8) &&
+        !memmem(line, length, "JavaScript warning: ", 20)) return;
     const char *webgl = memmem(line, length, "[.WebGL-", 8);        // Chromium: the driver side's checks
     if (!webgl) webgl = memmem(line, length, "WebGL: ", 7);         // Chromium: the page side's
     if (!webgl) webgl = memmem(line, length, "WebGL warning: ", 15);    // Firefox
-    if (webgl) LogLine(run, webgl, length - (size_t)(webgl - line), true);
+    if (!webgl) return;
+    // Firefox words its advice on speed and filtering like its errors
+    static const char *const advice[] = {"causes pipeline stalls", "incurring lazy initialization",
+                                         "behavior is implementation-defined"};
+    size_t rest = length - (size_t)(webgl - line);
+    bool error = true;
+    for (size_t i = 0; i < NOB_ARRAY_LEN(advice); i++)
+        if (memmem(webgl, rest, advice[i], strlen(advice[i]))) error = false;
+    LogLine(run, webgl, rest, error);
 }
 
 // #endregion
@@ -255,6 +264,8 @@ static pid_t StartBrowser(const Options *o, const char *profile, const char *url
         FILE *prefs = fopen(nob_temp_sprintf("%s/user.js", profile), "w");
         if (!prefs) ToolDie(1, "cannot write the profile's user.js");
         fprintf(prefs, "user_pref(\"devtools.console.stdout.content\", true);\n"
+                       "user_pref(\"browser.dom.window.dump.enabled\", true);\n"
+                       "user_pref(\"javascript.options.showInConsole\", true);\n"
                        "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n"
                        "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n"
                        "user_pref(\"app.update.enabled\", false);\n"
