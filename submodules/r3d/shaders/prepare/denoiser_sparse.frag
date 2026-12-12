@@ -90,7 +90,7 @@ void main()
 
         vec3 sp = V_GetViewPosition(uDepthTex, iSampleCoord);
         vec3 sn = V_GetViewNormal(uNormalTex, iSampleCoord);
-        vec4 sc = textureLod(uSourceTex, fSampleCoord, 0);
+        vec4 sc = textureLod(uSourceTex, fSampleCoord, 0.0);
 
         float planeDist = dot(sp - cp, cn);
         float normalDiff = 1.0 - dot(cn, sn);

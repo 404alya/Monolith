@@ -19,6 +19,8 @@
 #   undef far
 #elif defined(__linux__) || defined(__APPLE__)
 #   include <unistd.h>
+#elif defined(__EMSCRIPTEN__)
+    // nothing to include (local patch 38)
 #else
 #   error "Oops, platform not supported by R3D"
 #endif
@@ -40,6 +42,8 @@ int r3d_get_cpu_count(void)
         SYSTEM_INFO sysinfo;
         GetSystemInfo(&sysinfo);
         numCPUs = sysinfo.dwNumberOfProcessors;
+    #elif defined(__EMSCRIPTEN__)
+        numCPUs = 1;    // (local patch 38: a web build has no threads)
     #elif defined(__linux__) || defined(__APPLE__)
         numCPUs = sysconf(_SC_NPROCESSORS_ONLN);
     #endif

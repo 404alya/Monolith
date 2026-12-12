@@ -14,16 +14,30 @@ The interface (`export.h`): `ExportScene(scene, targets, count, console)` takes 
 | Path | Contents |
 |---|---|
 | `<dir>/README.md` | Build steps, how to use the scene in another raylib + R3D program (bundled or own R3D), quality presets, licences; for a map with variations a paragraph naming them, the viewer's V and `--variation`, and the calls. |
-| `<dir>/build.sh` | The one-step build of the viewer: Linux, `--win` for MinGW-w64. Only a launcher (= `runtime/export/build.sh`): it compiles `nob.c` into `build/nob` and runs it. |
+| `<dir>/build.sh` | The one-step build of the viewer: Linux, `--win` for MinGW-w64, `--web` for Emscripten. Only a launcher (= `runtime/export/build.sh`): it compiles `nob.c` into `build/nob` and runs it. |
 | `<dir>/nob.c` | The viewer's build program (= `runtime/export/nob.c` with the map's name filled in), written on nob.h ([nob-export.md](nob-export.md)). |
 | `<dir>/nob.h` | nob.h (= `src/vendor/nob/nob.h`); its licence in `LICENSES/nob.txt`. |
-| `<dir>/viewer.c` | A plain example program: window, fly camera, the map's viewpoints (= `runtime/export/viewer.c` with the map's name); `--view <n>` starts at viewpoint n. On a map with variations ([variations.md](../variations.md)) **V** shows the next one (`MS_SetVariation`, then `MS_ApplyEnvironment` as after the load) and its name is drawn under the viewpoint line; `--variation <n|name>` starts in one (resolved on the `noGpu` peek: a number in range or `MS_FindVariation`, then `MS_LoadOptions.variation`; an unknown one exits before the window). A map without variations shows no line and V does nothing. The window is single-sampled by default (a 4x multisampled one is presented black on Intel HD Graphics Gen11 on Windows, 2026-11-21; R3D does its own FXAA). Window switches for a misbehaving GPU or driver: `--msaa` (the 4x multisampled window; black on that driver) / `--no-msaa` (the default), `--vsync`, `--fps <n>` (default 144, 0 none), `--finish` (`glFinish` before each swap), `--gl-debug` (`MS_BeginGLDebugOutput` with `glfwGetProcAddress`, and `MS_LogGLErrors` with the frame count every 10 s); it logs its settings (`viewer: window: …`) and the GL errors after `InitWindow`. The README lists them. |
+| `<dir>/viewer.c` | A plain example program: window, fly camera, the map's viewpoints (= `runtime/export/viewer.c` with the map's name); `--view <n>` starts at viewpoint n, `--quality low\|medium\|high\|ultra` applies `MS_QualityPreset` after every `MS_ApplyEnvironment` (its shadow map size through `MS_LoadOptions.shadowSizeOverride`; without the switch no preset is applied). On a map with variations ([variations.md](../variations.md)) **V** shows the next one (`MS_SetVariation`, then `MS_ApplyEnvironment` as after the load) and its name is drawn under the viewpoint line; `--variation <n|name>` starts in one (resolved on the `noGpu` peek: a number in range or `MS_FindVariation`, then `MS_LoadOptions.variation`; an unknown one exits before the window). A map without variations shows no line and V does nothing. The window is single-sampled by default (a 4x multisampled one is presented black on Intel HD Graphics Gen11 on Windows, 2026-11-21; R3D does its own FXAA). Window switches for a misbehaving GPU or driver: `--msaa` (the 4x multisampled window; black on that driver) / `--no-msaa` (the default), `--vsync`, `--fps <n>` (default 144, 0 none), `--finish` (`glFinish` before each swap), `--gl-debug` (`MS_BeginGLDebugOutput` with `glfwGetProcAddress`, and `MS_LogGLErrors` with the frame count every 10 s); it logs its settings (`viewer: window: …`) and the GL errors after `InitWindow`. The README lists them. In a web build (`__EMSCRIPTEN__`) the same file draws into `page.html`: see [The web viewer](#the-web-viewer). |
+| `<dir>/page.html` | The page of the web build (= `runtime/export/page.html` with the map's name); `nob.c` fills in the rest and writes it as `build/web/index.html`. |
 | `<dir>/monolith_scene.h/.c` | The scene runtime without the editor parts (see [The runtime without its editor parts](#the-runtime-without-its-editor-parts)). |
 | `<dir>/<name>/` | The map package: `<name>.mapb` (the compiled map the program loads, [compiled-map.md](../compiled-map.md)), `<name>.map` (its source text, byte for byte; the program never reads it), `MAP.md`, `ASSETS.md` and every file the map references (shaders, textures, panoramas, models), plus provenance sidecars (`<file>.asset.md`), licence files in the same folders and the files a model file refers to (`.gltf`: buffers and images; `.obj`: `.mtl` and its texture maps). |
 | `<dir>/r3d/` | The patched R3D monolith builds with (`submodules/r3d`, or the `R3D_DIR` it was built with), with `patches.md` and its vendored raylib, assimp, glad, tinycthread and uthash: only what a build needs (`R3D_KEEP` / `R3D_SKIP` in `export.c`: no `.git*`, build folders, examples, docs or test data). |
-| `<dir>/prebuilt/<linux\|win>/lib/` | `libr3d.a`, `libraylib.a`, `libassimp.a`, `libzlibstatic.a` as monolith's `build.sh` made them from that tree (`AddPrebuilt`: only current static Release builds; a target without them builds from source). |
+| `<dir>/prebuilt/<linux\|win\|web>/lib/` | `libr3d.a`, `libraylib.a`, `libassimp.a`, `libzlibstatic.a` as monolith's `build.sh` made them from that tree, for the web also `emscripten-version.txt` (`PREBUILT_TARGETS`, `AddPrebuilt`: only current static Release builds; a target without them builds from source). |
 | `<dir>/cmake/mingw-w64-x86_64.cmake` | The toolchain file `build.sh --win` uses. |
 | `<dir>/LICENSES/` | The licence texts of monolith (MIT), R3D, raylib, assimp, uthash and nob.h (`nob.txt`: the licence block at the end of nob.h, `NobLicence`). |
+
+## The web viewer
+
+`viewer.c` has one `Frame()`: the loop in `main()` calls it on the desktop, the browser in a page (`emscripten_set_main_loop_arg`, after `main()` has returned; the state is a static `Viewer`). Under `#ifdef __EMSCRIPTEN__`:
+
+- **The page decides when to start.** `page.html` checks the browser, downloads `index.wasm` and `index.data` itself (progress, whole files only), loads `index.js` and calls `main()` with the URL's parameters as `--view`, `--variation`, `--quality`. `main()` returning 1 puts its last stderr line on the page; messages write a switch as `view=` there (`SWITCH`).
+- **What C asks the page** goes through the `Page…` functions (`EM_JS`, `Module.page` in `page.html`): the canvas's size and pixel ratio, whether the page has stopped the viewer, the first frame, the shot mode.
+- **Size.** raylib's web platform would take the page's size in CSS pixels on every resize event of a resizable window, so the window isn't resizable for raylib and `FollowPage` sets the size (`SetWindowSize`, `MS_ApplyRenderResolution`) once it has been the same for 0.15 s. The page's style stretches the canvas until then.
+- **Input.** raylib gets it from Emscripten's GLFW; the page adds what that lacks: pointer capture (a button released outside the window), the release of buttons when the focus is lost (GLFW releases only keys), no context menu, browser shortcuts kept from the camera.
+- **The WebGL context** is made by the page, before the download, as its check; Emscripten then gets the same one.
+- **Errors.** `printed()` in the page reads the program's log: a shader that failed (R3D's own, or one with a map's surface shader in it), an incomplete framebuffer or `GL_OUT_OF_MEMORY` ends in a message instead of a wrong or black picture.
+
+The shot mode (`shot=1`) and its messages: [web-shot.md](web-shot.md).
 
 ## Parts
 
@@ -33,8 +47,8 @@ Every plan item carries its part (`PlanItem.part`, set from `Plan.part` while th
 |---|---|---|---|
 | `map` | `EXPORT_PART_MAP` | `<name>/` (package, compiled map; the unused files are listed) | the scene; compiled and loaded again in `.partial` |
 | `runtime` | `EXPORT_PART_RUNTIME` | `monolith_scene.h`, `monolith_scene.c` | the repo; no map (`main.c` loads none) |
-| `viewer` | `EXPORT_PART_VIEWER` | `viewer.c`, `build.sh`, `nob.c`, `nob.h`, `cmake/mingw-w64-x86_64.cmake` | the repo, the scene (the templates get the map's name) |
-| `r3d` | `EXPORT_PART_R3D` | `r3d/`, `prebuilt/<linux\|win>/lib/` | the R3D tree |
+| `viewer` | `EXPORT_PART_VIEWER` | `viewer.c`, `page.html`, `build.sh`, `nob.c`, `nob.h`, `cmake/mingw-w64-x86_64.cmake` | the repo, the scene (the templates get the map's name) |
+| `r3d` | `EXPORT_PART_R3D` | `r3d/`, `prebuilt/<linux\|win\|web>/lib/` | the R3D tree |
 | `licences` (or `licenses`) | `EXPORT_PART_LICENCES` | `LICENSES/` (all six texts) | the repo, the R3D tree |
 | (README) | only `EXPORT_PART_ALL` | `README.md` | the scene |
 
@@ -76,7 +90,7 @@ If writing, compiling, the check or a move fails, nothing of the command stays: 
 | Written path | Replaced as |
 |---|---|
 | `<name>/`, `r3d/`, `prebuilt/` | the whole folder (nothing old stays inside) |
-| every other file (`monolith_scene.h/.c`, `viewer.c`, `build.sh`, `nob.c`, `nob.h`, `README.md`, `LICENSES/<file>`, `cmake/<file>`) | that file alone: a game's own files in `LICENSES/` or `cmake/` stay |
+| every other file (`monolith_scene.h/.c`, `viewer.c`, `page.html`, `build.sh`, `nob.c`, `nob.h`, `README.md`, `LICENSES/<file>`, `cmake/<file>`) | that file alone: a game's own files in `LICENSES/` or `cmake/` stay |
 
 The `.replaced-<stamp>/` folder is made only when something was there to move, and the note names it. The program never deletes it.
 

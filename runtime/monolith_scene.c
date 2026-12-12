@@ -14568,8 +14568,28 @@ extern void glDisable(unsigned int cap);
 extern unsigned int glGetError(void);
 extern void glGetIntegerv(unsigned int pname, int *data);
 
+#ifdef __EMSCRIPTEN__
+extern const unsigned char *glGetStringi(unsigned int name, unsigned int index);
+
+// Whether the browser has a WebGL extension (listed with the prefix "GL_")
+static bool WebExtension(const char *name)
+{
+    int count = 0;
+    glGetIntegerv(0x821D, &count);      // GL_NUM_EXTENSIONS
+    for (int i = 0; i < count; i++) {
+        const char *e = (const char *)glGetStringi(0x1F03, (unsigned int)i);    // GL_EXTENSIONS
+        if (e && strcmp(e, name) == 0) return true;
+    }
+    return false;
+}
+#endif
+
 void MS_InitRenderer(void)
 {
+#ifdef __EMSCRIPTEN__
+    // Without it R3D's shadow shader moves the vertices onto the near plane itself (R3D patch 38)
+    if (WebExtension("GL_EXT_depth_clamp"))
+#endif
     glEnable(MS_GL_DEPTH_CLAMP);
     // What the window's framebuffer is (a multisampled one is resolved by the driver at the
     // swap), and whether opening it or R3D_Init left a GL error: for logs from other machines

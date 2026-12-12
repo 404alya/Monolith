@@ -377,6 +377,11 @@ typedef enum {
 
 } r3d_shader_sampler_t;
 
+// What WebGL 2 guarantees in total (local patch 38)
+#ifdef R3D_WEB
+#define R3D_WEB_TEXTURE_UNITS 32
+#endif
+
 // ========================================
 // SAMPLER TYPES
 // ========================================
@@ -1211,6 +1216,9 @@ typedef struct {
   GLuint id;
   r3d_shader_uniform_sampler_t uRadianceTex;
   r3d_shader_uniform_sampler_t uDepthTex;
+#ifdef R3D_WEB
+  r3d_shader_uniform_int_t uFactorPass; // (local patch 38)
+#endif
 } r3d_shader_deferred_vfog_compose_t;
 
 typedef struct {
@@ -1378,6 +1386,9 @@ extern struct r3d_mod_shader {
   // Samplers state
   GLenum samplerTargets[R3D_SHADER_SAMPLER_COUNT];
   GLuint samplerBindings[R3D_SHADER_SAMPLER_COUNT];
+#ifdef R3D_WEB
+  GLuint webBindings[R3D_WEB_TEXTURE_UNITS][4]; // per unit and target (patch 38)
+#endif
 
   // Uniform buffers
   GLuint uniformBuffers[R3D_SHADER_BLOCK_COUNT];
@@ -1764,6 +1775,18 @@ bool r3d_shader_init(void);
  * Called once during `R3D_Close()`
  */
 void r3d_shader_quit(void);
+
+/*
+ * The texture unit of a sampler (local patch 38): its number, or in a web build, which has
+ * half as many units, the one WEB_SAMPLER_UNITS gives it.
+ */
+#ifdef R3D_WEB
+int r3d_shader_sampler_unit(r3d_shader_sampler_t sampler);
+#else
+static inline int r3d_shader_sampler_unit(r3d_shader_sampler_t sampler) {
+  return (int)sampler;
+}
+#endif
 
 /*
  * Binds the texture to the specified sampler.

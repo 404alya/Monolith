@@ -103,13 +103,13 @@ float L_SampleShadowSpot(Light light, vec3 Pws, float NoL, mat2 diskRot)
 #ifdef MAX_LIGHTS_FORWARD
 float L_ShadowOmniTap(int tier, vec4 coord, float compareDepth)
 {
-    if (tier == 1) return texture(uShadowOmniTex1, coord, compareDepth);
-    if (tier == 2) return texture(uShadowOmniTex2, coord, compareDepth);
-    if (tier == 3) return texture(uShadowOmniTex3, coord, compareDepth);
-    return texture(uShadowOmniTex, coord, compareDepth);
+    if (tier == 1) return CubeArrayTextureShadow(uShadowOmniTex1, coord, compareDepth);
+    if (tier == 2) return CubeArrayTextureShadow(uShadowOmniTex2, coord, compareDepth);
+    if (tier == 3) return CubeArrayTextureShadow(uShadowOmniTex3, coord, compareDepth);
+    return CubeArrayTextureShadow(uShadowOmniTex, coord, compareDepth);
 }
 #else
-#define L_ShadowOmniTap(tier, coord, compareDepth) texture(uShadowOmniTex, coord, compareDepth)
+#define L_ShadowOmniTap(tier, coord, compareDepth) CubeArrayTextureShadow(uShadowOmniTex, coord, compareDepth)
 #endif
 
 float L_SampleShadowOmni(Light light, vec3 Pws, float NoL, mat2 diskRot)

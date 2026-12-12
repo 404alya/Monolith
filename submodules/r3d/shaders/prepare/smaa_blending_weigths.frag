@@ -28,6 +28,6 @@ void main()
     FragColor = SMAABlendingWeightCalculationPS(
         vTexCoord, vPixCoord, vOffset,
         uEdgesTex, uAreaTex, uSearchTex,
-        ivec4(0) // subsample indices, 0 for SMAA 1x
+        vec4(0.0) // subsample indices, 0 for SMAA 1x
     );
 }

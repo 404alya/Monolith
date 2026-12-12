@@ -53,7 +53,7 @@ vec3 Prefilter(vec3 col)
 {
 	float brightness = max(col.r, max(col.g, col.b));
 	float soft = brightness - uBloom.prefilter.y;
-	soft = clamp(soft, 0, uBloom.prefilter.z);
+	soft = clamp(soft, 0.0, uBloom.prefilter.z);
 	soft = soft * soft * uBloom.prefilter.w;
 	float contribution = max(soft, brightness - uBloom.prefilter.x);
 	contribution /= max(brightness, 0.00001);
@@ -76,17 +76,17 @@ void main()
     // - l - m -
     // g - h - i
 
-    vec3 a = texture(uTexture, vec2(vTexCoord.x - 2*x, vTexCoord.y + 2*y)).rgb;
-    vec3 b = texture(uTexture, vec2(vTexCoord.x,       vTexCoord.y + 2*y)).rgb;
-    vec3 c = texture(uTexture, vec2(vTexCoord.x + 2*x, vTexCoord.y + 2*y)).rgb;
+    vec3 a = texture(uTexture, vec2(vTexCoord.x - 2.0*x, vTexCoord.y + 2.0*y)).rgb;
+    vec3 b = texture(uTexture, vec2(vTexCoord.x,       vTexCoord.y + 2.0*y)).rgb;
+    vec3 c = texture(uTexture, vec2(vTexCoord.x + 2.0*x, vTexCoord.y + 2.0*y)).rgb;
 
-    vec3 d = texture(uTexture, vec2(vTexCoord.x - 2*x, vTexCoord.y)).rgb;
+    vec3 d = texture(uTexture, vec2(vTexCoord.x - 2.0*x, vTexCoord.y)).rgb;
     vec3 e = texture(uTexture, vec2(vTexCoord.x,       vTexCoord.y)).rgb;
-    vec3 f = texture(uTexture, vec2(vTexCoord.x + 2*x, vTexCoord.y)).rgb;
+    vec3 f = texture(uTexture, vec2(vTexCoord.x + 2.0*x, vTexCoord.y)).rgb;
 
-    vec3 g = texture(uTexture, vec2(vTexCoord.x - 2*x, vTexCoord.y - 2*y)).rgb;
-    vec3 h = texture(uTexture, vec2(vTexCoord.x,       vTexCoord.y - 2*y)).rgb;
-    vec3 i = texture(uTexture, vec2(vTexCoord.x + 2*x, vTexCoord.y - 2*y)).rgb;
+    vec3 g = texture(uTexture, vec2(vTexCoord.x - 2.0*x, vTexCoord.y - 2.0*y)).rgb;
+    vec3 h = texture(uTexture, vec2(vTexCoord.x,       vTexCoord.y - 2.0*y)).rgb;
+    vec3 i = texture(uTexture, vec2(vTexCoord.x + 2.0*x, vTexCoord.y - 2.0*y)).rgb;
 
     vec3 j = texture(uTexture, vec2(vTexCoord.x - x, vTexCoord.y + y)).rgb;
     vec3 k = texture(uTexture, vec2(vTexCoord.x + x, vTexCoord.y + y)).rgb;

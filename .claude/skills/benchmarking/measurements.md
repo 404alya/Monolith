@@ -633,3 +633,28 @@ The variations round (`docs/variations.md`). Machine A: NVIDIA GeForce RTX 4050 
 | monolith: no switching / `--switch-every 60` | 3.734 | 3.721 | −0.3 % |
 
 Loads (median of 3 `--shot --view 1`): pine_forest prebuild 96 ms + first frames 883 ms (the shader warm-up frame of the winter set) with 412 MiB GPU of the variations' own (winter 358: its own 8192 px sun tiles, sky, the campfire's cube; blizzard 54: its sky), on-switch 93 ms + 27 ms and the first switch to winter 164 ms; monolith prebuild 774 ms + 273 ms with 151 MiB (night: sky and two light maps; all 351 meshes and the sun tiles shared), on-switch 788 ms + 41 ms and the first switch to night 100 ms. A switch to a prebuilt variation logs 0.00 ms.
+
+## Web export: the desktop unchanged, the browser's frame times (2026-12-12, machine A)
+
+**Desktop A/B** (R3D patch 38 against HEAD, both with R3D built in their own tree, `maps/hysteria`, 6 interleaved full-run pairs in alternating order):
+
+| | Frame (ms) | GPU (ms) | CPU in `R3D_End` (ms) |
+|---|---|---|---|
+| HEAD | 3.809 | 2.968 | 0.531 |
+| patch 38 | 3.788 | 2.920 | 0.569 |
+
+Frame time: -0.02 ms on average, single pairs from -0.37 to +0.38 (noise). The CPU figure still leans up by 0.04 ms (pairs -0.02 to +0.10, with other programs busy), although the per-frame code compiles to the same instructions and the whole run executes no more of them (28.0 to 33.2 billion user instructions against 28.4 to 29.1). On `maps/monolith` 4 pairs gave -2.6 % to +8 %.
+
+Lessons: the control that counts is HEAD with its **own** R3D build (a base linked against another checkout's libraries differed by itself), and an `objdump` comparison of the objects finds in seconds what benches only hint at.
+
+**Browser** (Brave 153 headless, ANGLE on OpenGL ES, 1600 x 900, viewpoint 2, still camera, 300 frames each ended by a `readPixels`; two rounds). Compare these only with other browser numbers: the camera, the size and the wait differ from `--bench`.
+
+| Map | low | medium | high | ultra (ms) | First picture (s) | Memory of the browser's processes (MB) |
+|---|---|---|---|---|---|---|
+| monolith | 4.60 / 4.58 | 5.04 / 4.81 | 5.31 / 5.01 | 6.54 / 6.15 | 9.9 | 810 |
+| hysteria | 3.54 / 3.44 | 4.52 / 3.55 | 3.98 / 3.85 | 4.22 / 4.00 | 6.5 | 883 |
+| hysteria-whitespace | 1.98 / 1.85 | 2.24 / 1.99 | 2.74 / 2.52 | 3.30 / 3.27 | 3.8 | 536 |
+| pine_forest | 3.18 / 3.18 | 3.49 / 3.43 | 4.33 / 4.50 | 5.12 / 5.67 | 3.0 | 662 |
+| voxel-test | 2.82 / 2.80 | 3.74 / 3.76 | 4.17 / 4.05 | 4.99 / 5.02 | 3.9 | 517 |
+
+First picture: from a local server, with an empty shader cache (a fresh profile); most of it is compiling shaders. Memory: peak of all its processes (PSS), without the GPU's. The test page reserved 256 MB for the program; an exported page starts small and grows.

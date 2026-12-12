@@ -32,7 +32,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | Page | Documents |
 |---|---|
 | [monolith_scene.md](monolith_scene.md) | `runtime/monolith_scene.c` and `.h`: overview, minimal use, and the complete `.map` format reference (authoritative) |
-| [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export |
+| [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export (Linux, Windows, web) |
 | [nob.md](nob.md) | `nob.c` (repo root): monolith's build program: every `./build.sh` mode, its environment, timing and output |
 | [nob-examples.md](nob-examples.md) | `examples/nob.c`: the examples' build program and its modes |
 
@@ -50,6 +50,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [stub-terminal.md](stub-terminal.md) | `tools/stub-terminal.c`: a fake terminal |
 | [profile.md](profile.md) | `tools/profile.c`: CPU profile of a monolith run |
 | [bench-export-ab.md](bench-export-ab.md) | `tools/bench-export-ab.c`: A/B benchmark of two exports |
+| [web-shot.md](web-shot.md) | `tools/web-shot.c`: pictures of a web export from a headless browser |
 | [old-monolith.md](old-monolith.md) | `tools/old-monolith.c`: build an older monolith |
 | [todo.md](todo.md) | `tools/todo.c`: the developer's task list |
 | [ai-todo.md](ai-todo.md) | `tools/ai-todo.c`: the AI's task list |

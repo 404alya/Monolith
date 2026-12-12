@@ -12,12 +12,15 @@
 // Extensions
 // ================================
 
+#ifndef GL_ES   // (local patch 38: the ES prelude has the extensions)
 #extension GL_ARB_texture_cube_map_array : enable
+#endif
 
 // ================================
 // Includes
 // ================================
 
+#include <lib/cube_array.glsl>
 #include <lib/sampling.glsl>
 #include <lib/color.glsl>
 #include <lib/math.glsl>
@@ -49,8 +52,8 @@ uniform sampler2D uSsgiTex;
 uniform sampler2D uSsilTex;
 uniform sampler2D uOrmTex;
 
-uniform samplerCubeArray uIrradianceTex;
-uniform samplerCubeArray uPrefilterTex;
+uniform CubeArray uIrradianceTex;
+uniform CubeArray uPrefilterTex;
 uniform sampler2D uBrdfLutTex;
 
 // Local patch 11: baked world-space occlusion (R3D_SetWorldOcclusion)
@@ -65,7 +68,7 @@ uniform float uWorldAoIntensity;
 // in the lights pass, which saves its G-buffer read and its blend into both targets
 uniform sampler2DArrayShadow uShadowDirTex;
 uniform sampler2DArrayShadow uShadowSpotTex;    //< unused, for wrap/light.glsl
-uniform samplerCubeArrayShadow uShadowOmniTex;  //< unused, for wrap/light.glsl
+uniform CubeArrayShadow uShadowOmniTex;  //< unused, for wrap/light.glsl
 uniform sampler2DArray uShadowDirMinMaxTex;     //< RG = min/max depth per 16x16 texels
 uniform bool uSunEnabled;
 uniform bool uSunMinMax;                        //< uShadowDirMinMaxTex is valid

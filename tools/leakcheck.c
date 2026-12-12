@@ -260,7 +260,7 @@ static bool CompileSanitized(const char *source, const char *binary, const char 
 // ToolRebuildSelf only rebuilds a binary at its own place, so these copies stay sanitizer builds.
 static const char *SAN_TOOLS[] = {
     "stub-terminal", "request-queue", "todo", "ai-todo", "stub-coordinator", "test-coordinator",
-    "bench-export-ab", "old-monolith", "stub-classifier",
+    "bench-export-ab", "old-monolith", "stub-classifier", "web-shot",
 };
 
 // build/tools/library links the vendored SQLite, sqlite-vec and llama.cpp, so its sanitizer copy is built
@@ -1307,7 +1307,7 @@ int main(int argc, char **argv)
         for (size_t i = 0; i < NOB_ARRAY_LEN(SAN_TOOLS); i++) {
             tool[i] = strdup(nob_temp_sprintf("%s/%s", toolDir, SAN_TOOLS[i]));
         }
-        enum { STUBT, RQ, TODO, AITODO, STUBC, TESTC, BENCHAB, OLDM, STUBCL };
+        enum { STUBT, RQ, TODO, AITODO, STUBC, TESTC, BENCHAB, OLDM, STUBCL, WEBSHOT };
 
         // stub-terminal: its argv into a log and a "window" counted; then MONOLITH_STUB_RUN, which hands the
         // process over to the command after -e (a plain echo)
@@ -1433,6 +1433,36 @@ int main(int argc, char **argv)
         const char *rmShim = strdup(nob_temp_sprintf("%s/shim/rm", td));
         if (symlink(tool[OLDM], rmShim) != 0) ToolErr("could not link %s: %s", rmShim, strerror(errno));
         RUN("tool-old-monolith-rm-shim", 0, rmShim, "-rf", nob_temp_sprintf("%s/nothing-here", td));
+
+        // web-shot: no argument, a folder without a page, a "browser" that ends at once, and one that behaves
+        // like the page in shot mode (curl: it reads the page, sends a log line, a frame and "done", or an
+        // error). No real browser starts.
+        const char *page = strdup(nob_temp_sprintf("%s/web-page", td));
+        MkdirP(page);
+        MkdirP(nob_temp_sprintf("%s/web-empty", td));
+        WriteText(nob_temp_sprintf("%s/index.html", page), "<!doctype html><title>leakcheck</title>\n", false);
+        const char *fake = strdup(nob_temp_sprintf("%s/fake-browser", td));
+        WriteText(fake,
+                  "#!/bin/sh\n"
+                  "for url; do :; done\n"     // (the last argument is the page's address)
+                  "base=${url%%/index.html*}\n"
+                  "curl -s \"$url\" >/dev/null\n"
+                  "curl -s \"$base/../../etc/passwd\" --path-as-is >/dev/null\n"
+                  "curl -s -d 'a log line' \"$base/_shot/log\"\n"
+                  "case $url in *fail=1*) curl -s -d 'an error' \"$base/_shot/error\";; esac\n"
+                  "printf '\\211PNG\\r\\n\\032\\nleakcheck' | curl -s --data-binary @- \"$base/_shot/frame\"\n"
+                  "curl -s -d '' \"$base/_shot/done\"\n"
+                  "sleep 5\n",
+                  false);
+        chmod(fake, 0755);
+        const char *png = strdup(nob_temp_sprintf("%s/web-shot.png", td));
+        RUN("tool-web-shot-usage", 2, tool[WEBSHOT]);
+        RUN("tool-web-shot-no-page", 1, tool[WEBSHOT], nob_temp_sprintf("%s/web-empty", td));
+        RUN("tool-web-shot-browser-gone", 1, tool[WEBSHOT], page, "--browser", "/bin/true");
+        if (ToolInPath("curl")) {
+            RUN("tool-web-shot-frame", 0, tool[WEBSHOT], page, "--browser", fake, "--out", png, "--variation", "a b");
+            RUN("tool-web-shot-page-error", 1, tool[WEBSHOT], page, "--browser", fake, "--query", "fail=1");
+        }
     }
 
     // The model catalog tool (build/tools/library) on scratch databases in tmp/library/ with the fixture

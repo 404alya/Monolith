@@ -30,7 +30,7 @@ Reference maps: `maps/monolith/` (the default: brutalist concrete, boxes only, o
 | Assimp | R3D's model importer (glTF/GLB, OBJ, FBX, DAE); `--inspect-model` calls it directly |
 | Model catalog | `build/tools/library` only ([code/library.md](code/library.md), [model-library.md](model-library.md)), never monolith, the runtime, exports or the examples: **SQLite** 3.54.1 amalgamation with FTS5 (`src/vendor/sqlite/`, public domain), **sqlite-vec** v0.1.9 (`src/vendor/sqlite-vec/`, MIT / Apache 2.0), **llama.cpp** v1.0.0 (`src/vendor/llama.cpp/`: libllama and ggml with the CPU backend only, MIT) running Qwen3-Embedding-0.6B (`library/EMBEDDING.md`, outside the repo). Built by `nob.c`'s `LibraryVendor` into `build/tools-obj/library/` with `-w`, `-march=x86-64-v3`; each folder's `README.md` has the URL, tag, commit, hashes and flags |
 | OpenGL | 3.3 core. `libGL` / `opengl32` linked only for `glEnable` (`MS_InitRenderer`, R3D pitfall 2), `glFinish` (`--headless`) and `glGetString` (`bench.c`), declared by hand |
-| Platform | Editor: Linux (X11/GLFW) with the i3 window manager (sway through the same commands); nothing else is supported. Exports, the runtime and the examples: Linux and Windows x86_64 (cross-compiled with MinGW-w64), other platforms untested. Elsewhere the editor is a view-only build (`MONOLITH_EDITING` 0 in `src/common.h`, keyed on `__linux__`; today `build/win/monolith.exe`, on Windows or under wine): benchmark, view, debug; the editing and request keys and flags are refused at their entry points (`src/main.c` header, "View-only build"), and `launcher.c` / `import.c` are left out of that build (`nob.c`; stubs in their headers) |
+| Platform | Editor: Linux (X11/GLFW) with the i3 window manager (sway through the same commands); nothing else is supported. Exports, the runtime and the examples: Linux and Windows x86_64 (cross-compiled with MinGW-w64), other platforms untested; an export also builds as a web page (WebGL 2, Emscripten: [web-export.md](web-export.md)). Elsewhere the editor is a view-only build (`MONOLITH_EDITING` 0 in `src/common.h`, keyed on `__linux__`; today `build/win/monolith.exe`, on Windows or under wine): benchmark, view, debug; the editing and request keys and flags are refused at their entry points (`src/main.c` header, "View-only build"), and `launcher.c` / `import.c` are left out of that build (`nob.c`; stubs in their headers) |
 | Tested on | Linux (CachyOS) with an NVIDIA RTX 4050 Laptop GPU (driver 615.71) and a GTX 1660 Ti desktop; strict-GLSL problems were found on an AMD RX 9060 XT (§6). Any OpenGL 3.3 GPU should work; performance numbers in this repo always name their machine |
 
 **R3D** is vendored as a plain copy in **`submodules/r3d`** (with raylib and assimp). Headers `include/r3d/`, shader docs `docs/shaders/*.md`, examples `examples/`. When in doubt, its source is the reference. Paths like `shaders/deferred/…` or `src/modules/…` in this file are relative to `submodules/r3d`.
@@ -58,7 +58,7 @@ monolith/
 │   ├── monolith/                # default map (kept outside the repository): monolith.map, MAP.md, shaders/, ...
 │   └── pine_forest/             # pine_forest.map, MAP.md, ASSETS.md, models/ (+ sidecars), textures/
 ├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c,
-│                                #   export/ (viewer.c, nob.c + build.sh templates for --export)
+│                                #   export/ (viewer.c, page.html, nob.c + build.sh templates for --export)
 ├── resources/fonts/             # the editor's fonts (Outfit; Pixelify Sans for titles; SIL OFL 1.1): .ttf sources, licences, ASSETS.md + sidecars
 ├── tools/                       # fetch_asset.py, normalize_model.py, record_asset.py (models and licences);
 │                                #   embed_font.py (resources/fonts -> src/font_outfit.h, src/font_pixelify.h);
@@ -66,6 +66,7 @@ monolith/
 │                                #   profile.c (CPU profiles with perf of ./build.sh profile, which builds it: build/linux-profile/profile);
 │                                #   stub-terminal.c, stub-coordinator.c, test-coordinator.c (launcher tests);
 │                                #   bench-export-ab.c (A/B bench pairs of two exports, through the harness's bench mode);
+│                                #   web-shot.c (pictures of a web export from a headless browser);
 │                                #   todo.c, ai-todo.c (the two task lists, TODOs and .claude/TODOs, through submodules/simple-todo);
 │                                #   library.c (the model catalog library/library.db: ingest, embed, search, show, pin, check, dump, eval)
 ├── library/                     # the model catalog: README.md (for people), EMBEDDING.md (the embedding model); library.db (Git LFS)
@@ -340,6 +341,7 @@ The repo's small programs are C11 on the vendored nob.h, one file each, like the
 | `tools/test-coordinator.sh` | `tools/test-coordinator.c` | `build/tools/test-coordinator` | `engine-code`, `large-engine-work`, `CONTRIBUTING.md` |
 | `tools/leakcheck.sh` | `tools/leakcheck.c` | `build/tools/leakcheck` | every code change (`CLAUDE.md`, `leak-check`) |
 | `tools/bench-export-ab.sh` | `tools/bench-export-ab.c` | `build/tools/bench-export-ab` | `benchmarking` |
+| (new) | `tools/web-shot.c` ([code/web-shot.md](code/web-shot.md)) | `build/tools/web-shot` | checks of a web export (`./build.sh --web`); the only program that starts a browser |
 | `tools/old-monolith.sh` | `tools/old-monolith.c` (its `rm` / `rmdir` / `unlink` stand-ins that only log are the same binary, called by those names) | `build/tools/old-monolith` | `migrate-map` |
 | (new) | `tools/run-sh.c` | `build/run-sh.o` | the `PreToolUse` hook in `.claude/settings.json`: every shell command of a Claude session |
 | (new) | `tools/library.c` (links the vendored SQLite, sqlite-vec and llama.cpp: [code/library.md](code/library.md); rebuilds itself through `./build.sh --tools library`, `ToolInitBuilt`) | `build/tools/library` | request sessions choosing a model (`docs/model-library.md` §9), building the catalog, the leak check, `./build.sh test library` |

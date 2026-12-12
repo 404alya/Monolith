@@ -1,7 +1,7 @@
 // nob.c: monolith's build program. ./build.sh compiles it into build/nob and runs it with its arguments;
 // everything the build does is here, written on nob.h (src/vendor/nob/nob.h, vendored unmodified).
 //
-// Modes: plain Linux build, run, debug, lsan, profile, --win, --tools, examples, test. Every command runs
+// Modes: plain Linux build, run, debug, lsan, profile, --win, --web, --tools, examples, test. Every command runs
 // through RunTimed() (alone) or RunPool() (monolith's per-file compiles, in parallel, each timed with wait4);
 // never nob_cmd_run directly or .async. monolith compiles one object per C file into <build folder>-obj/,
 // only what is out of date (CompileObjects), and links only when an input changed (LinkIfStale).
@@ -25,6 +25,7 @@
 #define NOB_IMPLEMENTATION
 #include "src/vendor/nob/nob.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <glob.h>
@@ -1167,6 +1168,7 @@ static const char *TOOLS[] = {
     "leakcheck",         // every main code path under LeakSanitizer (CLAUDE.md: after every code change)
     "bench-export-ab",   // interleaved A/B benchmark pairs of two exports
     "old-monolith",      // builds monolith as it was at an older commit (the migrate-map skill)
+    "web-shot",          // a web export's viewpoint in a headless browser, as a PNG with the page's log
     "library",           // the model catalog library/library.db: ingest, embed, search (docs/model-library.md).
                          // The only program that links vendored libraries (SQLite, sqlite-vec, llama.cpp):
                          // BuildTools builds those into build/tools-obj/library/ first (LibraryVendor)
@@ -1833,6 +1835,85 @@ static int BuildWindows(int argc, char **argv)
         nob_da_append_many(&run, (const char **)argv + 1, (size_t)(argc - 1));
         Exec("wine", &run, true);
     }
+    PrintSummary();
+    return 0;
+}
+
+// Emscripten's folder (the one holding emcc): from PATH, else from $EMSDK; NULL when neither has it.
+// (runtime/export/nob.c finds it the same way.)
+static const char *EmscriptenDir(void)
+{
+    const char *path = getenv("PATH");
+    for (const char *p = path; p && *p;) {
+        size_t n = strcspn(p, ":");
+        const char *emcc = nob_temp_sprintf("%.*s/emcc", (int)n, p);
+        // (resolved: a distribution's /usr/bin/emcc links into the folder with the CMake toolchain file)
+        char *real = n > 0 && access(emcc, X_OK) == 0 ? realpath(emcc, NULL) : NULL;
+        if (real) {
+            const char *dir = nob_temp_dir_name(real);
+            free(real);
+            return dir;
+        }
+        p += n + (p[n] == ':');
+    }
+    const char *emsdk = Env("EMSDK", "");
+    const char *dir = nob_temp_sprintf("%s/upstream/emscripten", emsdk);
+    return *emsdk && access(nob_temp_sprintf("%s/emcc", dir), X_OK) == 0 ? dir : NULL;
+}
+
+// ./build.sh --web: only R3D, raylib and assimp as static libraries for WebAssembly, in
+// $R3D_DIR/build-web/lib, for --export to ship (prebuilt/web/lib/). The editor itself has no web build.
+static int BuildWeb(int argc)
+{
+    if (argc > 0) {
+        SayErr("build.sh: --web takes no arguments (it builds the web libraries an export ships).");
+        return 1;
+    }
+    const char *em = EmscriptenDir();
+    const char *version = NULL;
+    if (em) {
+        const char *versionLog = nob_temp_sprintf("%s/build/emscripten-version.txt", gRoot);
+        Nob_Cmd cmd = {0};
+        nob_cmd_append(&cmd, nob_temp_sprintf("%s/emcc", em), "-dumpversion");
+        if (RunTimed(&cmd, "emcc version", (Output){.log = versionLog})) version = ReadTrimmed(versionLog);
+        nob_cmd_free(cmd);
+    }
+    if (!version || !isdigit((unsigned char)version[0])) {
+        SayErr("build.sh: --web needs Emscripten (emcc), %s.", em ? "and the one found doesn't run" :
+               "and it is neither on PATH nor in $EMSDK");
+        SayErr("          Install it once:  git clone https://github.com/emscripten-core/emsdk ~/emsdk");
+        SayErr("                            cd ~/emsdk && ./emsdk install latest && ./emsdk activate latest");
+        SayErr("          then in this shell: . ~/emsdk/emsdk_env.sh");
+        return 1;
+    }
+
+    // The Emscripten version the libraries were built with, next to them: a program must be linked by the same
+    // one, so the export ships it and its build compares (runtime/export/nob.c). CMake doesn't notice a new
+    // version, so another one starts the folder afresh; the file is written only after a whole build.
+    const char *dir = nob_temp_sprintf("%s/build-web", gR3dDir);
+    const char *versionFile = nob_temp_sprintf("%s/lib/emscripten-version.txt", dir);
+    const char *cache = nob_temp_sprintf("%s/CMakeCache.txt", dir);
+    const char *built = IsRegularFile(versionFile) ? ReadTrimmed(versionFile) : NULL;
+    if (IsRegularFile(cache) && (!built || strcmp(built, version) != 0)) {
+        Say("%s was %s: building it afresh", dir,
+            built ? nob_temp_sprintf("built with Emscripten %s, this is %s", built, version) : "not finished");
+        if (!RemoveTree(dir)) Fail(1);
+    }
+
+    // As the Windows libraries, but for Emscripten: its CMake toolchain file; raylib's web platform on OpenGL ES
+    // 3.0 (= WebGL 2); -fwasm-exceptions: assimp throws C++ exceptions, and every object of a program must agree
+    // on how; the GPU profiler off (WebGL 2 has no 64-bit timer queries).
+    Nob_Cmd cfg = {0};
+    nob_cmd_append(&cfg, nob_temp_sprintf("-DCMAKE_TOOLCHAIN_FILE=%s/cmake/Modules/Platform/Emscripten.cmake", em),
+                   "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
+                   "-DPLATFORM=Web", "-DOPENGL_VERSION=ES 3.0",
+                   "-DCMAKE_C_FLAGS=-fwasm-exceptions", "-DCMAKE_CXX_FLAGS=-fwasm-exceptions",
+                   "-DR3D_RAYLIB_VENDORED=ON", "-DR3D_ASSIMP_VENDORED=ON", "-DASSIMP_BUILD_ZLIB=ON",
+                   "-DASSIMP_BUILD_MINIZIP=ON", "-DR3D_BUILD_EXAMPLES=OFF", "-DR3D_GPU_PROFILER=OFF",
+                   "-DCUSTOMIZE_BUILD=ON", "-DSUPPORT_SCREEN_CAPTURE=OFF");
+    BuildR3D(dir, nob_temp_sprintf("the web (Emscripten %s)", version), &cfg);
+    if (!WriteLine(versionFile, version)) Fail(1);
+    Say("built: %s/lib (--export ships it as prebuilt/web/lib)", RelativeToRoot(dir));
     PrintSummary();
     return 0;
 }
@@ -2838,6 +2919,10 @@ int main(int argc, char **argv)
     if (argc > 0 && strcmp(argv[0], "--win") == 0) {
         nob_shift(argv, argc);
         return BuildWindows(argc, argv);
+    }
+    if (argc > 0 && strcmp(argv[0], "--web") == 0) {
+        nob_shift(argv, argc);
+        return BuildWeb(argc);
     }
     if (argc > 0 && strcmp(argv[0], "--tools") == 0) {
         nob_shift(argv, argc);

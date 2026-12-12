@@ -14,11 +14,15 @@
 
 #include "../common/r3d_helper.h"
 #include "../r3d_core_state.h"
+#include "./r3d_driver.h"   // r3d_driver_check_ext (local patch 38)
 
 // ========================================
 // SHADER CODE INCLUDES
 // ========================================
 
+#ifdef R3D_WEB
+#   include <shaders/es_prelude.glsl.h>     // (local patch 38)
+#endif
 #include <shaders/color.frag.h>
 #include <shaders/screen.vert.h>
 #include <shaders/cubemap.vert.h>
@@ -146,7 +150,7 @@ do {                                                                            
 #define SET_SAMPLER(shader_name, uniform, value)                                \
 do {                                                                            \
     GLint loc = glGetUniformLocation(shader_name->id, #uniform);                \
-    glUniform1i(loc, (int)(value));                                             \
+    glUniform1i(loc, r3d_shader_sampler_unit(value));                           \
     shader_name->uniform.slot = (int)(value);                                   \
 } while(0)
 
@@ -224,7 +228,20 @@ static GLuint compile_shader(const char* source, GLenum shaderType)
         return 0;
     }
 
+#ifdef R3D_WEB
+    // Local patch 38: the shaders are written for "#version 330 core"; WebGL gets the ES
+    // prelude (shaders/generic/es_prelude.glsl) in place of that line
+    const char* body = strchr(source, '\n');
+    const char* sources[4] = {
+        ES_PRELUDE_GLSL,
+        r3d_driver_check_ext("GL_EXT_depth_clamp") ? "" : "\n#define R3D_NO_DEPTH_CLAMP",
+        r3d_driver_check_ext("GL_WEBGL_blend_func_extended") ? "\n#define R3D_DUAL_SOURCE" : "",
+        body ? body : ""
+    };
+    glShaderSource(shader, 4, sources, NULL);
+#else
     glShaderSource(shader, 1, &source, NULL);
+#endif
     glCompileShader(shader);
 
     int success;
@@ -268,6 +285,25 @@ static GLuint link_shader(GLuint vertShader, GLuint fragShader)
 
     glDetachShader(program, vertShader);
     glDetachShader(program, fragShader);
+
+#ifdef R3D_WEB
+    // Local patch 38: in GLSL ES a std140 block a shader declares but never reads is active too,
+    // and on its default slot 0 it meets the (smaller) frame block: every block gets its own slot
+    static const struct { const char* name; GLuint slot; } BLOCKS[] = {
+        { "FrameBlock", R3D_SHADER_BLOCK_SLOT_FRAME },
+        { "ViewBlock", R3D_SHADER_BLOCK_SLOT_VIEW },
+        { "EnvBlock", R3D_SHADER_BLOCK_SLOT_ENV },
+        { "FxBlock", R3D_SHADER_BLOCK_SLOT_FX },
+        { "LightBlock", R3D_SHADER_BLOCK_SLOT_LIGHT },
+        { "LightArrayBlock", R3D_SHADER_BLOCK_SLOT_LIGHT_ARRAY },
+        { "UserBlock", R3D_SHADER_BLOCK_SLOT_USER },
+    };
+    for (size_t i = 0; i < R3D_ARRAY_SIZE(BLOCKS); i++)
+    {
+        GLuint index = glGetUniformBlockIndex(program, BLOCKS[i].name);
+        if (index != GL_INVALID_INDEX) glUniformBlockBinding(program, index, BLOCKS[i].slot);
+    }
+#endif
 
     return program;
 }
@@ -937,6 +973,26 @@ bool r3d_shader_load_scene_geometry_prepass(r3d_shader_custom_t* custom)
     return load_scene_geometry(custom, true);
 }
 
+// Local patch 38: forward.frag reads up to 13 textures besides the material's own samplers, and
+// WebGL 2 guarantees 16 per fragment shader. Where a material's four don't fit, its variant
+// computes the BRDF table's two values instead (env.glsl). NULL: nothing to define.
+static const char* forward_brdf_define(const r3d_shader_custom_t* custom)
+{
+#ifdef R3D_WEB
+    int samplers = 13;
+    for (int i = 0; custom && i < R3D_MAX_SHADER_SAMPLERS && custom->data.samplers[i].name[0] != '\0'; i++)
+    {
+        samplers++;
+    }
+    GLint units = 16;
+    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+    if (samplers > units) return "R3D_NO_BRDF_LUT";
+#else
+    R3D_UNUSED(custom);
+#endif
+    return NULL;
+}
+
 bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
 {
     char defNumIlluminationProbes[32] = {0};
@@ -948,7 +1004,7 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
     r3d_string_format(defNumLights, sizeof(defNumLights), "MAX_LIGHTS_FORWARD %i", R3D_SHADER_LIGHT_FORWARD_UBO_CAP);
 
     const char* VS_DEFINES[] = {"STAGE_VERT", "FORWARD", defNumLights};
-    const char* FS_DEFINES[] = {"STAGE_FRAG", "FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes};
+    const char* FS_DEFINES[] = {"STAGE_FRAG", "FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom)};
 
     const char* userCode = custom ? custom->program->userCode : NULL;
 
@@ -1219,7 +1275,7 @@ bool r3d_shader_load_scene_probe_forward(r3d_shader_custom_t* custom)
     r3d_string_format(defNumLights, sizeof(defNumLights), "MAX_LIGHTS_FORWARD %i", R3D_SHADER_LIGHT_FORWARD_UBO_CAP);
 
     const char* VS_DEFINES[] = {"STAGE_VERT", "PROBE", "PROBE_FORWARD", defNumLights};
-    const char* FS_DEFINES[] = {"STAGE_FRAG", "PROBE", "PROBE_FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes};
+    const char* FS_DEFINES[] = {"STAGE_FRAG", "PROBE", "PROBE_FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom)};
 
     const char* userCode = custom ? custom->program->userCode : NULL;
 
@@ -1630,6 +1686,9 @@ bool r3d_shader_load_deferred_vfog_compose(r3d_shader_custom_t* custom)
     SET_UNIFORM_BUFFER(vfogCompose, FxBlock, R3D_SHADER_BLOCK_SLOT_FX);
 
     USE_SHADER(vfogCompose);
+#ifdef R3D_WEB
+    GET_LOCATION(vfogCompose, uFactorPass);     // (local patch 38: -1 with dual-source blending)
+#endif
     SET_SAMPLER(vfogCompose, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_VFOG_RAD);
     SET_SAMPLER(vfogCompose, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
 
@@ -1955,6 +2014,18 @@ bool r3d_shader_load_blit_down_pdss(r3d_shader_custom_t* custom)
 // MODULE FUNCTIONS
 // ========================================
 
+// Local patch 38: a std140 block's size is a multiple of 16 bytes, its C struct's need not be;
+// WebGL refuses to draw with a buffer smaller than the block. (The desktop keeps the
+// struct's size.)
+static int uniform_block_storage(int size)
+{
+#ifdef R3D_WEB
+    return (size + 15) & ~15;
+#else
+    return size;
+#endif
+}
+
 bool r3d_shader_init(void)
 {
     memset(&R3D_MOD_SHADER, 0, sizeof(R3D_MOD_SHADER));
@@ -1963,7 +2034,12 @@ bool r3d_shader_init(void)
     for (int i = 0; i < R3D_SHADER_BLOCK_COUNT; i++)
     {
         glBindBuffer(GL_UNIFORM_BUFFER, R3D_MOD_SHADER.uniformBuffers[i]);
-        glBufferData(GL_UNIFORM_BUFFER, R3D_SHADER_BLOCK_SIZES[i], NULL, GL_DYNAMIC_DRAW);
+        glBufferData(GL_UNIFORM_BUFFER, uniform_block_storage(R3D_SHADER_BLOCK_SIZES[i]), NULL, GL_DYNAMIC_DRAW);
+#ifdef R3D_WEB
+        // Local patch 38: WebGL refuses a draw whose blocks have no buffer, and a sky is generated
+        // before the first frame binds them
+        glBindBufferBase(GL_UNIFORM_BUFFER, R3D_SHADER_BLOCK_SLOTS[i], R3D_MOD_SHADER.uniformBuffers[i]);
+#endif
     }
 
     memcpy(R3D_MOD_SHADER.samplerTargets, R3D_MOD_SHADER_SAMPLER_TYPES, sizeof(R3D_MOD_SHADER_SAMPLER_TYPES));
@@ -2044,6 +2120,93 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(blit.downPdss);
 }
 
+#ifdef R3D_WEB
+
+// Local patch 38: WebGL 2 guarantees 32 texture units in total, so samplers that no program
+// uses together share one. Two samplers of one program never share a unit (WebGL refuses two
+// types on one). Units 1 to 10: a material's own, 11 to 19: the arrays, 20 to 31: the G-buffer.
+static const uint8_t WEB_SAMPLER_UNITS[R3D_SHADER_SAMPLER_COUNT] = {
+    [R3D_SHADER_SAMPLER_MAP_ALBEDO] = 1,
+    [R3D_SHADER_SAMPLER_MAP_EMISSION] = 2,
+    [R3D_SHADER_SAMPLER_MAP_NORMAL] = 3,
+    [R3D_SHADER_SAMPLER_MAP_ORM] = 4,
+    [R3D_SHADER_SAMPLER_IBL_BRDF_LUT] = 5,
+    [R3D_SHADER_SAMPLER_BONE_MATRICES] = 6,
+    // 7 to 10: custom samplers (web_sampler_unit)
+
+    [R3D_SHADER_SAMPLER_SHADOW_DIR] = 11,
+    [R3D_SHADER_SAMPLER_SHADOW_SPOT] = 12,
+    [R3D_SHADER_SAMPLER_SHADOW_OMNI] = 13,
+    [R3D_SHADER_SAMPLER_SHADOW_OMNI_1] = 14,
+    [R3D_SHADER_SAMPLER_SHADOW_OMNI_2] = 15,
+    [R3D_SHADER_SAMPLER_SHADOW_OMNI_3] = 16,
+    [R3D_SHADER_SAMPLER_IBL_IRRADIANCE] = 17,
+    [R3D_SHADER_SAMPLER_IBL_PREFILTER] = 18,
+    [R3D_SHADER_SAMPLER_SHADOW_DIR_MINMAX] = 19,
+
+    [R3D_SHADER_SAMPLER_BUFFER_ALBEDO] = 20,
+    [R3D_SHADER_SAMPLER_BUFFER_NORMAL] = 21,
+    [R3D_SHADER_SAMPLER_BUFFER_GEOM_NORMAL] = 22,
+    [R3D_SHADER_SAMPLER_BUFFER_ORM] = 23,
+    [R3D_SHADER_SAMPLER_BUFFER_DEPTH] = 24,
+    [R3D_SHADER_SAMPLER_BUFFER_RADIANCE] = 25,
+    [R3D_SHADER_SAMPLER_BUFFER_SPECULAR] = 26,
+    [R3D_SHADER_SAMPLER_BUFFER_VFOG_RAD] = 27,
+    [R3D_SHADER_SAMPLER_BUFFER_SSAO] = 28,
+    [R3D_SHADER_SAMPLER_BUFFER_SSIL] = 29,
+    [R3D_SHADER_SAMPLER_BUFFER_SSGI] = 30,
+    [R3D_SHADER_SAMPLER_SOURCE_2D_0] = 31,
+    [R3D_SHADER_SAMPLER_SOURCE_1D_0] = 31,
+
+    // Passes after the lighting, which read no shadow or ambient arrays
+    [R3D_SHADER_SAMPLER_BUFFER_SCENE] = 11,
+    [R3D_SHADER_SAMPLER_BUFFER_SELECTOR] = 12,
+    [R3D_SHADER_SAMPLER_BUFFER_SSR] = 13,
+    [R3D_SHADER_SAMPLER_BUFFER_DOF_COC] = 14,
+    [R3D_SHADER_SAMPLER_BUFFER_DOF] = 15,
+    [R3D_SHADER_SAMPLER_BUFFER_BLOOM] = 16,
+    [R3D_SHADER_SAMPLER_SOURCE_2D_1] = 17,
+    [R3D_SHADER_SAMPLER_BUFFER_SMAA_EDGES] = 1,
+    [R3D_SHADER_SAMPLER_BUFFER_SMAA_BLEND] = 2,
+    [R3D_SHADER_SAMPLER_BUFFER_EXPOSURE] = 3,
+    [R3D_SHADER_SAMPLER_BUFFER_LUMINANCE] = 4,
+
+    // Volumes and the cube capture: other targets of the material units
+    [R3D_SHADER_SAMPLER_FOG_SUNVOL] = 1,
+    [R3D_SHADER_SAMPLER_WORLD_AO] = 2,
+    [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = 3,
+};
+
+#define WEB_SAMPLER_UNIT_CUSTOM 7
+
+int r3d_shader_sampler_unit(r3d_shader_sampler_t sampler)
+{
+    if (sampler >= R3D_SHADER_SAMPLER_CUSTOM_1D)
+    {
+        return WEB_SAMPLER_UNIT_CUSTOM + (sampler - R3D_SHADER_SAMPLER_CUSTOM_1D) % R3D_MAX_SHADER_SAMPLERS;
+    }
+    return WEB_SAMPLER_UNITS[sampler];
+}
+
+void r3d_shader_bind_sampler(r3d_shader_sampler_t sampler, GLuint texture)
+{
+    GLenum target = r3d_web_target(R3D_MOD_SHADER.samplerTargets[sampler]);
+    int unit = r3d_shader_sampler_unit(sampler);
+    int slot = (target == GL_TEXTURE_2D) ? 0 : (target == GL_TEXTURE_2D_ARRAY) ? 1 : (target == GL_TEXTURE_3D) ? 2 : 3;
+
+    // Samplers share units, so what is bound is known per unit and target
+    GLuint* bound = &R3D_MOD_SHADER.webBindings[unit][slot];
+    if (texture != *bound)
+    {
+        glActiveTexture(GL_TEXTURE0 + unit);
+        glBindTexture(target, texture);
+        *bound = texture;
+        glActiveTexture(GL_TEXTURE0);
+    }
+}
+
+#else
+
 void r3d_shader_bind_sampler(r3d_shader_sampler_t sampler, GLuint texture)
 {
     R3D_ASSERT(R3D_MOD_SHADER.samplerTargets[sampler] != GL_NONE);
@@ -2057,6 +2220,8 @@ void r3d_shader_bind_sampler(r3d_shader_sampler_t sampler, GLuint texture)
     }
 }
 
+#endif // R3D_WEB
+
 void r3d_shader_set_uniform_block(r3d_shader_block_t block, const void* data, bool orphan)
 {
     R3D_ASSERT(block < R3D_SHADER_BLOCK_COUNT);
@@ -2068,7 +2233,7 @@ void r3d_shader_set_uniform_block(r3d_shader_block_t block, const void* data, bo
     glBindBuffer(GL_UNIFORM_BUFFER, ubo);
     if (orphan)
     {
-        glBufferData(GL_UNIFORM_BUFFER, blockSize, NULL, GL_DYNAMIC_DRAW);
+        glBufferData(GL_UNIFORM_BUFFER, uniform_block_storage(blockSize), NULL, GL_DYNAMIC_DRAW);
     }
     glBufferSubData(GL_UNIFORM_BUFFER, 0, blockSize, data);
 
@@ -2296,6 +2461,21 @@ void r3d_shader_invalidate_cache(void)
     R3D_MOD_SHADER.currentProgram = 0;
     glUseProgram(0);
 
+#ifdef R3D_WEB
+    // Local patch 38: by unit and target (r3d_shader_bind_sampler)
+    static const GLenum WEB_TARGETS[4] = { GL_TEXTURE_2D, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D, GL_TEXTURE_CUBE_MAP };
+    for (int unit = 0; unit < R3D_WEB_TEXTURE_UNITS; unit++)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (R3D_MOD_SHADER.webBindings[unit][i] == 0) continue;
+            glActiveTexture(GL_TEXTURE0 + unit);
+            glBindTexture(WEB_TARGETS[i], 0);
+            R3D_MOD_SHADER.webBindings[unit][i] = 0;
+        }
+    }
+#endif
+
     // Unbind all textures
     for (int iSampler = 0; iSampler < R3D_SHADER_SAMPLER_COUNT; iSampler++)
     {
@@ -2510,6 +2690,6 @@ void set_custom_samplers(GLuint id, r3d_shader_custom_t* custom)
         }
 
         GLint loc = glGetUniformLocation(id, custom->data.samplers[i].name);
-        glUniform1i(loc, sampler + i);
+        glUniform1i(loc, r3d_shader_sampler_unit(sampler + i));
     }
 }

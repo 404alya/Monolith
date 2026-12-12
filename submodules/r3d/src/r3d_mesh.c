@@ -44,7 +44,7 @@ R3D_Mesh R3D_LoadMesh(R3D_PrimitiveType type, R3D_MeshData data, const BoundingB
     r3d_render_upload_vertices(mesh.vertexOffset, data.vertices, data.vertexCount);
     if (data.indexCount > 0)
     {
-        r3d_render_upload_elements(mesh.indexOffset, data.indices, data.indexCount);
+        r3d_render_upload_elements(mesh.indexOffset, data.indices, data.indexCount, mesh.vertexOffset);
     }
 
     mesh.vertexCount = mesh.vertexCapacity = data.vertexCount;
@@ -382,7 +382,7 @@ bool R3D_UpdateMesh(R3D_Mesh* mesh, R3D_MeshData data, const BoundingBox* aabb)
                 return false;
             }
         }
-        r3d_render_upload_elements(mesh->indexOffset, data.indices, data.indexCount);
+        r3d_render_upload_elements(mesh->indexOffset, data.indices, data.indexCount, mesh->vertexOffset);
     }
 
     mesh->vertexCount = data.vertexCount;

@@ -9,6 +9,20 @@
 #include "../ubo/env.glsl"
 #include "../lib/ibl.glsl"
 
+// The split-sum BRDF table. Local patch 38: a WebGL variant without a texture unit left for it
+// (forward_brdf_define in r3d_shader.c) uses Karis' fit of the same function ("Physically Based
+// Shading on Mobile")
+#ifndef R3D_NO_BRDF_LUT
+#define E_BRDF(NoV, roughness) texture(uBrdfLutTex, vec2(NoV, roughness)).xy
+#else
+vec2 E_BRDF(float NoV, float roughness)
+{
+    vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+    return vec2(-1.04, 1.04) * a + r.zw;
+}
+#endif
+
 vec4 E_SampleIlluminationProbe(E_Probe probe, vec3 P, vec3 N)
 {
     float dist   = length(P - probe.position);
@@ -85,7 +99,7 @@ void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, 
     diff.rgb *= occlusion * uAmbient.energy;
     spec.rgb *= IBL_GetSpecularOcclusion(NoV, occlusion, roughness);
 
-    vec2 brdf = texture(uBrdfLutTex, vec2(NoV, roughness)).xy;
+    vec2 brdf = E_BRDF(NoV, roughness);
     IBL_MultiScattering(diff.rgb, spec.rgb, kD, F0, brdf, NoV);
 
     outDiff += diff.rgb;
@@ -117,7 +131,7 @@ void E_ComputeAmbientOnly(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3 
         spec *= IBL_GetSpecularOcclusion(NoV, occlusion, roughness);
     }
 
-    vec2 brdf = texture(uBrdfLutTex, vec2(NoV, roughness)).xy;
+    vec2 brdf = E_BRDF(NoV, roughness);
     IBL_MultiScattering(diff, spec, kD, F0, brdf, NoV);
 
     outDiff += diff;

@@ -11,7 +11,9 @@
 
 // Pass 0 is bound by the texel fetch rate: gathering 2x2 texels per fetch makes it
 // ~4x faster (8192^2 map: ~0.35 ms instead of ~1.5 ms). Same result either way.
+#ifndef GL_ES   // (local patch 38: GLSL ES 3.00 has no gather, the texel loop below runs)
 #extension GL_ARB_texture_gather : enable
+#endif
 
 uniform sampler2DArray uShadowTex;  // depth values: compare mode is off during this pass
 uniform sampler2D uSourceTex;

@@ -38,8 +38,16 @@ noperspective in vec2 vTexCoord;
 // Out - Fragments
 // ================================
 
+#if !defined(GL_ES) || defined(R3D_DUAL_SOURCE)
 layout(location = 0, index = 0) out vec4 FragColor;     // rgb = added light, a = fog factor
 layout(location = 0, index = 1) out vec4 FragFactor;    // rgb = scene factor, a = 1 - fog factor
+#else
+// Local patch 38: WebGL without dual-source blending draws twice, first scene * factor, then
+// scene + light (pass_deferred_volumetric_fog)
+#define TWO_PASSES
+layout(location = 0) out vec4 FragColor;
+uniform int uFactorPass;
+#endif
 
 // ================================
 // Samplers & Uniforms
@@ -112,5 +120,9 @@ void main()
     /* --- Combined blend --- */
 
     FragColor = vec4(uFog.color.rgb * (fogFactor * transmittance) + emission + radiance, fogFactor);
+#ifndef TWO_PASSES
     FragFactor = vec4(vec3((1.0 - fogFactor) * transmittance), 1.0 - fogFactor);
+#else
+    if (uFactorPass != 0) FragColor = vec4(vec3((1.0 - fogFactor) * transmittance), 1.0 - fogFactor);
+#endif
 }

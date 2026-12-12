@@ -12,12 +12,15 @@
 // Extensions
 // ================================
 
+#ifndef GL_ES   // (local patch 38: the ES prelude has the extensions)
 #extension GL_ARB_texture_cube_map_array : enable
+#endif
 
 // ================================
 // Includes
 // ================================
 
+#include <lib/cube_array.glsl>
 #include <lib/math.glsl>
 #include <lib/pbr.glsl>
 
@@ -45,7 +48,7 @@ uniform sampler2D uOrmTex;
 
 uniform sampler2DArrayShadow uShadowDirTex;
 uniform sampler2DArrayShadow uShadowSpotTex;
-uniform samplerCubeArrayShadow uShadowOmniTex;
+uniform CubeArrayShadow uShadowOmniTex;
 
 // Local patch 31: the LIGHT_DISCARD variant discards unlit pixels instead of adding 0. The
 // variant without it (a light whose clip box marked the stencil, patch 23) has no discard

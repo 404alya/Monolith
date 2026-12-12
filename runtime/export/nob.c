@@ -1,10 +1,12 @@
 // nob.c: the build program of this folder. ./build.sh compiles it into build/nob (when that is missing or older
 // than nob.c or nob.h) and runs it with its own arguments; it is written on nob.h (next to it, LICENSES/nob.txt).
 //
-//   ./build.sh [--win] [--from-source]   Linux -> build/linux/viewer; --win (MinGW-w64) -> build/win/viewer.exe
+//   ./build.sh [--win | --web] [--from-source]   Linux -> build/linux/viewer; --win (MinGW-w64) ->
+//                                        build/win/viewer.exe; --web (Emscripten) -> build/web/ (a web page)
 //
 // R3D, raylib and assimp come from prebuilt/ when they link, else they are built from r3d/ with CMake; the map
-// package is copied next to the program. Exit codes: 0 built; 1 a step failed; 2 usage.
+// package is copied next to the program (for the web: packed into index.data). Exit codes: 0 built; 1 a step
+// failed; 2 usage.
 // Reference: monolith's docs/code/nob-export.md (in the monolith repository, not part of an export).
 
 // sysconf, readlink, symlink and the other POSIX declarations, before any system header (nob.h only sets
@@ -22,6 +24,7 @@
 #define NOB_IMPLEMENTATION
 #include "nob.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -323,6 +326,7 @@ static const char *Relative(const char *path)
 
 // What the target decides (set in main()): the compiler, the program's path and the link flags after -L<dir>.
 static bool gWin;
+static bool gWeb;
 static Nob_Cmd gCflags;
 static Nob_Cmd gSources;
 static const char *gExe;
@@ -388,6 +392,290 @@ static void BuildR3D(const char *dir, Nob_Cmd *args)
     nob_cmd_free(cmd);
 }
 
+// #endregion
+
+// #region The web build
+
+// Emscripten's folder (the one holding emcc): from PATH, else from $EMSDK; NULL when neither has it.
+static const char *EmscriptenDir(void)
+{
+    const char *path = getenv("PATH");
+    for (const char *p = path; p && *p;) {
+        size_t n = strcspn(p, ":");
+        const char *emcc = nob_temp_sprintf("%.*s/emcc", (int)n, p);
+        // (resolved: a distribution's /usr/bin/emcc links into the folder with the CMake toolchain file)
+        char *real = n > 0 && access(emcc, X_OK) == 0 ? realpath(emcc, NULL) : NULL;
+        if (real) {
+            const char *dir = nob_temp_dir_name(real);
+            free(real);
+            return dir;
+        }
+        p += n + (p[n] == ':');
+    }
+    const char *emsdk = getenv("EMSDK");
+    if (!emsdk || !*emsdk) return NULL;
+    const char *dir = nob_temp_sprintf("%s/upstream/emscripten", emsdk);
+    return access(nob_temp_sprintf("%s/emcc", dir), X_OK) == 0 ? dir : NULL;
+}
+
+// The first word of a small text file (a temp string); "" when there is none.
+static const char *FirstWord(const char *path)
+{
+    Nob_String_Builder sb = {0};
+    if (!IsFile(path) || !nob_read_entire_file(path, &sb)) return "";
+    nob_sb_append_null(&sb);
+    sb.items[strcspn(sb.items, " \t\r\n")] = '\0';
+    const char *word = nob_temp_strdup(sb.items);
+    nob_sb_free(sb);
+    return word;
+}
+
+// `name` ends with `ext`, in any letter case.
+static bool HasExtension(const char *name, const char *ext)
+{
+    size_t n = strlen(name), e = strlen(ext);
+    return n > e && strcasecmp(name + n - e, ext) == 0;
+}
+
+// A licence text of the map package, by its name (the same words the export copies them by).
+static bool IsLicence(const char *name)
+{
+    return strcasestr(name, "license") || strcasestr(name, "licence") || strcasestr(name, "copying");
+}
+
+// Such a file that is only text to read: the program never opens it. (A texture may be named
+// license_plate.png.)
+static bool IsLicenceText(const char *name)
+{
+    static const char *const text[] = {".txt", ".md", ".html", ".pdf", ".rst"};
+    if (!IsLicence(name)) return false;
+    for (size_t i = 0; i < NOB_ARRAY_LEN(text); i++) if (HasExtension(name, text[i])) return true;
+    return !strchr(name, '.');
+}
+
+// Empties a folder this program filled (a file that is no longer in the package would stay otherwise).
+static bool EmptyFolder(const char *folder)
+{
+    Nob_File_Paths names = {0};
+    if (!nob_read_entire_dir(folder, &names)) return false;
+    bool ok = true;
+    for (size_t i = 0; i < names.count && ok; i++) {
+        if (strcmp(names.items[i], ".") == 0 || strcmp(names.items[i], "..") == 0) continue;
+        const char *path = nob_temp_sprintf("%s/%s", folder, names.items[i]);
+        struct stat st;
+        if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) ok = EmptyFolder(path);
+        if (ok && remove(path) != 0) {
+            SayErr("cannot remove '%s': %s", path, strerror(errno));
+            ok = false;
+        }
+    }
+    nob_da_free(names);
+    return ok;
+}
+
+static int CompareNames(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+// The package's files for the web, from <folder>/<rel> down, in name order: what the program reads becomes a
+// --preload-file argument (each goes into index.data under its path in the package); the licence texts and
+// ASSETS.md, which whoever hosts the page needs, go to <licences>/<rel>. The rest stays out: the map's source
+// text (.map), notes (.md), hidden files.
+static bool PackPackage(const char *folder, const char *rel, const char *licences, Nob_Cmd *preload)
+{
+    Nob_File_Paths names = {0};
+    if (!nob_read_entire_dir(*rel ? nob_temp_sprintf("%s/%s", folder, rel) : folder, &names)) return false;
+    qsort(names.items, names.count, sizeof(*names.items), CompareNames);
+    bool ok = true;
+    for (size_t i = 0; i < names.count && ok; i++) {
+        const char *name = names.items[i];
+        if (name[0] == '.') continue;
+        const char *at = *rel ? nob_temp_sprintf("%s/%s", rel, name) : name;
+        const char *from = nob_temp_sprintf("%s/%s", folder, at);
+        struct stat st;
+        if (stat(from, &st) != 0) {
+            SayErr("cannot read '%s': %s", from, strerror(errno));
+            ok = false;
+        } else if (S_ISDIR(st.st_mode)) {
+            ok = PackPackage(folder, at, licences, preload);
+            continue;
+        }
+        if (ok && (IsLicence(name) || strcmp(at, "ASSETS.md") == 0)) {
+            const char *to = nob_temp_sprintf("%s/%s", licences, at);
+            ok = MkdirP(nob_temp_dir_name(to)) && CopyFile(from, to);
+        }
+        if (ok && !IsLicenceText(name) && !HasExtension(name, ".map") && !HasExtension(name, ".md")) {
+            // <file>@<path in the page>; an '@' of a path itself is written twice
+            Nob_String_Builder arg = {0};
+            const char *parts[] = {from, NULL, nob_temp_sprintf("/%s/%s", MAP_NAME, at)};
+            for (size_t k = 0; k < NOB_ARRAY_LEN(parts); k++) {
+                if (!parts[k]) nob_da_append(&arg, '@');
+                for (const char *c = parts[k]; c && *c; c++) {
+                    if (*c == '@') nob_da_append(&arg, '@');
+                    nob_da_append(&arg, *c);
+                }
+            }
+            nob_sb_append_null(&arg);
+            nob_cmd_append(preload, "--preload-file", nob_temp_strdup(arg.items));
+            nob_sb_free(arg);
+        }
+    }
+    nob_da_free(names);
+    return ok;
+}
+
+// Writes <out>/index.html from page.html: the sizes of the files it downloads, and a number made from their
+// content, so that a browser never mixes the files of two builds.
+static bool WritePage(const char *out)
+{
+    const char *files[] = {"index.wasm", "index.data", "index.js"};
+    size_t sizes[NOB_ARRAY_LEN(files)];
+    unsigned long long hash = 14695981039346656037ULL;      // FNV-1a 64
+    for (size_t i = 0; i < NOB_ARRAY_LEN(files); i++) {
+        Nob_String_Builder sb = {0};
+        if (!nob_read_entire_file(nob_temp_sprintf("%s/%s", out, files[i]), &sb)) return false;
+        sizes[i] = sb.count;
+        for (size_t k = 0; k < sb.count; k++) hash = (hash ^ (unsigned char)sb.items[k]) * 1099511628211ULL;
+        nob_sb_free(sb);
+    }
+    const char *values[][2] = {
+        {"@WASM_BYTES@", nob_temp_sprintf("%zu", sizes[0])},
+        {"@DATA_BYTES@", nob_temp_sprintf("%zu", sizes[1])},
+        {"@BUILD@", nob_temp_sprintf("%016llx", hash)},
+    };
+    Nob_String_Builder page = {0}, html = {0};
+    if (!nob_read_entire_file(nob_temp_sprintf("%s/page.html", gHere), &page)) return false;
+    nob_sb_append_null(&page);
+    for (const char *p = page.items; *p;) {
+        size_t k = 0;
+        while (k < NOB_ARRAY_LEN(values) && strncmp(p, values[k][0], strlen(values[k][0])) != 0) k++;
+        if (k < NOB_ARRAY_LEN(values)) {
+            nob_sb_append_cstr(&html, values[k][1]);
+            p += strlen(values[k][0]);
+        } else nob_da_append(&html, *p++);
+    }
+    bool ok = nob_write_entire_file(nob_temp_sprintf("%s/index.html", out), html.items, html.count);
+    nob_sb_free(page);
+    nob_sb_free(html);
+    return ok;
+}
+
+// ./build.sh --web: build/web/ (index.html, .js, .wasm, .data and LICENSES/), a folder any web server can serve.
+static int BuildWeb(bool fromSource)
+{
+    const char *em = EmscriptenDir();
+    const char *version = "";
+    if (!MkdirP(nob_temp_sprintf("%s/build/web-obj", gHere))) return 1;
+    if (em) {
+        const char *log = nob_temp_sprintf("%s/build/web-obj/emscripten-version.txt", gHere);
+        Nob_Cmd cmd = {0};
+        nob_cmd_append(&cmd, nob_temp_sprintf("%s/emcc", em), "-dumpversion");
+        if (Run(&cmd, log)) version = FirstWord(log);
+        nob_cmd_free(cmd);
+    }
+    if (!isdigit((unsigned char)version[0])) {
+        SayErr("--web needs Emscripten (emcc), %s.", em ? "and the one found doesn't run" :
+               "and it is neither on PATH nor in $EMSDK");
+        SayErr("Install it once:  git clone https://github.com/emscripten-core/emsdk ~/emsdk");
+        SayErr("                  cd ~/emsdk && ./emsdk install latest && ./emsdk activate latest");
+        SayErr("then in this shell: . ~/emsdk/emsdk_env.sh");
+        return 1;
+    }
+    const char *out = nob_temp_sprintf("%s/build/web", gHere);
+    const char *licences = nob_temp_sprintf("%s/LICENSES", out);
+    if (!MkdirP(licences) || !EmptyFolder(licences)) return 1;
+
+    // The viewer and the runtime. gnu11: Emscripten's EM_JS; -fwasm-exceptions: as the libraries are built
+    // (assimp throws C++ exceptions)
+    const char *names[] = {"viewer", "monolith_scene"};
+    Nob_Cmd objects = {0};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(names); i++) {
+        const char *object = nob_temp_sprintf("%s/build/web-obj/%s.o", gHere, names[i]);
+        Say("compiling %s.c ...", names[i]);
+        Nob_Cmd cmd = {0};
+        nob_cmd_append(&cmd, nob_temp_sprintf("%s/emcc", em));
+        nob_da_append_many(&cmd, gCflags.items, gCflags.count);
+        nob_cmd_append(&cmd, "-std=gnu11", "-fwasm-exceptions", "-c", nob_temp_sprintf("%s/%s.c", gHere, names[i]),
+                       "-o", object);
+        if (!Run(&cmd, NULL)) return 1;
+        nob_cmd_free(cmd);
+        nob_cmd_append(&objects, object);
+    }
+
+    // The map package, and every licence text next to the page: R3D's, raylib's ..., Emscripten's own (its C
+    // library is linked in) and the map's
+    Nob_Cmd preload = {0};
+    const char *texts = nob_temp_sprintf("%s/LICENSES", gHere);
+    if ((nob_file_exists(texts) == 1 && !CopyInto(texts, licences)) ||
+        !PackPackage(nob_temp_sprintf("%s/%s", gHere, MAP_NAME), "", nob_temp_sprintf("%s/%s", licences, MAP_NAME),
+                     &preload)) return 1;
+    const char *emLicences[][2] = {{"LICENSE", "emscripten.txt"}, {"system/lib/libc/musl/COPYRIGHT", "musl.txt"}};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(emLicences); i++) {
+        const char *from = nob_temp_sprintf("%s/%s", em, emLicences[i][0]);
+        if (IsFile(from) && !CopyFile(from, nob_temp_sprintf("%s/%s", licences, emLicences[i][1]))) return 1;
+    }
+
+    // The link, as C++ (assimp): WebGL 2 only, raylib's GLFW from Emscripten, memory that grows with the map;
+    // page.html starts main() itself (INVOKE_RUN=0, callMain) and sets these fields of Module
+    Nob_Cmd link = {0};
+    nob_cmd_append(&link, nob_temp_sprintf("%s/em++", em), "-O2", "-fwasm-exceptions");
+    nob_da_append_many(&link, objects.items, objects.count);
+    nob_cmd_append(&link, "-o", nob_temp_sprintf("%s/index.js", out), "-sENVIRONMENT=web",
+                   "-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2", "-sUSE_GLFW=3",
+                   "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=4GB", "-sSTACK_SIZE=1MB",
+                   "-sINVOKE_RUN=0", "-sEXPORTED_RUNTIME_METHODS=callMain",
+                   "-sINCOMING_MODULE_JS_API=canvas,print,printErr,onAbort,onRuntimeInitialized,wasmBinary");
+    nob_da_append_many(&link, preload.items, preload.count);
+
+    // The libraries: the prebuilt ones only from this very Emscripten version (its C library and the code its
+    // compiler writes change between versions), else built from r3d/ into a folder of that version
+    const char *libs[] = {"-lr3d", "-lraylib", "-lassimp", "-lzlibstatic"};
+    const char *prebuilt = nob_temp_sprintf("%s/prebuilt/web/lib", gHere);
+    size_t base = link.count;
+    bool linked = false;
+    if (!fromSource && IsFile(nob_temp_sprintf("%s/libr3d.a", prebuilt))) {
+        const char *with = FirstWord(nob_temp_sprintf("%s/emscripten-version.txt", prebuilt));
+        if (strcmp(with, version) != 0) {
+            Say("the prebuilt libraries are from Emscripten %s and this is %s: building them from r3d/ instead",
+                *with ? with : "(unknown)", version);
+        } else {
+            Say("linking against the prebuilt libraries (prebuilt/web/lib) ...");
+            nob_cmd_append(&link, nob_temp_sprintf("-L%s", prebuilt));
+            nob_da_append_many(&link, libs, NOB_ARRAY_LEN(libs));
+            Nob_Cmd cmd = {0};
+            nob_da_append_many(&cmd, link.items, link.count);
+            linked = Run(&cmd, NULL);
+            nob_cmd_free(cmd);
+            link.count = base;
+            if (!linked) SayErr("linking against the prebuilt libraries failed (see above): building them from r3d/ instead");
+        }
+    }
+    if (!linked) {
+        // raylib's web platform on OpenGL ES 3.0 (= WebGL 2), without its own screenshot key (F12)
+        const char *dir = nob_temp_sprintf("%s/build/r3d-web-%s", gHere, version);
+        Nob_Cmd args = {0};
+        nob_cmd_append(&args, nob_temp_sprintf("-DCMAKE_TOOLCHAIN_FILE=%s/cmake/Modules/Platform/Emscripten.cmake", em),
+                       "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
+                       "-DPLATFORM=Web", "-DOPENGL_VERSION=ES 3.0",
+                       "-DCMAKE_C_FLAGS=-fwasm-exceptions", "-DCMAKE_CXX_FLAGS=-fwasm-exceptions",
+                       "-DR3D_RAYLIB_VENDORED=ON", "-DR3D_ASSIMP_VENDORED=ON", "-DASSIMP_BUILD_ZLIB=ON",
+                       "-DASSIMP_BUILD_MINIZIP=ON", "-DR3D_BUILD_EXAMPLES=OFF", "-DR3D_GPU_PROFILER=OFF",
+                       "-DR3D_WARNINGS_AS_ERRORS=OFF", "-DCUSTOMIZE_BUILD=ON", "-DSUPPORT_SCREEN_CAPTURE=OFF");
+        BuildR3D(dir, &args);
+        Say("linking ...");
+        nob_cmd_append(&link, nob_temp_sprintf("-L%s/lib", dir));
+        nob_da_append_many(&link, libs, NOB_ARRAY_LEN(libs));
+        if (!Run(&link, NULL)) return 1;
+    }
+    if (!WritePage(out)) return 1;
+    Say("built: build/web/ (a web page: put the folder on any web server; to try it here: "
+        "python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web, then open http://localhost:8000/)");
+    return 0;
+}
+
+// #endregion
+
 int main(int argc, char **argv)
 {
     nob_set_log_handler(LogHandler);
@@ -408,17 +696,23 @@ int main(int argc, char **argv)
     nob__go_rebuild_urself(argc, argv, nob_temp_sprintf("%s/nob.c", gHere), nob_temp_sprintf("%s/nob.h", gHere),
                            NULL);
 
-    // The options: --win and --from-source, in any order; anything else is a usage error
+    // The options: --win or --web, and --from-source, in any order; anything else is a usage error
     bool fromSource = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--win") == 0) {
             gWin = true;
+        } else if (strcmp(argv[i], "--web") == 0) {
+            gWeb = true;
         } else if (strcmp(argv[i], "--from-source") == 0) {
             fromSource = true;
         } else {
-            SayErr("usage: ./build.sh [--win] [--from-source]");
+            SayErr("usage: ./build.sh [--win | --web] [--from-source]");
             return 2;
         }
+    }
+    if (gWin && gWeb) {
+        SayErr("usage: ./build.sh [--win | --web] [--from-source] (one target at a time)");
+        return 2;
     }
 
     // R3D with its vendored raylib and assimp, as static libraries (the CMake options of a source build).
@@ -434,6 +728,8 @@ int main(int argc, char **argv)
                    "-DMS_PATCHED_R3D", nob_temp_sprintf("-I%s", gHere), nob_temp_sprintf("-I%s/include", r3d),
                    nob_temp_sprintf("-I%s/external/raylib/src", r3d));
     nob_cmd_append(&gSources, nob_temp_sprintf("%s/viewer.c", gHere), nob_temp_sprintf("%s/monolith_scene.c", gHere));
+
+    if (gWeb) return BuildWeb(fromSource);
 
     // Per target: the output folder, the program, where a source build of the libraries goes and its extra
     // CMake options

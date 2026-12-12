@@ -128,8 +128,8 @@ R3D_Cubemap r3d_cubemap_allocate(int size)
         for (int i = 0; i < 6; i++)
         {
             glTexImage2D(
-                GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, level, GL_RGB16F,
-                mipSize, mipSize, 0, GL_RGB, GL_HALF_FLOAT, NULL
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + i, level, R3D_RENDER_RGB16F,
+                mipSize, mipSize, 0, R3D_RENDER_RGB, GL_HALF_FLOAT, NULL
             );
         }
     }

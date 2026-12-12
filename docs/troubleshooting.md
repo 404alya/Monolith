@@ -32,6 +32,18 @@ Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubl
 
 **It looks wrong or runs slowly after playing with F2.** The settings are saved in `~/.config/monolith/settings.ini`. Start with `--no-settings` to ignore it, choose a preset in F2, or move the file away.
 
+## Web export
+
+**`./build.sh --web` says that `emcc` is missing.** Install the Emscripten SDK (https://emscripten.org/docs/getting_started/downloads.html), then run `. <emsdk>/emsdk_env.sh` in the same terminal. The Linux and Windows builds don't need it.
+
+**The page stays empty or says it can't load its files.** It was opened as a file (`file://…`). Browsers load a page's parts only from a server: run `python3 -m http.server` in `build/web/` and open `http://localhost:8000`.
+
+**The page says the browser can't draw the map.** It needs WebGL 2 with `EXT_color_buffer_float`. Update the browser and the graphics driver, and check that hardware acceleration is on in the browser's settings.
+
+**It runs slowly in the browser.** Add `?quality=medium` (or `low`) to the address. If it is very slow, the browser may draw without the GPU: look for "Software only" under `chrome://gpu`, or in Firefox under `about:support`.
+
+**A material is missing or black in the browser only.** Its shader doesn't compile for the web; the browser's console (F12) names it. Check it with `python3 -I .claude/skills/shaders/check_surface_shader.py --es <shader>`: usually a number needs a decimal point (`2.0 * x`).
+
 ## Requests
 
 **`coordinator: not started: claude not found …`.** Install Claude Code and log in once (`claude` in a terminal). The editor looks in `PATH` and `~/.local/bin`, or set `MONOLITH_CLAUDE` to the program. Queued requests start with the next submit.

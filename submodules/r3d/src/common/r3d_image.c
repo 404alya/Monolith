@@ -433,8 +433,44 @@ void get_texture_format(int format, bool isColor, GLenum* glInternalFormat, GLen
     }
 }
 
+#ifdef R3D_WEB
+// Local patch 38: WebGL 2 has no texture swizzle (set_texture_swizzle), and can't make the
+// smaller levels of GL_SRGB8: 8-bit images with one to three channels are stored as RGBA
+static uint8_t* expand_to_rgba(const uint8_t* data, int count, int format)
+{
+    int channels = (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE) ? 1
+                 : (format == RL_PIXELFORMAT_UNCOMPRESSED_GRAY_ALPHA) ? 2
+                 : (format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8) ? 3 : 0;
+    if (channels == 0 || data == NULL) return NULL;
+
+    uint8_t* rgba = RL_MALLOC((size_t)count * 4);
+    if (rgba == NULL) return NULL;
+
+    for (int i = 0; i < count; i++)
+    {
+        const uint8_t* s = data + (size_t)i * channels;
+        uint8_t* d = rgba + (size_t)i * 4;
+        d[0] = s[0];
+        d[1] = (channels == 3) ? s[1] : s[0];
+        d[2] = (channels == 3) ? s[2] : s[0];
+        d[3] = (channels == 2) ? s[1] : 255;
+    }
+    return rgba;
+}
+#endif
+
 void upload_texture_mipmap(const uint8_t *data, int width, int height, int level, int format, bool isColor)
 {
+#ifdef R3D_WEB
+    uint8_t* rgba = expand_to_rgba(data, width * height, format);
+    if (rgba != NULL)
+    {
+        upload_texture_mipmap(rgba, width, height, level, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, isColor);
+        RL_FREE(rgba);
+        return;
+    }
+#endif
+
     GLenum glInternalFormat, glFormat, glType;
     get_texture_format(format, isColor, &glInternalFormat, &glFormat, &glType);
     
@@ -459,6 +495,9 @@ void upload_texture_mipmap(const uint8_t *data, int width, int height, int level
 
 void set_texture_swizzle(int format)
 {
+#ifdef R3D_WEB
+    R3D_UNUSED(format);     // (local patch 38: expand_to_rgba)
+#else
     static const GLint grayscale[]  = {GL_RED, GL_RED, GL_RED, GL_ONE};
     static const GLint gray_alpha[] = {GL_RED, GL_RED, GL_RED, GL_GREEN};
     
@@ -470,6 +509,7 @@ void set_texture_swizzle(int format)
     {
         glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, mask);
     }
+#endif
 }
 
 void set_texture_wrap(TextureWrap wrap)

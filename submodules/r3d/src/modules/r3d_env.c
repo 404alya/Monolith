@@ -55,9 +55,9 @@ static void cubemap_array_allocate_texture(GLuint texture, int size, int mipLeve
     {
         int mipSize = R3D_MAX(size >> level, 1);
         glTexImage3D(
-            GL_TEXTURE_CUBE_MAP_ARRAY, level, GL_RGB16F,
+            GL_TEXTURE_CUBE_MAP_ARRAY, level, R3D_RENDER_RGB16F,
             mipSize, mipSize, (int)layers * 6,
-            0, GL_RGB, GL_FLOAT, NULL
+            0, R3D_RENDER_RGB, GL_FLOAT, NULL
         );
     }
 
@@ -197,8 +197,8 @@ static void cubemap_allocate_texture(GLuint texture, int size, int mipLevels)
         for (int face = 0; face < 6; face++)
         {
             glTexImage2D(
-                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, GL_RGB16F,
-                mipSize, mipSize, 0, GL_RGB, GL_FLOAT, NULL
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, R3D_RENDER_RGB16F,
+                mipSize, mipSize, 0, R3D_RENDER_RGB, GL_FLOAT, NULL
             );
         }
     }

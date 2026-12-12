@@ -777,6 +777,25 @@ static void RuleWindow(const char *cwd, const Command *c, bool vsync)
     }
 }
 
+// The browsers, and the launchers that open one.
+static const char *const BROWSERS[] = {"firefox", "firefox-esr", "firefox-developer-edition", "librewolf", "zen-browser",
+                                       "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
+                                       "google-chrome-beta", "google-chrome-unstable", "brave", "brave-browser",
+                                       "microsoft-edge", "microsoft-edge-stable", "vivaldi", "vivaldi-stable", "opera",
+                                       "epiphany", "falkon", "qutebrowser", "xdg-open", "x-www-browser",
+                                       "sensible-browser", "emrun", "emrun.py", NULL};
+
+// Rule "no visible window" for browsers: only build/tools/web-shot starts one (headless, a fresh profile).
+// Asking one for its version is fine.
+static void RuleBrowser(const Command *c)
+{
+    if (!OneOf(Base(c->w[0]), BROWSERS)) return;
+    if (c->n == 2 && (strcmp(c->w[1], "--version") == 0 || strcmp(c->w[1], "--help") == 0)) return;
+    Refuse(RULE_WINDOW, c->w[0],
+           "never start a browser yourself, also not headless: `build/tools/web-shot <export>/build/web --view <n> "
+           "--out <png>` renders a web export's page without a window (docs/code/web-shot.md)");
+}
+
 // Rule "never touch the screen": i3-msg / swaymsg only with -t get_* and no payload; xdotool, wmctrl never.
 static void RuleScreen(const Command *c)
 {
@@ -912,6 +931,7 @@ static void CheckSegment(const char **cwd, const Segment *seg)
     RuleDelete(*cwd, &c);
     if (strcmp(b, "git") == 0) RuleGit(*cwd, &c);
     RuleWindow(*cwd, &c, c.vsync || gLineVsync || EnvVsync());
+    RuleBrowser(&c);
     RuleScreen(&c);
     RuleStay(*cwd, &c);
 }

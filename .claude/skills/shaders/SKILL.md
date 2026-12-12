@@ -22,6 +22,7 @@ R3D's sky and screen shaders (`R3D_LoadSkyShader`, `R3D_LoadScreenShader`) aren'
 ```bash
 python3 -I .claude/skills/shaders/check_surface_shader.py maps/<name>/shaders/*.glsl   # surface shaders
 python3 -I .claude/skills/shaders/check_r3d_shaders.py                                  # all of R3D (or: deferred/lighting.frag …)
+# both again with --es: GLSL ES 3.00, what a web export compiles (§5)
 ```
 
 - **`check_surface_shader.py`** rebuilds what R3D's parser makes of the file: the vertex stage, the fragment stage and the fragment stage with `DEPTH` defined (the depth / pre-pass variant). Each gets stub declarations of its stage's built-ins, typed as in R3D's templates (`TANGENT` is `vec4` in `vertex()`, `vec3` in `fragment()`). It catches syntax and type errors, built-ins used in the wrong stage, code that breaks only under `#ifdef DEPTH`, and built-in names such as `noise3`.
@@ -29,6 +30,8 @@ python3 -I .claude/skills/shaders/check_r3d_shaders.py                          
 - **The editor's shader:** extract the string and run `glslangValidator -S frag` on it.
 - **Pitfall:** `glslangValidator -D…` only works together with `-l` (linking). Without it the tool prints a usage error that isn't an `ERROR:` line. The checkers put `#define` lines into the source instead, as R3D does, and treat any non-zero exit as a failure.
 - **Portability rules:** no names of GLSL built-ins (`noise1`–`noise4`, `length`, `distance`, …) for functions, variables or block members (R3D patch 1 renamed a `length` member). Details: `.claude/skills/lighting-fog-shadows/r3d-pitfalls.md` §4.
+
+- **After an edit in `submodules/r3d/shaders/include/`** touch the `.frag` / `.vert` files that use it: the build only follows the shader file itself and would keep the old text.
 
 ## 3. Uniforms, blocks and variants
 
@@ -44,3 +47,12 @@ python3 -I .claude/skills/shaders/check_r3d_shaders.py                          
 - **The cost:** the frame is fill-bound, so per-pixel work in full-screen passes and in large materials is what counts. Read the bench report's per-pass GPU table before and after (`--bench --headless`, interleaved A/B pairs, the `benchmarking` skill). For single draws, the `benchmarking` skill's nsys section. An example of what one heavy shader costs: the `surface-shaders` skill, §2.
 - **Both platforms:** `./build.sh` and `./build.sh --win` with zero warnings after an R3D shader change; the Windows build runs the same GLSL on the host driver under wine, so it doesn't replace `glslangValidator` for AMD / Intel.
 - **No leak check for map-only shader edits** (the `leak-check` skill); R3D and editor shaders are code: `build/tools/leakcheck`.
+
+## 5. The web: GLSL ES 3.00
+
+Web exports run the same shader sources on WebGL 2 (R3D patch 38, `docs/web-export.md`): R3D swaps the `#version 330 core` line for `shaders/generic/es_prelude.glsl`. Every changed shader passes **both** checkers' modes, plain and `--es`.
+
+- **No implicit conversions:** `2.0 * x`, `clamp(x, 0.0, 1.0)`, `float(i)`, `vec4(0.0)`; ES has none between int, uint and float. Written out, the desktop image stays the same (prove it with shots).
+- **Not in ES:** 1D samplers, `samplerCubeArray` (use `CubeArray` and its lookups from `lib/cube_array.glsl`), `textureGather`, `#extension` after the first statement. Code for one side only goes under `#ifdef GL_ES` / `#ifndef GL_ES`, never into a second file.
+- **At most 16 samplers in a fragment shader;** a new sampler in R3D also needs a unit in `WEB_SAMPLER_UNITS` (`r3d_shader.c`), one that no other sampler of the same program has.
+- **WebGL checks every draw:** a declared uniform block needs a buffer of its full size even if unused, attribute and output types must match, and a texture can't be read at a level that is being written. The errors are only in the browser's console; `build/tools/web-shot` prints them and exits 1.

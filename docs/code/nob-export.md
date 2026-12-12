@@ -10,16 +10,27 @@ The build program of an exported folder ([export.md](export.md)). `--export` cop
 |---|---|
 | `./build.sh` | Linux x86_64 → `build/linux/viewer` |
 | `./build.sh --win` | Windows x86_64 with MinGW-w64 (the cross-compiler `x86_64-w64-mingw32-gcc`, e.g. from Linux) → `build/win/viewer.exe` |
-| `./build.sh [--win] --from-source` | Builds R3D, raylib and assimp from `r3d/` even when `prebuilt/` has them |
+| `./build.sh --web` | The browser, with Emscripten → `build/web/` (`index.html`, `.js`, `.wasm`, `.data`, `LICENSES/`): [The web build](#the-web-build) |
+| `./build.sh [--win \| --web] --from-source` | Builds R3D, raylib and assimp from `r3d/` even when `prebuilt/` has them |
 
-Any other argument prints the usage and exits 2.
+Any other argument, or two targets at once, prints the usage and exits 2.
 
 ## R3D, raylib and assimp
 
-- When the folder has them for the target, the static libraries in `prebuilt/<linux|win>/lib/` (built by monolith from `r3d/`) are used, so only the viewer and the scene runtime are compiled.
+- When the folder has them for the target, the static libraries in `prebuilt/<linux|win|web>/lib/` (built by monolith from `r3d/`) are used, so only the viewer and the scene runtime are compiled.
 - If linking against them fails (a compiler or C library older than the one they were built with), or with `--from-source`, they are built from `r3d/` with CMake into `build/r3d-linux/` (or `build/r3d-mingw/`): a few minutes the first time; later runs only rebuild what changed. Delete those folders to force a fresh configure.
 
 The map package is copied next to the program, so `build/linux/` (or `build/win/`) can be moved anywhere as it is.
+
+## The web build
+
+`BuildWeb`, in this order:
+
+1. **Emscripten's folder** (`EmscriptenDir`): the first `emcc` on `PATH` (links resolved), else `$EMSDK/upstream/emscripten`. `emcc -dumpversion` gives its version; without a working one the build explains how to install it and exits 1.
+2. **Compile** `viewer.c` and `monolith_scene.c` into `build/web-obj/` with the flags of the other targets plus `-std=gnu11` (`EM_JS`) and `-fwasm-exceptions`.
+3. **The package** (`PackPackage`): every file the program reads becomes one `--preload-file <file>@/<map>/<path>` argument, in name order. Map text (`.map`), `.md` files and hidden files stay out. Licence texts (by the same name rule as the export) and `ASSETS.md` go to `build/web/LICENSES/<map>/`; the export's `LICENSES/`, Emscripten's licence and musl's go to `build/web/LICENSES/`.
+4. **Link** with `em++` (the flags and why: `BuildWeb`, [web-export.md](../web-export.md) §5) against `prebuilt/web/lib/` when `emscripten-version.txt` there is this Emscripten's version; else, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-web-<version>/`.
+5. **The page** (`WritePage`): `page.html` as `index.html`, with the byte sizes of `index.wasm` and `index.data` (the page checks them) and a hash of the built files, which the page adds to their addresses.
 
 ## Needs
 
@@ -32,9 +43,13 @@ The map package is copied next to the program, so `build/linux/` (or `build/win/
 | Fedora | `libX11-devel libXrandr-devel libXinerama-devel libXcursor-devel libXi-devel mesa-libGL-devel` |
 | Arch | `libx11 libxrandr libxinerama libxcursor libxi mesa` |
 
+- `--web`: Emscripten; building from source also cmake and python3.
+
 ## Environment
 
-`CC`: the Linux C compiler (default `cc`); it also compiles this program. `--win` always uses `x86_64-w64-mingw32-gcc`.
+`CC`: the Linux C compiler (default `cc`); it also compiles this program. `--win` always uses `x86_64-w64-mingw32-gcc`, `--web` Emscripten's `emcc` / `em++`.
+
+`EMSDK`: the emsdk folder, where `emcc` is looked for when it isn't on `PATH` (`. <emsdk>/emsdk_env.sh` sets both).
 
 ## Output
 

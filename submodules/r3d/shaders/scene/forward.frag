@@ -12,12 +12,15 @@
 // Extensions
 // ================================
 
+#ifndef GL_ES   // (local patch 38: the ES prelude has the extensions)
 #extension GL_ARB_texture_cube_map_array : enable
+#endif
 
 // ================================
 // Includes
 // ================================
 
+#include <lib/cube_array.glsl>
 #include <ubo/frame.glsl>
 #include <lib/math.glsl>
 #include <lib/pbr.glsl>
@@ -51,13 +54,13 @@ uniform sampler2D uOrmMap;
 
 uniform sampler2DArrayShadow uShadowDirTex;
 uniform sampler2DArrayShadow uShadowSpotTex;
-uniform samplerCubeArrayShadow uShadowOmniTex;
-uniform samplerCubeArrayShadow uShadowOmniTex1;     //< smaller cube tiers (local patch 34)
-uniform samplerCubeArrayShadow uShadowOmniTex2;
-uniform samplerCubeArrayShadow uShadowOmniTex3;
+uniform CubeArrayShadow uShadowOmniTex;
+uniform CubeArrayShadow uShadowOmniTex1;     //< smaller cube tiers (local patch 34)
+uniform CubeArrayShadow uShadowOmniTex2;
+uniform CubeArrayShadow uShadowOmniTex3;
 
-uniform samplerCubeArray uIrradianceTex;
-uniform samplerCubeArray uPrefilterTex;
+uniform CubeArray uIrradianceTex;
+uniform CubeArray uPrefilterTex;
 uniform sampler2D uBrdfLutTex;
 
 uniform float uAlphaCutoff;

@@ -358,8 +358,11 @@ void r3d_render_upload_vertices(int offset, const R3D_Vertex* verts, int count);
 /*
  * Uploads 'count' indices to the global EBO at 'offset'. Does not allocate; caller must
  * hold a valid allocation covering [offset, offset+count).
+ *
+ * 'baseVertex' is where the mesh's vertices start in the global VBO. The draw call adds it;
+ * WebGL 2 has no base vertex, so there it is added to the uploaded indices (local patch 38).
  */
-void r3d_render_upload_elements(int offset, const GLuint* indices, int count);
+void r3d_render_upload_elements(int offset, const GLuint* indices, int count, int baseVertex);
 
 /*
  * Clear all render lists and reset the draw call buffer for the next frame.

@@ -32,3 +32,6 @@
 10599400618495710780 - bug: settings panel rows run under its footer at 1280x720 settingspanel.c: left column overlaps the footer hints at 720 px (--settings-panel --shot-size 1280 720)
 16789878451796272509 - idea: --shot-hud images differ run to run (fps in the HUD) main.c status line prints GetFPS(), settings panel its frame times: a fixed value in shots would make HUD diffs exact
 16248964309041913774 - task: move-to-file should move a moved group's notes Notes stay behind and join the group above; hysteria-whitespace kept its door groups in main for that (mapedit.c)
+10331977152193825860 - bug: R3D reads past the usage-pragma table parse_pragma_usage loops i < 7 over 6 hints: a misspelled word in #pragma usage can drop the samplers.
+17772047173317008903 - bug: R3D include edits do not rebuild shaders EmbedShaders.cmake depends only on the shader file: after an edit in shaders/include, touch the .frag files using it.
+17454066327124322993 - bug: R3D program with sun and probes draws black A plain R3D program (no runtime), custom sky, probes: sun-facing surfaces are black. Seen on HEAD, desktop.

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Validate R3D surface shaders (a package's shaders/*.glsl) with glslangValidator.
 
-Usage: python3 -I .claude/skills/shaders/check_surface_shader.py <shader.glsl>...   (exit 1 if any fails)
+Usage: python3 -I .claude/skills/shaders/check_surface_shader.py [--es] <shader.glsl>...   (exit 1 if any fails)
+       --es: as a web export compiles it (GLSL ES 3.00): R3D's es_prelude.glsl in place of the
+       "#version 330 core" line. Run both: a shader must pass the plain mode too
 
 A surface shader isn't a complete GLSL file. R3D's parser (submodules/r3d/src/common/r3d_rshade.h)
 moves its uniforms into a block, turns `varying` into `out` (vertex) / `in` (fragment), and builds
@@ -29,6 +31,8 @@ vec3 ALBEDO, EMISSION, NORMAL_MAP; float ALPHA, OCCLUSION, ROUGHNESS, METALNESS,
 int FRAME_INDEX; float TIME;
 out vec4 stubOut;
 """
+ES_PRELUDE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          '../../../submodules/r3d/shaders/generic/es_prelude.glsl')
 VARYING = re.compile(r'^(\s*)((?:flat|smooth|noperspective)\s+)?varying\b')
 
 
@@ -57,7 +61,7 @@ def entry_spans(src):
     return spans
 
 
-def stage_source(src, stage, defines=()):
+def stage_source(src, stage, defines=(), version='#version 330 core\n'):
     # Drop the other stage's entry point (newlines kept, so line numbers stay the source's)
     for name, a, b in reversed(entry_spans(src)):
         if name != stage:
@@ -70,14 +74,23 @@ def stage_source(src, stage, defines=()):
             line = VARYING.sub(lambda m: m.group(1) + (m.group(2) or '') + ('out' if stage == 'vertex' else 'in'), line)
         lines.append(line)
     has_entry = any(name == stage for name, _, _ in entry_spans(src))
-    head = '#version 330 core\n' + ''.join('#define %s\n' % d for d in defines) + (VERT_BUILTINS if stage == 'vertex' else FRAG_BUILTINS) + '#line 1\n'
+    head = version + ''.join('#define %s\n' % d for d in defines) + (VERT_BUILTINS if stage == 'vertex' else FRAG_BUILTINS) + '#line 1\n'
     call = (stage + '();') if has_entry else ''
     tail = '\nvoid main() { %s %s }\n' % (call, 'gl_Position = vec4(POSITION, 1.0);' if stage == 'vertex'
                                           else 'stubOut = vec4(ALBEDO, ALPHA);')
     return head + '\n'.join(lines) + tail
 
 
-def main(paths):
+def es_version():
+    """The text a web build puts in place of "#version 330 core" (its leading comment must go: nothing
+    may stand before #version)."""
+    text = re.sub(r'/\*.*?\*/', '', open(ES_PRELUDE, encoding='utf-8').read(), flags=re.S)
+    return text.strip() + '\n'
+
+
+def main(args):
+    version = es_version() if '--es' in args else '#version 330 core\n'
+    paths = [a for a in args if a != '--es']
     status = 0
     with tempfile.TemporaryDirectory() as tmp:
         for path in paths:
@@ -86,7 +99,7 @@ def main(paths):
             for stage, ext, defines in (('vertex', 'vert', ()), ('fragment', 'frag', ()), ('fragment', 'frag', ('DEPTH',))):
                 out = os.path.join(tmp, 'stub.' + ext)
                 with open(out, 'w') as f:
-                    f.write(stage_source(src, stage, defines))
+                    f.write(stage_source(src, stage, defines, version))
                 # (glslangValidator's -D needs -l, so the defines go into the source, as R3D does)
                 r = subprocess.run(['glslangValidator', '-S', ext, out], capture_output=True, text=True)
                 if r.returncode != 0:

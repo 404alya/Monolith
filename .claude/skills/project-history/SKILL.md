@@ -438,6 +438,18 @@ Request subagents spent much of their time reading and rewriting one large map t
 
 The same day, **the time estimate moved into `/task-prompt`**: the developer wanted it before starting a round, so the drafting session runs the `time-estimator` and writes the table into the draft's last section. The session that runs the prompt shows that section and records the real times. A task without such a section still runs the estimator when it starts.
 
+## Web export: WebGL 2, one set of sources (2026-12-12)
+
+The developer wanted a level that opens from a link. The design and the numbers are in `docs/web-export.md`, the R3D side in patch 38; the choices behind them:
+- **WebGL 2, not WebGPU:** R3D is an OpenGL renderer; WebGPU would be a second backend. WebGL 2 turned out to cover everything, shadows, fog and ambient light included.
+- **The page starts with the map as written** (`ultra`), like the desktop (the developer's choice over a faster lower preset); `?quality=` lowers it.
+- **No copied shaders and no switch to pass:** the `#version` line is replaced where shaders are compiled, and the GL header decides for the C code. A flag would have had to match between the libraries and every game that links them.
+- **Cube map arrays became 2D arrays with the edges filtered in the shader.** Clamped edges were tried first in a test: the cube's faces showed on rough metal. Separate cube maps would have cost a sampler each, and the ambient pass already reads 15.
+- **Depth clamp without the extension writes the depth in the fragment shader.** Moving the vertices onto the near plane, the usual trick, tilted the large merged triangles and changed half the image.
+- **No threads:** they need HTTP headers many static hosts can't send.
+- **`--export` doesn't judge whether a map's shader compiles for the web:** only a compiler can, and it would need `glslangValidator` on every machine. The checker's `--es` mode and the page's own message do.
+- **Only `web-shot` starts a browser,** enforced by run-sh since the same day (the developer approved the rule): headless, a fresh profile, no display for Chromium. Firefox needs the display connection to reach the GPU, so it is told to be headless twice.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `CLAUDE.md` + `.claude/skills/` + `docs/`.

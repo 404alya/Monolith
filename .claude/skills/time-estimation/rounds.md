@@ -136,3 +136,21 @@ Follow-up on the same day (the developer: comments inside a group move too, redo
 - the `--win` build and the leak check in the background.
 
 Lesson: the verifier's strict comment check (the multiset of comment texts before and after) found what the dumps can't see. Keep it in every split's verification.
+
+## 2026-12-12: web export (WebGL 2, R3D patch 38)
+
+Task prompt: `/tmp/monolith-task-prompts/2026-12-12_web-export.md`. Plan: the lead (R3D, runtime, checkers, guard rule, measurements, docs), one agent for the viewer, page, build, `--export` and `web-shot`, one verifier; the prompt suggested 5 agents.
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Phase 0: baseline, comparison script | 5–10 min | ~8 min (13:17–13:29, beside Phase 1) | build 12 s; 146 shots and box lists ~2 min a run, 3 at a time |
+| Phase 1: design note, first box, and most of the R3D port | 35–60 min | ~35 min (13:17–13:51) | Emscripten builds ~30 s; a browser shot 5–20 s |
+| Rest of streams A, C, D: fallbacks, effects, checkers, skills | 105–165 min | ~13 min (13:52–14:05) | as above |
+| Stream B: viewer, page, builds, export, `web-shot` | 25–40 min | ~30 min (one agent, in parallel) | export + web build ~10 s a map |
+| Verifier | 10–15 min | ~22 min (in parallel) | from-source build 1 min |
+| Comparison of 92 pictures | 10–25 min for 3 runs | ~8 min a run, 2 runs | |
+| Benchmarks: browser, desktop A/B and the hunt for 0.04 ms | 30–50 min | ~35 min (14:52–~15:20) | full run ~8 s |
+| Final evidence, merge, builds, unit tests, leak check | 35–45 min | ~50 min (15:10–16:20: leak check twice) | |
+| **Total** | **~5.5 h (4.5–7.5 h)** | **~3 h (13:17–16:20)**, with two short developer waits | |
+
+Why it was off: the browser side was the great unknown and went well: R3D compiled almost at once, and each WebGL error named its cause. The port was one connected piece of reading and editing, which an agent split would only have slowed. The verifier paid for itself (a broken page for a texture named like a licence), and so did a like-for-like control in the A/B (a base built in its own tree).

@@ -19,6 +19,9 @@
 // ================================
 
 smooth in vec3 vPosition;       //< For custom shaders
+#ifdef R3D_NO_DEPTH_CLAMP
+smooth in vec2 vClampDepth;     // (local patch 38, see scene.vert)
+#endif
 smooth in vec2 vTexCoord;
 smooth in vec4 vColor;
 
@@ -43,4 +46,7 @@ void main()
 {
     // NOTE: The depth is automatically written
     SceneFragment(vTexCoord, mat3(1.0), uAlphaCutoff, 1.0);
+#ifdef R3D_NO_DEPTH_CLAMP
+    gl_FragDepth = vClampDepth.y == 1.0 ? clamp(vClampDepth.x, 0.0, 1.0) : gl_FragCoord.z;
+#endif
 }

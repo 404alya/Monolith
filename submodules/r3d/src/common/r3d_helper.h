@@ -35,6 +35,16 @@
 
 #define R3D_UNUSED(x) ((void)(x))
 
+// Local patch 38: the format of RGB half-float textures that are rendered to. WebGL 2 can't
+// render to GL_RGB16F; the extra alpha is never read
+#if defined(__EMSCRIPTEN__)
+#   define R3D_RENDER_RGB16F GL_RGBA16F
+#   define R3D_RENDER_RGB    GL_RGBA
+#else
+#   define R3D_RENDER_RGB16F GL_RGB16F
+#   define R3D_RENDER_RGB    GL_RGB
+#endif
+
 #define R3D_MIN(x, y) ((x) < (y) ? (x) : (y))
 #define R3D_MAX(x, y) ((x) > (y) ? (x) : (y))
 

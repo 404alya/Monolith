@@ -90,6 +90,7 @@ Every run uses a hidden window (`--shot`, `--dump-*`, ...) or none: nothing appe
   - `stub-coordinator` and `test-coordinator` in that scratch root (they stop at their first check: no queue program, no monolith);
   - `bench-export-ab --summarize` on hand-made reports;
   - `old-monolith` with bad arguments and as its `rm` stand-in;
+  - `web-shot` without a page, and with stand-ins for the browser: one that ends at once, and a script that talks to its server with `curl` as a page does (skipped without `curl`);
   - `library` on scratch databases with the fixture `tests/library/catalog.jsonl`: ingest (new, unchanged, refused), `embed` with the stub embedder and without the GGUF (exit 3), `search` with every filter and weights, `show` for each source, `pin`, `check`, `dump`, `eval` and usage errors; and, when the GGUF is in `$MONOLITH_EMBED_DIR` or `~/.cache/monolith/embed/`, the real model on a second database (ingest, embed, search, check), else a line saying those runs were skipped.
 
 **What it never runs:** a real benchmark (beside `--bench`), a real old build, a real coordinator.

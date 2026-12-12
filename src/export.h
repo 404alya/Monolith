@@ -10,7 +10,7 @@
 typedef enum {
     EXPORT_PART_MAP      = 1 << 0,  // <name>/: the package, its compiled .mapb (compiled and loaded again)
     EXPORT_PART_RUNTIME  = 1 << 1,  // monolith_scene.h / .c without their editor parts
-    EXPORT_PART_VIEWER   = 1 << 2,  // viewer.c, build.sh, nob.c, nob.h, cmake/
+    EXPORT_PART_VIEWER   = 1 << 2,  // viewer.c, page.html, build.sh, nob.c, nob.h, cmake/
     EXPORT_PART_R3D      = 1 << 3,  // r3d/, prebuilt/
     EXPORT_PART_LICENCES = 1 << 4,  // LICENSES/
     EXPORT_PART_COUNT    = 5,       // (the number of parts, not a part)

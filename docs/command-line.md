@@ -4,7 +4,7 @@ Short version for people: [docs-simple/command-line.md](../docs-simple/command-l
 
 Every flag and environment variable of `monolith` (Linux: `./build/linux/monolith`; the view-only Windows build `build\win\monolith.exe` takes the ones it doesn't refuse, [below](#view-only-build); the debug, LeakSanitizer and profiling builds of `./build.sh debug|lsan|profile` in `build/linux-<mode>/` take the same flags). The complete reference, kept beside the code, is [code/main.md](code/main.md) (the keys, every flag and the environment variables of `src/main.c`); where this page and the code differ, the code decides. Timings quoted below were measured on an RTX 4050 Laptop GPU: a rough guide only, your machine's will differ. Keys and mouse: [user-guide.md](user-guide.md). "Patch N" means a local change to R3D ([glossary.md](glossary.md)).
 
-The build itself: `./build.sh [run [args] | debug | lsan | profile]`, `./build.sh --win [run [args]]`, `./build.sh --tools [name…]` (the programs in `tools/`: `build/tools/<name>` and `build/run-sh.o`, only what is missing or older than its source; the plain build doesn't build them), `./build.sh examples [--win | test | lsan]` and `./build.sh test [name…] [-- args]` (the unit tests); every mode is described at the top of `nob.c` ([architecture.md](architecture.md) §8 for the tools).
+The build itself: `./build.sh [run [args] | debug | lsan | profile]`, `./build.sh --win [run [args]]`, `./build.sh --web` (only R3D, raylib and assimp for the browser, into `submodules/r3d/build-web/`, which `--export` ships as `prebuilt/web/lib/`; needs Emscripten on `PATH` or through `$EMSDK`; the editor has no web build), `./build.sh --tools [name…]` (the programs in `tools/`: `build/tools/<name>` and `build/run-sh.o`, only what is missing or older than its source; the plain build doesn't build them), `./build.sh examples [--win | test | lsan]` and `./build.sh test [name…] [-- args]` (the unit tests); every mode is described at the top of `nob.c` ([architecture.md](architecture.md) §8 for the tools).
 
 Flags that never open a visible window, safe for scripts: `--shot` (renders in a hidden window), `--dump-boxes`, `--dump-scene`, `--dump-scene-diff`, `--dump-entities` (each of these also with `--edit-script`, which is refused without one of them), `--dump-collision`, `--tri-report`, `--apply-edits`, `--inspect-model`, `--new-map`, `--export` (also with its options `--export-only` and `--export-overwrite`, which are refused without an `--export` before them), `--compile`, `--flatten-variation`, `--classify`, `--bake-surface`, and `--bench` together with `--headless`. Anything else opens the editor window.
 
@@ -160,6 +160,19 @@ Other variables: `MONOLITH_DOWNLOADS` (`fetch_asset.py`, default `~/.cache/monol
 | `--note "…"` | Stored in the report |
 
 Without `--shot` or `--bench` a test binary refuses to run. `build/tools/bench-export-ab <base export> <new export> --note "…"` builds both exports' viewers with the harness and runs interleaved A/B pairs (`--pairs`, `--frames`, `--map`, `--summarize <dir>`; [code/bench-export-ab.md](code/bench-export-ab.md)), with the paired differences per viewpoint.
+
+## The exported viewer
+
+`viewer [package]`, built by an export's `./build.sh` ([export.md](export.md)):
+
+| Switch | Meaning |
+|---|---|
+| `--view <n>` | Start at viewpoint n (default 1) |
+| `--variation <n\|name>` | Start in a variation (0 or no switch: the map as written) |
+| `--quality low\|medium\|high\|ultra` | A quality preset (no switch: the map as written) |
+| `--msaa`, `--no-msaa`, `--vsync`, `--fps <n>`, `--finish`, `--gl-debug` | Window settings for a GPU or driver that misbehaves (top of `viewer.c`) |
+
+In the browser (`./build.sh --web`) the first three are parameters of the page's address: `?view=2&variation=winter&quality=medium`. `build/tools/web-shot <export>/build/web [--all] --out <png or folder>` renders a web export in a headless browser ([code/web-shot.md](code/web-shot.md)).
 
 ## Settings file
 

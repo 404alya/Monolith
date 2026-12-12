@@ -502,10 +502,16 @@ r3d_importer_texture_cache_t* r3d_importer_load_texture_cache(
         atomic_init(&ctx.writePos, 0);
         atomic_init(&ctx.readPos, 0);
 
-        for (int i = 0; i < numThreads; i++)
+        // Local patch 38: a thread that could not be started is not waited for; without any
+        // (a web build), this thread loads the images itself
+        int startedThreads = 0;
+        while (startedThreads < numThreads
+            && thrd_create(&threads[startedThreads], worker_thread, &ctx) == thrd_success)
         {
-            thrd_create(&threads[i], worker_thread, &ctx);
+            startedThreads++;
         }
+        numThreads = startedThreads;
+        if (numThreads == 0) worker_thread(&ctx);
 
         // In the meantime, progressive upload to VRAM
         while (processedCount < uniqueCount)

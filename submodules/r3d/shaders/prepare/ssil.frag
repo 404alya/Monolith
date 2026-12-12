@@ -108,7 +108,7 @@ void main()
     vec3 position = V_GetViewPosition(vTexCoord, depth);
     vec3 normal = V_GetViewNormal(uNormalTex, pixelCoord);
 
-    float projScale = abs(uView.proj[1][1]) * depthTexSize.y * 0.5;
+    float projScale = abs(uView.proj[1][1]) * float(depthTexSize.y) * 0.5;
     float ssRadius = projScale * uSsil.radius / max(depth, 1e-4);
     float radiusSq = uSsil.radius * uSsil.radius;
 

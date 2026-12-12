@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Validate R3D's own shaders (submodules/r3d/shaders) with glslangValidator.
 
-Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [shader path relative to shaders/ ...]
-       (no argument: every .vert / .frag; exit 1 if any fails)
+Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [shader path relative to shaders/ ...]
+       (no path: every .vert / .frag; exit 1 if any fails)
+       --es: as a web build compiles them, GLSL ES 3.00 (R3D patch 38): the "#version 330 core"
+       line replaced by shaders/generic/es_prelude.glsl, with and without the optional WebGL extensions
 
 R3D embeds its shaders at build time (CMake embed_shaders + scripts/glsl_processor.py, which
 resolves #include <...> from shaders/include) and adds `#define` lines after `#version` when it
@@ -41,7 +43,7 @@ VARIANTS = {
                         + [['STAGE_VERT', 'FORWARD', 'LIGHTS'], ['STAGE_VERT', 'PROBE', 'PROBE_FORWARD', 'LIGHTS'],
                            ['STAGE_VERT', 'PROBE', 'PROBE_UNLIT']],
     'scene/geometry.frag': [['STAGE_FRAG', 'GEOMETRY'], ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_PREPASS', 'R3D_NO_ALPHA_TEST']],
-    'scene/forward.frag': [['STAGE_FRAG', 'FORWARD', 'LIGHTS'], ['STAGE_FRAG', 'PROBE', 'PROBE_FORWARD', 'LIGHTS']],
+    'scene/forward.frag': [['STAGE_FRAG', 'FORWARD', 'LIGHTS'], ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'R3D_NO_BRDF_LUT'], ['STAGE_FRAG', 'PROBE', 'PROBE_FORWARD', 'LIGHTS']],
     'scene/unlit.frag': [['STAGE_FRAG', 'UNLIT'], ['STAGE_FRAG', 'PROBE', 'PROBE_UNLIT']],
     'scene/depth.frag': [['STAGE_FRAG', 'DEPTH']],
     'scene/depth_cube.frag': [['STAGE_FRAG', 'DEPTH_CUBE']],
@@ -50,7 +52,18 @@ VARIANTS = {
 }
 
 
+def processed(rel):
+    """A shader as R3D embeds it: includes resolved, comments gone. Returns (text, error)."""
+    pre = subprocess.run([sys.executable, '-I', os.path.join(R3D, 'scripts/glsl_processor.py'),
+                          '-I', os.path.join(SHADERS, 'include'), os.path.join(SHADERS, rel)],
+                         capture_output=True, text=True)
+    bad = pre.returncode != 0 or 'Include not found' in pre.stdout + pre.stderr
+    return pre.stdout, (pre.stdout + pre.stderr).strip()[:300] if bad else None
+
+
 def main(args):
+    es = '--es' in args
+    args = [a for a in args if a != '--es']
     if args:
         rels = args
     else:
@@ -58,21 +71,23 @@ def main(args):
                       for d, _, fs in os.walk(SHADERS) for f in fs
                       if f.endswith(('.vert', '.frag')) and '/include' not in d and '/external' not in d)
     limits, lights = runtime_limits()
+    preludes = [None]
+    if es:
+        prelude = processed('generic/es_prelude.glsl')[0].rstrip('\n') + '\n'
+        preludes = [prelude + '#define R3D_DUAL_SOURCE\n', prelude + '#define R3D_NO_DEPTH_CLAMP\n']
     status = 0
     with tempfile.TemporaryDirectory() as tmp:
         for rel in rels:
-            pre = subprocess.run([sys.executable, '-I', os.path.join(R3D, 'scripts/glsl_processor.py'),
-                                  '-I', os.path.join(SHADERS, 'include'), os.path.join(SHADERS, rel)],
-                                 capture_output=True, text=True)
-            if pre.returncode != 0 or 'Include not found' in pre.stdout + pre.stderr:
-                print('FAIL  %s\n      includes: %s' % (rel, (pre.stdout + pre.stderr).strip()[:300]))
+            code, error = processed(rel)
+            if error:
+                print('FAIL  %s\n      includes: %s' % (rel, error))
                 status = 1
                 continue
-            code, ext = pre.stdout, rel.rsplit('.', 1)[1]
+            ext = rel.rsplit('.', 1)[1]
             errors = []
-            for defines in VARIANTS.get(rel, [[]]):
+            for defines, prelude in [(d, p) for d in VARIANTS.get(rel, [[]]) for p in preludes]:
                 body = re.sub(r'(#version[^\n]*\n)',
-                              lambda m: m.group(1) + ''.join('#define %s\n' % (lights if d == 'LIGHTS' else d)
+                              lambda m: (prelude or m.group(1)) + ''.join('#define %s\n' % (lights if d == 'LIGHTS' else d)
                                                              for d in limits + defines), code, count=1)
                 out = os.path.join(tmp, 'shader.' + ext)
                 with open(out, 'w') as f:

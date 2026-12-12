@@ -5,7 +5,9 @@
 #   ./build.sh                 Linux x86_64 -> build/linux/viewer
 #   ./build.sh --win           Windows x86_64 with MinGW-w64 (cross-compiler
 #                              x86_64-w64-mingw32-gcc, e.g. from Linux) -> build/win/viewer.exe
-#   ./build.sh [--win] --from-source   build R3D, raylib and assimp from r3d/ even when
+#   ./build.sh --web           a web page, with Emscripten (emcc on PATH or through $EMSDK)
+#                              -> build/web/ (for any web server)
+#   ./build.sh [--win | --web] --from-source   build R3D, raylib and assimp from r3d/ even when
 #                              prebuilt/ has them
 #
 # This script is only the launcher: the build itself is the C program nob.c (written on nob.h,

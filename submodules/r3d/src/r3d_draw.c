@@ -2090,8 +2090,13 @@ void pass_scene_shadow_minmax(void)
     // Read raw depth: the shadow array has compare mode on, which a plain sampler2DArray
     // must not see (undefined results), so switch it off for this pass only
     r3d_shader_bind_sampler(R3D_SHADER_SAMPLER_SHADOW_DIR, r3d_light_shadow_map(R3D_LIGHT_DIR));
-    glActiveTexture(GL_TEXTURE0 + R3D_SHADER_SAMPLER_SHADOW_DIR);
+    glActiveTexture(GL_TEXTURE0 + r3d_shader_sampler_unit(R3D_SHADER_SAMPLER_SHADOW_DIR));
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+#ifdef R3D_WEB
+    // Local patch 38: in OpenGL ES a depth texture without compare mode must not be filtered
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+#endif
 
     for (int layer = 0; layer < (int)layerCount; layer++)
     {
@@ -2131,8 +2136,12 @@ void pass_scene_shadow_minmax(void)
     }
 
     // r3d_shader_bind_sampler() resets the active unit, so select the shadow map again
-    glActiveTexture(GL_TEXTURE0 + R3D_SHADER_SAMPLER_SHADOW_DIR);
+    glActiveTexture(GL_TEXTURE0 + r3d_shader_sampler_unit(R3D_SHADER_SAMPLER_SHADOW_DIR));
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+#ifdef R3D_WEB
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+#endif
     glActiveTexture(GL_TEXTURE0);
 
     r3d_target_invalidate_cache(); //< We bound our own framebuffer
@@ -2365,14 +2374,23 @@ void pass_scene_decals(void)
     //        but this channel now stores the material specular (F0) written during the geometry
     //        pass. We mask alpha writes to preserve the underlying specular, at the cost of
     //        making orm.specular ineffective for decals.
+#ifdef R3D_WEB
+    // Local patch 38: WebGL 2 masks all targets alike; none of the others has an alpha in use
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+#else
     glColorMaski(2, GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+#endif
 
     R3D_RENDER_FOR_EACH(call, true, &R3D.viewState.frustum, R3D_RENDER_LIST_DECAL_INST, R3D_RENDER_LIST_DECAL)
     {
         raster_decal(call);
     }
 
+#ifdef R3D_WEB
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#else
     glColorMaski(2, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+#endif
 }
 
 void pass_prepare_pyramid(int maxLevel)
@@ -3023,10 +3041,26 @@ void pass_deferred_volumetric_fog(r3d_target_t sceneTarget)
     // Local patch 24: scene = added light + scene * factor, alpha = fog + alpha (1 - fog),
     // with both factors from the second (dual-source) output, see vfog_compose.frag
     r3d_driver_enable(GL_BLEND);
+#ifdef R3D_WEB
+    bool dualSource = r3d_driver_check_ext("GL_WEBGL_blend_func_extended");
+    if (dualSource)
+#endif
     r3d_driver_set_blend_func_separate(GL_FUNC_ADD, GL_ONE, GL_SRC1_COLOR, GL_ONE, GL_SRC1_ALPHA);
 
     R3D_SHADER_BIND_SAMPLER(deferred.vfogCompose, uRadianceTex, r3d_target_get_level(R3D_TARGET_VFOG_RAD, 1));
     R3D_SHADER_BIND_SAMPLER(deferred.vfogCompose, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
+
+#ifdef R3D_WEB
+    // Local patch 38: the same sum in two draws (vfog_compose.frag, TWO_PASSES)
+    if (!dualSource)
+    {
+        r3d_driver_set_blend_func_separate(GL_FUNC_ADD, GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_SRC_ALPHA);
+        R3D_SHADER_SET_INT(deferred.vfogCompose, uFactorPass, 1);
+        R3D_RENDER_SCREEN();
+        r3d_driver_set_blend_func(GL_FUNC_ADD, GL_ONE, GL_ONE);
+        R3D_SHADER_SET_INT(deferred.vfogCompose, uFactorPass, 0);
+    }
+#endif
 
     R3D_RENDER_SCREEN();
     PROF_END();

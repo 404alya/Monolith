@@ -17,6 +17,56 @@
 #include "./modules/r3d_driver.h"
 #include "./common/r3d_helper.h"
 
+#ifdef R3D_WEB
+
+#include <webgl/webgl2.h>   // glGetBufferSubData
+
+// ========================================
+// MAPPED BUFFERS OF A WEB BUILD (local patch 38, see patches.md)
+// ========================================
+
+// WebGL 2 can't map a buffer: the caller writes into a heap copy of the range, which the
+// unmap uploads. Several buffers may be mapped at a time (one per instance attribute).
+typedef struct web_mapping {
+    struct web_mapping* next;
+    GLuint buffer;
+    GLintptr offset;
+    GLsizeiptr size;
+    max_align_t data[];
+} web_mapping_t;
+
+static web_mapping_t* webMappings;
+
+/* The buffer is bound to GL_ARRAY_BUFFER. 'discard': the range's old content isn't needed */
+static void* web_map_buffer(GLuint buffer, GLintptr offset, GLsizeiptr size, bool discard)
+{
+    web_mapping_t* m = RL_MALLOC(sizeof(*m) + (size_t)size);
+    if (m == NULL) return NULL;
+
+    *m = (web_mapping_t) { .next = webMappings, .buffer = buffer, .offset = offset, .size = size };
+    if (!discard) glGetBufferSubData(GL_ARRAY_BUFFER, offset, size, m->data);
+    webMappings = m;
+
+    return m->data;
+}
+
+static bool web_unmap_buffer(GLuint buffer)
+{
+    for (web_mapping_t** link = &webMappings; *link != NULL; link = &(*link)->next)
+    {
+        web_mapping_t* m = *link;
+        if (m->buffer != buffer) continue;
+
+        glBufferSubData(GL_ARRAY_BUFFER, m->offset, m->size, m->data);
+        *link = m->next;
+        RL_FREE(m);
+        return true;
+    }
+    return false;
+}
+
+#endif // R3D_WEB
+
 // ========================================
 // INTERNAL CONSTANTS
 // ========================================
@@ -427,7 +477,12 @@ void* R3D_MapInstancesEx(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
     glBindBuffer(GL_ARRAY_BUFFER, buffer.buffers[index]);
 
     r3d_driver_clear_errors();
+#ifdef R3D_WEB
+    void* ptr = web_map_buffer(buffer.buffers[index], offsetBytes, rangeSize, discard);
+    R3D_UNUSED(mapFlags);
+#else
     void* ptr = glMapBufferRange(GL_ARRAY_BUFFER, offsetBytes, rangeSize, mapFlags);
+#endif
 
     if (r3d_driver_check_error("MapInstancesEx -> glMapBufferRange failed") || ptr == NULL)
     {
@@ -466,7 +521,11 @@ void R3D_UnmapInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flags)
         glBindBuffer(GL_ARRAY_BUFFER, buffer.buffers[i]);
 
         r3d_driver_clear_errors();
+#ifdef R3D_WEB
+        if (!web_unmap_buffer(buffer.buffers[i]))
+#else
         if (!glUnmapBuffer(GL_ARRAY_BUFFER))
+#endif
         {
             R3D_TRACELOG(LOG_WARNING, "UnmapInstances -> GPU data may be corrupted (flag=0x%04x)", flag);
         }

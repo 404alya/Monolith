@@ -149,6 +149,21 @@ static bool shadow_array_expand(r3d_light_shadow_array_t *arr,
     glBindFramebuffer(GL_FRAMEBUFFER, arr->framebuffer);
 
     int facesPerLayer = (arr->target == GL_TEXTURE_CUBE_MAP_ARRAY) ? 6 : 1;
+#ifdef R3D_WEB
+    // Local patch 38: OpenGL ES copies depth between textures only by a blit
+    GLuint newFramebuffer = 0;
+    glGenFramebuffers(1, &newFramebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, newFramebuffer);
+    for (int i = 0; i < (int)arr->layerCount * facesPerLayer; i++) {
+      glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                arr->texture, 0, i);
+      glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                newTexture, 0, i);
+      glBlitFramebuffer(0, 0, arr->size, arr->size, 0, 0, arr->size, arr->size,
+                        GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    }
+    glDeleteFramebuffers(1, &newFramebuffer);
+#else
     for (uint32_t layer = 0; layer < arr->layerCount; layer++) {
       for (int face = 0; face < facesPerLayer; face++) {
         int layerFace = (int)layer * facesPerLayer + face;
@@ -159,6 +174,7 @@ static bool shadow_array_expand(r3d_light_shadow_array_t *arr,
                             arr->size);
       }
     }
+#endif
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glBindTexture(arr->target, 0);

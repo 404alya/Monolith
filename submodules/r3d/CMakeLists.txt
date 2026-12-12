@@ -7,6 +7,10 @@ project(r3d VERSION 0.11.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_EXTENSIONS OFF)
+if(EMSCRIPTEN)
+    # Local patch 38: EM_ASM (raylib's web platform) and fseeko (assimp's unzip) need gnu11
+    set(CMAKE_C_EXTENSIONS ON)
+endif()
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 if(POLICY CMP0141)
@@ -302,7 +306,12 @@ add_library(${PROJECT_NAME}
 # Embedded Resources
 # ========================================
 
+if(EMSCRIPTEN)
+    set(R3D_WEB_SHADERS "${R3D_ROOT_PATH}/shaders/generic/es_prelude.glsl")     # local patch 38
+endif()
+
 embed_shaders(${PROJECT_NAME}
+    ${R3D_WEB_SHADERS}
     # Generic
     "${R3D_ROOT_PATH}/shaders/generic/color.frag"
     "${R3D_ROOT_PATH}/shaders/generic/screen.vert"
@@ -383,11 +392,18 @@ embed_assets(${PROJECT_NAME}
 # Include Directories
 # ========================================
 
+# Local patch 38: a web build takes OpenGL from Emscripten (OpenGL ES 3.0 = WebGL 2)
+if(EMSCRIPTEN)
+    set(R3D_GL_INCLUDE_DIR "${R3D_ROOT_PATH}/external/gles")
+else()
+    set(R3D_GL_INCLUDE_DIR "${R3D_ROOT_PATH}/external/glad")
+endif()
+
 target_include_directories(${PROJECT_NAME}
     PRIVATE
         "${R3D_ROOT_PATH}/external/tinycthread"
         "${R3D_ROOT_PATH}/external/uthash"
-        "${R3D_ROOT_PATH}/external/glad"
+        "${R3D_GL_INCLUDE_DIR}"
         "${R3D_GENERATED_INCLUDE_DIR}"
         "${R3D_ROOT_PATH}/include"
         "${R3D_RAYLIB_INC}"

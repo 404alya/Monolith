@@ -14,6 +14,7 @@
 #include "../common/r3d_helper.h"
 #include "../common/r3d_math.h"
 #include "./r3d_driver.h"   // r3d_driver_depth_stencil_writes_off (local patch 20)
+#include "./r3d_shader.h"   // r3d_shader_invalidate_cache (local patch 38)
 
 // ========================================
 // MODULE STATE
@@ -63,6 +64,39 @@ static const target_format_t TARGET_FORMAT[] = {
     [FORMAT_RGBA32F]    = { GL_RGBA32F,        GL_RGBA,         GL_FLOAT },
     [FORMAT_R11G11B10F] = { GL_R11F_G11F_B10F, GL_RGB,          GL_FLOAT },
 };
+
+// Local patch 38: the format a target gets. WebGL 2 can't render to three-channel half floats
+// (the extra alpha is never read), and renders to 16-bit normals only with EXT_texture_norm16;
+// without it they are stored as 32-bit floats: the same values, twice the memory
+static const target_format_t* target_format(target_format_enum_t format)
+{
+#ifdef R3D_WEB
+    if (format == FORMAT_RGB16F) format = FORMAT_RGBA16F;
+    if (format == FORMAT_RG16 && !r3d_driver_check_ext("GL_EXT_texture_norm16")) format = FORMAT_RG32F;
+#endif
+    return &TARGET_FORMAT[format];
+}
+
+// Local patch 38: storage for all levels of a target, on the bound texture. WebGL 2 counts a
+// level of a glTexImage2D texture as renderable only inside the sampled level range, which
+// these targets limit while they build their own smaller levels; glTexStorage2D has no such
+// rule. Its size is fixed, so a resize makes a new texture (r3d_target_resize).
+static void alloc_levels(const target_format_t* format, int minLevel, int numLevels)
+{
+#ifdef R3D_WEB
+    int w = 0, h = 0;
+    r3d_target_get_resolution(&w, &h, minLevel);
+    int valid = r3d_get_mip_levels_2d(w, h);    // GL's limit for this size
+    glTexStorage2D(GL_TEXTURE_2D, R3D_MIN(numLevels, valid), format->internal, w, h);
+#else
+    for (int i = 0; i < numLevels; i++)
+    {
+        int wLevel = 0, hLevel = 0;
+        r3d_target_get_resolution(&wLevel, &hLevel, minLevel + i);
+        glTexImage2D(GL_TEXTURE_2D, i, format->internal, wLevel, hLevel, 0, format->format, format->type, NULL);
+    }
+#endif
+}
 
 // ========================================
 // INTERNAL TARGET FUNCTIONS
@@ -115,17 +149,12 @@ static void alloc_target_texture(r3d_target_t target)
     glBindTexture(GL_TEXTURE_2D, R3D_MOD_TARGET.targetTextures[target]);
 
     const target_config_t* config = &TARGET_CONFIG[target];
-    const target_format_t* format = &TARGET_FORMAT[config->format];
+    const target_format_t* format = target_format(config->format);
 
     int minLevel  = r3d_target_get_min_level(target);
     int numLevels = r3d_target_get_num_levels(target);
 
-    for (int i = 0; i < numLevels; i++)
-    {
-        int wLevel = 0, hLevel = 0;
-        r3d_target_get_resolution(&wLevel, &hLevel, minLevel + i);
-        glTexImage2D(GL_TEXTURE_2D, i, format->internal, wLevel, hLevel, 0, format->format, format->type, NULL);
-    }
+    alloc_levels(format, minLevel, numLevels);
 
     // NOTE: By default, sampling is locked at the first level
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
@@ -148,15 +177,8 @@ static void alloc_depth_stencil_texture(void)
 
     int maxLevel = r3d_target_get_max_level(R3D_TARGET_DEPTH);
 
-    for (int level = 0; level <= maxLevel; level++)
-    {
-        int w = 0, h = 0;
-        r3d_target_get_resolution(&w, &h, level);
-        glTexImage2D(
-            GL_TEXTURE_2D, level, GL_DEPTH24_STENCIL8,
-            w, h, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL
-        );
-    }
+    const target_format_t format = { GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8 };
+    alloc_levels(&format, 0, maxLevel + 1);
 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -201,6 +223,14 @@ static int get_or_create_fbo(const r3d_target_t* targets, int count, bool depth)
     GLenum glColor[R3D_TARGET_MAX_ATTACHMENTS];
     int locCount = 0;
 
+    // Local patch 38: the first resolution level every target has, so that the attachments of the
+    // completeness check below have one size (WebGL calls mixed sizes incomplete)
+    int level = 0;
+    for (int i = 0; i < count; i++)
+    {
+        level = R3D_MAX(level, r3d_target_get_min_level(targets[i]));
+    }
+
     for (int i = 0; i < count; i++)
     {
         if (!R3D_MOD_TARGET.targetLoaded[targets[i]])
@@ -211,10 +241,11 @@ static int get_or_create_fbo(const r3d_target_t* targets, int count, bool depth)
         GLuint texture = R3D_MOD_TARGET.targetTextures[targets[i]];
         fbo->targets[i] = targets[i];
 
-        // Temporary binding at native level 0, solely to validate completeness
+        // Temporary binding, solely to validate completeness
         // Will be overwritten by the first real bind via the sentinel boundLevel = -1
         GLenum attachment = GL_COLOR_ATTACHMENT0 + locCount;
-        glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, texture, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, texture,
+                               level - r3d_target_get_min_level(targets[i]));
         glColor[locCount++] = attachment;
     }
 
@@ -222,7 +253,7 @@ static int get_or_create_fbo(const r3d_target_t* targets, int count, bool depth)
     {
         glFramebufferTexture2D(
             GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-            GL_TEXTURE_2D, R3D_MOD_TARGET.depthTexture, 0
+            GL_TEXTURE_2D, R3D_MOD_TARGET.depthTexture, level
         );
     }
 
@@ -297,6 +328,27 @@ void r3d_target_resize(uint32_t resW, uint32_t resH)
     R3D_MOD_TARGET.resH = resH;
     R3D_MOD_TARGET.txlW = 1.0f / (float)resW;
     R3D_MOD_TARGET.txlH = 1.0f / (float)resH;
+
+#ifdef R3D_WEB
+    // Local patch 38: fixed-size storage (alloc_levels): new textures, and the framebuffers
+    // that hold the old ones are made again when they are next bound
+    glDeleteTextures(1, &R3D_MOD_TARGET.depthTexture);
+    glGenTextures(1, &R3D_MOD_TARGET.depthTexture);
+    for (int i = 0; i < R3D_TARGET_COUNT; i++)
+    {
+        if (!R3D_MOD_TARGET.targetLoaded[i]) continue;
+        glDeleteTextures(1, &R3D_MOD_TARGET.targetTextures[i]);
+        glGenTextures(1, &R3D_MOD_TARGET.targetTextures[i]);
+    }
+    for (int i = 0; i < R3D_MOD_TARGET.fboCount; i++)
+    {
+        glDeleteFramebuffers(1, &R3D_MOD_TARGET.fbo[i].id);
+    }
+    memset(R3D_MOD_TARGET.fbo, 0, sizeof(R3D_MOD_TARGET.fbo));
+    R3D_MOD_TARGET.fboCount = 0;
+    R3D_MOD_TARGET.currentFbo = -1;
+    r3d_shader_invalidate_cache();  // the deleted textures' names may come back for other ones
+#endif
 
     alloc_depth_stencil_texture();
 

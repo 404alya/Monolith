@@ -1,6 +1,6 @@
 // Export: one map as a self-contained folder that builds and runs on its own (--export, the
 // editor key F9): the package with its compiled map, the scene runtime, R3D, nob.c / build.sh,
-// viewer.c, README.md and licences; or only some parts of it (map, runtime, viewer, r3d, licences),
+// viewer.c, page.html, README.md and licences; or only some parts of it (map, runtime, viewer, r3d, licences),
 // to several folders in one command, optionally over what a folder already holds (overwrite).
 //
 // The runtime is copied with every `#ifdef MONOLITH_EDITOR` block dropped (StripEditor); nothing
@@ -329,18 +329,54 @@ static void R3DFile(const char *path, const char *rel, void *user)
 }
 
 // The static libraries monolith's build.sh made from this R3D tree (<r3d>/build-linux/lib,
-// <r3d>/build-mingw/lib), as prebuilt/<target>/lib/ of the export, so the package's build.sh
+// <r3d>/build-mingw/lib, <r3d>/build-web/lib), as prebuilt/<target>/lib/ of the export, so the package's build.sh
 // can skip the R3D build. A target is left out (with a message) when its libraries are
 // missing or not a static Release build, or when the last build of that folder (build.sh
 // appends cmake --build's output to monolith-build.log) failed or ran before the newest
 // source file changed; the package then builds that target from source. (Not the libraries'
 // own times: a change that recompiles nothing, e.g. an umbrella header, leaves them as they are.)
-static const char *const PREBUILT_LIBS[] = { "libr3d.a", "libraylib.a", "libassimp.a", "libzlibstatic.a" };
+static const char *const PREBUILT_LIBS[] = { "libr3d.a", "libraylib.a", "libassimp.a", "libzlibstatic.a",
+                                             "emscripten-version.txt" };
+enum { PREBUILT_LIB_COUNT = 4 };    // the libraries alone; the web ones come with the version that built them
+
+// The targets with prebuilt libraries: the build folder in the R3D tree, the folder in prebuilt/, the
+// name in messages, the command that builds them
+typedef struct {
+    const char *buildDir, *target, *label, *again;
+} PrebuiltTarget;
+static const PrebuiltTarget PREBUILT_TARGETS[] = {
+    { "build-linux", "linux", "Linux", "./build.sh" },
+    { "build-mingw", "win", "Windows", "./build.sh --win" },
+    { "build-web", "web", "web", "./build.sh --web" },
+};
+enum { PREBUILT_LINUX, PREBUILT_WIN, PREBUILT_WEB, PREBUILT_TARGET_COUNT };
+_Static_assert(sizeof(PREBUILT_TARGETS) / sizeof(PREBUILT_TARGETS[0]) == PREBUILT_TARGET_COUNT, "one entry per target");
+
+// The files of a target in prebuilt/<target>/lib/
+static int PrebuiltFiles(int target)
+{
+    return target == PREBUILT_WEB ? PREBUILT_LIB_COUNT + 1 : PREBUILT_LIB_COUNT;
+}
+
+// The targets whose libraries were added, "Linux, Windows" (heap; "" for none, NULL when out of memory)
+static char *PrebuiltNames(const bool prebuilt[PREBUILT_TARGET_COUNT])
+{
+    char *out = MS_StrDup("");
+    for (int t = 0; t < PREBUILT_TARGET_COUNT && out; t++) {
+        if (!prebuilt[t]) continue;
+        char *more = MonoStrf("%s%s%s", out, out[0] ? ", " : "", PREBUILT_TARGETS[t].label);
+        free(out);
+        out = more;
+    }
+    return out;
+}
 
 // True when added; false with the reason in *why (MsgFree it)
-static bool AddPrebuilt(Plan *P, const char *r3d, const R3DScan *rs, const char *buildDir, const char *target, MonoMsg *why)
+static bool AddPrebuilt(Plan *P, const char *r3d, const R3DScan *rs, int t, MonoMsg *why)
 {
-    const char *again = strcmp(target, "win") == 0 ? "./build.sh --win" : "./build.sh";
+    const char *buildDir = PREBUILT_TARGETS[t].buildDir, *target = PREBUILT_TARGETS[t].target;
+    const char *again = PREBUILT_TARGETS[t].again;
+    int files = PrebuiltFiles(t);
     char *argsPath = MonoStrf("%s%s/monolith-configure.args", r3d, buildDir);
     char *args = argsPath ? LoadFileText(argsPath) : NULL;
     free(argsPath);
@@ -350,7 +386,7 @@ static bool AddPrebuilt(Plan *P, const char *r3d, const R3DScan *rs, const char 
         MsgSetf(why, "%s%s is not monolith's static Release build (run %s)", r3d, buildDir, again);
         return false;
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < files; i++) {
         char *lib = MonoStrf("%s%s/lib/%s", r3d, buildDir, PREBUILT_LIBS[i]);
         bool found = lib && FileExists(lib);
         if (!found) MsgSetf(why, "%s is missing (run %s)", lib ? lib : "a prebuilt library (out of memory)", again);
@@ -376,7 +412,7 @@ static bool AddPrebuilt(Plan *P, const char *r3d, const R3DScan *rs, const char 
                         built ? "ran before its newest source file changed" : "did not finish", again);
     free(log);
     if (!fresh) return false;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < files; i++) {
         char *from = MonoStrf("%s%s/lib/%s", r3d, buildDir, PREBUILT_LIBS[i]), *to = MonoStrf("prebuilt/%s/lib/%s", target, PREBUILT_LIBS[i]);
         if (from && to) AddCopy(P, from, to, NULL);
         else P->errors++;
@@ -568,7 +604,8 @@ static void WriteAssets(FILE *f, const char *assetsPath)
 }
 
 // README.md as a malloc'd string (NULL on failure)
-static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsPath, int pkgFiles, const bool prebuilt[2])
+static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsPath, int pkgFiles,
+                        const bool prebuilt[PREBUILT_TARGET_COUNT])
 {
     char *buf = NULL;
     size_t size = 0;
@@ -578,6 +615,20 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
     time_t now = time(NULL);
     struct tm *tm = localtime(&now);
     if (tm) strftime(when, sizeof(when), "%Y-%m-%d %H:%M", tm);
+    // What a build does about the libraries: "Build and run"
+    char *targets = PrebuiltNames(prebuilt);
+    char *libraries = targets && targets[0]
+        ? MonoStrf("Prebuilt R3D, raylib and assimp libraries are included for %s (`prebuilt/`, built by monolith "
+                   "from `r3d/`), so the build only compiles the viewer and the scene runtime and links them: "
+                   "seconds. If linking against them fails (a compiler or C library older than the one they were "
+                   "built with; for the web another Emscripten version), `build.sh` says so and builds R3D, raylib "
+                   "and assimp from `r3d/` instead (a few minutes, once); `./build.sh --from-source` always does. "
+                   "The Linux and Windows libraries have R3D's GPU pass profiler compiled in (monolith uses it for "
+                   "benchmarks): it stays off unless a program calls `R3D_SetProfilerEnabled`, and never changes "
+                   "the image.\n\n",
+                   targets)
+        : MS_StrDup("The first build compiles R3D, raylib and assimp from `r3d/` as static libraries (a few minutes), later "
+                    "builds only what changed.\n\n");
 
     fprintf(f, "# %s: a monolith map for raylib + R3D\n\n", name);
     fprintf(f, "Exported from the monolith map designer on %s: map format %d, %d boxes, %d models, %d materials, "
@@ -595,13 +646,15 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "its maps with the same code. |\n"
         "| `viewer.c` | A plain example program: opens a window, loads the package, flies the camera and switches "
         "between the map's viewpoints. |\n"
-        "| `build.sh` | Builds the viewer with the bundled R3D in one step (Linux; `--win` for Windows). |\n"
+        "| `page.html` | The web page around the viewer (`./build.sh --web`). |\n"
+        "| `build.sh` | Builds the viewer with the bundled R3D in one step (Linux; `--win` for Windows, `--web` for "
+        "the browser). |\n"
         "| `nob.c`, `nob.h` | The build itself: `build.sh` compiles `nob.c` (a C program written on the single-header "
         "library `nob.h`) into `build/nob` and runs it. |\n"
         "| `r3d/` | The R3D renderer monolith uses, with its local patches (`r3d/patches.md`) and the raylib and "
         "assimp it is built with (`r3d/external/`). Only what a build needs. |\n"
         "| `prebuilt/` | R3D, raylib and assimp as static libraries, built by monolith from `r3d/` "
-        "(`prebuilt/<linux|win>/lib/`; the targets are listed under \"Build and run\"). |\n"
+        "(`prebuilt/<linux|win|web>/lib/`; the targets are listed under \"Build and run\"). |\n"
         "| `cmake/` | The MinGW-w64 toolchain file for `./build.sh --win`. |\n"
         "| `LICENSES/` | Licence texts of monolith, R3D, raylib, assimp, uthash and nob.h. |\n\n",
         name, name, name);
@@ -611,6 +664,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "```sh\n"
         "./build.sh                # Linux x86_64   -> build/linux/viewer\n"
         "./build.sh --win          # Windows x86_64 -> build/win/viewer.exe (MinGW-w64 cross-compiler)\n"
+        "./build.sh --web          # a web page     -> build/web/ (Emscripten; see \"In a browser\")\n"
         "build/linux/viewer        # opens %s (or: build/linux/viewer path/to/another/package)\n"
         "```\n\n"
         "The viewer's window is single-sampled: a 4x multisampled window is presented black on some drivers "
@@ -633,18 +687,56 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "`mingw-w64`; Arch: `mingw-w64-gcc`).\n\n"
         "In the viewer: hold the right mouse button to look around, `W` `A` `S` `D` to move, `E` / `Q` up and down, "
         "`SHIFT` faster, `LEFT` / `RIGHT` for the map's viewpoints (their names are shown at the top; `--view <n>` "
-        "starts at viewpoint n).\n\n", name,
-        prebuilt[0] || prebuilt[1]
-            ? TextFormat("Prebuilt R3D, raylib and assimp libraries are included for %s (`prebuilt/`, built by monolith "
-                         "from `r3d/`), so `./build.sh` only compiles the viewer and the scene runtime and links them: "
-                         "seconds. If linking against them fails (a compiler or C library older than the one they were "
-                         "built with), `build.sh` says so and builds R3D, raylib and assimp from `r3d/` instead (a few "
-                         "minutes, once); `./build.sh --from-source` always does. The libraries have R3D's GPU pass "
-                         "profiler compiled in (monolith uses it for benchmarks): it stays off unless a program calls "
-                         "`R3D_SetProfilerEnabled`, and never changes the image.\n\n",
-                         prebuilt[0] && prebuilt[1] ? "Linux x86_64 and Windows x86_64" : prebuilt[0] ? "Linux x86_64" : "Windows x86_64")
-            : "The first build compiles R3D, raylib and assimp from `r3d/` as static libraries (a few minutes), later "
-              "builds only what changed.\n\n");
+        "starts at viewpoint n). `--quality low|medium|high|ultra` applies a quality preset (below); without it the map "
+        "is drawn as written.\n\n", name,
+        libraries ? libraries : "");
+    free(libraries);
+    free(targets);
+
+    fprintf(f,
+        "### In a browser\n\n"
+        "`./build.sh --web` writes `build/web/`: the same viewer as a web page, for browsers with WebGL 2 on a "
+        "computer with a graphics card (tested in Firefox and Brave, which is Chromium; Safari is untested). It needs Emscripten (`emcc`), found on `PATH` or "
+        "through `$EMSDK`:\n\n"
+        "```sh\n"
+        "git clone https://github.com/emscripten-core/emsdk ~/emsdk              # once\n"
+        "cd ~/emsdk && ./emsdk install latest && ./emsdk activate latest         # once\n"
+        ". ~/emsdk/emsdk_env.sh                                                  # in every new shell\n"
+        "./build.sh --web                                                        # in this folder\n"
+        "python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web      # try it: http://localhost:8000/\n"
+        "```\n\n"
+        "The page can't be opened as a file from the disk (`file://`): a browser doesn't let it load the map that way. "
+        "**To publish it**, copy the whole `build/web/` folder to any static web host (GitHub Pages, itch.io, your own "
+        "server); it needs no special HTTP headers and loads nothing from other servers:\n\n"
+        "| File | What |\n|---|---|\n"
+        "| `index.html`, `index.js`, `index.wasm` | The page and the program |\n"
+        "| `index.data` | The map package as the program reads it: the compiled map, textures, models and shaders, without "
+        "the map's source text and notes |\n"
+        "| `LICENSES/` | Every licence text, and `LICENSES/%s/ASSETS.md` with the sources and credits of the map's "
+        "files. The page doesn't show them: keep the folder next to it, and credit CC-BY files where your visitors see "
+        "it |\n\n"
+        "Let the server compress `.wasm`, `.js` and `.data` (gzip or Brotli) if it can. All files must come from the same "
+        "build; after a new build copy all of them.\n\n"
+        "The viewer's switches are parameters of the page's address: `?view=2` starts at viewpoint 2, `?variation=<n or "
+        "name>` in a variation, `?quality=low` (`medium`, `high`, `ultra`) with a quality preset, for slower computers; "
+        "several are joined with `&`: `?view=2&quality=medium`. The keys are the same; the right mouse button looks "
+        "around. If the browser can't run it, the page says what is missing.\n\n"
+        "**Your own program in a browser.** The runtime and R3D build with Emscripten for a program with its own `main` "
+        "too. Compile every C file with `emcc` and link with `em++` (assimp is C++), all of it with the Emscripten "
+        "version the libraries were built with (`prebuilt/web/lib/emscripten-version.txt`):\n\n"
+        "```sh\n"
+        "F=\"-O2 -fwasm-exceptions\"                # the libraries are built so: needed in every compile and the link\n"
+        "for c in main monolith_scene; do\n"
+        "  emcc -std=gnu11 $F -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src -c $c.c -o $c.o\n"
+        "done\n"
+        "em++ $F main.o monolith_scene.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
+        "  -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB \\\n"
+        "  -sSTACK_SIZE=1MB --preload-file %s --exclude-file '*.map' --exclude-file '*.md'\n"
+        "```\n\n"
+        "No `-pthread`. A browser calls your frame function instead of your program looping: `emscripten_set_main_loop` in "
+        "place of `while (!WindowShouldClose())`, as `viewer.c` does under `#ifdef __EMSCRIPTEN__`. `--preload-file` "
+        "puts files where `MS_Load` finds them. Without the prebuilt libraries, build R3D with CMake (`emcmake cmake -S "
+        "r3d -B build-web`) and the options `nob.c` lists in `BuildWeb`.\n\n", name, name);
 
     if (MS_VariationCount(s) > 1) {     // a map with variations: the viewer's key and the calls
         fprintf(f, "**Variations.** The map has %d variations, other looks of the same level, all in the compiled map:",
@@ -824,7 +916,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "- uthash: BSD licence, `LICENSES/uthash.txt`; tinycthread (zlib licence) and the glad loader carry theirs in "
         "their sources under `r3d/external/`\n"
         "- nob.h: MIT licence or public domain (Unlicense), `LICENSES/nob.txt` (the licence text at the end of `nob.h`)\n"
-        "- The scene runtime (`monolith_scene.h/.c`), `viewer.c`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
+        "- The scene runtime (`monolith_scene.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
         "The map's own files, from `%s/ASSETS.md` (the package's record of every external file; keep it with the "
         "package and credit CC-BY assets as listed):\n\n", name);
     WriteAssets(f, assetsPath);
@@ -1047,7 +1139,7 @@ typedef struct {
     char name[MS_PATH_MAX]; // the package's name ("" without a map)
     int pkgFiles;           // files of the map part, the compiled map included
     int r3dFiles;           // R3D source files (the prebuilt libraries are counted apart)
-    bool prebuilt[2];       // prebuilt libraries added: Linux, Windows
+    bool prebuilt[PREBUILT_TARGET_COUNT];   // prebuilt libraries added (PREBUILT_LINUX ...)
     bool ownFolder;         // the map is its package folder's own map (unused files are listed)
     int files[PART_INDEX_COUNT];
     long long bytes[PART_INDEX_COUNT];
@@ -1335,25 +1427,21 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
         }
     }
 
-    // --- viewer.c, build.sh (the launcher) and nob.c (the build program) from the templates, nob.h, which
-    // nob.c is written on, and the MinGW toolchain file
+    // --- viewer.c, page.html (the web build's page), build.sh (the launcher) and nob.c (the build program) from
+    // the templates, nob.h, which nob.c is written on, and the MinGW toolchain file
     if (parts & EXPORT_PART_VIEWER) {
         P->part = PART_VIEWER;
-        char *viewerPath = MonoStrf("%sruntime/export/viewer.c", rt), *buildPath = MonoStrf("%sruntime/export/build.sh", rt);
-        char *nobPath = MonoStrf("%sruntime/export/nob.c", rt);
-        char *viewer = viewerPath ? LoadTemplate(viewerPath, name) : NULL;
-        char *build = buildPath ? LoadTemplate(buildPath, name) : NULL;
-        char *nob = nobPath ? LoadTemplate(nobPath, name) : NULL;
-        free(viewerPath);
-        free(buildPath);
-        free(nobPath);
-        if (!failed && (!viewer || !build || !nob)) {
-            MS_SetError("cannot read %sruntime/export/viewer.c / build.sh / nob.c", rt);
-            failed = true;
+        static const char *const TEMPLATES[] = { "viewer.c", "page.html", "build.sh", "nob.c" };
+        for (int i = 0; i < (int)(sizeof(TEMPLATES) / sizeof(TEMPLATES[0])) && !failed; i++) {
+            char *path = MonoStrf("%sruntime/export/%s", rt, TEMPLATES[i]);
+            char *text = path ? LoadTemplate(path, name) : NULL;
+            free(path);
+            if (text) AddData(P, TEMPLATES[i], text, strcmp(TEMPLATES[i], "build.sh") == 0);
+            else {
+                MS_SetError("cannot read %sruntime/export/%s", rt, TEMPLATES[i]);
+                failed = true;
+            }
         }
-        AddData(P, "viewer.c", viewer, false);
-        AddData(P, "build.sh", build, true);
-        AddData(P, "nob.c", nob, false);
         AddCopyf(P, "nob.h", "%ssrc/vendor/nob/nob.h", rt);
         AddCopyf(P, "cmake/mingw-w64-x86_64.cmake", "%scmake/mingw-w64-x86_64.cmake", rt);
     }
@@ -1392,12 +1480,11 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
     // Prebuilt R3D, raylib and assimp for each target monolith has built
     if (parts & EXPORT_PART_R3D) {
         P->part = PART_R3D;
-        static const char *const TARGETS[][3] = { { "build-linux", "linux", "Linux" }, { "build-mingw", "win", "Windows" } };
-        for (int t = 0; t < 2; t++) {
+        for (int t = 0; t < PREBUILT_TARGET_COUNT; t++) {
             MonoMsg skipped = { 0 };
-            J->prebuilt[t] = AddPrebuilt(P, r3d, &rs, TARGETS[t][0], TARGETS[t][1], &skipped);
+            J->prebuilt[t] = AddPrebuilt(P, r3d, &rs, t, &skipped);
             if (!J->prebuilt[t]) printf("monolith: export: no prebuilt %s libraries: %s; the package builds them from source\n",
-                                        TARGETS[t][2], MsgText(&skipped));
+                                        PREBUILT_TARGETS[t].label, MsgText(&skipped));
             MsgFree(&skipped);
         }
     }
@@ -1608,7 +1695,9 @@ static void ReportJob(Job *J, const MS_Scene *s)
     for (int i = 0; i < PART_INDEX_COUNT; i++) total += J->bytes[i];
     char *replacedNote = J->anyMoved ? MonoStrf("; the replaced files are in %s: trash it when they are not needed", J->replaced) : MS_StrDup("");
     if (J->t->parts == EXPORT_PART_ALL) {
-        int libFiles = 4 * (J->prebuilt[0] + J->prebuilt[1]);
+        int libFiles = 0;
+        for (int t = 0; t < PREBUILT_TARGET_COUNT; t++) if (J->prebuilt[t]) libFiles += PrebuiltFiles(t);
+        char *names = PrebuiltNames(J->prebuilt);
         long long bytesOther = J->bytes[PART_RUNTIME] + J->bytes[PART_VIEWER] + J->bytes[PART_LICENCES] + J->bytes[PART_README];
         printf("monolith: export: %s: map package %d files (%.1f MB), R3D + raylib + assimp %d source files + %d prebuilt "
                "libraries (%.1f MB), runtime, viewer, build, README and licences %d files (%.1f MB)\n", J->outDir, J->pkgFiles,
@@ -1616,8 +1705,8 @@ static void ReportJob(Job *J, const MS_Scene *s)
                bytesOther / 1e6);
         MsgSetf(&note, "exported %s (%d files, %.0f MB; prebuilt libraries: %s%s): build it with ./build.sh in that folder",
                 J->outDir, J->P.count, total / 1e6,
-                J->prebuilt[0] && J->prebuilt[1] ? "Linux, Windows" : J->prebuilt[0] ? "Linux only" : J->prebuilt[1] ? "Windows only" : "none",
-                replacedNote ? replacedNote : "");
+                names && names[0] ? names : "none", replacedNote ? replacedNote : "");
+        free(names);
     } else {
         char *parts = PartsSummary(J);
         MsgSetf(&note, "exported %s (%s%s)", J->outDir, parts ? parts : "", replacedNote ? replacedNote : "");

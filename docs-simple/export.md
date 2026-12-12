@@ -10,13 +10,14 @@ Press **F9** in the editor (the open map goes to `export/<map>-<stamp>/`), or ru
 ./build/linux/monolith --map maps/<name> --export /path/to/out
 ```
 
-Before your first export, run `./build.sh` (and `./build.sh --win` for Windows) in the repo, so the prebuilt libraries the export ships are current; a target whose libraries are missing or stale is left out. The export checks every file the map uses first. A missing file stops it and nothing is written. The folder is only put in place when it is complete. The export needs the repo, so a copied build folder can't export. The editor that writes it runs on Linux only; the view-only build refuses F9. An older map must be migrated first (`/migrate-map <package>` in Claude Code).
+Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, `./build.sh --web` for the browser) in the repo, so the prebuilt libraries the export ships are current; a target whose libraries are missing or stale is left out. The export checks every file the map uses first. A missing file stops it and nothing is written. The folder is only put in place when it is complete. The export needs the repo, so a copied build folder can't export. The editor that writes it runs on Linux only; the view-only build refuses F9. An older map must be migrated first (`/migrate-map <package>` in Claude Code).
 
 | In the folder | What |
 |---|---|
 | `<name>/` | the map package: `<name>.mapb` (the compiled map the program loads), `<name>.map` (its source, never read by the program; its `note` lines stay in it, but never reach the `.mapb` or the program), `MAP.md`, `ASSETS.md`, every texture, model and shader it uses, with their licence files |
 | `monolith_scene.h`, `monolith_scene.c` | the scene runtime, without the map text parser: it reads only compiled maps |
-| `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen; on a map with variations, V shows the next one (its name on screen; a short pause the first time each one is shown) and `--variation <n|name>` starts in one |
+| `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen; on a map with variations, V shows the next one (its name on screen; a short pause the first time each one is shown) and `--variation <n|name>` starts in one; `--quality low` (`medium`, `high`, `ultra`) applies a quality preset |
+| `page.html` | the web page around the viewer |
 | `build.sh`, `nob.c`, `nob.h`, `cmake/` | the one-step build |
 | `r3d/`, `prebuilt/` | the patched R3D the map was made with, and its libraries already built |
 | `LICENSES/`, `README.md` | licence texts, and a README with the build steps |
@@ -30,10 +31,32 @@ cd export/<map>-<stamp>     # or the folder you gave --export
 ./build.sh                  # Linux   -> build/linux/viewer
 ./build.sh --win            # Windows -> build/win/viewer.exe, cross-compiled with MinGW-w64
                             #   (Arch: mingw-w64-gcc, Debian / Ubuntu: gcc-mingw-w64)
+./build.sh --web            # browser -> build/web/, with Emscripten (see below)
 ./build/linux/viewer        # run it
 ```
 
 The result is a viewer that draws the map as monolith does; the map package is copied next to the program, so `build/linux/` (or `build/win/`) can be moved anywhere as it is. With the prebuilt libraries you need only a C compiler, the C++ runtime and (on Linux) libGL and X11, and the link takes seconds. If the prebuilt libraries don't link on your system, `build.sh` builds R3D from source; that needs cmake 3.22 or newer, python3, a C++ compiler and the X11 and GL development headers. Windows builds are only compile-checked, not run by tests.
+
+### In a browser
+
+`./build.sh --web` makes a web page of the map. It needs Emscripten; install it once:
+
+```sh
+git clone https://github.com/emscripten-core/emsdk ~/emsdk
+cd ~/emsdk && ./emsdk install latest && ./emsdk activate latest
+```
+
+Then, in the export's folder:
+
+```sh
+. ~/emsdk/emsdk_env.sh      # once in every new shell
+./build.sh --web
+python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web
+```
+
+Open <http://localhost:8000/> to try it. (Opening `index.html` as a file doesn't work; the page tells you so.) To publish it, copy the whole `build/web/` folder to any web host. Keep its `LICENSES/` folder, and credit the files that ask for it (listed in `LICENSES/<name>/ASSETS.md`).
+
+The keys are the same as on the desktop. Add to the address to start elsewhere: `?view=2`, `?variation=winter`, `?quality=medium` (for slower computers), or several: `?view=2&quality=medium`. The browser needs WebGL 2, as current browsers have (tested in Firefox and Brave); if something is missing, the page says what.
 
 An export keeps working when monolith changes later. To update it, export the map again; don't copy a new runtime or `.mapb` into an old export.
 
@@ -50,7 +73,7 @@ monolith --map maps/<name> --export game/assets --export-only map
 |---|---|
 | `map` | `<name>/`: the compiled map, source, assets |
 | `runtime` | `monolith_scene.h`, `monolith_scene.c` (needs no map) |
-| `viewer` | `viewer.c` and its build files |
+| `viewer` | `viewer.c`, its web page and its build files |
 | `r3d` | `r3d/` and `prebuilt/` |
 | `licences` | `LICENSES/` |
 
@@ -89,4 +112,4 @@ A failed `MS_Load` returns NULL and `MS_LastError()` says why (`file: message`).
 
 Use a single-sampled window (no `FLAG_MSAA_4X_HINT`): R3D smooths the image itself, and a 4x multisampled window shows black on some drivers. The header `runtime/monolith_scene.h` documents every call. Doors and other movable objects: [movable objects](movable-objects.md).
 
-Full reference: [docs/export.md](../docs/export.md), [docs/compiled-map.md](../docs/compiled-map.md)
+Full reference: [docs/export.md](../docs/export.md), [docs/web-export.md](../docs/web-export.md), [docs/compiled-map.md](../docs/compiled-map.md)

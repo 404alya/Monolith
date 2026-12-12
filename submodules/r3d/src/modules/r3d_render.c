@@ -170,6 +170,12 @@ static bool ebo_grow(int minCapacity)
     GLuint newEbo;
     glGenBuffers(1, &newEbo);
 
+#ifdef R3D_WEB
+    // Local patch 38: WebGL copies index data only between buffers first bound as index buffers
+    glBindVertexArray(0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, newEbo);
+#endif
+
     glBindBuffer(GL_COPY_WRITE_BUFFER, newEbo);
     glBufferData(GL_COPY_WRITE_BUFFER, newCapacity * sizeof(GLuint), NULL, GL_DYNAMIC_DRAW);
 
@@ -399,7 +405,7 @@ void shape_load_quad(r3d_render_shape_t* shape)
     r3d_render_alloc_elements(R3D_ARRAY_SIZE(INDICES), &shape->elements.offset);
 
     r3d_render_upload_vertices(shape->vertices.offset, vertices, R3D_ARRAY_SIZE(vertices));
-    r3d_render_upload_elements(shape->elements.offset, INDICES, R3D_ARRAY_SIZE(INDICES));
+    r3d_render_upload_elements(shape->elements.offset, INDICES, R3D_ARRAY_SIZE(INDICES), shape->vertices.offset);
 
     shape->vertices.count = R3D_ARRAY_SIZE(vertices);
     shape->elements.count = R3D_ARRAY_SIZE(INDICES);
@@ -453,7 +459,7 @@ void shape_load_cube(r3d_render_shape_t* shape)
     r3d_render_alloc_elements(R3D_ARRAY_SIZE(INDICES), &shape->elements.offset);
 
     r3d_render_upload_vertices(shape->vertices.offset, vertices, R3D_ARRAY_SIZE(vertices));
-    r3d_render_upload_elements(shape->elements.offset, INDICES, R3D_ARRAY_SIZE(INDICES));
+    r3d_render_upload_elements(shape->elements.offset, INDICES, R3D_ARRAY_SIZE(INDICES), shape->vertices.offset);
 
     shape->vertices.count = R3D_ARRAY_SIZE(vertices);
     shape->elements.count = R3D_ARRAY_SIZE(INDICES);
@@ -545,6 +551,41 @@ static void instances_disable(R3D_InstanceFlags flags)
     }
 }
 */
+
+// Local patch 38: the indexed draws. WebGL 2 has no base vertex: the indices already hold it
+// (r3d_render_upload_elements).
+static inline void draw_elements(GLenum primitive, r3d_render_range_t indices, int baseVertex)
+{
+    const void* start = (void*)(indices.offset * sizeof(GLuint));
+#ifdef R3D_WEB
+    R3D_UNUSED(baseVertex);
+    glDrawElements(primitive, indices.count, GL_UNSIGNED_INT, start);
+#else
+    glDrawElementsBaseVertex(primitive, indices.count, GL_UNSIGNED_INT, start, baseVertex);
+#endif
+}
+
+static inline void draw_elements_instanced(GLenum primitive, r3d_render_range_t indices, int baseVertex, int instances)
+{
+    const void* start = (void*)(indices.offset * sizeof(GLuint));
+#ifdef R3D_WEB
+    R3D_UNUSED(baseVertex);
+    glDrawElementsInstanced(primitive, indices.count, GL_UNSIGNED_INT, start, instances);
+#else
+    glDrawElementsInstancedBaseVertex(primitive, indices.count, GL_UNSIGNED_INT, start, instances, baseVertex);
+#endif
+}
+
+// Local patch 38: WebGL checks the buffer of every enabled attribute the program names, also in
+// a draw without instances, and a freed instance buffer fails that check: switch them off
+static inline void instances_release(void)
+{
+#ifdef R3D_WEB
+    if (R3D_MOD_RENDER.instanceState.layout.flags == 0) return;
+    memset(&R3D_MOD_RENDER.instanceState, 0, sizeof(R3D_MOD_RENDER.instanceState));
+    for (int i = 0; i < R3D_INSTANCE_ATTRIBUTE_COUNT; i++) glDisableVertexAttribArray(10 + i);
+#endif
+}
 
 // ========================================
 // INTERNAL ARRAY FUNCTIONS
@@ -1205,19 +1246,33 @@ void r3d_render_upload_vertices(int offset, const R3D_Vertex* verts, int count)
     );
 }
 
-void r3d_render_upload_elements(int offset, const GLuint* indices, int count)
+void r3d_render_upload_elements(int offset, const GLuint* indices, int count, int baseVertex)
 {
     R3D_ASSERT(offset >= 0 && indices != NULL && count > 0);
     R3D_ASSERT(offset + count <= R3D_MOD_RENDER.globalElementCapacity);
 
     glBindVertexArray(0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, R3D_MOD_RENDER.globalEbo);
+
+#ifdef R3D_WEB
+    // Local patch 38: no base vertex in WebGL 2 (draw_elements), so the indices carry it
+    GLuint chunk[1024];
+    for (int done = 0; done < count;)
+    {
+        int n = R3D_MIN(count - done, (int)R3D_ARRAY_SIZE(chunk));
+        for (int i = 0; i < n; i++) chunk[i] = indices[done + i] + (GLuint)baseVertex;
+        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, (offset + done) * sizeof(GLuint), n * sizeof(GLuint), chunk);
+        done += n;
+    }
+#else
+    R3D_UNUSED(baseVertex);
     glBufferSubData(
         GL_ELEMENT_ARRAY_BUFFER,
         offset * sizeof(GLuint),
         count * sizeof(GLuint),
         indices
     );
+#endif
 }
 
 void r3d_render_clear(void)
@@ -1480,6 +1535,7 @@ void r3d_render_draw(const r3d_render_call_t* call)
     r3d_render_range_t indexRange;
 
     get_draw_call_info(call, &primitive, &vertexRange, &indexRange);
+    instances_release();
 
     if (indexRange.count == 0)
     {
@@ -1487,13 +1543,7 @@ void r3d_render_draw(const r3d_render_call_t* call)
     }
     else
     {
-        glDrawElementsBaseVertex(
-            primitive,
-            indexRange.count,
-            GL_UNSIGNED_INT,
-            (void*)(indexRange.offset * sizeof(GLuint)),
-            vertexRange.offset
-        );
+        draw_elements(primitive, indexRange, vertexRange.offset);
     }
 }
 
@@ -1515,14 +1565,7 @@ void r3d_render_draw_instanced(const r3d_render_call_t* call)
     }
     else
     {
-        glDrawElementsInstancedBaseVertex(
-            primitive,
-            indexRange.count,
-            GL_UNSIGNED_INT,
-            (void*)(indexRange.offset * sizeof(GLuint)),
-            group->instanceCount,
-            vertexRange.offset
-        );
+        draw_elements_instanced(primitive, indexRange, vertexRange.offset, group->instanceCount);
     }
 
     // Instance attributes (locations 10-14) are intentionally left enabled after
@@ -1547,12 +1590,6 @@ void r3d_render_draw_shape(r3d_render_shape_enum_t shape)
     }
     else
     {
-        glDrawElementsBaseVertex(
-            GL_TRIANGLES,
-            s->elements.count,
-            GL_UNSIGNED_INT,
-            (void*)(s->elements.offset * sizeof(GLuint)),
-            s->vertices.offset
-        );
+        draw_elements(GL_TRIANGLES, s->elements, s->vertices.offset);
     }
 }

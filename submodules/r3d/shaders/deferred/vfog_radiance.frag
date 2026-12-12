@@ -12,12 +12,15 @@
 // Extensions
 // ================================
 
+#ifndef GL_ES   // (local patch 38: the ES prelude has the extensions)
 #extension GL_ARB_texture_cube_map_array : enable
+#endif
 
 // ================================
 // Includes
 // ================================
 
+#include <lib/cube_array.glsl>
 #include <lib/color.glsl>
 #include <lib/math.glsl>
 #include <ubo/fx.glsl>
@@ -42,7 +45,7 @@ uniform sampler2D uDepthTex;
 
 uniform sampler2DArrayShadow uShadowDirTex;
 uniform sampler2DArrayShadow uShadowSpotTex;
-uniform samplerCubeArrayShadow uShadowOmniTex;
+uniform CubeArrayShadow uShadowOmniTex;
 
 uniform sampler2DArray uShadowDirMinMaxTex;     // RG = min/max depth per 16x16 texels (local patch)
 
@@ -298,7 +301,7 @@ void main()
             // past 0.75 range went fully sunlit at once, a hard line across the haze where
             // the ground crosses that distance. Steps closer than range lie inside the shadow
             // map's fade-free area (static tiles and camera fit alike), so edgeFade stays 1.
-            for (float l = 0; l < rayDist; l += uVFog.stepSize)
+            for (float l = 0.0; l < rayDist; l += uVFog.stepSize)
             {
                 float t = tStart + l;
                 float visibility = (hasShadow && t < uLight.range) ? VFog_SunVisibility(marchPos, t, diskRot) : 1.0;
@@ -324,7 +327,7 @@ void main()
             rayDist = 0.0;
         }
 
-        for (float l = 0; l < rayDist; l += uVFog.stepSize)
+        for (float l = 0.0; l < rayDist; l += uVFog.stepSize)
         {
             float visibility = VFog_SunVisibility(marchPos, fragDist, diskRot);
             vec3 Li = LiDir * visibility;
@@ -348,7 +351,7 @@ void main()
     bool spotCull = uLight.type == LIGHT_SPOT && spotCullCos > 0.0;
     bool inSpot = false;
 
-    for (float l = 0; l < rayDist; l += uVFog.stepSize)
+    for (float l = 0.0; l < rayDist; l += uVFog.stepSize)
     {
         // Compute light direction and distance at each march step
         vec3 Ldelta = uLight.position - marchPos;

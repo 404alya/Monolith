@@ -1,0 +1,333 @@
+<!doctype html>
+<!-- The page ./build.sh --web puts around the viewer (build/web/index.html). It checks that the browser can run
+     it, downloads the program and the map, starts viewer.c with the URL's parameters as its switches, and says in
+     plain words what is wrong when something is. Nothing here comes from another server.
+     The map's name is filled in by the export; the files' sizes and the build's number by nob.c.
+
+     URL parameters: view=<n>, variation=<n or name>, quality=low|medium|high|ultra.
+     For automatic pictures: shot=1 with width=<px>, height=<px> draws 30 frames and posts the canvas to _shot/frame
+     on the page's own server, with its log (_shot/log, _shot/error) and _shot/done at the end; view=all and
+     variation=all post one picture after the other; without=<extension,...> hides WebGL extensions. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@MAP@</title>
+<link rel="icon" href="data:,">
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #111; color: #ddd; font: 16px/1.5 system-ui, sans-serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; outline: none; touch-action: none; }
+#panel { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #111; }
+#panel[hidden] { display: none; }
+#panel div { width: min(34rem, 88vw); overflow-wrap: anywhere; }
+h1 { margin: 0 0 .5rem; font-size: 1.4rem; font-weight: 600; color: #fff; }
+p { margin: 0 0 .75rem; }
+progress { width: 100%; height: 6px; appearance: none; border: 0; background: #333; }
+progress::-webkit-progress-bar { background: #333; }
+progress::-webkit-progress-value { background: #ccc; }
+progress::-moz-progress-bar { background: #ccc; }
+#detail { font: 13px/1.5 ui-monospace, monospace; color: #999; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="0"></canvas>
+<div id="panel" role="status"><div>
+<h1>@MAP@</h1>
+<p id="text"><noscript>This page needs JavaScript to show the map.</noscript></p>
+<progress id="bar" max="1" value="0" hidden></progress>
+<p id="detail"></p>
+</div></div>
+<script>
+"use strict";
+const MB = 1048576;
+const $ = (id) => document.getElementById(id);
+const canvas = $("canvas");
+const params = new URLSearchParams(location.search);
+const shot = params.get("shot") === "1";
+
+// #region Messages
+
+let failed = false;         // a message has replaced the map: the viewer stops
+let lastError = "";         // the program's last line on stderr: why main() gave up
+let broken = "";            // a log line that says the picture can't be right
+
+// Puts a message in place of the map. The first one stays: what follows it is only its consequence.
+function fail(text, detail) {
+    if (failed) return;
+    failed = true;
+    $("text").textContent = text;
+    $("detail").textContent = detail || "";
+    $("bar").hidden = true;
+    $("panel").hidden = false;
+    if (shot) {
+        post("error", "the page says: " + text + (detail ? " (" + detail + ")" : ""));
+        post("done", "");
+    }
+}
+
+function failMemory(detail) {
+    fail("The map needs more memory than this browser could give the page. Close other tabs and programs, then " +
+         "reload the page.", detail);
+}
+
+function failBroken() {
+    fail("This device's graphics driver could not run one of the programs that draw the map.", broken);
+}
+
+// An error nobody expected, from anywhere in the page or the program
+function failUnexpected(error) {
+    const text = String((error && error.message) || error);
+    if (broken) failBroken();
+    else if (/out of memory|allocation failed|could not allocate|OOM/i.test(text)) failMemory(text);
+    else fail("The viewer stopped because of an error. Reloading the page may help.", text);
+}
+
+addEventListener("error", (e) => {
+    // (not the page's: a browser extension's script, and a notice some browsers send as an error)
+    if (/-extension:/.test(e.filename || "") || /ResizeObserver loop/.test(e.message || "")) return;
+    failUnexpected(e.error || e.message);
+});
+addEventListener("unhandledrejection", (e) => failUnexpected(e.reason));
+canvas.addEventListener("webglcontextlost", () => {
+    fail("The browser stopped the page's graphics. That happens when the graphics memory is full or the graphics " +
+         "driver restarts. Reload the page.", "WebGL context lost");
+});
+
+// #endregion
+
+// #region Shot mode (only with shot=1, and only to the page's own server)
+
+let posts = Promise.resolve();      // one after the other, so that they arrive in order
+
+function post(kind, body) {
+    posts = posts.then(() => fetch("_shot/" + kind, { method: "POST", body: body })).catch(() => {});
+}
+
+// WebGL extensions the page is told to do without, to see what it does where they are missing
+function hideExtensions(hidden) {
+    const gl = window.WebGL2RenderingContext && WebGL2RenderingContext.prototype;
+    if (!gl) return;
+    const supported = gl.getSupportedExtensions, get = gl.getExtension;
+    gl.getSupportedExtensions = function () { return (supported.call(this) || []).filter((e) => !hidden.includes(e)); };
+    gl.getExtension = function (name) { return hidden.includes(name) ? null : get.call(this, name); };
+}
+
+if (shot) {
+    for (const kind of ["log", "info", "warn", "error"]) {
+        const original = console[kind].bind(console);
+        console[kind] = (...a) => { post(kind === "error" ? "error" : "log", a.join(" ")); original(...a); };
+    }
+    if (params.has("without")) hideExtensions(params.get("without").split(","));
+}
+
+// #endregion
+
+// #region What viewer.c asks the page (its Page functions)
+
+const page = {
+    width: 0, height: 0, ratio: 1,
+    shotFrames: shot ? 30 : 0,
+    stopped() {
+        if (broken) failBroken();
+        return failed;
+    },
+    firstFrame() { if (!broken) $("panel").hidden = true; },
+    sendShot(variation, view) {
+        // (toBlob copies the canvas now, while the frame is on it)
+        const picture = new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        const url = "_shot/frame?variation=" + variation + "&view=" + view;
+        posts = posts.then(() => picture).then((blob) => fetch(url, { method: "POST", body: blob })).catch(() => {});
+    },
+    shotsDone() { if (!this.stopped()) post("done", ""); },
+};
+
+// The canvas's size in the screen's pixels, kept within what WebGL can draw into. viewer.c compares it every frame.
+let maxSize = 4096;
+function setSize(width, height) {
+    const fit = Math.min(1, maxSize / Math.max(width, height));
+    page.width = Math.max(16, Math.round(width * fit));
+    page.height = Math.max(16, Math.round(height * fit));
+    page.ratio = shot ? 1 : Math.max(0.1, page.width / Math.max(1, canvas.clientWidth));
+}
+
+function followSize() {
+    if (shot) {
+        const side = (name, fallback) => Math.min(16384, Math.max(16, parseInt(params.get(name)) || fallback));
+        const width = side("width", 1600), height = side("height", 900);
+        canvas.style.cssText = "width:" + width + "px;height:" + height + "px;object-fit:fill";
+        setSize(width, height);
+        return;
+    }
+    const measure = () => setSize(canvas.clientWidth * devicePixelRatio, canvas.clientHeight * devicePixelRatio);
+    measure();
+    new ResizeObserver((entries) => {
+        const exact = entries[0].devicePixelContentBoxSize;     // (not in every browser)
+        if (exact) setSize(exact[0].inlineSize, exact[0].blockSize);
+        else measure();
+    }).observe(canvas);
+    addEventListener("resize", () => { if (!window.ResizeObserverEntry ||
+        !("devicePixelContentBoxSize" in ResizeObserverEntry.prototype)) measure(); });
+}
+
+// #endregion
+
+// #region Input: what the browser would do with the viewer's keys and buttons
+
+// These listeners run before the program's own. A shortcut of the browser (Ctrl, Alt or Cmd held) stays the
+// browser's and doesn't move the camera; the arrows and the space bar don't scroll a page this one is shown in.
+addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey) e.stopImmediatePropagation();
+    else if (/^(Arrow|Page|Home$|End$| $)/.test(e.key)) e.preventDefault();
+}, true);
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// A button held while the pointer leaves the page still reports its release here
+const buttons = new Set();
+canvas.addEventListener("pointerdown", (e) => { try { canvas.setPointerCapture(e.pointerId); } catch (_) { } });
+canvas.addEventListener("mousedown", (e) => buttons.add(e.button));
+canvas.addEventListener("mouseup", (e) => buttons.delete(e.button));
+
+// A page that loses the focus hears of no release any more: let go of everything (the program releases its keys
+// on this event itself)
+addEventListener("blur", () => {
+    for (const button of [...buttons]) canvas.dispatchEvent(new MouseEvent("mouseup", { button: button }));
+});
+canvas.addEventListener("pointercancel", () => dispatchEvent(new Event("blur")));
+document.addEventListener("visibilitychange", () => { if (document.hidden) dispatchEvent(new Event("blur")); });
+
+// #endregion
+
+// #region Start
+
+// What the program can't do without: true, or false with the message shown
+function browserCanRunIt() {
+    if (location.protocol === "file:") {
+        fail("This page can't run as a file opened from a disk: a browser doesn't let it load the map that way. It " +
+             "needs a web server. To try it on this computer, run the command below in this folder and open " +
+             "http://localhost:8000/ in the browser.", "python3 -m http.server 8000 --bind 127.0.0.1");
+        return false;
+    }
+    // (the bytes: a module with one function that has a try block, as Emscripten writes them)
+    const tries = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 6, 64, 25, 11, 11]);
+    if (typeof WebAssembly !== "object" || !WebAssembly.validate(tries)) {
+        fail("This browser can't run the viewer: it has no WebAssembly with exception handling. A current version of " +
+             "Firefox, Chrome, Edge or Safari has it.");
+        return false;
+    }
+    // The program draws into this same context (a canvas has only one)
+    const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: true, stencil: true,
+                                             powerPreference: "high-performance" });
+    if (!gl) {
+        fail("This browser can't draw the map: WebGL 2 is not available. Hardware acceleration may be switched off in " +
+             "the browser's settings, or the graphics driver is too old for it.");
+        return false;
+    }
+    if (shot) {
+        const info = gl.getExtension("WEBGL_debug_renderer_info");
+        console.log("renderer: " + gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+        console.log("extensions: " + gl.getSupportedExtensions().join(" "));
+    }
+    if (!gl.getExtension("EXT_color_buffer_float")) {
+        fail("This device's graphics can't draw the map: they can't draw into floating-point images, which its light " +
+             "needs.", "missing: WebGL 2 extension EXT_color_buffer_float");
+        return false;
+    }
+    maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+    return true;
+}
+
+// One file next to the page, whole. `size` is what the build wrote; progress(bytes) is called as they arrive
+async function download(name, size, progress) {
+    let response;
+    try {
+        response = await fetch(name + "?v=@BUILD@");
+        if (!response.ok) throw new Error(response.status + " " + response.statusText);
+        const bytes = new Uint8Array(size);
+        const reader = response.body.getReader();
+        let got = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (got + value.length > size) throw new Error("it is larger than the " + size + " bytes this page was built with");
+            bytes.set(value, got);
+            got += value.length;
+            progress(value.length);
+        }
+        if (got !== size) throw new Error("only " + got + " of its " + size + " bytes arrived");
+        return bytes;
+    } catch (e) {
+        if (e instanceof RangeError) failMemory(e.message);
+        else fail("A file of this page could not be loaded: " + name + ". Reload the page; if that doesn't help, the " +
+                  "file is missing on the server or from another build of the map.", e.message);
+        return null;
+    }
+}
+
+// The program's output. Lines of the renderer that mean a wrong picture, or none, end in a message (page.stopped)
+function printed(line) {
+    const bad = /^(ERROR|FATAL):|GL error |GL_OUT_OF_MEMORY/.test(line);
+    if (/GL_OUT_OF_MEMORY|OpenGL Error.*0x0505/.test(line)) failMemory(line);
+    else if (/^ERROR:.*(Failed to load shader|Framebuffer incomplete)/.test(line) && !broken) broken = line;
+    if (bad) console.error(line);
+    else console.log(line);
+}
+
+var Module = {
+    canvas: canvas,
+    page: page,
+    print: printed,
+    printErr: (line) => { lastError = line; console.warn(line); },
+    onAbort: (what) => failUnexpected(what),
+    // After main() is ready to run: first the new text, then the long work that would keep it from being drawn
+    onRuntimeInitialized: () => {
+        Module.wasmBinary = null;
+        $("text").textContent = "Preparing the map …";
+        $("bar").removeAttribute("value");
+        let started = false;
+        const start = () => { if (!started) { started = true; runViewer(); } };
+        requestAnimationFrame(() => setTimeout(start, 0));
+        setTimeout(start, 300);             // (a page in the background gets no animation frames)
+    },
+};
+
+function runViewer() {
+    if (failed) return;
+    const args = [];
+    for (const name of ["view", "variation", "quality"]) if (params.has(name)) args.push("--" + name, params.get(name));
+    try {
+        if (Module.callMain(args) === 0) return;
+        if (/out of memory/i.test(lastError)) failMemory(lastError);
+        else if (/^(view|variation|quality)=/.test(lastError)) fail("The address of this page asks for something the map doesn't have.", lastError);
+        else fail("The map could not be opened.", lastError);
+    } catch (e) { failUnexpected(e); }
+}
+
+async function load() {
+    if (!browserCanRunIt()) return;
+    followSize();
+    const files = [["index.wasm", @WASM_BYTES@], ["index.data", @DATA_BYTES@]];
+    const total = files[0][1] + files[1][1];
+    let got = 0;
+    const progress = (bytes) => {
+        got += bytes;
+        $("bar").value = got / total;
+        $("text").textContent = "Downloading " + (got / MB).toFixed(1) + " of " + (total / MB).toFixed(1) + " MB";
+    };
+    $("bar").hidden = false;
+    progress(0);
+    const [wasm, data] = await Promise.all(files.map(([name, size]) => download(name, size, progress)));
+    if (!wasm || !data || failed) return;
+    Module.wasmBinary = wasm;
+    Module.getPreloadedPackage = () => data.buffer;
+    const script = document.createElement("script");
+    script.src = "index.js?v=@BUILD@";
+    script.onerror = () => fail("A file of this page could not be loaded: index.js. Reload the page; if that doesn't " +
+                                "help, the file is missing on the server.");
+    document.body.appendChild(script);
+}
+
+load();
+// #endregion
+</script>
+</body>
+</html>

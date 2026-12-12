@@ -5443,3 +5443,44 @@ Files: `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `src/r3d_surface_
 ```
 
 **Verification** (machine A). The same two harness-built exports with `--gl-debug`: `GL_INVALID_VALUE` (id 1281) at unload three times (the per-id limit) on `maps/hysteria` and twice on `maps/voxel-test` before, none after. The `--reload-test` shots of the five maps with surface shaders no longer log `GL_INVALID_VALUE`. `./build.sh test r3d_shader_free` (no map uses a sky or screen shader): a surface, a sky and a screen shader, each with an alias and with one shader of every kind alive as witnesses; it checks the set of live program names (`glIsProgram`, with no program current) and `glGetError`. It passes after the patch and fails on the tree before it with `GL_INVALID_VALUE` for all three kinds. Every map in `maps/` and `tests/models`: 83 shots and 6 box lists ALL-IDENTICAL against the starting tree. `./build.sh`, `--win`, `examples` without warnings; `build/tools/leakcheck` clean.
+
+## Patch 38: R3D runs on WebGL 2 (2026-12-12)
+
+**Why.** A web export ([docs/web-export.md](../../docs/web-export.md) in monolith's repository) draws a map in the browser. WebGL 2 is OpenGL ES 3.0 with GLSL ES 3.00; R3D was written for desktop OpenGL 3.3 and a few extensions. Nothing changes on the desktop: the image is pixel-identical, and the code that runs every frame (`r3d_draw.c`, `r3d_render.c`, `r3d_light.c`, ...) compiles to the same instructions as before; only load-time and creation code differs (`r3d_mesh.c`, `r3d_shader.c`, `r3d_target.c`, `r3d_importer_texture.c`).
+
+**Switch.** None to set. `external/gles/glad.h` (new) replaces `external/glad/glad.h` when the compiler is Emscripten and defines `R3D_WEB`; GLSL ES defines `GL_ES`.
+
+| What WebGL 2 lacks | Change | Files |
+|---|---|---|
+| Desktop OpenGL's header, 1D textures, cube map arrays as targets, `glDepthRange`, `glDrawBuffer` | `external/gles/glad.h`: `<GLES3/gl3.h>`, the missing enums, and the few calls mapped (1D to 2D, cube array to 2D array with 6 layers per cube) | `external/gles/glad.h`, `CMakeLists.txt` |
+| `#version 330 core` | `compile_shader` replaces that line with `shaders/generic/es_prelude.glsl` (version, precisions, `noperspective` as nothing), plus `R3D_DUAL_SOURCE` / `R3D_NO_DEPTH_CLAMP` by extension | `r3d_shader.c`, `es_prelude.glsl` |
+| Implicit int-to-float conversions | Written out (`0` to `0.0`, `2*x` to `2.0*x`, `float(...)`): the same values | `vfog_radiance`, `bloom_down`, `denoiser_sparse`, `smaa_blending_weigths`, `ssao`, `ssil` |
+| `samplerCubeArray` | `lib/cube_array.glsl`: `CubeArray` types and lookups, the built-ins on the desktop; in ES the face is chosen in the shader and color lookups filter across face edges as a seamless cube map (exact, corners included) | `cube_array.glsl`, `ibl.glsl`, `light.glsl`, `ambient`, `lighting`, `vfog_radiance`, `forward` |
+| More than 32 texture units | `r3d_shader_sampler_unit()`: the sampler's number on the desktop, a table (`WEB_SAMPLER_UNITS`) in a web build; bindings are then cached per unit and target | `r3d_shader.c/.h`, `r3d_draw.c` |
+| More than 16 textures in a fragment shader (a blended material with 4 samplers) | Only if the browser has fewer units than the variant needs: the BRDF table is computed (`R3D_NO_BRDF_LUT`, Karis' fit; at most 13/255 on the test material) | `env.glsl`, `r3d_shader.c` |
+| Rendering to `GL_RGB16F` | `R3D_RENDER_RGB16F` = `GL_RGBA16F` | `r3d_helper.h`, `r3d_env.c`, `r3d_cubemap.c`, `r3d_target.c` |
+| 16-bit normals without `EXT_texture_norm16` | `GL_RG32F` | `r3d_target.c` |
+| Rendering to a level outside the sampled range | `glTexStorage2D` for the targets; a resize makes new textures and framebuffers | `r3d_target.c` |
+| Attachments of different sizes in the completeness check | Checked at the first level all targets of the framebuffer have (on the desktop too; the first real bind attaches again) | `r3d_target.c` |
+| Base vertex | `r3d_render_upload_elements` takes the mesh's first vertex and adds it to the indices in a web build | `r3d_render.c/.h`, `r3d_mesh.c` |
+| Draws with a freed instance buffer still enabled | Instance attributes are switched off before a draw without instances | `r3d_render.c` |
+| Copies between an index buffer and another kind | A grown index buffer is bound as one first | `r3d_render.c` |
+| `glMapBufferRange` | `web_map_buffer` / `web_unmap_buffer`: a heap copy, uploaded at the unmap | `r3d_instance.c` |
+| Texture swizzle; smaller levels of `GL_SRGB8` | Gray, gray + alpha and RGB images are stored as RGBA | `r3d_image.c` |
+| `glColorMaski` | One mask for all decal targets (no other has an alpha in use) | `r3d_draw.c` |
+| Filtering a depth texture without compare mode | Nearest filter during the min/max pass; `textureGather` only outside ES | `r3d_draw.c`, `shadow_minmax.frag` |
+| Dual-source blending without `WEBGL_blend_func_extended` | `vfog_compose` draws twice (scene × factor, then + light) | `r3d_draw.c`, `vfog_compose.frag`, `r3d_shader.c/.h` |
+| `GL_DEPTH_CLAMP` without `EXT_depth_clamp` | `scene.vert` passes the true depth on, `depth.frag` writes it clamped (orthographic maps) | `scene.vert`, `depth.frag` |
+| Depth copies with `glCopyTexSubImage3D` | A blit when a shadow array grows | `r3d_light.c` |
+| Unused uniform blocks (active in ES), blocks without a buffer, buffers below std140's size | Every block gets its slot after linking; buffers are bound at init and rounded up to 16 bytes | `r3d_shader.c` |
+| Unsigned bytes into a signed attribute | Bone indices are `uvec4` in ES | `scene.vert` |
+| Threads | The texture importer waits only for threads that started, and loads the images itself when none did (on the desktop too: before, a failed `thrd_create` hung it) | `r3d_importer_texture.c`, `r3d_helper.c` |
+| Polygon offset for points and lines, 64-bit timer queries | Left out | `r3d_driver.c` |
+
+`CMakeLists.txt` compiles C as gnu11 under Emscripten (`EM_ASM` in raylib, `fseeko` in assimp's unzip).
+
+**Keep web code inside `#ifdef R3D_WEB`.** A first version shared a few harmless-looking lines with the desktop (a flag in the fog pass, a field in a shader struct, the buffer rounding) and measured +0.04 ms of CPU in `R3D_End` in every one of six pairs.
+
+**If this copy of R3D is refreshed:** a new sampler needs a row in `WEB_SAMPLER_UNITS` (no two samplers of one program on one unit), a new uniform block a row in `link_shader`'s list, a new render target a renderable format in `target_format`, and shared GLSL no implicit conversions: `check_r3d_shaders.py --es` finds those.
+
+**Verification.** (machine A, RTX 4050 Laptop, driver 615.71.09) `check_r3d_shaders.py` and `--es`: every shader and variant. Desktop: every map in `maps/` and the four test packages, every viewpoint and variation, yaw sweeps, a `--reload-test`: 130 shots and 16 box lists ALL-IDENTICAL; frame time equal within noise (`measurements.md`, "Web export"). Browser (Brave 153, headless, 1600 × 900, against the desktop shot): no WebGL error on any map in `maps/`; pictures differ in scattered pixels (numbers: `docs/web-export.md`). With each optional extension hidden, and all three: at most 17/255. A program of its own with decals, an illumination probe, a skinned model, custom sky and screen shaders and SMAA: at most 1/255.
