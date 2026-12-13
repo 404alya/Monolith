@@ -268,9 +268,11 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--settings <file>` | graphics settings file to read (and, from the panel, write) instead of `~/.config/monolith/settings.ini` (`$XDG_CONFIG_HOME`; Windows: `%APPDATA%\monolith\settings.ini`; else next to the executable) |
 | `--no-settings` | neither read nor save a settings file |
 | `--settings-set key=value` | change one setting as if in the panel (repeatable, after every other flag): applies to this run and is saved to the settings file (in the automated runs listed below only with `--settings <file>`). Keys = the file's (`settings.c`), e.g. `preset=medium`, `render_scale=0.75`, `ao=baked` |
-| `--settings-change key=value` | with `--shot`: after 10 frames, apply this change through the panel's live path (repeatable; `shadow_size` restarts the renderer). The shot must equal a run started with `--settings-set key=value` |
+| `--settings-change key=value` | with `--shot`: after 10 frames, apply this change through the panel's live path (repeatable; `shadow_size`, `shadow_cascades` and `shadow_taps` restart the renderer). The shot must equal a run started with `--settings-set key=value` |
 | `--fx key=value` | override one effect setting, repeatable, e.g. `--fx ssil.radius=2.5` (keys: `ssao.`/`ssil.samples`, `.radius`; `ssao.intensity`/`.power`; `ssil.gi`/`.ao`; `bloom.levels`/`.intensity`; `exposure`; `vfog.step`/`.length`). Applied after the map's environment and the quality settings (`--quality`, `--ao`, `--bloom`, ...). Values must lie in the range of the matching env key (e.g. `bloom.levels` 0..1) |
 | `--shadow <size> <range>` | sun shadow map size (px) and distance (m), overriding the map's `env shadow.size` / `sun.range` (the default map: 8192 100) |
+| `--shadow-cascades <n>` | sun shadow cascades 1..4, overriding the map's `env shadow.cascades` (`MS_Quality.shadowCascades`, an R3D init hint) |
+| `--shadow-taps <n>` | PCF taps of a wide sun cascade, 8 / 16 / 32 (`MS_Quality.shadowTaps`, R3D's `R3D_HINT_SHADOW_DIR_WIDE_TAPS`, patch 44) |
 | `--shadow-camera` | sun shadow from R3D's camera-fitted map, re-rendered only when the cached map no longer covers the view (the pre-tile path; default: static world-fixed tiles drawn once per map load, see `monolith_scene.c`; A/B tests) |
 | `--shadow-always` | camera-fitted map re-rendered every frame (A/B tests and debugging) |
 | `--fog-cache <voxel> <sub>` | trade-off, off by default: bake the sun visibility of the volumetric fog into a 3D texture once per map load (voxel size in m, sub^3 samples per voxel, e.g. 0.5 2) and let the fog march fetch it instead of the shadow map (R3D patch 8); changes the light shafts slightly. Region: the map's `env fogCache.region`, else derived from its bounds |
@@ -282,7 +284,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 
 The two camera-fitted modes use one map: with `shadow.cascades` 2 or more it has the cascade layer size (a quarter of the area at 4), so it is coarser than the cascaded tiles.
 
-The flags `--ao`, `--ao-volume`, `--bloom`, `--shadow`, `--shadow-camera`/`-always`, `--fog-cache`, `--render-scale`, `--upscale`, `--window-msaa`, `--no-prepass` and `--(no-)frame-reuse` are graphics settings too: given, each overrides that one setting for this run (after `--quality`). None of them is saved.
+The flags `--ao`, `--ao-volume`, `--bloom`, `--shadow`, `--shadow-cascades`, `--shadow-taps`, `--shadow-camera`/`-always`, `--fog-cache`, `--render-scale`, `--upscale`, `--window-msaa`, `--no-prepass` and `--(no-)frame-reuse` are graphics settings too: given, each overrides that one setting for this run (after `--quality`). None of them is saved.
 
 Only the interactive editor reads the default settings file: `--shot`, `--bench`, `--dump-*` (`--dump-collision` too), `--apply-edits`, `--export`, `--compile`, `--classify`, `--bake-surface` and `--tri-report` (the `automated` runs in `main()`) never read or save settings unless `--settings` names a file, so their images and numbers stay deterministic.
 

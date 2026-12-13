@@ -310,16 +310,18 @@ These are manual edits like any other: live, undoable with Ctrl+Z, counted as un
 
 ## Graphics settings (F2)
 
-The panel has a preset selector, rows for display, shadows, ambient occlusion, fog, post-processing and performance, the editor's **Save edits** row (manual / auto, see *Editing by hand*) **Barrier overlay** row (on / off, the **O** key; see *Barriers*), **Variation overlay** row (on / off, **Shift+O**; see *Variations*) **Notes overlay** row (on / off, the **U** key; see *Notes*) and **Key hints** row (on / off, **F1** steps through it; see *Getting around*), on a map with variations a **Variation** row (the one on screen; never saved), none of them a graphics setting or part of a preset, and a live frame time readout. Use the arrow keys or the mouse; values that differ from the preset are pink, with a pink bar beside them. Heavy changes (shadow map size, AO mode, fog cache, preset) take a frame to apply; a new shadow map size reloads the map (about a second, your selection is kept). Esc or F2 closes and saves.
+The panel has a preset selector, rows for display, shadows, ambient occlusion, fog, post-processing and performance, the editor's **Save edits** row (manual / auto, see *Editing by hand*) **Barrier overlay** row (on / off, the **O** key; see *Barriers*), **Variation overlay** row (on / off, **Shift+O**; see *Variations*) **Notes overlay** row (on / off, the **U** key; see *Notes*) and **Key hints** row (on / off, **F1** steps through it; see *Getting around*), on a map with variations a **Variation** row (the one on screen; never saved), none of them a graphics setting or part of a preset, and a live frame time readout. Use the arrow keys or the mouse; values that differ from the preset are pink, with a pink bar beside them. Heavy changes (shadow map size, AO mode, fog cache, preset) take a frame to apply; a new shadow map size, sun cascade count or shadow tap count reloads the map (about a second, your selection is kept). Esc or F2 closes and saves.
 
 **The map is the source of the look.** Every setting is relative to the map: **ultra** shows exactly what the map describes, and an effect the map turns off stays off. The one exception is **Detail distance** (display rows, x1 in every preset): small objects far from the camera, whose boxes would cover a pixel or two, are not drawn (their shadows stay). x2 keeps them twice as far, x0.5 drops them earlier, off draws everything. A map can keep a material always drawn, or give it its own distance (`draw_distance`, [map-format.md](map-format.md)).
 
 | Preset | What it trades |
 |---|---|
-| ultra | nothing: the map exactly |
-| high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting |
-| medium | high + half the fog steps, 4096 shadow map |
-| low | no AO, no bloom, no SSR, baked fog with half the steps, 2048 shadow map |
+| ultra | nothing: the map exactly (its sun cascades, 32 shadow taps) |
+| high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting, 3 sun cascades with 16 shadow taps |
+| medium | high + half the fog steps, 4096 shadow map, 2 sun cascades |
+| low | no AO, no bloom, no SSR, baked fog with half the steps, 2048 shadow map, 2 sun cascades with 8 shadow taps |
+
+**Sun cascades** split the sun's shadow into shells around the camera (the map's `shadow.cascades`, [map-format.md](map-format.md)): fewer cost less per pixel and make near shadows coarser; one is a single map over the whole range, whose soft edges show stripes about a texel wide near the camera (so even low keeps two). **Shadow taps** is how many samples a near cascade's wide soft edge takes: 8 leaves a fine grain, 16 is smooth from a step away, 32 is the smoothest and costs the most (+0.3 ms on a GTX 1660 Ti at 1080p against +0.1 ms for 16).
 
 Every preset renders at full resolution: **Render scale** is a row you lower by hand, never part of a preset. Roughly, high takes two thirds of ultra's frame time (measured on the default map with an RTX 4050 Laptop GPU; your machine's numbers will differ, the F2 panel shows them live). The settings are saved in `~/.config/monolith/settings.ini` (`%APPDATA%\monolith\` in the view-only Windows build) as `key = value` lines; `--settings`, `--no-settings` and `--quality` change that for one run. Vsync is off and frames are uncapped by default; the panel's performance rows change that.
 

@@ -39,6 +39,7 @@ static const int R3D_HINT_DEFAULTS[R3D_HINT_COUNT] = {
     [R3D_HINT_IBL_IRRADIANCE_SIZE]           = 32,
     [R3D_HINT_IBL_PREFILTER_SIZE]            = 128,
     [R3D_HINT_SHADOW_DIR_CASCADES]           = 1,
+    [R3D_HINT_SHADOW_DIR_WIDE_TAPS]          = 32,   // local patch 44
 };
 
 // ========================================
@@ -109,6 +110,9 @@ void R3D_SetHint(R3D_Hint hint, int value)
         break;
     case R3D_HINT_SHADOW_DIR_CASCADES:
         value = R3D_CLAMP(value, 1, R3D_LIGHT_CASCADE_MAX); // local patch 41
+        break;
+    case R3D_HINT_SHADOW_DIR_WIDE_TAPS:
+        value = value <= 8 ? 8 : value <= 16 ? 16 : 32;     // local patch 44: the disks light.glsl has
         break;
     case R3D_HINT_COUNT:
         break;

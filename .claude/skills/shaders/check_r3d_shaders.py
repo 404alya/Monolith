@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Validate R3D's own shaders (submodules/r3d/shaders) with glslangValidator.
 
-Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [shader path relative to shaders/ ...]
+Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [--wide-taps 0|16|32] [shader path relative to shaders/ ...]
+       --wide-taps: R3D_SUN_WIDE_TAPS, the define R3D puts into every shader from the hint
+       R3D_HINT_SHADOW_DIR_WIDE_TAPS (R3D patch 44; 0 = the 8-tap filter); not given: undefined,
+       which light.glsl reads as 32. Check all three after a change to the sun's shadow lookup.
        (no path: every .vert / .frag; exit 1 if any fails)
        --es: as a web build compiles them, GLSL ES 3.00 (R3D patch 38): the "#version 330 core"
        line replaced by shaders/generic/es_prelude.glsl, with and without the optional WebGL extensions
@@ -64,6 +67,11 @@ def processed(rel):
 def main(args):
     es = '--es' in args
     args = [a for a in args if a != '--es']
+    hint = []
+    if '--wide-taps' in args:
+        k = args.index('--wide-taps')
+        hint = ['R3D_SUN_WIDE_TAPS ' + args[k + 1]]
+        del args[k:k + 2]
     if args:
         rels = args
     else:
@@ -88,7 +96,7 @@ def main(args):
             for defines, prelude in [(d, p) for d in VARIANTS.get(rel, [[]]) for p in preludes]:
                 body = re.sub(r'(#version[^\n]*\n)',
                               lambda m: (prelude or m.group(1)) + ''.join('#define %s\n' % (lights if d == 'LIGHTS' else d)
-                                                             for d in limits + defines), code, count=1)
+                                                             for d in limits + hint + defines), code, count=1)
                 out = os.path.join(tmp, 'shader.' + ext)
                 with open(out, 'w') as f:
                     f.write(body)

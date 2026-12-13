@@ -51,6 +51,13 @@ typedef enum R3D_Hint {
      * are R3D_HINT_SHADOW_DIR_SIZE px, as before). Read at R3D_Init(). Default: 1
      */
     R3D_HINT_SHADOW_DIR_CASCADES,
+    /**
+     * Most PCF taps of a sun cascade whose radius is wide in its own texels: 8, 16 or 32 (local
+     * monolith patch 44). A cascade whose PCF radius is over 3 texels of its layer takes this many
+     * taps from a Vogel disk; 8 keeps the plain 8-tap filter everywhere. Other values round up to
+     * 8, 16 or 32. Read at R3D_Init() (it becomes a define of every shader). Default: 32
+     */
+    R3D_HINT_SHADOW_DIR_WIDE_TAPS,
     R3D_HINT_COUNT,                         ///< Sentinel, not a valid hint
 } R3D_Hint;
 

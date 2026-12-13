@@ -192,6 +192,7 @@ typedef struct {
     int shadowSize;
     int shadowCascades;                 // 1..4, an R3D init hint like shadowSize
     int fileShadowSize;                 // shadow.size as the map gives it (before any override)
+    int shadowTaps;                     // 8, 16, 32: MS_LoadOptions.shadowTaps (not a map key), an R3D init hint
 } SunDef;
 
 enum { SKY_PROCEDURAL, SKY_COLOR, SKY_PANORAMA };
@@ -10129,6 +10130,10 @@ static bool FinishParse(SceneData *d, const MS_LoadOptions *opt)
     SunDef *sun = &d->env.sun;
     sun->fileShadowSize = sun->shadowSize;
     if (opt->shadowSizeOverride > 0) sun->shadowSize = opt->shadowSizeOverride;
+    if (opt->shadowCascadesOverride > 0)
+        sun->shadowCascades = opt->shadowCascadesOverride > SUN_CASCADE_MAX ? SUN_CASCADE_MAX : opt->shadowCascadesOverride;
+    // (rounded up to the disks R3D has, as its hint does)
+    sun->shadowTaps = opt->shadowTaps <= 0 ? 32 : opt->shadowTaps <= 8 ? 8 : opt->shadowTaps <= 16 ? 16 : 32;
     if (opt->shadowRangeOverride > 0.0f) sun->range = opt->shadowRangeOverride;
     d->sunLight = R3D_CreateDirLight(sun->direction, sun->color, sun->energy);
     d->sunLight.specular = sun->specular;
@@ -13478,7 +13483,7 @@ static void Publish(MS_Scene *s, SceneData *d)
     const SunDef *sun = &d->env.sun;
     s->sun = (MS_Sun){
         sun->enabled, sun->shadow, d->sunLight, sun->softness, sun->depthBias, sun->slopeBias, sun->shadowSize,
-        sun->shadowCascades
+        sun->shadowCascades, sun->shadowTaps
     };
     s->hasSpawn = d->hasSpawn;
     s->spawnFeet = d->spawnFeet;
@@ -14901,6 +14906,7 @@ void MS_SetInitHints(const MS_Scene *s)
     R3D_SetHint(R3D_HINT_SHADOW_DIR_SIZE, s->sun.shadowSize);
 #ifdef MS_PATCHED_R3D
     R3D_SetHint(R3D_HINT_SHADOW_DIR_CASCADES, s->sun.shadowCascades);
+    R3D_SetHint(R3D_HINT_SHADOW_DIR_WIDE_TAPS, s->sun.shadowTaps);     // (R3D patch 44)
 #endif
 }
 
@@ -18704,7 +18710,10 @@ void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
 // docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the detail distance,
 // on in every preset); high trades SSAO + SSIL for the baked
 // occlusion volume and bakes the fog's sun visibility; medium also halves the fog march steps
-// with a 4096 shadow map; low has no AO, bloom or SSR and a 2048 shadow map. Every preset
+// with a 4096 shadow map; low has no AO, bloom or SSR and a 2048 shadow map. The sun's
+// cascades and wide-edge taps scale too (R3D patch 44, measured 2026-12-13): ultra the map's
+// cascades and 32 taps, high 3 cascades and 16 taps, medium 2 and 16, low 2 and 8 (one map would bring back
+// the penumbra stripes near the camera for ~3 % of low's GPU time: the developer's choice). Every preset
 // renders at full resolution: the render scale is never a preset's trade (the developer's
 // choice, 2026-11-15), only a manual setting.
 
@@ -18712,7 +18721,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
 {
     MS_Quality q = {
         .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .antiAliasing = R3D_ANTI_ALIASING_MODE_FXAA,
-        .sunShadow = true, .shadowMode = MS_SHADOW_TILES,
+        .sunShadow = true, .shadowTaps = 32, .shadowMode = MS_SHADOW_TILES,
         .ao = MS_AO_FULL,
         .volumetricFog = true, .fogStepScale = 1.0f, .fogLengthScale = 1.0f, .fogCacheSub = 2, .distanceFog = true,
         .bloom = true, .bloomIntensityScale = 1.0f,
@@ -18726,6 +18735,8 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.bloom = false;
         q.ssr = -1;                 // off even where the map has it (~-14% on an integrated GPU)
         q.shadowSize = 2048;
+        q.shadowCascades = 2;       // 8 taps: not one map (its penumbra stripes near the camera)
+        q.shadowTaps = 8;
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
         break;
@@ -18734,6 +18745,8 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.aoVolumeVoxel = 0.5f;
         q.aoVolumeIntensity = 0.6f;
         q.shadowSize = 4096;
+        q.shadowCascades = 2;
+        q.shadowTaps = 16;
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
         break;
@@ -18741,6 +18754,8 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.ao = MS_AO_BAKED;
         q.aoVolumeVoxel = 0.5f;
         q.aoVolumeIntensity = 0.6f;
+        q.shadowCascades = 3;
+        q.shadowTaps = 16;
         q.fogCacheVoxel = 0.5f;
         break;
     default: break;     // ultra, custom
@@ -18773,12 +18788,20 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
 {
 #define EQ(f) (a->f == b->f)
     return EQ(renderScale) && EQ(upscale) && EQ(antiAliasing) && EQ(sunShadow) && EQ(shadowSize) &&
+           EQ(shadowCascades) && EQ(shadowTaps) &&
            EQ(shadowRange) && EQ(shadowSoftness) && EQ(shadowMode) && EQ(ao) && EQ(aoVolumeVoxel) &&
            EQ(aoVolumeIntensity) && EQ(ssaoSamples) && EQ(ssilSamples) && EQ(ssaoRadius) && EQ(ssaoIntensity) &&
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
            EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(detailDistance);
 #undef EQ
+}
+
+void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt)
+{
+    opt->shadowSizeOverride = q->shadowSize;
+    opt->shadowCascadesOverride = q->shadowCascades;
+    opt->shadowTaps = q->shadowTaps;
 }
 
 MS_QualityLevel MS_QualityMatch(const MS_Quality *q)

@@ -336,8 +336,9 @@ int main(int argc, char **argv)
     }
 
     // Read the package once without the GPU: errors show before a window opens, and the sun's
-    // shadow map size (an R3D init hint) is set before R3D_Init
-    MS_LoadOptions load = { .noGpu = true, .shadowSizeOverride = v->quality.shadowSize };   // (0: the map's)
+    // shadow map size, cascades and taps (R3D init hints) are set before R3D_Init
+    MS_LoadOptions load = { .noGpu = true };
+    MS_QualityLoadOptions(&v->quality, &load);
     MS_Scene *peek = MS_Load(package, &load);
     if (!peek) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }
     int variation = variationArg ? ResolveVariation(peek, variationArg) : 0;

@@ -299,7 +299,9 @@ typedef struct {
     R3D_Light light;            // light.direction = direction the light travels; light.range = shadow distance
     float softness, depthBias, slopeBias;
     int shadowSize;             // px (env shadow.size, or MS_LoadOptions.shadowSizeOverride)
-    int shadowCascades;         // 1..4 (env shadow.cascades, read at R3D init like shadowSize); 1 = one shadow map
+    int shadowCascades;         // 1..4 (env shadow.cascades or MS_LoadOptions.shadowCascadesOverride, read at R3D
+                                // init like shadowSize); 1 = one shadow map
+    int shadowTaps;             // 8, 16 or 32: PCF taps of a cascade whose edge is wide (MS_LoadOptions.shadowTaps)
 } MS_Sun;
 
 // A variation of the map (`variation <n> "<name>"`; monolith's docs/variations.md): another look of
@@ -504,6 +506,10 @@ typedef struct {
                             // unknown (zero box, loaded = false), so model bounds, colliders and
                             // origin bottom/center shifts are not final.
     int shadowSizeOverride; // > 0: overrides env shadow.size
+    int shadowCascadesOverride; // 1..4: overrides env shadow.cascades (0 = the map's)
+    int shadowTaps;         // 8, 16 or 32: the most PCF taps of a sun cascade whose soft edge is wide in its
+                            // own texels (an R3D init hint, not a map key; 0 = 32). MS_QualityLoadOptions
+                            // sets these three from an MS_Quality
     float shadowRangeOverride;  // > 0: overrides sun.range
     int variation;          // the map's variation the scene starts in (0 = the map as written); one
                             // the map doesn't have fails the load
@@ -529,7 +535,8 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt);
 void MS_Unload(MS_Scene *scene);
 
 // R3D hints that only take effect before R3D_Init (today: the sun's shadow map size, from
-// env shadow.size or MS_LoadOptions.shadowSizeOverride, and its cascade count, env shadow.cascades).
+// env shadow.size or MS_LoadOptions.shadowSizeOverride, its cascade count, env shadow.cascades or
+// MS_LoadOptions.shadowCascadesOverride, and the taps of a wide cascade, MS_LoadOptions.shadowTaps).
 // Call it after InitWindow (R3D_SetHint queries GL) and before R3D_Init, e.g. with a noGpu scene.
 void MS_SetInitHints(const MS_Scene *scene);
 
@@ -814,13 +821,14 @@ void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
 // detailDistance 1; 0 draws them), and an effect the map turns off stays off. Lower presets
 // scale the cost down:
 //     MS_Quality q = MS_QualityPreset(MS_QUALITY_MEDIUM);
-//     MS_LoadOptions opt = { .shadowSizeOverride = q.shadowSize };  // the shadow map size is an
-//     ... peek with opt + .noGpu, MS_SetInitHints(peek), R3D_Init, MS_InitRenderer ...  // init hint
+//     MS_LoadOptions opt = { 0 };
+//     MS_QualityLoadOptions(&q, &opt);             // shadow size, cascades, taps: R3D init hints
+//     ... peek with opt + .noGpu, MS_SetInitHints(peek), R3D_Init, MS_InitRenderer ...
 //     MS_Scene *scene = MS_Load(path, &opt);
 //     MS_ApplyEnvironment(scene);
 //     MS_ApplyQuality(scene, &q);                  // right after every MS_ApplyEnvironment
 //     MS_ApplyRenderResolution(scene, w, h);
-// Changing shadowSize or shadowCascades later needs R3D_Close / R3D_Init (and a new MS_Load);
+// Changing shadowSize, shadowCascades or shadowTaps later needs R3D_Close / R3D_Init (and a new MS_Load);
 // everything else applies live with MS_ApplyEnvironment + MS_ApplyQuality + MS_ApplyRenderResolution.
 
 typedef enum { MS_QUALITY_LOW = 0, MS_QUALITY_MEDIUM, MS_QUALITY_HIGH, MS_QUALITY_ULTRA, MS_QUALITY_CUSTOM } MS_QualityLevel;
@@ -842,6 +850,10 @@ typedef struct {
     // Sun shadow
     bool sunShadow;
     int shadowSize;                 // px, 0 = the map's shadow.size (an R3D init hint, see above)
+    int shadowCascades;             // 1..4, 0 = the map's shadow.cascades (an R3D init hint): fewer cascades
+                                    // cost less per pixel, near shadows get coarser
+    int shadowTaps;                 // 8, 16 or 32 (0 = 32): the PCF taps of a cascade whose soft edge is
+                                    // wide in its texels (an R3D init hint); fewer cost less, edges grainier
     float shadowRange;              // m, 0 = the map's sun.range
     float shadowSoftness;           // 0 = the map's sun.softness
     MS_ShadowMode shadowMode;
@@ -879,12 +891,15 @@ bool MS_QualityFromName(const char *name, MS_QualityLevel *level);
 // The preset q equals field by field, else MS_QUALITY_CUSTOM
 MS_QualityLevel MS_QualityMatch(const MS_Quality *q);
 bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b);
+// Puts q's R3D init hints into opt (shadowSizeOverride, shadowCascadesOverride, shadowTaps): pass opt
+// to the peek load before MS_SetInitHints / R3D_Init and to the real load
+void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt);
 
 // Applies q: the render settings (renderScale, upscale, sun shadow, shadow mode, fog cache,
 // AO volume, pre-pass), R3D's anti-aliasing mode, and the environment part on
 // top of R3D_GetEnvironment(). Call it right after MS_ApplyEnvironment (it scales the map's
 // values, so applying it twice would scale twice), then MS_ApplyRenderResolution.
-// q->shadowSize is not applied here (init hint: MS_LoadOptions.shadowSizeOverride).
+// q->shadowSize, shadowCascades and shadowTaps are not applied here (init hints: MS_QualityLoadOptions).
 void MS_ApplyQuality(MS_Scene *scene, const MS_Quality *q);
 
 // R3D's internal resolution for an output of outW x outH pixels (the window, or the target

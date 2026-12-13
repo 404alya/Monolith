@@ -219,6 +219,18 @@ static void set_custom_samplers(GLuint id, r3d_shader_custom_t* custom);
 // SHADER COMPLING / LINKING FUNCTIONS
 // ========================================
 
+// Local patch 44: the defines every shader gets after its #version line, from init hints:
+// R3D_SUN_WIDE_TAPS, the taps of a wide sun cascade (R3D_HINT_SHADOW_DIR_WIDE_TAPS; 0 for 8:
+// the plain filter, include/wrap/light.glsl)
+static const char* hint_defines(void)
+{
+    switch (R3D_HINT(R3D_HINT_SHADOW_DIR_WIDE_TAPS)) {
+    case 8:  return "\n#define R3D_SUN_WIDE_TAPS 0";
+    case 16: return "\n#define R3D_SUN_WIDE_TAPS 16";
+    default: return "\n#define R3D_SUN_WIDE_TAPS 32";
+    }
+}
+
 static GLuint compile_shader(const char* source, GLenum shaderType)
 {
     GLuint shader = glCreateShader(shaderType);
@@ -232,15 +244,20 @@ static GLuint compile_shader(const char* source, GLenum shaderType)
     // Local patch 38: the shaders are written for "#version 330 core"; WebGL gets the ES
     // prelude (shaders/generic/es_prelude.glsl) in place of that line
     const char* body = strchr(source, '\n');
-    const char* sources[4] = {
+    const char* sources[5] = {
         ES_PRELUDE_GLSL,
         r3d_driver_check_ext("GL_EXT_depth_clamp") ? "" : "\n#define R3D_NO_DEPTH_CLAMP",
         r3d_driver_check_ext("GL_WEBGL_blend_func_extended") ? "\n#define R3D_DUAL_SOURCE" : "",
+        hint_defines(),     // (local patch 44)
         body ? body : ""
     };
-    glShaderSource(shader, 4, sources, NULL);
+    glShaderSource(shader, 5, sources, NULL);
 #else
-    glShaderSource(shader, 1, &source, NULL);
+    // Local patch 44: the hint defines go right after the #version line (it must come first)
+    const char* body = strchr(source, '\n');
+    const char* sources[3] = { source, hint_defines(), body ? body : "" };
+    const GLint lengths[3] = { body ? (GLint)(body - source) : (GLint)strlen(source), -1, -1 };
+    glShaderSource(shader, 3, sources, lengths);
 #endif
     glCompileShader(shader);
 

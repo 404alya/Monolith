@@ -63,9 +63,15 @@ const vec2 VOGEL_DISK[8] = vec2[8](
 // radius in metres, so a near cascade's is ~12 texels) takes L_SUN_WIDE_TAPS taps from a
 // larger Vogel disk: 8 taps that far apart leave the texel steps and the per-pixel rotation's
 // cross-hatch in the penumbra. 32 (the developer's choice, 2026-12-12) or 16 (half the cost,
-// some grain left); 0 = off (the fog march: its many steps average the taps).
+// some grain left); 0 = off (the fog march: its many steps average the taps). Patch 44: R3D
+// defines R3D_SUN_WIDE_TAPS in every shader from R3D_HINT_SHADOW_DIR_WIDE_TAPS (the quality
+// presets choose it); a shader that defines L_SUN_WIDE_TAPS itself keeps its own.
 #ifndef L_SUN_WIDE_TAPS
+#ifdef R3D_SUN_WIDE_TAPS
+#define L_SUN_WIDE_TAPS R3D_SUN_WIDE_TAPS
+#else
 #define L_SUN_WIDE_TAPS 32
+#endif
 #endif
 #define SHADOW_WIDE_TEXELS 3.0      // radii (texels of the layer) above this take the wide disk
 
@@ -150,6 +156,14 @@ float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float so
     ivec2 last = ivec2(textureSize(uShadowDirTex, 0).xy) - 1;
     ivec2 t0 = clamp(ivec2(floor(center - radius)), ivec2(0), last) / TILE_SIZE;
     ivec2 t1 = clamp(ivec2(floor(center + radius)) + 1, ivec2(0), last) / TILE_SIZE;
+    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
+#if L_SUN_WIDE_TAPS > 0
+    // Local patch 44: a footprint wider than 2 x 2 tiles can't take the early-out: return before
+    // the four fetches (a wide cascade's radius often spans more; the result is the same). Only
+    // with the wide disk: without it (the fog march, 8 taps) the footprint is almost always
+    // covered, and this branch ahead of the fetches cost the march ~5 % (GTX 1660 Ti, 2026-12-13)
+    if (!covered) return 0.0;
+#endif
 
     vec2 a = texelFetch(uShadowDirMinMaxTex, ivec3(t0.x, t0.y, layer), 0).rg;
     vec2 b = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, t0.y, layer), 0).rg;
@@ -160,8 +174,6 @@ float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float so
 
     const float EPS = 2.0 / 65535.0;
     float ref = clamp(compareDepth, 0.0, 1.0);
-    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
-
     if (covered && ref <= dMin - EPS) { done = true; return 1.0; }
     if (covered && ref > dMax + EPS) { done = true; return 0.0; }
 #endif

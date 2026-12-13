@@ -171,17 +171,18 @@ static void ApplyEnvironment(const EffectState *fx)
     MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
 }
 
-// Shadow map size is an R3D init hint: a new size closes and re-initialises R3D and loads the
-// map again (~1 s). Returns 0: restarted; 1: not restarted, nothing changed (the map on disk
-// doesn't load: why in MS_LastError()); 2: R3D was closed but the map then failed to load (why in
-// MS_LastError(); the editor has to quit). The caller reports it (its log and the settings panel).
-static unsigned char RestartRenderer(MS_LoadOptions *opt, int shadowSize)
+// The sun's shadow map size, cascades and wide-edge taps are R3D init hints: a new value closes and
+// re-initialises R3D and loads the map again (~1 s). Returns 0: restarted; 1: not restarted, nothing
+// changed (the map on disk doesn't load: why in MS_LastError()); 2: R3D was closed but the map then
+// failed to load (why in MS_LastError(); the editor has to quit). The caller reports it (its log and
+// the settings panel).
+static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
 {
     char path[MS_PATH_MAX];
     snprintf(path, sizeof(path), "%s", scene->path);
     MS_LoadOptions peekOpt = *opt;
     peekOpt.noGpu = true;
-    peekOpt.shadowSizeOverride = shadowSize;
+    MS_QualityLoadOptions(q, &peekOpt);
     MS_Scene *peek = MS_Load(path, &peekOpt);
     if (!peek) return 1;
     MS_Unload(scene);
@@ -192,7 +193,7 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, int shadowSize)
     R3D_Init(GetScreenWidth(), GetScreenHeight());
     R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);
     MS_InitRenderer();
-    opt->shadowSizeOverride = shadowSize;
+    MS_QualityLoadOptions(q, opt);
     opt->noGpu = false;
     scene = MS_Load(path, opt);
     if (!scene) return 2;
@@ -825,6 +826,8 @@ static int Run(int argc, char **argv)
     int startView = 0;
     int shadowSize = 0;         // --shadow; 0 = not given (the map's env shadow.size / sun.range)
     float shadowRange = 0.0f;
+    int shadowCascades = 0;     // --shadow-cascades; 0 = not given
+    int shadowTaps = 0;         // --shadow-taps; 0 = not given
     bool bench = false;
     bool headless = false;      // --bench without a visible window
     int benchWindowSamples = -1;    // --bench-window <samples>; -1 = off
@@ -1314,6 +1317,19 @@ static int Run(int argc, char **argv)
             shadowRange = Clamp(shadowRange, 10.0f, 2000.0f);
             i += 2;
         }
+        else if (strcmp(a, "--shadow-cascades") == 0) {
+            NEED(1);
+            INT(1, shadowCascades);
+            shadowCascades = shadowCascades < 1 ? 1 : shadowCascades > 4 ? 4 : shadowCascades;
+            i += 1;
+        }
+        else if (strcmp(a, "--shadow-taps") == 0) {
+            // (8, 16 or 32: other values round up, as the R3D hint does)
+            NEED(1);
+            INT(1, shadowTaps);
+            shadowTaps = shadowTaps <= 8 ? 8 : shadowTaps <= 16 ? 16 : 32;
+            i += 1;
+        }
         else if (strcmp(a, "--pos") == 0) {
             // (finite and bounded: the sun shadow tiles key on the camera position as integers)
             NEED(3);
@@ -1501,6 +1517,8 @@ static int Run(int argc, char **argv)
     if (aoVolumeVoxel >= 0.0f) { gfx.q.aoVolumeVoxel = aoVolumeVoxel; gfx.q.aoVolumeIntensity = aoVolumeVoxel > 0.0f ? aoVolumeIntensity : 0.0f; }
     if (bloomMode) gfx.q.bloom = strcmp(bloomMode, "on") == 0;
     if (shadowSize > 0) { gfx.q.shadowSize = shadowSize; gfx.q.shadowRange = shadowRange; }
+    if (shadowCascades > 0) gfx.q.shadowCascades = shadowCascades;
+    if (shadowTaps > 0) gfx.q.shadowTaps = shadowTaps;
     if (shadowMode >= 0) gfx.q.shadowMode = (MS_ShadowMode)shadowMode;
     if (fogCacheVoxel >= 0.0f) { gfx.q.fogCacheVoxel = fogCacheVoxel; gfx.q.fogCacheSub = fogCacheSub; }
     if (noPrepass) gfx.q.depthPrepass = false;
@@ -1555,8 +1573,9 @@ static int Run(int argc, char **argv)
             return ExportScene(NULL, mainHeap.exports, mainHeap.exportCount, true) == 0 ? 0 : 1;
         }
     }
-    // (shadow size: an init hint, so a load option; the range is applied by MS_ApplyQuality)
-    MS_LoadOptions loadOpt = { .noGpu = true, .shadowSizeOverride = gfx.q.shadowSize };
+    // (shadow size, cascades, taps: init hints, so load options; the range is applied by MS_ApplyQuality)
+    MS_LoadOptions loadOpt = { .noGpu = true };
+    MS_QualityLoadOptions(&gfx.q, &loadOpt);
     // Variations: the editor builds a variation's set at its first switch (docs/variations.md 7); every
     // other run prebuilds, unless --variation-build says otherwise
     loadOpt.variationBuild = variationBuild >= 0 ? (MS_VariationBuild)variationBuild
@@ -1856,7 +1875,9 @@ static int Run(int argc, char **argv)
     // scale; --ao / --bloom / --render-scale / ... are part of them), --fx, the 1-6 toggles
     EffectState effects = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount };
     ApplyEnvironment(&effects);
-    int appliedShadowSize = gfx.q.shadowSize;   // the renderer restarts when the panel changes it
+    // The renderer restarts when the panel changes one of these (R3D init hints)
+    int appliedShadowSize = gfx.q.shadowSize;
+    int appliedShadowCascades = gfx.q.shadowCascades, appliedShadowTaps = gfx.q.shadowTaps;
     bool appliedVsync = gfx.vsync;
     int appliedFps = gfx.fpsCap;
 
@@ -2168,20 +2189,26 @@ static int Run(int argc, char **argv)
         }
         if (applyNow) {
             bool restartTried = false;      // (then the restart's result is the panel's status)
-            if (gfx.q.shadowSize != appliedShadowSize) {
+            if (gfx.q.shadowSize != appliedShadowSize || gfx.q.shadowCascades != appliedShadowCascades ||
+                gfx.q.shadowTaps != appliedShadowTaps) {
                 restartTried = true;
                 loadOpt.variation = MS_GetVariation(scene);    // (the variation on screen: a view setting)
-                unsigned char r = RestartRenderer(&loadOpt, gfx.q.shadowSize);
+                unsigned char r = RestartRenderer(&loadOpt, &gfx.q);
                 if (r == 2) {               // R3D closed, the map failed to load: quit
                     fprintf(stderr, "monolith: renderer restart failed: %s\n", MS_LastError());
                     exitStatus = 1;
                     break;
                 }
                 // (formatted now: the syncs below may replace the last error)
-                char *text = r == 0 ? MonoStrf("renderer restarted: sun shadow map %d px", R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE))
+                char *text = r == 0 ? MonoStrf("renderer restarted: sun shadow map %d px, %d cascade(s), %d taps",
+                                               R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE),
+                                               R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES),
+                                               R3D_GetHint(R3D_HINT_SHADOW_DIR_WIDE_TAPS))
                                     : MonoStrf("renderer not restarted: %s", MS_LastError());
                 if (r == 0) {               // restarted
                     appliedShadowSize = gfx.q.shadowSize;
+                    appliedShadowCascades = gfx.q.shadowCascades;
+                    appliedShadowTaps = gfx.q.shadowTaps;
                     designer.version = (unsigned int)-1;   // remap the selection by its keys
                     inspector.scene = NULL;                 // a new scene: the inspector's filter again
                     idPanel.scene = NULL;                   // (and the id panel's rows)
@@ -2191,7 +2218,11 @@ static int Run(int argc, char **argv)
                     DrawModeBeforeSync(&drawMode);          // (the paint atlases, for the working copy)
                     EditModeSync(&edit, &designer, true);  // (the working copy goes live again)
                     DrawModeSync(&drawMode, &edit, true);
-                } else gfx.q.shadowSize = appliedShadowSize;   // 1: the map on disk is broken: keep the old one
+                } else {                    // 1: the map on disk is broken: keep the old values
+                    gfx.q.shadowSize = appliedShadowSize;
+                    gfx.q.shadowCascades = appliedShadowCascades;
+                    gfx.q.shadowTaps = appliedShadowTaps;
+                }
                 TraceLog(LOG_INFO, "monolith: %s", text ? text : "out of memory");
                 PanelStatusf(&panel, 5.0f, "%s", text ? text : "out of memory");
                 free(text);
