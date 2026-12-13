@@ -508,7 +508,7 @@ typedef struct {
     int shadowSizeOverride; // > 0: overrides env shadow.size
     int shadowCascadesOverride; // 1..4: overrides env shadow.cascades (0 = the map's)
     int shadowTaps;         // 8, 16 or 32: the most PCF taps of a sun cascade whose soft edge is wide in its
-                            // own texels (an R3D init hint, not a map key; 0 = 32). MS_QualityLoadOptions
+                            // own texels (an R3D init hint, not a map key; 0 = 16). MS_QualityLoadOptions
                             // sets these three from an MS_Quality
     float shadowRangeOverride;  // > 0: overrides sun.range
     int variation;          // the map's variation the scene starts in (0 = the map as written); one
@@ -852,7 +852,7 @@ typedef struct {
     int shadowSize;                 // px, 0 = the map's shadow.size (an R3D init hint, see above)
     int shadowCascades;             // 1..4, 0 = the map's shadow.cascades (an R3D init hint): fewer cascades
                                     // cost less per pixel, near shadows get coarser
-    int shadowTaps;                 // 8, 16 or 32 (0 = 32): the PCF taps of a cascade whose soft edge is
+    int shadowTaps;                 // 8, 16 or 32 (0 = 16): the PCF taps of a cascade whose soft edge is
                                     // wide in its texels (an R3D init hint); fewer cost less, edges grainier
     float shadowRange;              // m, 0 = the map's sun.range
     float shadowSoftness;           // 0 = the map's sun.softness

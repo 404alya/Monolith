@@ -253,11 +253,14 @@ static GLuint compile_shader(const char* source, GLenum shaderType)
     };
     glShaderSource(shader, 5, sources, NULL);
 #else
-    // Local patch 44: the hint defines go right after the #version line (it must come first)
+    // Local patch 44: the hint defines go right after the #version line (it must come first).
+    // Local patch 47: so does the fine-derivative extension (the sun shadow's quad mean needs
+    // dFdxFine; a driver without it only warns, and light.glsl falls back to dFdx; R3D_DERIVATIVE_CONTROL
+    // says the line is there, so a checker that compiles the file alone takes dFdx too)
     const char* body = strchr(source, '\n');
-    const char* sources[3] = { source, hint_defines(), body ? body : "" };
-    const GLint lengths[3] = { body ? (GLint)(body - source) : (GLint)strlen(source), -1, -1 };
-    glShaderSource(shader, 3, sources, lengths);
+    const char* sources[4] = { source, "\n#extension GL_ARB_derivative_control : enable\n#define R3D_DERIVATIVE_CONTROL", hint_defines(), body ? body : "" };
+    const GLint lengths[4] = { body ? (GLint)(body - source) : (GLint)strlen(source), -1, -1, -1 };
+    glShaderSource(shader, 4, sources, lengths);
 #endif
     glCompileShader(shader);
 

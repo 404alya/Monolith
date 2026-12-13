@@ -127,11 +127,15 @@ float WorldOcclusion(vec3 P, vec3 N)
 // Sun (local patch 25)
 // ================================
 
-// The directional path of lighting.frag, unchanged (its own NoV, the unmodified ORM)
-void SunLight(vec3 P, vec3 N, vec3 albedo, vec4 orm, out vec3 diffOut, out vec3 specOut)
+// The directional path of lighting.frag, unchanged (its own NoV, the unmodified ORM). Local
+// patch 47: the shadow is returned apart (shadowValid 1 where it was looked up), unapplied,
+// for main() to take its quad mean in uniform control flow
+void SunLight(vec3 P, vec3 N, vec3 albedo, vec4 orm, out vec3 diffOut, out vec3 specOut, out float shadowOut, out float shadowValid)
 {
     diffOut = vec3(0.0);
     specOut = vec3(0.0);
+    shadowOut = 1.0;
+    shadowValid = 0.0;
 
     if (any(lessThan(P, uLight.clipMin)) || any(greaterThan(P, uLight.clipMax))) return;
 
@@ -154,16 +158,16 @@ void SunLight(vec3 P, vec3 N, vec3 albedo, vec4 orm, out vec3 diffOut, out vec3 
     vec3 spec = L_Specular(F0, orm.g, NoV, NoL, NoH, LoH);
     spec *= lightColE * uLight.specular;
 
-    float shadow = 1.0;
     if (uLight.shadowLayer >= 0 && uLight.shadowOpacity != 0.0)
     {
         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
         float eyeDist = length(P - uView.position);
-        shadow *= L_SampleShadowDir(uLight, P, eyeDist, eyeDist, NoL, diskRot);
+        shadowOut = L_SampleShadowDir(uLight, P, eyeDist, eyeDist, NoL, diskRot);
+        shadowValid = 1.0;
     }
 
-    diffOut = diff * shadow;
-    specOut = spec * shadow;
+    diffOut = diff;
+    specOut = spec;
 }
 
 // ================================
@@ -187,7 +191,14 @@ void main()
     vec3 kD = albedo * (1.0 - orm.z);
 
     vec3 sunDiff = vec3(0.0), sunSpec = vec3(0.0);
-    if (uSunEnabled) SunLight(P, N, albedo, orm, sunDiff, sunSpec);   // before the AO changes orm
+    if (uSunEnabled)    // (a uniform: the quad mean below runs in uniform control flow)
+    {
+        float sunShadow, sunShadowValid;
+        SunLight(P, N, albedo, orm, sunDiff, sunSpec, sunShadow, sunShadowValid);   // before the AO changes orm
+        sunShadow = L_ShadowQuadMean(sunShadow, sunShadowValid, length(P - uView.position), N);
+        sunDiff *= sunShadow;
+        sunSpec *= sunShadow;
+    }
 
     vec4 io = vec4(0.0, 0.0, 0.0, 1.0);
     if (uSsil.enabled || uSsao.enabled || uSsgi.enabled)

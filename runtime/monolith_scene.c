@@ -10132,8 +10132,9 @@ static bool FinishParse(SceneData *d, const MS_LoadOptions *opt)
     if (opt->shadowSizeOverride > 0) sun->shadowSize = opt->shadowSizeOverride;
     if (opt->shadowCascadesOverride > 0)
         sun->shadowCascades = opt->shadowCascadesOverride > SUN_CASCADE_MAX ? SUN_CASCADE_MAX : opt->shadowCascadesOverride;
-    // (rounded up to the disks R3D has, as its hint does)
-    sun->shadowTaps = opt->shadowTaps <= 0 ? 32 : opt->shadowTaps <= 8 ? 8 : opt->shadowTaps <= 16 ? 16 : 32;
+    // (rounded up to the disks R3D has, as its hint does; unset: 16, as ultra, since R3D patch 47's quad mean
+    // makes 16 taps as smooth as 32 were)
+    sun->shadowTaps = opt->shadowTaps <= 0 ? 16 : opt->shadowTaps <= 8 ? 8 : opt->shadowTaps <= 16 ? 16 : 32;
     if (opt->shadowRangeOverride > 0.0f) sun->range = opt->shadowRangeOverride;
     d->sunLight = R3D_CreateDirLight(sun->direction, sun->color, sun->energy);
     d->sunLight.specular = sun->specular;
@@ -18721,7 +18722,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
 {
     MS_Quality q = {
         .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .antiAliasing = R3D_ANTI_ALIASING_MODE_FXAA,
-        .sunShadow = true, .shadowTaps = 32, .shadowMode = MS_SHADOW_TILES,
+        .sunShadow = true, .shadowTaps = 16, .shadowMode = MS_SHADOW_TILES,     // 16: R3D patch 47
         .ao = MS_AO_FULL,
         .volumetricFog = true, .fogStepScale = 1.0f, .fogLengthScale = 1.0f, .fogCacheSub = 2, .distanceFog = true,
         .bloom = true, .bloomIntensityScale = 1.0f,

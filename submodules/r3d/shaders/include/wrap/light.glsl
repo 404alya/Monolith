@@ -131,6 +131,46 @@ const vec2 VOGEL_WIDE[32] = vec2[32](
 );
 #endif
 
+// Local patch 47: fine derivatives where the driver has them: a coarse dFdx is the same for
+// both rows of a 2x2 quad, which would hand a pixel the other row's neighbour
+#if defined(GL_ARB_derivative_control) && defined(R3D_DERIVATIVE_CONTROL)
+#define L_DFDX dFdxFine
+#define L_DFDY dFdyFine
+#else
+#define L_DFDX dFdx
+#define L_DFDY dFdy
+#endif
+
+// Local patch 47: the mean of a pixel's sun shadow with the other three pixels of its 2x2
+// quad, read through the derivatives (no extra lookups; the diagonal one through the mixed
+// derivative dFdx(dFdy(v)) = v11 - v01 - v10 + v00). Each pixel rotates its taps by its own
+// noise, so the quad's four pixels together hold four times the taps: the cross-hatch of a few
+// taps over a wide radius fades without TAA. A neighbour counts only where it took the lookup too (valid) and
+// lies on the same surface (eye distance and normal close; the diagonal one only where both
+// edge neighbours do). Call it in uniform control flow, after every branch that sets v has closed.
+float L_ShadowQuadMean(float v, float valid, float eyeDist, vec3 N)
+{
+    vec2 sgn = vec2(1.0) - 2.0 * mod(floor(gl_FragCoord.xy), 2.0);   // +1: the neighbour is at +1
+    float sxy = sgn.x * sgn.y;
+
+    float dvx = L_DFDX(v), dvy = L_DFDY(v), dvxy = L_DFDX(L_DFDY(v));
+    float dax = L_DFDX(valid), day = L_DFDY(valid), daxy = L_DFDX(L_DFDY(valid));
+    float dex = L_DFDX(eyeDist), dey = L_DFDY(eyeDist), dexy = L_DFDX(L_DFDY(eyeDist));
+    vec3 nx = L_DFDX(N), ny = L_DFDY(N);
+
+    float tol = 0.03 * eyeDist + 0.02;
+    float wx = step(0.5, valid + sgn.x * dax) * step(abs(dex), tol) * step(dot(nx, nx), 0.01);
+    float wy = step(0.5, valid + sgn.y * day) * step(abs(dey), tol) * step(dot(ny, ny), 0.01);
+    float wd = wx * wy * step(0.5, valid + sgn.x * dax + sgn.y * day + sxy * daxy)
+             * step(abs(sgn.x * dex + sgn.y * dey + sxy * dexy), tol);
+
+    // Tent weights (the pixel 4, its edge neighbours 2, the diagonal 1): an equal mean gives
+    // all four pixels one value, and the noise turns into 2x2 blocks
+    wx *= 2.0; wy *= 2.0;
+    float sum = 4.0 * v + wx * (v + sgn.x * dvx) + wy * (v + sgn.y * dvy) + wd * (v + sgn.x * dvx + sgn.y * dvy + sxy * dvxy);
+    return valid > 0.5 ? sum / (4.0 + wx + wy + wd) : v;
+}
+
 mat2 L_ShadowDebandingMatrix(vec2 fragCoord)
 {
     float r = M_TAU * M_HashIGN(fragCoord);

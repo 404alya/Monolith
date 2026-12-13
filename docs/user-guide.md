@@ -316,7 +316,7 @@ The panel has a preset selector, rows for display, shadows, ambient occlusion, f
 
 | Preset | What it trades |
 |---|---|
-| ultra | nothing: the map exactly (its sun cascades, 32 shadow taps) |
+| ultra | nothing: the map exactly (its sun cascades, 16 shadow taps) |
 | high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting, 3 sun cascades with 16 shadow taps |
 | medium | high + half the fog steps, 4096 shadow map, 2 sun cascades |
 | low | no AO, no bloom, no SSR, baked fog with half the steps, 2048 shadow map, 2 sun cascades with 8 shadow taps |
