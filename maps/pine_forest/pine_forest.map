@@ -131,7 +131,7 @@ group "clearing: campfire"
 use "default"
 model "models/campfire.glb" 0 0 0 rot 20 0 0 scale 3.2 origin bottom material.0 "wood" material.1 "iron" material.2 "camp stone"
 use "embers"
-block 0 0 0 0.5 0.12 0.5
+block 0 -0.05 0 0.46 0.19 0.46
 use "default"
 light point 0 1.1 0 color 255 130 50 energy 5 range 18 falloff 1 fogEnergy 0.8 shadow on variant "winter" color 255 112 36 energy 7 range 20 fogEnergy 1
 
