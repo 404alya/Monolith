@@ -87,7 +87,10 @@ float PhaseFunction_Schlick(vec3 w0, vec3 w1)
 // there: distFade by fadeDist; edgeFade is 1 wherever the shadow is weighted. The eye
 // distance is the step's own (local patch 4 and 41: the cascade follows the step, not the
 // surface behind the march).
-float VFog_SunVisibility(vec3 Pws, float fadeDist, mat2 diskRot)
+// Local patch 46: t = the step's distance from the eye along the ray (the march's own distance,
+// which length(Pws - eye) only repeated with rounding); k = the step's cascade, carried along the
+// ray: t only grows, so k only moves outward (a compare per step instead of the full choice)
+float VFog_SunVisibility(vec3 Pws, float fadeDist, float t, inout int k, mat2 diskRot)
 {
     vec3 uvw = (Pws - uFogSunVolMin) * uFogSunVolInvExtent;
     if (uFogSunVolEnabled && all(greaterThanEqual(uvw, uFogSunVolHalfTexel)) && all(lessThanEqual(uvw, 1.0 - uFogSunVolHalfTexel)))
@@ -96,7 +99,9 @@ float VFog_SunVisibility(vec3 Pws, float fadeDist, mat2 diskRot)
         float distFade = smoothstep(uLight.range, uLight.range * 0.75, fadeDist);
         return mix(1.0, shadow, distFade * uLight.shadowOpacity);
     }
-    return L_SampleShadowDir(uLight, Pws, fadeDist, length(Pws - uView.position), 1.0, diskRot);
+    if (uLight.shadowCascades <= 1) return L_SampleShadowDir(uLight, Pws, fadeDist, t, 1.0, diskRot);
+    while (k < uLight.shadowCascades - 1 && t > L_CascadeEnd(uLight, k)) k++;
+    return L_SampleShadowDirCascade(uLight, Pws, fadeDist, t, k, 1.0, diskRot);
 }
 
 // Distance fade of the fog density (local patch 13, see patches.md): 1 up to
@@ -246,10 +251,11 @@ void main()
             // past 0.75 range went fully sunlit at once, a hard line across the haze where
             // the ground crosses that distance. Steps closer than range lie inside the shadow
             // map's fade-free area (static tiles and camera fit alike), so edgeFade stays 1.
+            int k = 0;
             for (float l = 0.0; l < rayDist; l += uVFog.stepSize)
             {
                 float t = tStart + l;
-                float visibility = (hasShadow && t < uLight.range) ? VFog_SunVisibility(marchPos, t, diskRot) : 1.0;
+                float visibility = (hasShadow && t < uLight.range) ? VFog_SunVisibility(marchPos, t, t, k, diskRot) : 1.0;
                 float fade = VFog_DensityFade(t);
 
                 transmittance *= exp(-sigmaT * uVFog.stepSize * fade);
@@ -272,9 +278,10 @@ void main()
             rayDist = 0.0;
         }
 
+        int k = 0;
         for (float l = 0.0; l < rayDist; l += uVFog.stepSize)
         {
-            float visibility = VFog_SunVisibility(marchPos, fragDist, diskRot);
+            float visibility = VFog_SunVisibility(marchPos, fragDist, tStart + l, k, diskRot);
             vec3 Li = LiDir * visibility;
 
             transmittance *= transmittanceStep;
@@ -295,6 +302,7 @@ void main()
     float spotCullCos = uLight.outerCutOff - 1e-3;
     bool spotCull = uLight.type == LIGHT_SPOT && spotCullCos > 0.0;
     bool inSpot = false;
+    int sunCascade = 0;     // (the sun takes the branch above: this loop never runs for it)
 
     for (float l = 0.0; l < rayDist; l += uVFog.stepSize)
     {
@@ -321,7 +329,7 @@ void main()
         {
             switch (uLight.type)
             {
-            case LIGHT_DIR:  visibility *= VFog_SunVisibility(marchPos, fragDist, diskRot); break;
+            case LIGHT_DIR:  visibility *= VFog_SunVisibility(marchPos, fragDist, tStart + l, sunCascade, diskRot); break;
             case LIGHT_SPOT: visibility *= L_SampleShadowSpot(uLight, marchPos, 1.0, diskRot); break;
             case LIGHT_OMNI: visibility *= L_SampleShadowOmni(uLight, marchPos, 1.0, diskRot); break;
             }

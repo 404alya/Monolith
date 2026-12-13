@@ -300,6 +300,19 @@ float L_ShadowDirFade(Light light, vec3 projCoords, float fadeDist, float shadow
     return mix(1.0, shadow, edgeFade * distFade * light.shadowOpacity);
 }
 
+// Cascade k at eyeDist: the number of cascades j (0 .. C-2) whose end is closer than eyeDist
+int L_CascadeIndex(Light light, float eyeDist)
+{
+    int k = 0;
+    for (int j = 0; j < 3; ++j)
+    {
+        if (j <= light.shadowCascades - 2 && eyeDist > light.cascadeEnd[j]) k++;
+    }
+    return k;
+}
+
+float L_SampleShadowDirCascade(Light light, vec3 Pws, float fadeDist, float eyeDist, int k, float NoL, mat2 diskRot);
+
 // Sun shadow at Pws, shared by every caller. fadeDist: the distance of the range fade.
 // eyeDist: the distance from the eye to Pws, which picks the cascade. Cascades are
 // spherical shells around the eye, so the choice doesn't depend on the view direction:
@@ -323,13 +336,13 @@ float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, fl
         return L_ShadowDirFade(light, projCoords, fadeDist, shadow);
     }
 
-    // Cascade k: the number of cascades j (0 .. C-2) whose end is closer than eyeDist
-    int k = 0;
-    for (int j = 0; j < 3; ++j)
-    {
-        if (j <= light.shadowCascades - 2 && eyeDist > light.cascadeEnd[j]) k++;
-    }
+    return L_SampleShadowDirCascade(light, Pws, fadeDist, eyeDist, L_CascadeIndex(light, eyeDist), NoL, diskRot);
+}
 
+// Local patch 46: the cascaded part of L_SampleShadowDir with the cascade k given (shadowCascades > 1),
+// so the fog march can carry k along its ray instead of choosing it at every step
+float L_SampleShadowDirCascade(Light light, vec3 Pws, float fadeDist, float eyeDist, int k, float NoL, mat2 diskRot)
+{
     float compareA;
     vec3 projA = L_CascadeProj(light, k, Pws, NoL, compareA);
     float shadow;
