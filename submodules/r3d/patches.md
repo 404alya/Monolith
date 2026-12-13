@@ -5656,3 +5656,38 @@ Files: `include/r3d/r3d_core.h`, `src/r3d_core.c`, `src/modules/r3d_shader.c`, `
 ```
 
 **Verification** (machine: Intel i5-10400F desktop, GeForce GTX 1660 Ti, driver 620.85.02, Linux 7.3.8). `check_r3d_shaders.py` 62/62 for GLSL 3.30 and ES 3.00, each without the define and with `--wide-taps` 0, 16 and 32; `./build.sh` zero warnings. Against the build before (2e8452f): every viewpoint of every map in `maps/` (26) with the default (ultra) and with `shadow.cascades 1`, 52 shots, byte-identical; the repro view and viewpoint 9 of hysteria-whitespace with the fog off (`--off 1`) byte-identical (the min/max reorder changes nothing). Presets (all 26 viewpoints + the repro view): high and medium differ from before in 0.02 % of the pixels on average (at most 0.20 %, by more than 8 grey levels); low as first written, a single map, 1.5 % on average and 10.8 % in the hysteria-whitespace repro view (the single map's penumbra stripes): the developer chose 2 cascades with 8 taps for low (the stripes gone, a fine grain left; +3 % GPU over one map). Bench (`--bench --headless`, 600 frames per viewpoint, `__GL_SYNC_TO_VBLANK=0`, interleaved pairs with the order alternating, base = 2e8452f), hysteria-whitespace, GPU total / `ambient` pass, mean of 2 rounds: low (one map) 1.652 -> 1.388 ms (**-16.0 %**) / 0.480 -> 0.291 ms (-39 %), with 2 cascades +3.2 % over that (1.476 -> 1.523 ms, 2 rounds), so about -13 % against base; medium 2.216 -> 1.864 ms (**-15.9 %**) / 0.726 -> 0.450 ms (-38 %); high 2.540 -> 2.224 ms (**-12.5 %**) / 0.728 -> 0.471 ms (-35 %); `vfog radiance` -16 / -17 / -7 %. Ultra (3 rounds): hysteria-whitespace -1.2 % GPU (`ambient` -1.9 %, the min/max reorder), monolith +0.1 % (noise; `vfog radiance` 1.495 / 1.497 ms). `build/tools/leakcheck` OK; `./build.sh examples` (and `test`) zero warnings; example 01 renders the same pixels as the editor at every preset; the panel's live restart (`--settings-change shadow_cascades=2`, `shadow_taps=16`, `shadow_taps=8`) equals a run started with the setting; `--dump-boxes` of every map unchanged. Not built here: `--win` and `--web` (no MinGW, no Emscripten on this machine).
+
+## Patch 45: the sun's min/max early-out over 3 x 3 tiles, and per side in the cascade band (2026-12-13)
+
+**Symptom.** With 4 cascades (patch 41) the GPU frame took about +23 % on an Intel HD 5500 (pine_forest, ultra, 600-frame interleaved pairs against 65147c4): `ambient` +56 %, `vfog radiance` +52 %. Screening runs split it: 4 cascades with 8 taps brought `ambient` back to the single map's cost, 2 cascades brought `vfog radiance` back (+5 %) although the cascade selection code is the same, so neither the taps' ALU nor the selection was the cost, but pixels that paid taps they didn't need.
+
+**Cause.** `L_ShadowDirMinMax` covers the PCF footprint with 2 x 2 min/max tiles of 16 texels. Cascade 0's radius in its own texels is ~9 at sun.softness 3 with 4 cascades (patch 42: `sun.softness * (R_ref / R_k) * (M / N)`), + 2 for the filter: a span of ~23 texels, which 2 x 2 tiles cover only about half the time. Every lit or shadowed pixel outside the cover paid all its taps: 32 in the ambient pass (patch 43), 8 per fog step. The single map's ~5-texel radius was always covered. The cascade band took no early-out at all (patch 41: "it would need extra tile fetches"), so its pixels always paid both sides' taps.
+
+**Change** (`shaders/include/wrap/light.glsl` only).
+- `L_ShadowDirMinMax`: `covered` when the tile span is at most 2 on both axes (3 x 3 tiles; was 1, 2 x 2). The four corner fetches stay; when a span is 2, five more fetch the middle row and column (`tm = min(t0 + 1, t1)`; where only one axis spans 2, some repeat a corner). The early-out stays exact: it fires only where the reference depth is in front of (or behind) every texel of a superset of the footprint, so every tap would return exactly 1 (or 0).
+- `L_SampleShadowDir`, cascade band: each side runs `L_ShadowDirMinMax` with its own layer and radius before its half of the taps; a decided side returns exactly its taps' mean (0 or 1), so `mix(visA, visB, b)` is unchanged.
+
+```diff
+--- shaders/include/wrap/light.glsl
+ L_ShadowDirMinMax:
+-    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
++    bool covered = all(lessThanEqual(t1 - t0, ivec2(2)));
+     ... four corner texelFetch, dMin / dMax ...
++    if (covered && any(greaterThan(t1 - t0, ivec2(1))))
++    {
++        ivec2 tm = min(t0 + 1, t1);
++        ... five texelFetch (tm.x,t0.y) (tm.x,t1.y) (t0.x,tm.y) (t1.x,tm.y) (tm.x,tm.y) into dMin / dMax ...
++    }
+ L_SampleShadowDir, band:
+-        float visA = L_SunWide(softA) ? ...TapsWide(..., 0, 2) : ...TapsEven(...);
+-        float visB = L_SunWide(softB) ? ...TapsWide(..., 1, 2) : ...TapsOdd(...);
++        bool doneA, doneB;
++        float visA = L_ShadowDirMinMax(projA, compareA, layer k, softA, doneA);
++        if (!doneA) visA = L_SunWide(softA) ? ...TapsWide(..., 0, 2) : ...TapsEven(...);
++        float visB = L_ShadowDirMinMax(projB, compareB, layer k + 1, softB, doneB);
++        if (!doneB) visB = L_SunWide(softB) ? ...TapsWide(..., 1, 2) : ...TapsOdd(...);
+```
+
+The shaders that include `wrap/light.glsl` (`deferred/ambient.frag`, `deferred/lighting.frag`, `deferred/vfog_radiance.frag`, `scene/forward.frag`) must be touched for the build to embed the new text.
+
+**Verification** (machine: laptop, Intel HD Graphics 5500, Mesa 25.2.8, i5-5300U, Ubuntu 24.04, Linux 6.8). `./build.sh` zero warnings; no shader or GL error in any shot (Mesa compiled every program; `glslangValidator` is not installed on this machine, so `check_r3d_shaders.py` was not run). Against the build before (2bc853d), pine_forest (the only map package checked out here): viewpoints 1-5 at ultra, a yaw sweep 0/60/.../300 from viewpoint 2, viewpoints 1, 2, 5 at low, medium and high, `--shadow-cascades 1`, `--off 1` and a `--reload-test`: 21 shots, all byte-identical. Bench (`--bench --headless`, 600 frames per viewpoint, `__GL_SYNC_TO_VBLANK=0`, pine_forest at ultra, 3 rounds of base 65147c4 / 2bc853d / this patch with the order rotated each round, mean of the 3): frame 102.4 / 124.9 / 112.6 ms, so the cascades' cost falls from +22.0 % to +10.0 % (each round +8.6, +11.7, +9.7 %); GPU total 94.2 / 116.2 / 104.0 ms (+23.3 % -> +10.3 %; one 2bc853d run's GPU total was a timer glitch, left out); `ambient` 15.5 / 24.3 / 20.7 ms, `vfog radiance` 26.3 / 40.0 / 31.4 ms. `--win` and `--web` not built (no MinGW, no Emscripten here); the other maps in `maps/` are not checked out on this machine.

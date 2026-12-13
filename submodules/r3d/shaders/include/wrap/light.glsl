@@ -142,7 +142,8 @@ mat2 L_ShadowDebandingMatrix(vec2 fragCoord)
 // L_SHADOW_DIR_MINMAX and L_SUN_MINMAX_ON is true: where the reference depth is in front
 // of (or behind) every texel the PCF taps can touch, each tap returns exactly 1 (or 0),
 // so the taps are skipped. The texels come from the min/max depth tiles of
-// uShadowDirMinMaxTex; 2x2 tiles cover the footprint. done = false: the taps are needed.
+// uShadowDirMinMaxTex; 2x2 tiles cover the footprint, 3x3 a near cascade's wider one (local
+// patch 45). done = false: the taps are needed.
 float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float softness, out bool done)
 {
     done = false;
@@ -156,12 +157,16 @@ float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float so
     ivec2 last = ivec2(textureSize(uShadowDirTex, 0).xy) - 1;
     ivec2 t0 = clamp(ivec2(floor(center - radius)), ivec2(0), last) / TILE_SIZE;
     ivec2 t1 = clamp(ivec2(floor(center + radius)) + 1, ivec2(0), last) / TILE_SIZE;
-    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
+    // Local patch 45: up to 3 x 3 tiles. Cascade 0's radius (~9 texels of its layer at
+    // sun.softness 3 with 4 cascades, + 2) spans ~23 texels, which 2 x 2 tiles of 16 cover only
+    // about half the time: lit and shadowed pixels there paid every tap (32 in the ambient pass,
+    // 8 per fog step), on an Intel HD 5500 most of the cascades' +23 % GPU (2026-12-13)
+    bool covered = all(lessThanEqual(t1 - t0, ivec2(2)));
 #if L_SUN_WIDE_TAPS > 0
-    // Local patch 44: a footprint wider than 2 x 2 tiles can't take the early-out: return before
-    // the four fetches (a wide cascade's radius often spans more; the result is the same). Only
-    // with the wide disk: without it (the fog march, 8 taps) the footprint is almost always
-    // covered, and this branch ahead of the fetches cost the march ~5 % (GTX 1660 Ti, 2026-12-13)
+    // Local patch 44: a footprint wider than the tiles fetched can't take the early-out: return
+    // before the fetches (the result is the same). Only with the wide disk: without it (the fog
+    // march, 8 taps) the footprint is almost always covered, and this branch ahead of the
+    // fetches cost the march ~5 % (GTX 1660 Ti, 2026-12-13)
     if (!covered) return 0.0;
 #endif
 
@@ -171,6 +176,20 @@ float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float so
     vec2 d = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, t1.y, layer), 0).rg;
     float dMin = min(min(a.x, b.x), min(c.x, d.x));
     float dMax = max(max(a.y, b.y), max(c.y, d.y));
+
+    // Local patch 45: a span of 3 tiles adds the middle row and column (where the span is 2 on
+    // one axis only, tm repeats t1 there: the fetches repeat a corner, the result is the same)
+    if (covered && any(greaterThan(t1 - t0, ivec2(1))))
+    {
+        ivec2 tm = min(t0 + 1, t1);
+        vec2 e = texelFetch(uShadowDirMinMaxTex, ivec3(tm.x, t0.y, layer), 0).rg;
+        vec2 f = texelFetch(uShadowDirMinMaxTex, ivec3(tm.x, t1.y, layer), 0).rg;
+        vec2 g = texelFetch(uShadowDirMinMaxTex, ivec3(t0.x, tm.y, layer), 0).rg;
+        vec2 h = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, tm.y, layer), 0).rg;
+        vec2 m = texelFetch(uShadowDirMinMaxTex, ivec3(tm.x, tm.y, layer), 0).rg;
+        dMin = min(dMin, min(min(min(e.x, f.x), min(g.x, h.x)), m.x));
+        dMax = max(dMax, max(max(max(e.y, f.y), max(g.y, h.y)), m.y));
+    }
 
     const float EPS = 2.0 / 65535.0;
     float ref = clamp(compareDepth, 0.0, 1.0);
@@ -286,8 +305,9 @@ float L_ShadowDirFade(Light light, vec3 projCoords, float fadeDist, float shadow
 // spherical shells around the eye, so the choice doesn't depend on the view direction:
 // a camera turn doesn't move the cascade borders or the shadow in them. Across the outer
 // SHADOW_CASCADE_BAND of a cascade the two cascades are mixed, each side a 4-tap mean,
-// so the pixel still fetches 8 taps (L_SUN_CASCADE_BLEND false: no band, cascade k alone). The band skips the min/max early-out: it would need
-// extra tile fetches. Unless cascaded (shadowCascades <= 1), the old single-map path.
+// so the pixel still fetches 8 taps (L_SUN_CASCADE_BLEND false: no band, cascade k alone). Each
+// side takes its own min/max early-out (local patch 45: its tile fetches cost less than its taps).
+// Unless cascaded (shadowCascades <= 1), the old single-map path.
 float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
 {
     if (light.shadowCascades <= 1)
@@ -321,10 +341,14 @@ float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, fl
         float compareB;
         vec3 projB = L_CascadeProj(light, k + 1, Pws, NoL, compareB);
         float softA = L_CascadeSoftness(light, k), softB = L_CascadeSoftness(light, k + 1);
-        float visA = L_SunWide(softA) ? L_ShadowDirTapsWide(projA, compareA, L_CascadeLayer(light, k), softA, diskRot, 0, 2)
-                                      : L_ShadowDirTapsEven(projA, compareA, L_CascadeLayer(light, k), softA, diskRot);
-        float visB = L_SunWide(softB) ? L_ShadowDirTapsWide(projB, compareB, L_CascadeLayer(light, k + 1), softB, diskRot, 1, 2)
-                                      : L_ShadowDirTapsOdd(projB, compareB, L_CascadeLayer(light, k + 1), softB, diskRot);
+        // Local patch 45: a side whose min/max test decides it returns exactly its taps' mean (0 or 1)
+        bool doneA, doneB;
+        float visA = L_ShadowDirMinMax(projA, compareA, L_CascadeLayer(light, k), softA, doneA);
+        if (!doneA) visA = L_SunWide(softA) ? L_ShadowDirTapsWide(projA, compareA, L_CascadeLayer(light, k), softA, diskRot, 0, 2)
+                                            : L_ShadowDirTapsEven(projA, compareA, L_CascadeLayer(light, k), softA, diskRot);
+        float visB = L_ShadowDirMinMax(projB, compareB, L_CascadeLayer(light, k + 1), softB, doneB);
+        if (!doneB) visB = L_SunWide(softB) ? L_ShadowDirTapsWide(projB, compareB, L_CascadeLayer(light, k + 1), softB, diskRot, 1, 2)
+                                            : L_ShadowDirTapsOdd(projB, compareB, L_CascadeLayer(light, k + 1), softB, diskRot);
         shadow = mix(visA, visB, b);
     }
     else
