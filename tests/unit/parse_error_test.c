@@ -253,6 +253,11 @@ int main(int argc, char **argv)
                 "paint.grid must be >= 0 and <= 1024");
     ExpectExact("env-paint-grid-negative", "monolith 3\nenv paint.grid -1\nbox 0 0 0 1 1 1\n", 2,
                 "paint.grid must be >= 0 and <= 1024");
+    // The sun's shadow cascades (env shadow.cascades 1..4; 0 and 5 are refused)
+    ExpectExact("env-shadow-cascades-zero", "monolith 3\nenv shadow.cascades 0\nbox 0 0 0 1 1 1\n", 2,
+                "shadow.cascades must be 1..4");
+    ExpectExact("env-shadow-cascades-five", "monolith 3\nenv shadow.cascades 5\nbox 0 0 0 1 1 1\n", 2,
+                "shadow.cascades must be 1..4");
     // A light's shadow biases: one number each, not negative
     ExpectExact("light-depth-bias-negative", "monolith 3\nlight point 0 1 0 shadow on depthBias -0.1\nbox 0 0 0 1 1 1\n", 2,
                 "light key 'depthBias' must not be negative");
@@ -517,6 +522,8 @@ int main(int argc, char **argv)
     ExpectExact("var-in-unknown", V "in \"w\" fog\n", 7, "in: unknown change 'fog' (env, material, swap or group)");
     ExpectExact("var-env-shadow-size", V "in \"w\" env shadow.size 2048\n", 7,
                 "shadow.size can't vary: it is read once, before the renderer starts");
+    ExpectExact("var-env-shadow-cascades", V "in \"w\" env shadow.cascades 2\n", 7,
+                "shadow.cascades can't vary: it is read once, before the renderer starts");
     ExpectExact("var-env-range", V "in \"w\" env sun.range -1\n", 7, "sun.range must be > 0");
     ExpectExact("var-env-twice", V "in \"w\" env fog.density 0.01\nin \"w\" env fog.density 0.02\n", 8,
                 "in \"w\" env fog.density is given twice (also on line 7)");

@@ -658,3 +658,20 @@ Lessons: the control that counts is HEAD with its **own** R3D build (a base link
 | voxel-test | 2.82 / 2.80 | 3.74 / 3.76 | 4.17 / 4.05 | 4.99 / 5.02 | 3.9 | 517 |
 
 First picture: from a local server, with an empty shader cache (a fresh profile); most of it is compiling shaders. Memory: peak of all its processes (PSS), without the GPU's. The test page reserved 256 MB for the program; an exported page starts small and grows.
+
+## Sun shadow per preset: cascades and wide-edge taps (R3D patch 44, 2026-12-13, machine B)
+
+Machine B: GeForce GTX 1660 Ti, driver 620.85.02, Intel i5-10400F, Linux 7.3.8-1-cachyos; headless 1920 x 1006, `--bench --headless`, full runs (600 frames per viewpoint), `__GL_SYNC_TO_VBLANK=0`, interleaved pairs with the order alternating each round. Base = 2e8452f (every preset: the map's 4 cascades, 32 taps), new = the presets scaled (ultra: the map's cascades / 32 taps, high 3 / 16, medium 2 / 16, low 1 / 8 as measured here; shadow map size as before). hysteria-whitespace, mean of 2 rounds (ms):
+
+| Preset | GPU total base -> new | `ambient` | `vfog radiance` | Frame time |
+|---|---|---|---|---|
+| low | 1.652 -> 1.388 (**-16.0 %**) | 0.480 -> 0.291 (-39 %) | 0.390 -> 0.329 (-16 %) | 1.925 -> 1.632 (-15 %) |
+| medium | 2.216 -> 1.864 (**-15.9 %**) | 0.726 -> 0.450 (-38 %) | 0.504 -> 0.418 (-17 %) | 2.679 -> 2.261 (-16 %) |
+| high | 2.540 -> 2.224 (**-12.5 %**) | 0.728 -> 0.471 (-35 %) | 0.846 -> 0.789 (-7 %) | 2.876 -> 2.555 (-11 %) |
+| ultra (3 rounds) | 4.721 -> 4.663 (-1.2 %) | 0.793 -> 0.778 (-1.9 %) | 1.744 -> 1.730 | |
+
+monolith at ultra (3 rounds): GPU total 4.819 -> 4.824 (+0.1 %, noise), `vfog radiance` 1.495 -> 1.497. The min/max reorder (test the 2 x 2 tile cover before the four fetches) written for every shader cost the fog march +4.9 % there (1.568 ms; the march's footprint is almost always covered, so the branch only delays the fetches): it is limited to shaders with the wide disk. Earlier (patch 43, ambient pass, hysteria-whitespace 4096): 16 taps +0.11 ms, 32 taps +0.32 ms over 8 (GPU total +2.5 / +7.8 %).
+
+**Low ships with 2 cascades** (the developer's choice after the images): low with 2 cascades against 1, both 8 taps, 2 interleaved rounds: GPU total 1.476 -> 1.523 ms (+3.2 %), `ambient` 0.290 -> 0.294; so low is about -13 % against base. Machine C (the integrated-GPU laptop) not measured yet: `sun-shadow-presets-check.md`.
+
+Look: high and medium differ from base in 0.02 % of the pixels on average over every viewpoint (at most 0.20 % by more than 8 grey levels); low with a single map brings back the penumbra stripes near the camera (10.8 % of the pixels in the hysteria-whitespace repro view, 1.5 % on average).

@@ -76,9 +76,12 @@ int main(int argc, char **argv)
 
     // Parse the package once without the GPU: errors show before a window opens, and the
     // sun's shadow map size (an R3D init hint) is known before R3D_Init
-    // (the quality's shadow map size is an R3D init hint too: 0 = the map's)
-    MS_LoadOptions opt = { .shadowSizeOverride = quality.shadowSize };
-    MS_Scene *peek = MS_Load(package, &(MS_LoadOptions){ .noGpu = true, .shadowSizeOverride = quality.shadowSize });
+    // (the quality's shadow map size, cascades and taps are R3D init hints too)
+    MS_LoadOptions opt = { 0 };
+    MS_QualityLoadOptions(&quality, &opt);
+    MS_LoadOptions peekOpt = opt;
+    peekOpt.noGpu = true;
+    MS_Scene *peek = MS_Load(package, &peekOpt);
     if (!peek) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }
 
     // No FLAG_MSAA_4X_HINT: some drivers present a 4x multisampled window black (Intel Gen11, Windows)

@@ -294,7 +294,7 @@ static Matrix light_dir_view_proj(Vector3 dir, float range, R3D_Camera camera,
   Vector3 lightRight = Vector3Normalize(Vector3CrossProduct(up, dir));
   Vector3 lightUp = Vector3CrossProduct(dir, lightRight);
 
-  float texelSize = (radius * 2.0f) / (float)R3D_HINT(R3D_HINT_SHADOW_DIR_SIZE);
+  float texelSize = (radius * 2.0f) / (float)light_array(R3D_LIGHT_DIR, 0)->size;
   float cx = floorf(Vector3DotProduct(frustumCenter, lightRight) / texelSize) *
              texelSize;
   float cy =
@@ -457,6 +457,40 @@ static bool pushJobsOnly;
 static int pushOverBase;
 static int pushOverRect[4];   // and the texels its directional jobs redraw (w 0: all)
 
+// Local patch 41 (R3D_SetPushCascade): the cascade the next directional pushes belong to, and
+// the eye distance up to which the shaders use it
+static int pushCascade;
+static float pushCascadeEnd;
+static int cascadeEntry = -1;   // index of the light entry whose cascade 0 was pushed (r3d_light_clear: -1)
+
+// Local patch 41: a cascade k >= 1 is not a light of its own: its map goes into slot k of the
+// sun pushed before (the last light entry, which must be a directional light with cascade k
+// recorded so far). Ignored with a warning otherwise
+static void light_dir_record_cascade(const r3d_light_shadow_cache_t *cache,
+                                     const R3D_ShadowMap *map, int mapLayer) {
+  int k = pushCascade;
+  size_t count = R3D_MOD_LIGHT.listLightData->elemCount;
+  r3d_light_data_t *sun = (count > 0) ? r3d_light_get((int)count - 1) : NULL;
+
+  if (!sun || (int)count - 1 != cascadeEntry || sun->type != R3D_LIGHT_DIR ||
+      sun->shadowLayer < 0 || sun->cascadeCount != k) {
+    R3D_TRACELOG(LOG_WARNING,
+                 "Shadow cascade %d ignored: no directional light with cascade "
+                 "%d before it",
+                 k, k - 1);
+    return;
+  }
+
+  sun->cascadeViewProj[k] = cache->viewProj;
+  sun->cascadeLayer[k] = mapLayer;
+  sun->cascadeEnd[k] = pushCascadeEnd;
+  sun->cascadeDepthBias[k] = map->depthBias;
+  sun->cascadeSlopeBias[k] = map->slopeBias;
+  sun->cascadeSoftness[k] =
+      map->softness / (float)light_array(R3D_LIGHT_DIR, 0)->size;
+  sun->cascadeCount = k + 1;
+}
+
 static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
                            R3D_Camera camera, double aspect, bool updateShadow,
                            const Matrix *fixedViewProj) {
@@ -503,21 +537,48 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
     }
     if (pushJobsOnly)
       return;
+    if (pushCascade > 0) {
+      light_dir_record_cascade(cache, map, mapLayer);
+      return;
+    }
 
     data.viewProj = cache->viewProj;
     data.shadowSoftness =
-        map->softness / (float)R3D_HINT(R3D_HINT_SHADOW_DIR_SIZE);
+        map->softness / (float)light_array(R3D_LIGHT_DIR, 0)->size;
     data.shadowOpacity = map->opacity;
     data.shadowDepthBias = map->depthBias;
     data.shadowSlopeBias = map->slopeBias;
     data.shadowFar = cache->far;
     data.shadowLayer = mapLayer;
+
+    // Local patch 41: cascade 0 is the light's own shadow
+    data.cascadeCount = 1;
+    data.cascadeViewProj[0] = cache->viewProj;
+    data.cascadeLayer[0] = mapLayer;
+    data.cascadeEnd[0] = pushCascadeEnd;
+    data.cascadeDepthBias[0] = map->depthBias;
+    data.cascadeSlopeBias[0] = map->slopeBias;
+    data.cascadeSoftness[0] = data.shadowSoftness;
   } else {
+    if (pushCascade > 0) {
+      R3D_TRACELOG(LOG_WARNING,
+                   "Shadow cascade %d ignored: it has no valid shadow map",
+                   pushCascade);
+      return;
+    }
     data.shadowLayer = -1;
   }
 
-  if (!pushJobsOnly)
+  if (!pushJobsOnly) {
+    if (data.cascadeCount == 1)
+      cascadeEntry = (int)R3D_MOD_LIGHT.listLightData->elemCount;
     R3D_LIST_PUSH(R3D_MOD_LIGHT.listLightData, data);
+  }
+}
+
+void r3d_light_set_push_cascade(int cascade, float endDist) {
+  pushCascade = R3D_CLAMP(cascade, 0, R3D_LIGHT_CASCADE_MAX - 1);
+  pushCascadeEnd = endDist;
 }
 
 static void light_spot_push(const R3D_Light *light, const R3D_ShadowMap *map,
@@ -714,12 +775,25 @@ static bool light_check_shadow_validity(const R3D_Light *light,
 // MODULE FUNCTIONS
 // ========================================
 
+// Local patch 41: the size of a directional shadow layer. With C cascades the array holds
+// 2C layers of this size, which takes the memory of the 2 layers of R3D_HINT_SHADOW_DIR_SIZE
+// without cascades (C = 4: half the size). C = 1 is the hint itself
+static int shadow_dir_layer_size(int cascades) {
+  int size = R3D_HINT(R3D_HINT_SHADOW_DIR_SIZE);
+  if (cascades <= 1)
+    return size;
+
+  int rounded = (int)(size / sqrtf((float)cascades) / 16.0f + 0.5f) * 16;
+  return R3D_MAX(rounded, 16);
+}
+
 bool r3d_light_init(void) {
   memset(&R3D_MOD_LIGHT, 0, sizeof(R3D_MOD_LIGHT));
 
+  int cascades = R3D_HINT(R3D_HINT_SHADOW_DIR_CASCADES); // local patch 41
   R3D_MOD_LIGHT.shadowArrays[R3D_LIGHT_DIR] = shadow_array_create(
-      GL_TEXTURE_2D_ARRAY, R3D_HINT(R3D_HINT_SHADOW_DIR_SIZE),
-      SHADOW_DIR_LAYER_GROWTH);
+      GL_TEXTURE_2D_ARRAY, shadow_dir_layer_size(cascades),
+      SHADOW_DIR_LAYER_GROWTH * cascades);
   R3D_MOD_LIGHT.shadowArrays[R3D_LIGHT_DIR].hasMinMax = true;
   R3D_MOD_LIGHT.shadowArrays[R3D_LIGHT_SPOT] = shadow_array_create(
       GL_TEXTURE_2D_ARRAY, R3D_HINT(R3D_HINT_SHADOW_SPOT_SIZE),
@@ -943,6 +1017,7 @@ r3d_light_data_t *r3d_light_get(int lightIndex) {
 }
 
 void r3d_light_clear(void) {
+  cascadeEntry = -1;
   R3D_LIST_CLEAR(R3D_MOD_LIGHT.listShadowJobs);
   R3D_LIST_CLEAR(R3D_MOD_LIGHT.listLightData);
 }

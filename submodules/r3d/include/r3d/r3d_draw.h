@@ -199,6 +199,23 @@ R3DAPI void R3D_PushLightShadowOverRect(R3D_Light light, R3D_ShadowMap map, R3D_
                                         bool updateBase, Rectangle rect);
 
 /**
+ * @brief Sets the sun shadow cascade the next directional-light shadow pushes belong to.
+ *
+ * Local monolith patch 41 (see patches.md). The sun's shadow can be split into up to 4 cascades
+ * (R3D_HINT_SHADOW_DIR_CASCADES), each a directional shadow map with its own light-space matrix,
+ * fitted by the caller. Set the cascade, then push: R3D_PushLightFixedShadow(), R3D_PushLightEx(),
+ * R3D_PushLightShadowOver() and R3D_PushLightShadowOverRect() with a directional light use it, for
+ * that one push (the next push, of any light, is cascade 0 again). The shadow job of each push is queued as usual. With cascade 0 the push also adds
+ * the light (as always). With cascade k >= 1 no light is added: its map is recorded as cascade k of
+ * the sun, which must be the last light pushed and must already hold cascades 0 .. k - 1. Push the
+ * cascades in order 0, 1, 2, ... every frame; a cascade out of order is ignored with a warning.
+ *
+ * endDist is the eye distance (metres) up to which the shaders use this cascade; the last cascade's
+ * value is informational. cascade is clamped to 0..3. A program that never calls this pushes cascade 0.
+ */
+R3DAPI void R3D_SetPushCascade(int cascade, float endDist);
+
+/**
  * @brief Bakes the sun visibility the volumetric fog samples into a 3D texture.
  *
  * Local monolith patch (see patches.md). For a static directional light over static

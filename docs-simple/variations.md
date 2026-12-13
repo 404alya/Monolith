@@ -16,7 +16,7 @@ Write them in the main `.map` file, near the top. Number them 1, 2, 3 … withou
 
 | Line | Does |
 |---|---|
-| `in "winter" env sun.direction 0.35 -0.18 0.92` | an `env` key's value in winter (any key but `shadow.size`) |
+| `in "winter" env sun.direction 0.35 -0.18 0.92` | an `env` key's value in winter (any key but `shadow.size` and `shadow.cascades`) |
 | `in "winter" material "needles" albedo 205 215 220` | a material's keys in winter |
 | `in "winter" swap "forest floor" "snow"` | everything drawn with one material draws with another |
 | `in "winter" group "camp" swap "wood" "frosted wood"` | the same, for one group only |

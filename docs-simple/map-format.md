@@ -73,7 +73,7 @@ env tonemap.exposure 0.95
 env color.contrast 1                            # keep at 1 in dark maps
 ```
 
-Keys cover the sky, the sun, ambient light, fog, bloom, exposure and more. A `fogzone x0 y0 z0 x1 y1 z1 fade 25 fog.density 0.015` line changes the fog while the camera is inside a box. A dusk or night map copies a similar map's `env` block and changes colours. Dark maps: keep contrast at 1, lower exposure instead, and keep the ambient sky brighter than the visible sky or shadows go black.
+Keys cover the sky, the sun, ambient light, fog, bloom, exposure and more. `shadow.cascades` (1 to 4, default 4) splits the sun's shadow into shells around the eye: finer shadow texels near the camera, the same soft edges as one map; `1` is the old single shadow map. Like `shadow.size`, it is read at start-up. A `fogzone x0 y0 z0 x1 y1 z1 fade 25 fog.density 0.015` line changes the fog while the camera is inside a box. A dusk or night map copies a similar map's `env` block and changes colours. Dark maps: keep contrast at 1, lower exposure instead, and keep the ambient sky brighter than the visible sky or shadows go black.
 
 **Lights, spawn, viewpoints:**
 

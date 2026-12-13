@@ -12,6 +12,8 @@ Terms used across these pages, in alphabetical order.
 
 **Bundle:** the folder the editor writes for one request, `requests/<date>_<slug>/`: the prompt, screenshots, the camera, what the crosshair hit, the selection, the regions and the volumes, and later the result.
 
+**Cascade, shadow cascade:** one of the shells the sun's shadow is split into around the eye (`env shadow.cascades`, 1..4, default 4). Each shell has its own shadow map tile pair, so the near shells are sharper and the far one softer; outside the blend band a pixel reads one cascade, chosen by its distance from the eye; in the last 15 % of a cascade it mixes that cascade with the next (8 shadow fetches in all; the fog march has no band). With `shadow.cascades 1` there is one cascade, the old single-map look.
+
 **Catalog, model catalog** (`library/library.db`): a SQLite database in the repo with one row per model from Poly Haven, Kenney, Polyfork and Poly Pizza: its links, licence, file hash, measured facts and three short descriptions (shape, style, use) with their embeddings. Request sessions search it with `build/tools/library search` instead of searching the web; the model files stay at their sources until a map uses one ([model-library.md](model-library.md)).
 
 **Classifier, AI classifier:** a small one-shot Claude run (`claude -p` on Fable, Opus as fallback, no tools) the editor starts for each request without an override, before it queues the bundle: it reads the request and its context and picks the tier ([request-queue.md](request-queue.md) "Models"). Not the coordinator and not one of its subagents.
@@ -68,7 +70,7 @@ Terms used across these pages, in alphabetical order.
 
 **RRF, reciprocal rank fusion:** how the catalog search merges its rankings (one per description vector, one by keywords): each model scores the sum of 1 / (60 + its rank) over the lists it appears in, so a model ranked well by several lists comes first ([model-library.md](model-library.md) §6).
 
-**Shadow tiles:** the sun's shadow map rendered for fixed tiles of the world and then only sampled, instead of every frame. The two tiles around the map's play area are drawn once per load; moving far away draws a new one about every 90 m. Which tile is used depends only on the camera position, so turning never re-renders them (`--shadow-camera` switches back to R3D's per-view shadow map).
+**Shadow tiles:** the sun's shadow map rendered for fixed tiles of the world and then only sampled, instead of every frame. Each cascade (see **Cascade**) has its own tile pair around the eye; the tiles are drawn once per load, and moving far away draws a new one. Which tile is used depends only on the camera position, so turning never re-renders them (`--shadow-camera` switches back to R3D's per-view shadow map).
 
 **Shape:** an untextured primitive, a `shape <kind> cx y0 cz sx sy sz [rot y p r]` line: a cube, sphere, cylinder, cone, capsule or plane drawn inside the box a `block` with the same numbers makes, with its material, colliding as that (turned) box. Its paint regions are its *parts* (a cylinder's `side`, `top`, `bottom`). Added in the editor from the model picker (**I**) ([map-format.md](map-format.md) §2.1, [editor-tools.md](editor-tools.md) §2).
 

@@ -38,6 +38,9 @@ typedef struct {
     float   radius;
 } r3d_light_volume_t;
 
+// Local patch 41: the most sun shadow cascades (R3D_HINT_SHADOW_DIR_CASCADES, R3D_SetPushCascade)
+#define R3D_LIGHT_CASCADE_MAX 4
+
 typedef struct {
     r3d_light_volume_t volume;  // Light volume (sphere) (spot/omni)
     Vector2 minNdc, maxNdc;     // Light area to the screen in NDC
@@ -63,6 +66,15 @@ typedef struct {
     Vector3 clipMin, clipMax;   // World-space clip box, +-R3D_LIGHT_NO_CLIP without one (local patch 16)
     BoundingBox bounds;         // Volume inside the clip box, if hasBounds (local patch 22)
     bool hasBounds;
+    // Local patch 41: sun cascades (R3D_SetPushCascade). cascadeCount 0 = a light pushed without
+    // cascade logic; slot k is cascade k, slot 0 is the light's own shadow (viewProj, shadowLayer)
+    int cascadeCount;
+    Matrix cascadeViewProj[R3D_LIGHT_CASCADE_MAX];
+    int cascadeLayer[R3D_LIGHT_CASCADE_MAX];
+    float cascadeEnd[R3D_LIGHT_CASCADE_MAX];        // eye distance (m) up to which cascade k is used
+    float cascadeDepthBias[R3D_LIGHT_CASCADE_MAX];
+    float cascadeSlopeBias[R3D_LIGHT_CASCADE_MAX];
+    float cascadeSoftness[R3D_LIGHT_CASCADE_MAX];   // PCF radius of cascade k in uv units (its map's softness / size)
 } r3d_light_data_t;
 
 // Clip box bound of a light without one (local patch 16): every point is inside
@@ -178,6 +190,13 @@ void r3d_light_push(const R3D_Light* light, const R3D_ShadowMap* map, bool updat
  * samples `map`. An invalid or mismatched pair falls back to r3d_light_push with `base`.
  */
 void r3d_light_push_over(const R3D_Light* light, const R3D_ShadowMap* map, const R3D_ShadowMap* base, bool updateBase, const Matrix* fixedViewProj, const Rectangle* rect);
+
+/*
+ * Local patch 41: the sun cascade the next directional pushes belong to (cascade 0 = a plain push,
+ * k >= 1 records its map into slot k of the sun pushed before, see R3D_SetPushCascade). Clamped to
+ * 0..R3D_LIGHT_CASCADE_MAX - 1.
+ */
+void r3d_light_set_push_cascade(int cascade, float endDist);
 
 /*
  * Local patch 35: copies face `face` of layer srcLayer into the bound shadow FBO (r3d_light_bind_shadow_fbo

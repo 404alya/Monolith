@@ -863,7 +863,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "The R3D in `r3d/` carries monolith's local patches (`r3d/patches.md`: symptom, cause, diff and verification of "
         "each). The runtime compiles against both:\n\n"
         "| | `-DMS_PATCHED_R3D` (`r3d/`) | upstream R3D |\n|---|---|---|\n"
-        "| Sun shadow | static world-fixed shadow tiles, drawn once per map load (`R3D_PushLightFixedShadow`, patch 7) | "
+        "| Sun shadow | static world-fixed shadow tiles, one pair per cascade (`env shadow.cascades`, default 4), drawn once per map load (`R3D_PushLightFixedShadow`, patches 7, 41) | "
         "R3D's camera-fitted map, re-rendered when it no longer covers the view (`R3D_PushLightEx`) |\n"
         "| Depth pre-pass | on (`MS_RenderSettings.depthPrepass`, patch 6): expensive surface shaders run once per pixel | "
         "not available: same image, more GPU time with overdraw |\n"
@@ -894,9 +894,9 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "SSAO/SSIL samples and radius, volumetric fog step / length / cache, distance fog, bloom, SSR/SSGI, exposure "
         "and colour trims, depth pre-pass). Every value is relative to the map, so ultra renders exactly what the map "
         "describes and an effect the map turns off stays off. Apply it with `MS_ApplyQuality(scene, &q)` right after "
-        "every `MS_ApplyEnvironment(scene)`, then `MS_ApplyRenderResolution(scene, w, h)`; `q.shadowSize` is an R3D "
-        "init hint, so pass it as `MS_LoadOptions.shadowSizeOverride` to the peek load before `R3D_Init` and to the "
-        "real load. Lower presets need the patched R3D for the baked parts (fog cache, occlusion volume); with "
+        "every `MS_ApplyEnvironment(scene)`, then `MS_ApplyRenderResolution(scene, w, h)`; `q.shadowSize`, "
+        "`q.shadowCascades` and `q.shadowTaps` are R3D init hints, so put them into the load options with "
+        "`MS_QualityLoadOptions(&q, &opt)` for the peek load before `R3D_Init` and for the real load. Lower presets need the patched R3D for the baked parts (fog cache, occlusion volume); with "
         "upstream R3D they fall back to the plain passes.\n\n");
 
     fprintf(f,

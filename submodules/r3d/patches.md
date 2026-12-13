@@ -5494,3 +5494,165 @@ Files: `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `src/r3d_surface_
 **Change.** `precision highp float` in both ES vertex shaders (every ES device has it in the vertex stage; the fragment shaders keep `mediump`: a 4096-pixel-wide texture drawn 1:1 is exact). `rlBatchVertexAttribute` skips locations below 0, for all four attributes. On the desktop the second change only drops a call that failed with `GL_INVALID_VALUE`; the desktop shader is another one.
 
 **Verification** (machine A). A page with a cube, its outline and a wire sphere at (331, 12, -418), text, the wide texture and an extra batch of 3 buffers, against the same program on the desktop: before, 15 007 pixels changed and 6 errors in Brave; after, 0 pixels and none, also in Firefox. Desktop: every map in `maps/` and the test packages, 130 shots and 16 box lists identical. `./build.sh`, `--win`, `--web`, `examples` without warnings of ours; `build/tools/leakcheck` clean.
+
+## Patch 40: the min/max tiles are rebuilt without the fog (2026-12-12)
+
+**Symptom.** With the volumetric fog off (`env volumetricFog.enabled off`, `--off 1`, the low quality presets) the sun disappeared from every surface: the whole sunlit ground was in shadow (hysteria-whitespace `--off 1` differed from the fog-on shot in 9.7 % of the pixels, the ground dark; a scratch ground-plane map in 11.9 %).
+
+**Cause.** `pass_scene_shadow_minmax` returned early with the fog off (`pendingAll = !volumetricFog.enabled`), because only the fog used the tiles; since patch 25 `deferred/ambient.frag` (the sun) reads them whenever the texture exists (`uSunMinMax`), so it read a never-written RG32F texture (zeros: dMin = dMax = 0, `ref > dMax + EPS` => "fully shadowed" for every 16x16-texel block). Proof: a scratch build with `uSunMinMax` forced to 0 gives the correct sun with the fog off (hysteria-whitespace view 1: 4 912 px differ from the fog-on shot, the fog itself; the fixed build: 4 912 px as well); the unmodified base with the fog off differs in 139 198 px. Also `r3d_light_shadow_minmax_take_stale()` was called before the early return on "no map / no layer" and could lose the flag.
+
+**Change.** `pass_scene_shadow_minmax` has no fog gate: the tiles are rebuilt whenever a directional layer was rendered or the array was reallocated; `take_stale` is taken only after the "no map / no layer" return.
+
+Files: `src/r3d_draw.c`.
+
+```diff
+--- src/r3d_draw.c  pass_scene_shadow_minmax
+-    static bool pendingAll = false;
+-    bool all = r3d_light_shadow_minmax_take_stale() || pendingAll;
+-    uint32_t layerCount = ...; if (map == 0 || layerCount == 0) return;
+-    pendingAll = !R3D.environment.volumetricFog.enabled; if (pendingAll) return;
++    uint32_t layerCount = ...; if (map == 0 || layerCount == 0) return;
++    bool all = r3d_light_shadow_minmax_take_stale();
+```
+
+**History.** The first version of this patch (2026-12-12) also replaced the sun's 8-tap Vogel filter with a deterministic one (a tent / fixed 8-tap pattern, softness capped at 3 texels) against the soft-edge stripes. That part was reverted the same day (the developer's decision): the cap changed the look of every map and the stripes have another cause, the texel size of one sun map over the whole range (patch 41). The sun filter is the original again.
+
+**Build pitfall found on the way.** A change only in an `include/*.glsl` file is not picked up by the build (the embed step tracks the shaders, not their includes): `touch` the includers (`grep -rl "wrap/light.glsl\|ubo/light.glsl" shaders`) and rebuild.
+
+**Verification** (machine: Intel i5-10400F desktop, GeForce GTX 1660 Ti, driver 620.85.02). The build with only this fix against the true HEAD build (778c2bb), shots of every viewpoint of every map in `maps/`: fog on 26 of 26 shots 0 px different; fog off 26 of 26 differ (97 to 174 744 px) and show the sun coming back (before the fix every map lost it with the fog off). `--dump-boxes` identical. Not measured: the Windows build (no MinGW on this machine).
+
+
+## Patch 41: cascaded sun shadow maps in the memory of one map (2026-12-12)
+
+**Symptom.** Soft sun-shadow edges near the camera showed diagonal stripes about one shadow texel wide (hysteria-whitespace at `shadow.size 4096`, `sun.softness 4`, `--pos -5 0 4 --look 45 -55`; the map had worked around it with `shadow.size 8192`, 4x the memory).
+
+**Cause.** One orthographic sun map covers about 3 x `sun.range` around the eye: 7.4 cm texels at 4096 / range 100. `sun.softness` is a radius in texels, and 8 Vogel taps over more than about 2 texels drag the texel staircase across the penumbra. The texels near the eye are far coarser than the eye needs and the texels far away are wasted. (A filter change, patch 40's first version, hid the stripes only by capping the softness: reverted.)
+
+**Change.** The sun has C cascades (`R3D_HINT_SHADOW_DIR_CASCADES`, default 1 = the old code, bit for bit; monolith sets it from `env shadow.cascades`, default 4):
+- Layout: the directional array has 2C layers (two tile slots per cascade) of side M = round16(N / sqrt(C)) (`shadow_dir_layer_size()` in `r3d_light.c`), so 2 C M^2 = 2 N^2: the memory of the two N x N layers of before. The sun's softness and texel size use M.
+- Push: `R3D_SetPushCascade(k, endDist)` (one-shot: cleared after every public push) before the push of cascade k; cascade 0 pushes the light, k >= 1 records its tile in slot k of the same light (`light_dir_record_cascade`; a call that does not match the last light is ignored with a warning). The app decides the tiles (the runtime's `SunShadowTileSelect` per cascade), so static tiles (patch 7), overlays (patch 35), fades (patch 4) and the min/max tiles (per layer) work unchanged.
+- UBO: `Light` gains `shadowCascades`, `cascadeViewProj[3]`, `cascadeLayer`, `cascadeEnd`, `cascadeDepthBias`, `cascadeSlopeBias` (208 -> 464 B; the forward array is 14 852 B, `_Static_assert` under 16 KB in `r3d_shader.h`); `light_block_cascades()` fills them at both block sites (nothing when cascadeCount <= 1).
+- Shader: one shared `L_SampleShadowDir(light, Pws, fadeDist, eyeDist, NoL, diskRot)` in `include/wrap/light.glsl` replaces the copies in `ambient.frag` and `vfog_radiance.frag` (net -138 lines); with `shadowCascades <= 1` the arithmetic is the old one. The cascade is picked by the eye distance of the sample (spherical shells: yaw invariant, nothing moves when the camera turns); in the outer 15 % of a cascade (`SHADOW_CASCADE_BAND`) 4 even Vogel taps from cascade k and 4 odd taps from k+1 are mixed with a smoothstep, so there are never more than 8 `texture()` fetches per pixel; the min/max early-out of the layer is skipped in the band. The fog march defines `L_SUN_CASCADE_BLEND false` (no band: it cost the march 13 % and changed ~3 pixels of 1.44 M). The cascade matrices, layers, ends and biases are selected by constant indices (dynamic UBO-array indexing cost the fog march +0.1 ms).
+- The app's side (`runtime/monolith_scene.c`): ends `range * 1.8^(k+1-C)`, reach `(0.45 - 0.2 end / range) end`, tile radius `(end + reach) / (1 - 2 * 0.01)`, depth window radius + 50, per-cascade bias scale `(R_k / R_ref)(N / M)(W_ref / W_k)`. At C = 4, range 100, N = 4096 (M = 2048): texels 2.4 / 4.3 / 7.4 / 12.5 cm (the map before: 7.4 cm everywhere; at N = 8192: 1.2 .. 6.3 cm against 3.7 cm).
+
+Files: `include/r3d/r3d_core.h`, `include/r3d/r3d_draw.h`, `include/r3d/r3d_lighting.h` (docs), `src/r3d_core.c`, `src/r3d_draw.c`, `src/modules/r3d_light.c`, `src/modules/r3d_light.h`, `src/modules/r3d_shader.h`, `shaders/include/ubo/light.glsl`, `shaders/include/wrap/light.glsl`, `shaders/deferred/ambient.frag`, `shaders/deferred/vfog_radiance.frag`, `shaders/deferred/lighting.frag`, `shaders/scene/forward.frag`. The diff (`git diff -- submodules/r3d`) is the record; its API and shader surface:
+
+```diff
++ R3D_HINT_SHADOW_DIR_CASCADES                       // r3d_core.h, default 1, clamped 1..R3D_LIGHT_CASCADE_MAX (4)
++ void R3D_SetPushCascade(int cascade, float endDist);   // r3d_draw.h, one-shot
++ r3d_light_data_t: pushCascade, pushCascadeEnd, cascadeEntry, per-light cascadeCount / cascadeEnd[] / cascadeViewProj[] / cascadeLayer[]
++ int shadow_dir_layer_size(void)                   // nearest 16 of N / sqrt(C), >= 16
+--- ubo/light.glsl   Light { ...; int shadowTier; +int shadowCascades; mat4 viewProj... clipMax; +mat4 cascadeViewProj[3]; +ivec4 cascadeLayer; +vec4 cascadeEnd, cascadeDepthBias, cascadeSlopeBias; }
+--- wrap/light.glsl  +L_ShadowDirMinMax, L_ShadowDirTaps(+Even/Odd), L_CascadeLayer/End/Proj, L_ShadowDirFade, L_SampleShadowDir (one lookup for sun callers)
+--- ambient.frag, vfog_radiance.frag   the local copies removed: L_SampleShadowDir(...); vfog: #define L_SUN_CASCADE_BLEND false
+```
+
+**Verification** (machine: Intel i5-10400F desktop, GeForce GTX 1660 Ti, driver 620.85.02, Linux 7.3.8; absolute times drifted by ~20 % between rounds, so only paired differences count).
+- `check_r3d_shaders.py`: all shaders ok. `./build.sh`, `./build.sh examples`: zero warnings. `--dump-boxes` of every map identical.
+- `shadow.cascades 1` against the build with only patch 40: every viewpoint of every map (52 shots, fog on and off): 0 px different.
+- Default 4 cascades against the single map (all viewpoints of the four maps, fog on and off): 0 to 10 543 px of 1 440 000 differ per shot, all along shadow edges (details in the report of the change).
+- hysteria-whitespace repro at `shadow.size 4096` (`--pos -5 0 4 --look 45 -55`, contrast crop): stripes gone, fog on and off; the 4096 cascaded map equals the 8192 single map visually (<= 0.66 % of pixels differ between 4096 and 8192 cascaded over the 12 viewpoints).
+- Cost on hysteria-whitespace at 4096 (one map, patch 40 build, against 4 cascades), `--bench --headless --bench-frames 150`, interleaved A B A B A B: the frame time +21.8 / +7.4 / +7.3 % (the first pair had a slow base), GPU total +23.0 / +10.2 / +9.1 %; `vfog radiance` +0.24 / +0.22 / +0.20 ms (+29 / +25 / +22 %), `ambient` +0.03 / +0.01 / +0.02 ms (+8 / +3 / +5 %); `geometry`, `lights`, `shadow min/max` unchanged. Not measured: the cost of redrawing the near tiles while moving, the Windows build (no MinGW on this machine).
+
+
+## Patch 42: a PCF radius per sun cascade (2026-12-12)
+
+**Symptom.** With patch 41's default 4 cascades the soft sun edges were no longer the map's: `sun.softness` stayed in texels of the cascade the pixel reads, so on hysteria-whitespace (`shadow.size 4096`, `sun.softness 4`, range 100) the penumbra radius was about 10 cm in cascade 0 (2.4 cm texels), 30 cm before (one map, 7.4 cm texels) and 50 cm in cascade 3 (12.5 cm texels): near shadows 3x sharper, and the edge width jumped at each shell.
+
+**Cause.** One `shadowSoftness` (uv units of the layer) for all cascades, set from cascade 0's map.
+
+**Change.** Each cascade has its own radius: `r3d_light_data_t.cascadeSoftness[k]` = that cascade map's `softness / M` (recorded with its matrix and biases), `Light.cascadeSoftness` (vec4) in the UBO (464 -> 480 B; the forward array 15 376 B, under the 16 KB `_Static_assert`), `L_CascadeSoftness(light, c)` in `include/wrap/light.glsl` (constant selects, like the other cascade fields); `L_ShadowDirMinMax` takes the radius as an argument (the single-map path passes `light.shadowSoftness`, unchanged). The app (`SunShadowMap` in `runtime/monolith_scene.c`) sets each cascade's softness to `sun.softness / texelRatio` (texelRatio = cascade texel / the single map's), and its depth and slope bias to `max(1, texelRatio) * (W_ref / W_k)` times the map's: the PCF radius in metres is the single map's again, so the bias must not shrink with the texels (scaled down, the 12-texel radius of cascade 0 shadowed its own sunlit floor: the lit floor of the repro view 178.9 instead of 191.0 grey levels).
+
+Files: `src/modules/r3d_light.h`, `src/modules/r3d_light.c`, `src/modules/r3d_shader.h`, `src/r3d_draw.c`, `shaders/include/ubo/light.glsl`, `shaders/include/wrap/light.glsl`; the app's side in `runtime/monolith_scene.c`.
+
+```diff
+--- r3d_light.h / r3d_shader.h   + float cascadeSoftness[4];      (data: uv units; block: alignas(16), after cascadeSlopeBias)
+--- r3d_light.c   light_dir_record_cascade: + sun->cascadeSoftness[k] = map->softness / light_array(DIR, 0)->size;
+                  light_dir_push:           + data.cascadeSoftness[0] = data.shadowSoftness;
+--- r3d_draw.c    light_block_cascades:     + block->cascadeSoftness[k] = light->cascadeSoftness[k];
+--- ubo/light.glsl                          + vec4 cascadeSoftness;
+--- wrap/light.glsl
+-float L_ShadowDirMinMax(Light light, vec3 projCoords, float compareDepth, int layer, out bool done)
+-    float radius = light.shadowSoftness * mapSize + 2.0;
++float L_ShadowDirMinMax(vec3 projCoords, float compareDepth, int layer, float softness, out bool done)
++    float radius = softness * mapSize + 2.0;
++float L_CascadeSoftness(Light light, int c)  { constant select of cascadeSoftness.xyzw }
+ cascaded path: the band's even/odd taps and the single-cascade taps and min/max use L_CascadeSoftness(light, k) / (k + 1)
+```
+
+**Verification** (machine: Intel i5-10400F desktop, GeForce GTX 1660 Ti, driver 620.85.02). `check_r3d_shaders.py`: all ok; `./build.sh` zero warnings. `shadow.cascades 1` (a scratch copy of hysteria-whitespace): the repro view, viewpoints 1 and 9 byte-identical PNGs against the build before. The repro view (`--pos -5 0 4 --look 45 -55`) against a reference single map at `--shadow 16384 100` with `sun.softness 16` (the same radius in metres, 1.85 cm texels): RMSE 0.0059 for the single 4096 map, 0.0213 for patch 42 without the bias floor, and with it the lit floor 190.7 grey levels (reference 191.0) and a difference image weaker than the single 4096 map's everywhere. Every viewpoint of every map in `maps/` (26), 4 cascades against `shadow.cascades 1`: at most 0.33 % of the pixels differ by more than 8 grey levels (hysteria-whitespace viewpoint 8), mean brightness within 0.04; CaravanGame, monolith and pine_forest 0.00 %. Not done: a benchmark (the shader adds one constant select per sun lookup), the Windows build (no MinGW on this machine). The 8-tap rotated Vogel filter's fine cross-hatch stays in a wide penumbra at any texel size (it is in the 16384 reference too): a filter question, not a resolution one.
+
+
+## Patch 43: a wide Vogel disk for wide sun cascade radii (2026-12-12)
+
+**Symptom.** After patch 42 a near cascade's PCF radius is about 12 of its texels (hysteria-whitespace, `sun.softness 4` at `shadow.size 4096`: 2.4 cm texels, the single map's 30 cm radius). 8 taps that far apart leave the texel steps and the per-pixel rotation's cross-hatch in the penumbra: in the repro view the penumbra grain (std of the image minus a 5 px box blur) was 2.8 grey levels, more than the single 4096 map's 2.2 (whose stripes were coarser instead).
+
+**Cause.** `SHADOW_SAMPLES` 8 taps over any radius; each hardware compare blends over about one texel, so the taps only overlap up to about 2 to 3 texels of radius.
+
+**Change.** `include/wrap/light.glsl`: a cascade whose radius is more than `SHADOW_WIDE_TEXELS` (3) texels of the layer takes `L_SUN_WIDE_TAPS` (32) taps of a 32-point Vogel disk (`VOGEL_WIDE`, the same spiral `sqrt((i + 0.5) / n)`, angle `i * 2.4`) instead of 8 (`L_SunWide`, `L_ShadowDirTapsWide`); in the cascade blend band each side takes half of its disk (even / odd), so the band is 4 + 4, 16 + 4, 4 + 16 or 16 + 16 taps. Only the cascaded path: `shadowCascades <= 1` and narrow cascades run the 8-tap code unchanged. The fog march defines `L_SUN_WIDE_TAPS 0` (its many steps average the taps; it is the most expensive pass). The disk size is a compile-time choice (16 or 32, both measured below); the developer chose 32 for the smoothest edge.
+
+Files: `shaders/include/wrap/light.glsl`, `shaders/deferred/vfog_radiance.frag`.
+
+```diff
+--- wrap/light.glsl
++#ifndef L_SUN_WIDE_TAPS
++#define L_SUN_WIDE_TAPS 32
++#endif
++#define SHADOW_WIDE_TEXELS 3.0
++const vec2 VOGEL_WIDE[32] = ...   (#if 16: VOGEL_WIDE[16])
++float L_ShadowDirTapsWide(vec3 projCoords, float compareDepth, int layer, float softness, mat2 diskRot, int first, int stride)
++bool L_SunWide(float softness)    // L_SUN_WIDE_TAPS > 0 && softness * layer size > SHADOW_WIDE_TEXELS
+ L_SampleShadowDir, cascaded path: visA / visB and the single-cascade taps call L_ShadowDirTapsWide when L_SunWide
+--- vfog_radiance.frag
++#define L_SUN_WIDE_TAPS 0
+```
+
+**Verification** (machine: Intel i5-10400F desktop, GeForce GTX 1660 Ti, driver 620.85.02, Linux 7.3.8). `check_r3d_shaders.py` all ok, `./build.sh` zero warnings, the same build with `L_SUN_WIDE_TAPS 0` gives byte-identical shots to patch 42. `shadow.cascades 1` (scratch copy of hysteria-whitespace): repro view and viewpoints 1, 9 byte-identical to the build before patch 42. Penumbra grain in the repro view (two crops): 8 taps 2.81 / 2.90, 16 taps 1.62 / 1.60, 32 taps 1.04 / 1.03 (the single 4096 map 2.27 / 2.12); the lit floor 190.8 grey levels in all three. Every viewpoint of every map in `maps/` (26), 4 cascades against `shadow.cascades 1`: at most 0.61 % (16 taps) and 0.43 % (32 taps) of the pixels differ by more than 8 grey levels (hysteria-whitespace viewpoint 8: the 8-tap grain of the single map is the difference), mean brightness within 0.04; CaravanGame, monolith and pine_forest 0.00 %. Cost, hysteria-whitespace (4096, 4 cascades), `--bench --headless --bench-frames 150` (screening runs), 3 interleaved rounds 8 / 16 / 32: `ambient` 0.481 / 0.587 / 0.797, 0.479 / 0.589 / 0.797, 0.482 / 0.591 / 0.797 ms (16 taps +0.11 ms, +22 %; 32 taps +0.32 ms, +66 %); GPU total 16 taps +0.127 / +0.079 / +0.139 ms (+2.5 %), 32 taps +0.370 / +0.286 / +0.392 ms (+7.8 %); frame time 16 taps +1.6 / +0.9 / +1.9 %, 32 taps +7.3 / +5.3 / +8.9 %. Not measured: full 600-frame runs, the Windows build (no MinGW on this machine), weaker GPUs (the `ambient` pass is per pixel: its share grows with a slower GPU).
+
+
+## Patch 44: the wide-cascade taps as an init hint; the min/max test before its fetches (2026-12-13)
+
+**Symptom.** The sun's cascade filter cost every quality preset the same: patch 43 fixed the wide-edge taps at 32 in the shader, and a cascade's radius in its own texels depends only on the cascade count (patch 42: `sun.softness * (R_ref / R_k) * (M / N)`, the shadow map size cancels), so a 2048 low preset took the 32-tap path as often as ultra. The app had no way to lower it. Separately, `L_ShadowDirMinMax` fetched its four min/max tiles before testing whether the PCF footprint fits in 2 x 2 tiles; a wide cascade's footprint often doesn't, and then the fetches were wasted.
+
+**Cause.** `L_SUN_WIDE_TAPS` was a constant of `include/wrap/light.glsl`; R3D compiles its shaders once, so a run time choice needs an init hint. The min/max code computed `covered` only after the fetches (the result didn't need them).
+
+**Change.**
+- `R3D_HINT_SHADOW_DIR_WIDE_TAPS` (`include/r3d/r3d_core.h`, `src/r3d_core.c`): 8, 16 or 32 (other values round up), default 32 (patch 43's look). Read at `R3D_Init`.
+- `src/modules/r3d_shader.c`, `compile_shader`: every shader gets `#define R3D_SUN_WIDE_TAPS <0|16|32>` right after its `#version` line (`hint_defines`; 0 for 8: the plain 8-tap filter). Desktop: the source is passed as three strings (the `#version` line by length, the define, the rest); web: one more string after the ES prelude's defines. No source is copied.
+- `shaders/include/wrap/light.glsl`: `L_SUN_WIDE_TAPS` is `R3D_SUN_WIDE_TAPS` when R3D defines it (a shader that defines `L_SUN_WIDE_TAPS` itself, the fog march with 0, keeps its own). `L_ShadowDirMinMax` returns "not done" before the four `texelFetch` calls when the footprint spans more than 2 x 2 tiles, in shaders with the wide disk (`L_SUN_WIDE_TAPS > 0`) only. Same result in every case. Without the wide disk (the fog march; every shader at 8 taps) the footprint is almost always covered and the branch only delays the fetches: written for every shader it cost the fog march 4.9 % on monolith (1.495 -> 1.568 ms, 3 rounds; the ambient pass gained 1.9 % on hysteria-whitespace), so it is behind `#if L_SUN_WIDE_TAPS > 0`.
+- `.claude/skills/shaders/check_r3d_shaders.py --wide-taps 0|16|32` adds the define as R3D does.
+
+monolith uses it through `MS_Quality.shadowTaps` / `MS_LoadOptions.shadowTaps` (`MS_SetInitHints`), next to the new `shadowCascades` / `shadowCascadesOverride`: the presets scale the sun lookup (ultra the map's cascades and 32 taps, high 3 cascades and 16, medium 2 and 16, low 2 and 8).
+
+Files: `include/r3d/r3d_core.h`, `src/r3d_core.c`, `src/modules/r3d_shader.c`, `shaders/include/wrap/light.glsl`.
+
+```diff
+--- include/r3d/r3d_core.h
++    R3D_HINT_SHADOW_DIR_WIDE_TAPS,          // 8, 16 or 32; default 32
+--- src/r3d_core.c
++    [R3D_HINT_SHADOW_DIR_WIDE_TAPS]          = 32,
++    case R3D_HINT_SHADOW_DIR_WIDE_TAPS:
++        value = value <= 8 ? 8 : value <= 16 ? 16 : 32;
+--- src/modules/r3d_shader.c
++static const char* hint_defines(void)     // "\n#define R3D_SUN_WIDE_TAPS 0|16|32"
+ compile_shader: desktop  glShaderSource(shader, 3, { source, hint_defines(), body }, { version line length, -1, -1 })
+                 web      sources[5]: ES prelude, depth clamp, dual source, hint_defines(), body
+--- shaders/include/wrap/light.glsl
+ #ifndef L_SUN_WIDE_TAPS
++#ifdef R3D_SUN_WIDE_TAPS
++#define L_SUN_WIDE_TAPS R3D_SUN_WIDE_TAPS
++#else
+ #define L_SUN_WIDE_TAPS 32
++#endif
+ #endif
+ L_ShadowDirMinMax:
+-    ... four texelFetch ...
+-    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
++    bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
++#if L_SUN_WIDE_TAPS > 0
++    if (!covered) return 0.0;                                  // before the four texelFetch
++#endif
++    ... four texelFetch ...
+```
+
+**Verification** (machine: Intel i5-10400F desktop, GeForce GTX 1660 Ti, driver 620.85.02, Linux 7.3.8). `check_r3d_shaders.py` 62/62 for GLSL 3.30 and ES 3.00, each without the define and with `--wide-taps` 0, 16 and 32; `./build.sh` zero warnings. Against the build before (2e8452f): every viewpoint of every map in `maps/` (26) with the default (ultra) and with `shadow.cascades 1`, 52 shots, byte-identical; the repro view and viewpoint 9 of hysteria-whitespace with the fog off (`--off 1`) byte-identical (the min/max reorder changes nothing). Presets (all 26 viewpoints + the repro view): high and medium differ from before in 0.02 % of the pixels on average (at most 0.20 %, by more than 8 grey levels); low as first written, a single map, 1.5 % on average and 10.8 % in the hysteria-whitespace repro view (the single map's penumbra stripes): the developer chose 2 cascades with 8 taps for low (the stripes gone, a fine grain left; +3 % GPU over one map). Bench (`--bench --headless`, 600 frames per viewpoint, `__GL_SYNC_TO_VBLANK=0`, interleaved pairs with the order alternating, base = 2e8452f), hysteria-whitespace, GPU total / `ambient` pass, mean of 2 rounds: low (one map) 1.652 -> 1.388 ms (**-16.0 %**) / 0.480 -> 0.291 ms (-39 %), with 2 cascades +3.2 % over that (1.476 -> 1.523 ms, 2 rounds), so about -13 % against base; medium 2.216 -> 1.864 ms (**-15.9 %**) / 0.726 -> 0.450 ms (-38 %); high 2.540 -> 2.224 ms (**-12.5 %**) / 0.728 -> 0.471 ms (-35 %); `vfog radiance` -16 / -17 / -7 %. Ultra (3 rounds): hysteria-whitespace -1.2 % GPU (`ambient` -1.9 %, the min/max reorder), monolith +0.1 % (noise; `vfog radiance` 1.495 / 1.497 ms). `build/tools/leakcheck` OK; `./build.sh examples` (and `test`) zero warnings; example 01 renders the same pixels as the editor at every preset; the panel's live restart (`--settings-change shadow_cascades=2`, `shadow_taps=16`, `shadow_taps=8`) equals a run started with the setting; `--dump-boxes` of every map unchanged. Not built here: `--win` and `--web` (no MinGW, no Emscripten on this machine).

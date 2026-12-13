@@ -330,7 +330,8 @@ void WriteBenchReport(const double *times, const int *shadowUpdates, int shadowS
     fprintf(f, "| R3D build | %s%s |\n", R3D_BUILD_TYPE_NAME, strcmp(R3D_BUILD_TYPE_NAME, "None") == 0
             ? " (no CMAKE_BUILD_TYPE, unoptimised: like the reports before 2026-10-10)" : "");
     fprintf(f, "| Quality | %s (graphics settings: preset, or custom; the settings file is not read by --bench) |\n", benchQuality);
-    fprintf(f, "| Sun shadow | %d px, range %.0f m, %s |\n", shadowSize, shadowRange,
+    fprintf(f, "| Sun shadow | %d px, range %.0f m, %d cascade(s), %d taps at wide edges, %s |\n", shadowSize,
+            shadowRange, R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES), R3D_GetHint(R3D_HINT_SHADOW_DIR_WIDE_TAPS),
             shadowReuse ? "re-rendered only when the view leaves the cached map" : "re-rendered every frame (`--shadow-always`)");
     fprintf(f, "| Effects | volFog %s, fog %s, SSAO %s, SSIL %s, bloom %s, exposure %.3g |\n",
             env->volumetricFog.enabled ? "on" : "off", env->fog.mode ? "on" : "off",

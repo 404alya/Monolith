@@ -164,11 +164,12 @@ void main()
     if (uLight.shadowLayer >= 0 && uLight.shadowOpacity != 0.0 && shadow > 1e-4)
     {
         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
-        switch (uLight.type)
-        {
         // Fade by distance from the eye, not view depth: view depth changes when the
         // camera only turns (local patch 4, see patches.md)
-        case LIGHT_DIR:  shadow *= L_SampleShadowDir(uLight, P, length(P - uView.position), NoL, diskRot); break;
+        float eyeDist = length(P - uView.position);
+        switch (uLight.type)
+        {
+        case LIGHT_DIR:  shadow *= L_SampleShadowDir(uLight, P, eyeDist, eyeDist, NoL, diskRot); break;
         case LIGHT_SPOT: shadow *= L_SampleShadowSpot(uLight, P, NoL, diskRot); break;
         case LIGHT_OMNI: shadow *= L_SampleShadowOmni(uLight, P, NoL, diskRot); break;
         }

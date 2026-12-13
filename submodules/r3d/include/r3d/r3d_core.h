@@ -38,11 +38,26 @@ typedef enum R3D_Hint {
     R3D_HINT_FORWARD_LIGHT_PER_MESH,        ///< Max lights per mesh in forward pass. Default: 16
     R3D_HINT_PROBE_ILLUMINATION_MAX_ACTIVE, ///< Max illumination probes rendered simultaneously. Default: 32
     R3D_HINT_PROBE_REFLECTION_MAX_ACTIVE,   ///< Max reflection probes rendered simultaneously. Default: 8
-    R3D_HINT_SHADOW_DIR_SIZE,               ///< Directional light shadow map size (px). Default: 4096
+    R3D_HINT_SHADOW_DIR_SIZE,               ///< Directional light shadow map size (px; with R3D_HINT_SHADOW_DIR_CASCADES > 1 each layer is this / sqrt(cascades)). Default: 4096
     R3D_HINT_SHADOW_SPOT_SIZE,              ///< Spot light shadow map size (px). Default: 2048
     R3D_HINT_SHADOW_OMNI_SIZE,              ///< Omni light shadow map size (px). Default: 2048
     R3D_HINT_IBL_IRRADIANCE_SIZE,           ///< Irradiance cubemap face size, shared by ambient IBL and probes (px). Default: 32
     R3D_HINT_IBL_PREFILTER_SIZE,            ///< Prefiltered cubemap face size, shared by ambient IBL and probes (px). Default: 128
+    /**
+     * Number of sun shadow cascades, 1..4 (local monolith patch 41). Each cascade is one
+     * directional shadow layer with its own light-space matrix, pushed by R3D_SetPushCascade().
+     * The directional shadow array is sized for them: its first allocation holds 2 x cascades
+     * layers of R3D_HINT_SHADOW_DIR_SIZE / sqrt(cascades) px, rounded to 16 (1 cascade: the layers
+     * are R3D_HINT_SHADOW_DIR_SIZE px, as before). Read at R3D_Init(). Default: 1
+     */
+    R3D_HINT_SHADOW_DIR_CASCADES,
+    /**
+     * Most PCF taps of a sun cascade whose radius is wide in its own texels: 8, 16 or 32 (local
+     * monolith patch 44). A cascade whose PCF radius is over 3 texels of its layer takes this many
+     * taps from a Vogel disk; 8 keeps the plain 8-tap filter everywhere. Other values round up to
+     * 8, 16 or 32. Read at R3D_Init() (it becomes a define of every shader). Default: 32
+     */
+    R3D_HINT_SHADOW_DIR_WIDE_TAPS,
     R3D_HINT_COUNT,                         ///< Sentinel, not a valid hint
 } R3D_Hint;
 

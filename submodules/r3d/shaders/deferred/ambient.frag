@@ -85,6 +85,10 @@ uniform bool uCompose;
 
 #include <wrap/view.glsl>
 #include <wrap/env.glsl>
+
+// The sun's min/max early-out runs where uSunMinMax says so (see wrap/light.glsl)
+#define L_SHADOW_DIR_MINMAX
+#define L_SUN_MINMAX_ON uSunMinMax
 #include <wrap/light.glsl>
 
 // ================================
@@ -123,61 +127,6 @@ float WorldOcclusion(vec3 P, vec3 N)
 // Sun (local patch 25)
 // ================================
 
-// L_SampleShadowDir with the min/max shortcut of vfog_radiance.frag (VFog_SampleShadowDir):
-// where the reference depth is in front of (or behind) every texel the 8 PCF taps can
-// touch, each tap returns exactly 1 (or 0), so they are skipped. Same result.
-float SunShadow(vec3 Pws, float Zvs, float NoL, mat2 diskRot)
-{
-    vec4 Pls = uLight.viewProj * vec4(Pws, 1.0);
-    vec3 projCoords = Pls.xyz / Pls.w * 0.5 + 0.5;
-    float bias = uLight.shadowDepthBias + uLight.shadowSlopeBias * (1.0 - NoL);
-    float compareDepth = projCoords.z - bias;
-
-    bool done = false;
-    float shadow = 0.0;
-
-    if (uSunMinMax)
-    {
-        const int TILE_SIZE = 16;   // must match R3D_SHADOW_MINMAX_TILE
-        float mapSize = float(textureSize(uShadowDirTex, 0).x);
-        float radius = uLight.shadowSoftness * mapSize + 2.0;
-        vec2 center = projCoords.xy * mapSize - 0.5;
-        ivec2 last = ivec2(textureSize(uShadowDirTex, 0).xy) - 1;
-        ivec2 t0 = clamp(ivec2(floor(center - radius)), ivec2(0), last) / TILE_SIZE;
-        ivec2 t1 = clamp(ivec2(floor(center + radius)) + 1, ivec2(0), last) / TILE_SIZE;
-
-        vec2 a = texelFetch(uShadowDirMinMaxTex, ivec3(t0.x, t0.y, uLight.shadowLayer), 0).rg;
-        vec2 b = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, t0.y, uLight.shadowLayer), 0).rg;
-        vec2 c = texelFetch(uShadowDirMinMaxTex, ivec3(t0.x, t1.y, uLight.shadowLayer), 0).rg;
-        vec2 d = texelFetch(uShadowDirMinMaxTex, ivec3(t1.x, t1.y, uLight.shadowLayer), 0).rg;
-        float dMin = min(min(a.x, b.x), min(c.x, d.x));
-        float dMax = max(max(a.y, b.y), max(c.y, d.y));
-
-        const float EPS = 2.0 / 65535.0;
-        float ref = clamp(compareDepth, 0.0, 1.0);
-        bool covered = all(lessThanEqual(t1 - t0, ivec2(1)));
-
-        if (covered && ref <= dMin - EPS) { shadow = 1.0; done = true; }
-        else if (covered && ref > dMax + EPS) { shadow = 0.0; done = true; }
-    }
-
-    if (!done)
-    {
-        for (int i = 0; i < SHADOW_SAMPLES; ++i)
-        {
-            vec2 offset = diskRot * VOGEL_DISK[i] * uLight.shadowSoftness;
-            shadow += texture(uShadowDirTex, vec4(projCoords.xy + offset, uLight.shadowLayer, compareDepth));
-        }
-        shadow /= float(SHADOW_SAMPLES);
-    }
-
-    vec3 distToBorder = min(projCoords, 1.0 - projCoords);
-    float edgeFade = smoothstep(0.0, SHADOW_DIR_EDGE_FADE, min(distToBorder.x, min(distToBorder.y, distToBorder.z)));
-    float distFade = smoothstep(uLight.range, uLight.range * 0.75, Zvs);
-
-    return mix(1.0, shadow, edgeFade * distFade * uLight.shadowOpacity);
-}
-
 // The directional path of lighting.frag, unchanged (its own NoV, the unmodified ORM)
 void SunLight(vec3 P, vec3 N, vec3 albedo, vec4 orm, out vec3 diffOut, out vec3 specOut)
 {
@@ -209,7 +158,8 @@ void SunLight(vec3 P, vec3 N, vec3 albedo, vec4 orm, out vec3 diffOut, out vec3 
     if (uLight.shadowLayer >= 0 && uLight.shadowOpacity != 0.0)
     {
         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
-        shadow *= SunShadow(P, length(P - uView.position), NoL, diskRot);
+        float eyeDist = length(P - uView.position);
+        shadow *= L_SampleShadowDir(uLight, P, eyeDist, eyeDist, NoL, diskRot);
     }
 
     diffOut = diff * shadow;

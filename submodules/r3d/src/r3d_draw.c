@@ -565,27 +565,37 @@ void R3D_EndCluster(void)
 void R3D_PushLight(R3D_Light light)
 {
     r3d_light_push(&light, NULL, false, NULL);
+    r3d_light_set_push_cascade(0, 0.0f);   // (local patch 41: a cascade is for one push)
 }
 
 void R3D_PushLightEx(R3D_Light light, R3D_ShadowMap map, bool updateShadow)
 {
     r3d_light_push(&light, &map, updateShadow, NULL);
+    r3d_light_set_push_cascade(0, 0.0f);   // (local patch 41: a cascade is for one push)
 }
 
 void R3D_PushLightFixedShadow(R3D_Light light, R3D_ShadowMap map, Matrix lightViewProj, bool updateShadow)
 {
     r3d_light_push(&light, &map, updateShadow, &lightViewProj);
+    r3d_light_set_push_cascade(0, 0.0f);   // (local patch 41: a cascade is for one push)
 }
 
 void R3D_PushLightShadowOver(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase)
 {
     r3d_light_push_over(&light, &map, &base, updateBase, baseViewProj, NULL);
+    r3d_light_set_push_cascade(0, 0.0f);   // (local patch 41: a cascade is for one push)
 }
 
 void R3D_PushLightShadowOverRect(R3D_Light light, R3D_ShadowMap map, R3D_ShadowMap base, const Matrix *baseViewProj, bool updateBase,
                                  Rectangle rect)
 {
     r3d_light_push_over(&light, &map, &base, updateBase, baseViewProj, &rect);
+    r3d_light_set_push_cascade(0, 0.0f);   // (local patch 41: a cascade is for one push)
+}
+
+void R3D_SetPushCascade(int cascade, float endDist)
+{
+    r3d_light_set_push_cascade(cascade, endDist);
 }
 
 static float fogSunVolBakeMs;   //< local patch, see pass_scene_fog_sunvol()
@@ -1051,6 +1061,27 @@ void update_view_state(R3D_View view)
     R3D.viewState.aspect = aspect;
 }
 
+// Local patch 41: the cascade table of a light's uniform block (both the forward array and the
+// lights pass). Slot 0 of the vectors is the light's own shadow; a light without cascades has
+// shadowCascades 0 and zeros
+static void light_block_cascades(r3d_shader_block_light_t* block, const r3d_light_data_t* light)
+{
+    block->shadowCascades = (light->cascadeCount > 1) ? light->cascadeCount : 0;
+    if (light->cascadeCount <= 1) return;   // (the block is zero-initialised: nothing else to fill)
+    for (int k = 0; k < 3; k++)
+    {
+        block->cascadeViewProj[k] = MatrixTranspose(light->cascadeViewProj[k + 1]);
+    }
+    for (int k = 0; k < 4; k++)
+    {
+        block->cascadeLayer[k] = light->cascadeLayer[k];
+        block->cascadeEnd[k] = light->cascadeEnd[k];
+        block->cascadeDepthBias[k] = light->cascadeDepthBias[k];
+        block->cascadeSlopeBias[k] = light->cascadeSlopeBias[k];
+        block->cascadeSoftness[k] = light->cascadeSoftness[k];
+    }
+}
+
 void upload_light_array_block_for_mesh(const r3d_render_call_t* call, bool shadow)
 {
     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
@@ -1090,6 +1121,7 @@ void upload_light_array_block_for_mesh(const r3d_render_call_t* call, bool shado
         data->shadowTier      = light->shadowTier;
         data->clipMin         = light->clipMin;
         data->clipMax         = light->clipMax;
+        light_block_cascades(data, light);
 
         if (++lights.uNumLights == R3D_HINT(R3D_HINT_FORWARD_LIGHT_PER_MESH))
         {
@@ -2059,25 +2091,25 @@ void pass_scene_shadows(void)
 }
 
 // Local patch (see patches.md): rebuilds the min/max depth tiles of the directional
-// shadow layers rendered this frame (or all of them after a reallocation). The
-// volumetric fog uses them to skip the PCF taps of fully lit / fully shadowed steps.
+// shadow layers rendered this frame (or all of them after a reallocation). BOTH readers
+// use them: the sun in deferred/ambient.frag and the volumetric fog march in
+// deferred/vfog_radiance.frag (through L_SampleShadowDir in include/wrap/light.glsl), which
+// skip the PCF taps of fully lit / fully shadowed steps. So the tiles are rebuilt whenever
+// a directional layer was rendered (once per map load for the static tiles), whatever the
+// fog setting. (local patch 40: before it the rebuild was gated on volumetricFog.enabled
+// and the sun read stale tiles with the fog off)
 void pass_scene_shadow_minmax(void)
 {
-    // Only the volumetric fog reads the tiles: while it's off, just remember that
-    // every layer has to be rebuilt once it comes back on
-    static bool pendingAll = false;
-    bool all = r3d_light_shadow_minmax_take_stale() || pendingAll;
+    // Nothing is gated on the fog here: the sun's ambient pass reads the tiles too
     uint32_t layerCount = r3d_light_shadow_layer_count(R3D_LIGHT_DIR);
     if (r3d_light_shadow_minmax_map() == 0 || layerCount == 0) return;
+    bool all = r3d_light_shadow_minmax_take_stale();   // taken only when it is used: the flag survives the early return
 
     bool any = all;
     R3D_LIGHT_FOR_EACH_SHADOW_JOB(job) {
         if (job->type == R3D_LIGHT_DIR) any = true;
     }
     if (!any) return;
-
-    pendingAll = !R3D.environment.volumetricFog.enabled;
-    if (pendingAll) return;
 
     r3d_driver_disable(GL_STENCIL_TEST);
     r3d_driver_disable(GL_DEPTH_TEST);
@@ -2768,6 +2800,7 @@ static void upload_light_block(const r3d_light_data_t* light)
         .clipMin         = light->clipMin,
         .clipMax         = light->clipMax,
     };
+    light_block_cascades(&data, light);
     r3d_shader_set_uniform_block(R3D_SHADER_BLOCK_LIGHT, &data, true);
 
     // Local patch 34: a shadowed omni light samples its tier's cube array; the binding is
