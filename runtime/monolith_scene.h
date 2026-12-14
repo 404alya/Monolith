@@ -276,21 +276,26 @@ typedef struct {
 } MS_Note;
 #endif
 
-// A `fogzone` line: while the camera is inside `box`, the distance fog takes the zone's values;
-// over `fade` metres outside it they blend back to the map's (smoothstep of the camera's distance
-// to the box). Zones apply in map order, each blending from the result of the ones before it.
-// Applied by MS_PushLights every frame; a map without zones never touches the fog there.
+// A `fogzone` line: while the camera is inside `box`, the distance fog (and, with the sun keys, the
+// sun's colour and energy) takes the zone's values; over `fade` metres outside it they blend back to
+// the map's (smoothstep of the camera's distance to the box). Zones apply in map order, each blending
+// from the result of the ones before it. Applied by MS_PushLights every frame; a map without zones
+// never touches the fog or the sun there.
 #define MS_FOGZONE_DENSITY   1u     // MS_FogZone.set: which values the line gives
 #define MS_FOGZONE_COLOR     2u
 #define MS_FOGZONE_START     4u
 #define MS_FOGZONE_END       8u
 #define MS_FOGZONE_SKYAFFECT 16u
+#define MS_FOGZONE_SUNCOLOR  32u
+#define MS_FOGZONE_SUNENERGY 64u
 typedef struct {
     BoundingBox box;            // world space
     float fade;                 // m; 0 = a hard switch at the box's faces
     unsigned int set;           // MS_FOGZONE_* bits
     float density, start, end, skyAffect;
     Color color;                // sRGB, as `env fog.color`
+    Color sunColor;             // sRGB, as `env sun.color`
+    float sunEnergy;            // as `env sun.energy`
 } MS_FogZone;
 
 // The sun: the one directional light with the static shadow tiles
@@ -917,6 +922,7 @@ bool MS_Draw(MS_Scene *scene, Camera3D camera, RenderTexture target);
 // so R3D frustum-culls the level): don't call it between your own BeginCluster and EndCluster.
 // MS_PushLights also sets the distance fog for the camera's position when the map has `fogzone`
 // lines (MS_FogZone): change R3D's fog after MS_ApplyEnvironment as usual; the zones blend from it.
+// A zone's sun keys change only the sun light it pushes that frame (from MS_Scene.sun.light).
 bool MS_PushLights(MS_Scene *scene, Camera3D camera, float aspect);
 void MS_DrawGeometry(MS_Scene *scene);
 

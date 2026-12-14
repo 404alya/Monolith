@@ -4947,16 +4947,19 @@ static bool ParseEnv(Parser *P, Token *tok, int n)
     return Fail(P, "unknown env key '%s' (see docs/code/monolith_scene.md, section Environment)", key);
 }
 
-// The distance-fog keys a `fogzone` line may set, with their MS_FOGZONE_* bit and type
+// The keys a `fogzone` line may set (the distance fog's and the sun's colour and energy), with their
+// MS_FOGZONE_* bit and type
 static const struct { const char *key; unsigned int bit; unsigned char type; } FOGZONE_KEYS[] = {
     { "fog.density", MS_FOGZONE_DENSITY, T_F }, { "fog.color", MS_FOGZONE_COLOR, T_COLOR },
     { "fog.start", MS_FOGZONE_START, T_F }, { "fog.end", MS_FOGZONE_END, T_F },
     { "fog.skyAffect", MS_FOGZONE_SKYAFFECT, T_F },
+    { "sun.color", MS_FOGZONE_SUNCOLOR, T_COLOR }, { "sun.energy", MS_FOGZONE_SUNENERGY, T_F },
 };
 
 // fogzone x0 y0 z0 x1 y1 z1 fade <m> <key> <value...> [<key> <value...> ...]
 // (docs/map-format.md 2.5, "Fog zones"): a box (two opposite corners, like `box`), a fade distance >= 0 and at
-// least one of FOGZONE_KEYS, each at most once, its values checked like the same `env` key's
+// least one of FOGZONE_KEYS, each at most once, its values checked like the same `env` key's (a key's
+// values run up to the next word starting with `fog.` or `sun.`)
 static bool ParseFogZone(Parser *P, Token *tok, int n)
 {
     static const char *USAGE = "fogzone takes a box, a fade and fog keys: "
@@ -4977,15 +4980,18 @@ static bool ParseFogZone(Parser *P, Token *tok, int n)
         int k = -1;
         for (int i = 0; i < COUNT(FOGZONE_KEYS); i++)
             if (strcmp(tok[t].s, FOGZONE_KEYS[i].key) == 0) k = i;
-        if (k < 0) return Fail(P, "fogzone: unknown key '%s' (fog.density, fog.color, fog.start, fog.end, fog.skyAffect)",
-                               tok[t].s);
+        if (k < 0) return Fail(P, "fogzone: unknown key '%s' (fog.density, fog.color, fog.start, fog.end, fog.skyAffect, "
+                                  "sun.color, sun.energy)", tok[t].s);
         if (z.set & FOGZONE_KEYS[k].bit) return Fail(P, "fogzone: %s given twice", tok[t].s);
         int e = t + 1;
-        while (e < n && strncmp(tok[e].s, "fog.", 4) != 0) e++;
-        void *dst = FOGZONE_KEYS[k].bit == MS_FOGZONE_DENSITY ? (void *)&z.density
-                  : FOGZONE_KEYS[k].bit == MS_FOGZONE_COLOR ? (void *)&z.color
-                  : FOGZONE_KEYS[k].bit == MS_FOGZONE_START ? (void *)&z.start
-                  : FOGZONE_KEYS[k].bit == MS_FOGZONE_END ? (void *)&z.end : (void *)&z.skyAffect;
+        while (e < n && strncmp(tok[e].s, "fog.", 4) != 0 && strncmp(tok[e].s, "sun.", 4) != 0) e++;
+        unsigned int bit = FOGZONE_KEYS[k].bit;
+        void *dst = bit == MS_FOGZONE_DENSITY ? (void *)&z.density
+                  : bit == MS_FOGZONE_COLOR ? (void *)&z.color
+                  : bit == MS_FOGZONE_START ? (void *)&z.start
+                  : bit == MS_FOGZONE_END ? (void *)&z.end
+                  : bit == MS_FOGZONE_SUNCOLOR ? (void *)&z.sunColor
+                  : bit == MS_FOGZONE_SUNENERGY ? (void *)&z.sunEnergy : (void *)&z.skyAffect;
         if (!ParseValue(P, FOGZONE_KEYS[k].type, &tok[t + 1], e - t - 1, dst)) return false;
         if (!CheckEnvValue(FOGZONE_KEYS[k].key, FOGZONE_KEYS[k].type, dst, P->path, P->line)) return false;
         z.set |= FOGZONE_KEYS[k].bit;
@@ -6966,7 +6972,7 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          17         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          18         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
 #define CM_MAX_ENV          4096        // env records (the key tables have ~120 keys)
@@ -7087,13 +7093,15 @@ typedef struct {
 } CmViewpoint;
 
 // A `fogzone` line: its box (min, max), fade, which values it gives (MS_FOGZONE_* bits; the others
-// are 0) and the values; color is sRGB RGBA
+// are 0) and the values; color and sunColor are sRGB RGBA
 typedef struct {
     float min[3], max[3];
     float fade;
     uint32_t set;
     float density, start, end, skyAffect;
     uint8_t color[4];
+    float sunEnergy;
+    uint8_t sunColor[4];
 } CmFogZone;
 
 // A `barrier` line's copy (section "barriers", map order): the box as written (corners ordered, after
@@ -8221,7 +8229,7 @@ static bool CmReadFogZones(CmReader *R)
     uint32_t n = R->sec[CM_FOG_ZONES].count;
     if (!MS_RESERVE(d->fogZones, d->fogZoneCap, (int)n)) return CmFail(R, "out of memory");
     const unsigned int known = MS_FOGZONE_DENSITY | MS_FOGZONE_COLOR | MS_FOGZONE_START | MS_FOGZONE_END |
-                               MS_FOGZONE_SKYAFFECT;
+                               MS_FOGZONE_SKYAFFECT | MS_FOGZONE_SUNCOLOR | MS_FOGZONE_SUNENERGY;
     for (uint32_t i = 0; i < n; i++) {
         CmFogZone c;
         CmRecord(R, CM_FOG_ZONES, i, &c);
@@ -8229,6 +8237,7 @@ static bool CmReadFogZones(CmReader *R)
             .box = { V3(c.min), V3(c.max) }, .fade = c.fade, .set = c.set,
             .density = c.density, .start = c.start, .end = c.end, .skyAffect = c.skyAffect,
             .color = { c.color[0], c.color[1], c.color[2], c.color[3] },
+            .sunColor = { c.sunColor[0], c.sunColor[1], c.sunColor[2], c.sunColor[3] }, .sunEnergy = c.sunEnergy,
         };
         if (!InCoordLimit(c.min) || !InCoordLimit(c.max) || c.min[0] > c.max[0] || c.min[1] > c.max[1] ||
             c.min[2] > c.max[2] || !(c.fade >= 0.0f && c.fade <= MS_COORD_LIMIT) || (c.set & ~known) != 0 || c.set == 0)
@@ -8236,7 +8245,8 @@ static bool CmReadFogZones(CmReader *R)
         if (((c.set & MS_FOGZONE_DENSITY) && !CheckEnvValue("fog.density", T_F, &z.density, d->path, 0)) ||
             ((c.set & MS_FOGZONE_START) && !CheckEnvValue("fog.start", T_F, &z.start, d->path, 0)) ||
             ((c.set & MS_FOGZONE_END) && !CheckEnvValue("fog.end", T_F, &z.end, d->path, 0)) ||
-            ((c.set & MS_FOGZONE_SKYAFFECT) && !CheckEnvValue("fog.skyAffect", T_F, &z.skyAffect, d->path, 0)))
+            ((c.set & MS_FOGZONE_SKYAFFECT) && !CheckEnvValue("fog.skyAffect", T_F, &z.skyAffect, d->path, 0)) ||
+            ((c.set & MS_FOGZONE_SUNENERGY) && !CheckEnvValue("sun.energy", T_F, &z.sunEnergy, d->path, 0)))
             return false;
         d->fogZones[d->fogZoneCount++] = z;
     }
@@ -9228,6 +9238,7 @@ static void CmPutFogZones(CmWriter *W, const SceneData *d)
         CmFogZone c = {
             CM_XYZ(z->box.min), CM_XYZ(z->box.max), z->fade, z->set, z->density, z->start, z->end, z->skyAffect,
             { z->color.r, z->color.g, z->color.b, z->color.a },
+            z->sunEnergy, { z->sunColor.r, z->sunColor.g, z->sunColor.b, z->sunColor.a },
         };
         CmPut(W, CM_FOG_ZONES, &c);
     }
@@ -18966,6 +18977,44 @@ static bool SunOn(const MS_Private *p)
     return p->d->env.sun.enabled;
 }
 
+// A fog zone's weight for a camera at `eye`: 1 inside its box, a smoothstep of the camera's distance to
+// the box down to 0 at `fade` metres outside it (fade 0: 0 anywhere outside)
+static float FogZoneWeight(const MS_FogZone *z, Vector3 eye)
+{
+    float dx = fmaxf(fmaxf(z->box.min.x - eye.x, eye.x - z->box.max.x), 0.0f);
+    float dy = fmaxf(fmaxf(z->box.min.y - eye.y, eye.y - z->box.max.y), 0.0f);
+    float dz = fmaxf(fmaxf(z->box.min.z - eye.z, eye.z - z->box.max.z), 0.0f);
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (z->fade > 0.0f) {
+        float t = 1.0f - fminf(dist / z->fade, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+    return dist > 0.0f ? 0.0f : 1.0f;
+}
+
+// The sun keys of the fog zones (`sun.color`, `sun.energy`) for a camera at `eye`: each zone that gives
+// one, in map order, blends the light's colour or energy toward its own by its weight. Only the copy of
+// the sun pushed this frame changes (the shadow maps don't depend on either); a map whose zones give
+// no sun key leaves it as it was.
+static void ApplySunZones(const SceneData *d, Vector3 eye, R3D_Light *sun)
+{
+    for (int i = 0; i < d->fogZoneCount; i++) {
+        const MS_FogZone *z = &d->fogZones[i];
+        if (!(z->set & (MS_FOGZONE_SUNCOLOR | MS_FOGZONE_SUNENERGY))) continue;
+        float w = FogZoneWeight(z, eye);
+        if (w <= 0.0f) continue;
+        if (z->set & MS_FOGZONE_SUNENERGY) sun->energy += (z->sunEnergy - sun->energy) * w;
+        if (z->set & MS_FOGZONE_SUNCOLOR) {
+            // (blended in sRGB bytes, like a zone's fog.color)
+            Color c = sun->color;
+            sun->color = (Color){ (unsigned char)lroundf(c.r + (z->sunColor.r - c.r) * w),
+                                  (unsigned char)lroundf(c.g + (z->sunColor.g - c.g) * w),
+                                  (unsigned char)lroundf(c.b + (z->sunColor.b - c.b) * w),
+                                  (unsigned char)lroundf(c.a + (z->sunColor.a - c.a) * w) };
+        }
+    }
+}
+
 // The fog zones (`fogzone`, MS_FogZone) for a camera at `eye`: from the base fog values (what
 // R3D's environment held when something other than this function last set it), each zone in map
 // order blends the values it gives toward its own by its weight, 1 inside its box and a smoothstep
@@ -18990,18 +19039,7 @@ static void ApplyFogZones(MS_Private *p, Vector3 eye)
     float col[4] = { p->fogBaseColor.r, p->fogBaseColor.g, p->fogBaseColor.b, p->fogBaseColor.a };
     for (int i = 0; i < d->fogZoneCount; i++) {
         const MS_FogZone *z = &d->fogZones[i];
-        // The camera's distance to the box (0 inside), then the weight
-        float dx = fmaxf(fmaxf(z->box.min.x - eye.x, eye.x - z->box.max.x), 0.0f);
-        float dy = fmaxf(fmaxf(z->box.min.y - eye.y, eye.y - z->box.max.y), 0.0f);
-        float dz = fmaxf(fmaxf(z->box.min.z - eye.z, eye.z - z->box.max.z), 0.0f);
-        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-        float w;
-        if (z->fade > 0.0f) {
-            float t = 1.0f - fminf(dist / z->fade, 1.0f);
-            w = t * t * (3.0f - 2.0f * t);
-        } else {
-            w = dist > 0.0f ? 0.0f : 1.0f;
-        }
+        float w = FogZoneWeight(z, eye);
         if (w <= 0.0f) continue;
         const float zv[4] = { z->density, z->start, z->end, z->skyAffect };
         const unsigned int bit[4] = { MS_FOGZONE_DENSITY, MS_FOGZONE_START, MS_FOGZONE_END, MS_FOGZONE_SKYAFFECT };
@@ -19216,6 +19254,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     bool moved = u && u->anyMoved;
     if (SunOn(p)) {
         R3D_Light sun = d->sunLight;
+        ApplySunZones(d, camera.position, &sun);     // (a fog zone's sun.color / sun.energy)
         // (the tiles and the camera-fitted cache key on the range, so a new one redraws them)
         if (p->rs.shadowRange > 0.0f) sun.range = p->rs.shadowRange;
         int mapSize = SunLayerSize(p);

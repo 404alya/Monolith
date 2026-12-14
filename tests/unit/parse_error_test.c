@@ -331,13 +331,16 @@ int main(int argc, char **argv)
                 "fogzone takes a box, a fade and fog keys: fogzone x0 y0 z0 x1 y1 z1 fade 20 fog.density 0.015 "
                 "fog.color 114 94 230");
     ExpectExact("fogzone-key", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.mode exp\n", 3,
-                "fogzone: unknown key 'fog.mode' (fog.density, fog.color, fog.start, fog.end, fog.skyAffect)");
+                "fogzone: unknown key 'fog.mode' (fog.density, fog.color, fog.start, fog.end, fog.skyAffect, "
+                "sun.color, sun.energy)");
     ExpectExact("fogzone-twice", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.density 1 fog.density 2\n", 3,
                 "fogzone: fog.density given twice");
     ExpectExact("fogzone-fade", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade -1 fog.density 0.01\n", 3,
                 "fogzone: fade must be 0 or more metres");
     ExpectExact("fogzone-density", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.density -1\n", 3,
                 "fog.density must be >= 0 and <= 1000000");
+    ExpectExact("fogzone-sun-energy", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 sun.color 255 60 45 sun.energy -1\n", 3,
+                "sun.energy must be >= 0 and <= 1000000");
     // barrier (docs/map-format.md 2.2): two corners and an optional rot, like a box line
     ExpectExact("barrier-few", "monolith 3\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1\n", 3,
                 "barrier takes two corners: barrier x0 y0 z0 x1 y1 z1 [rot y p r]");

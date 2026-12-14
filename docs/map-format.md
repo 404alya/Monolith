@@ -269,15 +269,16 @@ env color.contrast 1
 ```
 The light then comes from the map's lights: emissive sign materials with a weak point light in front of each (`energy 2 range 8`), lamps, windows (§2.6); props keep their own albedo (`inherit albedo`) with a low roughness for wet reflections.
 
-**Fog zones: the distance fog by where the player is.** `env fog.*` is one setting for the whole map. A `fogzone` line changes it while the camera (the player's eye, or the spectator camera) is in a part of the map:
+**Fog zones: the distance fog (and the sun's colour) by where the player is.** `env fog.*` is one setting for the whole map. A `fogzone` line changes it while the camera (the player's eye, or the spectator camera) is in a part of the map, and can change the sun's colour and energy the same way:
 
 ```
 fogzone x0 y0 z0 x1 y1 z1 fade <m> <key> <value...> [<key> <value...> ...]
 fogzone -29.5 -10 133.5 83.5 40 156.5 fade 25 fog.density 0.015 fog.color 114 94 230   # maps/hysteria: the houses
+fogzone 18.5 0 -31.5625 24.5 6.875 -17.5 fade 1 sun.color 255 40 28                  # maps/hysteria-whitespace: a red sun from the TV room
 ```
 
 - The box is two opposite corners, like `box`; `fade` (metres, 0 or more) is how far outside the box the change fades out: inside the box the fog takes the zone's values, and as the camera moves away they blend back to the map's over `fade` metres (a smoothstep of the camera's distance to the box; `fade 0` switches at the box's faces).
-- Keys: `fog.density`, `fog.color`, `fog.start`, `fog.end`, `fog.skyAffect`, each at most once, checked like the same `env` key; the keys a line leaves out keep the map's value. `fog.mode` stays the map's (a zone can't turn the fog on or off).
+- Keys: `fog.density`, `fog.color`, `fog.start`, `fog.end`, `fog.skyAffect`, and the sun's `sun.color` and `sun.energy`, each at most once, checked like the same `env` key; the keys a line leaves out keep the map's value. `fog.mode` stays the map's (a zone can't turn the fog on or off). A sun key changes only the light the sun gives that frame (its colour and strength on every surface it reaches, its light shafts in the volumetric fog, the outside seen from the zone); its shadows, direction and the sky panorama stay as they are, and a zone with only sun keys leaves the fog alone.
 - The whole view changes with the camera, not the fog in one place: standing outside the zone, the zone's area looks as the rest of the map does. Several zones apply in map order, each blending from the result of the ones before it.
 - Only in the main map file, like `env`. A map without `fogzone` lines draws exactly as before. The runtime applies the zones every frame in `MS_PushLights` (after `MS_ApplyEnvironment`, the quality settings and the editor's effect toggles, which they blend from); compiled maps store them ([compiled-map.md](compiled-map.md), section 20).
 

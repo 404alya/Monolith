@@ -22,7 +22,7 @@ collider <i> <6 hex>
 material <i> "<name>" line <[path:]l> shader "<path>" unlit <on|off> [draw_distance <off|hex>] [collide off] [shadow off]
 light <i> <point|spot|dir> line <[path:]l> position <3 hex> direction <3 hex> color r g b energy <hex> range <hex> shadow <on|off> [depthBias <hex>] [slopeBias <hex>] [clip <3 hex> <3 hex>]
 sun direction <3 hex> energy <hex> range <hex> shadow <on|off>
-fogzone <i> <6 hex: min, max> fade <hex> [fog.density <hex>] [fog.color r g b a] [fog.start <hex>] [fog.end <hex>] [fog.skyAffect <hex>]
+fogzone <i> <6 hex: min, max> fade <hex> [fog.density <hex>] [fog.color r g b a] [fog.start <hex>] [fog.end <hex>] [fog.skyAffect <hex>] [sun.color r g b a] [sun.energy <hex>]
 barrier <i> <6 hex: min, max> line <[path:]l> group <g> [rot <3 hex> center <3 hex> size <3 hex>]
 shape <i> <kind> center <3 hex> size <3 hex> [rot <3 hex>] bounds <6 hex: min, max> line <[path:]l> group <g> material <m>
 note <i> "<text>" point <3 hex> [size <px>] [color r g b] [id <n>] line <[path:]l> group <g>

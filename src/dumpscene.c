@@ -329,6 +329,9 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff, bool variation)
         if (z->set & MS_FOGZONE_START) fprintf(f, " fog.start %a", z->start);
         if (z->set & MS_FOGZONE_END) fprintf(f, " fog.end %a", z->end);
         if (z->set & MS_FOGZONE_SKYAFFECT) fprintf(f, " fog.skyAffect %a", z->skyAffect);
+        if (z->set & MS_FOGZONE_SUNCOLOR)
+            fprintf(f, " sun.color %d %d %d %d", z->sunColor.r, z->sunColor.g, z->sunColor.b, z->sunColor.a);
+        if (z->set & MS_FOGZONE_SUNENERGY) fprintf(f, " sun.energy %a", z->sunEnergy);
         fprintf(f, "\n");
     }
     // The `barrier` lines' copies: world AABB (= its collider), source, and a turned one's shape
