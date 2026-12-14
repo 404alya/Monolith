@@ -754,6 +754,15 @@ typedef struct {
   r3d_shader_uniform_float_t uBlurRadius;
 } r3d_shader_prepare_denoiser_sparse_t;
 
+// Monolith patch 48: SSAO's blur, matched to its 4 x 4 rotation pattern (ssao_blur.frag)
+typedef struct {
+  GLuint id;
+  r3d_shader_uniform_sampler_t uSourceTex;
+  r3d_shader_uniform_sampler_t uNormalTex;
+  r3d_shader_uniform_sampler_t uDepthTex;
+  r3d_shader_uniform_vec2_t uDirection;
+} r3d_shader_prepare_ssao_blur_t;
+
 typedef struct {
   GLuint id;
   r3d_shader_uniform_sampler_t uSourceTex;
@@ -1418,6 +1427,7 @@ extern struct r3d_mod_shader {
     r3d_shader_prepare_fog_sunvol_t fogSunVol;
     r3d_shader_prepare_downsample_t downsample;
     r3d_shader_prepare_ssao_t ssao;
+    r3d_shader_prepare_ssao_blur_t ssaoBlur;
     r3d_shader_prepare_ssil_t ssil;
     r3d_shader_prepare_ssgi_t ssgi;
     r3d_shader_prepare_ssr_t ssr;
@@ -1507,6 +1517,7 @@ bool r3d_shader_load_prepare_shadow_minmax(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_fog_sunvol(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_downsample(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssao(r3d_shader_custom_t *custom);
+bool r3d_shader_load_prepare_ssao_blur(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssil(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssgi(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t *custom);
@@ -1679,6 +1690,7 @@ static const struct r3d_shader_loader {
             .fogSunVol = r3d_shader_load_prepare_fog_sunvol,
             .downsample = r3d_shader_load_prepare_downsample,
             .ssao = r3d_shader_load_prepare_ssao,
+            .ssaoBlur = r3d_shader_load_prepare_ssao_blur,
             .ssil = r3d_shader_load_prepare_ssil,
             .ssgi = r3d_shader_load_prepare_ssgi,
             .ssr = r3d_shader_load_prepare_ssr,

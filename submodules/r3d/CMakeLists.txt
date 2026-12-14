@@ -331,6 +331,7 @@ embed_shaders(${PROJECT_NAME}
     "${R3D_ROOT_PATH}/shaders/prepare/shadow_minmax.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/fog_sunvol.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/ssao.frag"
+    "${R3D_ROOT_PATH}/shaders/prepare/ssao_blur.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/ssil.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/ssgi.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/ssr.frag"

@@ -396,16 +396,16 @@ void R3D_End(void)
         bool vfog = R3D.environment.volumetricFog.enabled;
         bool dof  = R3D.environment.dof.mode;
 
-        if (ssao || ssil || ssgi || ssr || vfog || dof)
+        if (ssil || ssgi || ssr || vfog || dof)
         {
             PROF_BEGIN(R3D_PROFILER_PYRAMID);
             // Monolith patch 10: only SSR reads the whole depth pyramid (SSGI, the fog and DoF
-            // use levels 0 and 1), so without SSR the pyramid stops at the last level SSAO and
-            // SSIL read (patch 32: 1 + R3D_TARGET_AO_MIPS), or at level 1
-            int aoTop = (ssao || ssil) ? 1 + R3D_TARGET_AO_MIPS : 1;
+            // use levels 0 and 1), so without SSR the pyramid stops at the last level SSIL
+            // reads (patch 32: 1 + R3D_TARGET_AO_MIPS), or at level 1 (SSAO reads level 0)
+            int aoTop = ssil ? 1 + R3D_TARGET_AO_MIPS : 1;
             pass_prepare_pyramid(ssr ? r3d_target_get_max_level(R3D_TARGET_DEPTH) : aoTop);
 
-            if (ssao || ssil || ssgi || ssr) pass_prepare_downsample(R3D_TARGET_NORMAL, 1);
+            if (ssil || ssgi || ssr) pass_prepare_downsample(R3D_TARGET_NORMAL, 1);
             // skip ssr check for radiance, we re-downsample during ssr for the full ambient reflection
             // Monolith patch 32: SSIL's far taps read radiance levels 2 .. 1 + R3D_TARGET_AO_MIPS,
             // downsampled with the pyramid's selector so each level matches its depth level
@@ -2485,36 +2485,35 @@ r3d_target_t pass_prepare_ssao(void)
     r3d_driver_set_depth_mask(GL_FALSE);
     r3d_driver_set_depth_func(GL_GREATER);
 
-    /* --- Calculate SSAO --- */
+    /* --- Calculate SSAO (full-res) --- */
 
-    R3D_TARGET_BIND_CLEAR(1, true, R3D_TARGET_SSAO_0);
+    R3D_TARGET_BIND_CLEAR(0, true, R3D_TARGET_SSAO_0);
     R3D_SHADER_USE(prepare.ssao);
 
-    R3D_SHADER_BIND_SAMPLER(prepare.ssao, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 1));
-    // Monolith patch 32: levels above 1 for the far taps
-    R3D_SHADER_BIND_SAMPLER(prepare.ssao, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 1, 1 + R3D_TARGET_AO_MIPS));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssao, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssao, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 0));
 
     R3D_RENDER_SCREEN();
 
-    /* --- Denoise SSAO --- */
+    /* --- Separable 3x3 Blur SSAO --- */
 
-    R3D_TARGET_BIND_CLEAR(1, true, R3D_TARGET_SSAO_1);
-    R3D_SHADER_USE(prepare.denoiserSparse);
+    R3D_TARGET_BIND_CLEAR(0, true, R3D_TARGET_SSAO_1);
+    R3D_SHADER_USE(prepare.ssaoBlur);
 
-    R3D_SHADER_BIND_SAMPLER(prepare.denoiserSparse, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 1));
-    R3D_SHADER_BIND_SAMPLER(prepare.denoiserSparse, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 1));
-    R3D_SHADER_BIND_SAMPLER(prepare.denoiserSparse, uSourceTex, r3d_target_get(R3D_TARGET_SSAO_0));
-
-    const float radius = 4.0f;
-
-    R3D_SHADER_SET_FLOAT(prepare.denoiserSparse, uNormalSharpness, 20.0f);
-    R3D_SHADER_SET_FLOAT(prepare.denoiserSparse, uDepthSharpness, 100.0f);
-    R3D_SHADER_SET_FLOAT(prepare.denoiserSparse, uInvBlurRadius2, 1.0f / (radius * radius));
-    R3D_SHADER_SET_FLOAT(prepare.denoiserSparse, uBlurRadius, radius);
+    R3D_SHADER_BIND_SAMPLER(prepare.ssaoBlur, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssaoBlur, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 0));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssaoBlur, uSourceTex, r3d_target_get(R3D_TARGET_SSAO_0));
+    R3D_SHADER_SET_VEC2(prepare.ssaoBlur, uDirection, (Vector2){ 1.0f, 0.0f });
 
     R3D_RENDER_SCREEN();
 
-    return R3D_TARGET_SSAO_1;
+    R3D_TARGET_BIND_CLEAR(0, true, R3D_TARGET_SSAO_0);
+    R3D_SHADER_BIND_SAMPLER(prepare.ssaoBlur, uSourceTex, r3d_target_get(R3D_TARGET_SSAO_1));
+    R3D_SHADER_SET_VEC2(prepare.ssaoBlur, uDirection, (Vector2){ 0.0f, 1.0f });
+
+    R3D_RENDER_SCREEN();
+
+    return R3D_TARGET_SSAO_0;
 }
 
 r3d_target_t pass_prepare_ssil(void)

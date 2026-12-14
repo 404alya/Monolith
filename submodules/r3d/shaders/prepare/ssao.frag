@@ -12,38 +12,24 @@
 #version 330 core
 
 // ================================
-// Constants
-// ================================
-
-// Number of spiral turns for each sample count, ensuring coprime relationship.
-// Each entry ROTATIONS[i] is chosen such that GCD(i+1, ROTATIONS[i]) = 1,
-// preventing sample alignment artifacts in the spiral pattern.
-// Indexed by (sampleCount - 1). Supports 1 to 98 samples.
-const int ROTATIONS[98] = int[98](
-    1, 1, 2, 3, 2, 5, 2, 3, 2,
-    3, 3, 5, 5, 3, 4, 7, 5, 5, 7,
-    9, 8, 5, 5, 7, 7, 7, 8, 5, 8,
-    11, 12, 7, 10, 13, 8, 11, 8, 7, 14,
-    11, 11, 13, 12, 13, 19, 17, 13, 11, 18,
-    19, 11, 11, 14, 17, 21, 15, 16, 17, 18,
-    13, 17, 11, 17, 19, 18, 25, 18, 19, 19,
-    29, 21, 19, 27, 31, 29, 21, 18, 17, 29,
-    31, 31, 23, 18, 25, 26, 25, 23, 19, 34,
-    19, 27, 21, 25, 39, 29, 17, 21, 27
-);
-
-// Monolith patch 32: the depth pyramid levels the far taps read (TapMip): AO_MAX_MIP must equal
-// R3D_TARGET_AO_MIPS (src/modules/r3d_target.h); AO_LOG_MAX_OFFSET is SAO's LOG_MAX_OFFSET
-#define AO_MAX_MIP 5
-#define AO_LOG_MAX_OFFSET 3
-
-// ================================
 // Includes
 // ================================
 
 #include <wrap/view.glsl>
 #include <lib/math.glsl>
 #include <ubo/fx.glsl>
+
+// ================================
+// Constants
+// ================================
+
+// The 2x2 quad shares one stratified pattern: each pixel takes a quarter of the radii, and the
+// four +- pairs of a ring point in 8 even directions. The 3x3 blur averages the quad exactly.
+const int   PHASE_2X2[4]  = int[4](0, 2, 3, 1);
+const float PHASE_SPIN[4] = float[4](0.0, 0.5 * M_PI, 0.25 * M_PI, 0.75 * M_PI);
+
+// Rotation by PI / golden ratio: decorrelates direction from radius between rings
+const mat2 GOLDEN_ROT = mat2(-0.3623748, 0.9320324, -0.9320324, -0.3623748);
 
 // ================================
 // In - Varyings
@@ -68,24 +54,21 @@ uniform sampler2D uDepthTex;
 // Helper Functions
 // ================================
 
-vec2 TapLocation(int i, float numSpiralTurns, float spin, out float rNorm)
+float EvalTap(ivec2 rawOffset, ivec2 depthTexSize, vec2 depthTexInv, vec3 position, vec3 normal, float radiusSq, float bias)
 {
-    float alpha = (float(i) + 0.5) / float(uSsao.sampleCount);
-    float angle = alpha * (numSpiralTurns * M_TAU) + spin;
+    ivec2 pixelOffset = clamp(rawOffset, ivec2(0), depthTexSize - 1);
+    if (!all(equal(pixelOffset, rawOffset))) return 0.0;
 
-    rNorm = alpha;
-    return vec2(cos(angle), sin(angle));
-}
+    float sampleDepth = texelFetch(uDepthTex, pixelOffset, 0).r;
+    vec3 samplePos = V_GetViewPosition((vec2(pixelOffset) + 0.5) * depthTexInv, sampleDepth);
+    vec3 v = samplePos - position;
 
-// Monolith patch 32: the depth level a tap ssR pixels from the centre reads, as in Scalable
-// Ambient Obscurance: level 0 below 2^(AO_LOG_MAX_OFFSET + 1) = 16 px, then one level per doubling, so
-// the taps of neighbouring pixels stay a few texels apart (texture cache hits) at any radius
-// and resolution. The exponent is read from the float's bits: exact on every GPU, and
-// findMSB needs GLSL 4.00.
-int TapMip(float ssR)
-{
-    int exponent = ((floatBitsToInt(max(ssR, 1.0)) >> 23) & 0xff) - 127;
-    return clamp(exponent - AO_LOG_MAX_OFFSET, 0, AO_MAX_MIP);
+    float vv = dot(v, v);
+    float vn = dot(v, normal);
+
+    const float epsilon = 0.02;
+    float f = max(radiusSq - vv, 0.0);
+    return f * f * f * max((vn - bias) / (epsilon + vv), 0.0);
 }
 
 // ================================
@@ -105,42 +88,41 @@ void main()
 
     float projScale = abs(uView.proj[1][1]) * float(depthTexSize.y) * 0.5;
     float ssRadius = projScale * uSsao.radius / max(depth, 1e-4);
-    float radiusSq = uSsao.radius * uSsao.radius;
 
-    float spin = M_TAU * M_HashR2(gl_FragCoord.xy);
-    int numSpiralTurns = ROTATIONS[clamp(uSsao.sampleCount - 1, 0, 97)];
-
-    float aoSum = 0.0;
-    for (int i = 0; i < uSsao.sampleCount; i++)
+    float distFade = smoothstep(1.5, 4.5, ssRadius);
+    if (distFade <= 0.0)
     {
-        float rNorm;
-        vec2 unitDir = TapLocation(i, float(numSpiralTurns), spin, rNorm);
-        ivec2 rawOffset = pixelCoord + ivec2(unitDir * ssRadius * rNorm);
-
-        ivec2 pixelOffset = clamp(rawOffset, ivec2(0), depthTexSize - 1);
-        bool inBounds = all(equal(pixelOffset, rawOffset));
-
-        // Monolith patch 32: the tap's depth from its pyramid level; the position keeps the
-        // tap's own screen point, as in SAO
-        int mip = TapMip(ssRadius * rNorm);
-        ivec2 mipCoord = min(pixelOffset >> mip, textureSize(uDepthTex, mip) - 1);
-
-        float sampleDepth = texelFetch(uDepthTex, mipCoord, mip).r;
-        vec3 samplePos = V_GetViewPosition((vec2(pixelOffset) + 0.5) * depthTexInv, sampleDepth);
-        vec3 v = samplePos - position;
-
-        float vv = dot(v, v);
-        float vn = dot(v, normal);
-
-        const float epsilon = 0.02;
-        float f = max(radiusSq - vv, 0.0);
-        float contribution = f * f * f * max((vn - uSsao.bias) / (epsilon + vv), 0.0);
-
-        aoSum += contribution * float(inBounds);
+        FragOcclusion = 1.0;
+        return;
     }
 
-    float temp = radiusSq * uSsao.radius;
-    aoSum /= (temp * temp);
+    float radiusSq = uSsao.radius * uSsao.radius;
+    int pairs = max(2, (uSsao.sampleCount + 1) / 2);
 
-    FragOcclusion = max(0.0, 1.0 - aoSum * uSsao.intensity / float(uSsao.sampleCount));
+    // Fades to one shared pattern when the radius is only a few pixels
+    ivec2 cell = pixelCoord & 1;
+    int phase = PHASE_2X2[cell.y * 2 + cell.x];
+    float phaseScale = smoothstep(3.0, 10.0, ssRadius);
+    float jitter = mix(0.5, (float(phase) + 0.5) * 0.25, phaseScale);
+    float spin = phaseScale * PHASE_SPIN[phase];
+    vec2 dir = vec2(cos(spin), sin(spin));
+
+    float aoSum = 0.0;
+    for (int i = 0; i < pairs; i++)
+    {
+        // r = R * alpha^2 is dense near the contact; dr = 2 * alpha keeps the integral unchanged
+        float alpha = (float(i) + jitter) / float(pairs);
+        float rPx = max(ssRadius * alpha * alpha, 1.0);
+        ivec2 o = ivec2(round(dir * rPx));
+
+        float tap = EvalTap(pixelCoord + o, depthTexSize, depthTexInv, position, normal, radiusSq, uSsao.bias)
+                  + EvalTap(pixelCoord - o, depthTexSize, depthTexInv, position, normal, radiusSq, uSsao.bias);
+        aoSum += 2.0 * alpha * tap;
+        dir = GOLDEN_ROT * dir;
+    }
+
+    float r3 = radiusSq * uSsao.radius;
+    aoSum /= r3 * r3 * float(2 * pairs);
+
+    FragOcclusion = max(0.0, 1.0 - distFade * aoSum * uSsao.intensity);
 }

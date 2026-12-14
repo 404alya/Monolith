@@ -5719,3 +5719,25 @@ The shaders that include `wrap/light.glsl` (`deferred/ambient.frag`, `deferred/l
 Files: `shaders/include/wrap/light.glsl`, `shaders/deferred/ambient.frag`, `src/modules/r3d_shader.c`.
 
 **Verification** (laptop, Intel HD Graphics 5500, Mesa 25.2.8, i5-5300U). `./build.sh`, `./build.sh examples` zero warnings; no shader or GL error. Look against 747562a, ultra and low, every viewpoint of hysteria-whitespace (12) and pine_forest (5), a near view (`--view 4 --eye -6.95 2.85 7.6`), the repro view (`--pos -5 0 4 --look 45 -55`) and `--off 1`: changes only in soft shadow edges, at most 0.08 % of the pixels by more than 8 grey levels and 0.003 % by more than 24 (the largest, 45, at a small sunlit patch far down the dark hall, smoother after); no line along silhouettes (8x diff images). The cross-hatch is gone at low and ultra (3x zooms, contrast stretched). Bench (`--bench --headless`, 600 frames, hysteria-whitespace views 2, 3, 4, 6, A B B A A B against 747562a): ultra frame -6.7 ms (**-5.3 %**; pairs -8.6 / -5.4 / -6.2 ms), `ambient` 29.0 -> 23.9 ms (-17.6 %); low frame +1.2 ms (**+2.1 %**; pairs +0.9 / +1.8 / +0.8 ms), `ambient` +0.8 ms (the quad mean's derivatives). Not run: `glslangValidator`, `--win`, `--web` (not installed here).
+
+## Patch 48: Full-res stratified quadratic SSAO, separable 3x3 blur, distance fade, R32F depth, and upsample fallback (2026-12-14)
+
+**Symptom.** While walking, SSAO-darkened corners, arches, and balustrades pixelated, crawled, and flickered—even with SSIL and all other effects off—and worsened with distance. Silhouettes also had dark single pixels hopping on a 2-pixel grid.
+
+**Cause.**
+- Half-res SSAO read `R3D_TARGET_DEPTH` level 1 (2×2 block min-depth) and coarse pyramid mips (patch 32), plus `R3D_TARGET_NORMAL` level 1 (selector corner normal), snapping corners on a 2-pixel screen grid and mixing orthogonal faces in the depth-only upsample (`sampling.glsl`).
+- A per-pixel R2 hash spin with the 8-tap sparse denoiser left screen-fixed noise on creases where normal weights rejected neighbours.
+- At distance, `ssRadius` shrank, `ivec2` truncation killed inner taps (`(0,0)`), and `R16F` linear depth quantization (3.125 cm ULP at 32–64 m) exceeded `ssao.bias` (0.03).
+- In `sampling.glsl`, when all four low-res neighbours failed the depth test (`wSum < 1e-5`), dividing by `max(wSum, 1e-5)` returned ~0 (black silhouette pinholes).
+
+**Fix.**
+- `src/modules/r3d_target.c`: `R3D_TARGET_DEPTH` changed from `FORMAT_R16F` to `FORMAT_R32F`; `R3D_TARGET_SSAO_0/1` `resolutionDiv` changed from `2` to `1` (full resolution).
+- `shaders/prepare/ssao.frag`: full-res level 0 depth/normal (`TapMip` removed), 2×2 quad-stratified quadratic radii (`r = R * alpha^2`, weighted by `2 * alpha`) with golden-ratio per-ring rotation (`GOLDEN_ROT`) and symmetric `+o`/`-o` pairs (`pairs = max(2, (sampleCount + 1) / 2)`), `round()` + min 1 px radius, 2×2 phase/spin fading to one shared pattern as `ssRadius` shrinks (`smoothstep(3.0, 10.0, ssRadius)`), and `smoothstep(1.5, 4.5, ssRadius)` sub-pixel distance fade-out.
+- `shaders/prepare/ssao_blur.frag` + `src/modules/r3d_shader.h/.c` + `CMakeLists.txt`: 1D separable 3-tap edge-aware blur (`uDirection` `(1,0)` then `(0,1)`, weights `0.5, 1.0, 0.5`, skipping centre re-read) with depth-proportional plane tolerance `0.05 + 0.005 * centerDepth`.
+- `src/r3d_draw.c` + `shaders/deferred/ambient.frag`: `pass_prepare_ssao` runs at level 0 and skips pyramid/normal downsample when only SSAO is enabled (`aoTop = ssil ? 1 + R3D_TARGET_AO_MIPS : 1`); `ambient.frag` reads `uSsaoTex` directly with `texelFetch`.
+- `shaders/include/lib/sampling.glsl`: nearest-in-depth neighbour fallback when `wSum < 1e-5` (kept for SSIL, SSGI, volumetric fog compose).
+
+Files: `CMakeLists.txt`, `src/modules/r3d_target.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `src/r3d_draw.c`, `shaders/prepare/ssao.frag`, `shaders/prepare/ssao_blur.frag`, `shaders/deferred/ambient.frag`, `shaders/include/lib/sampling.glsl`.
+
+**Verification** (desktop, GTX 1660 Ti, NVIDIA 620.85.02, i5-10400F). `check_r3d_shaders.py` and `--es` pass for `ssao.frag`, `ssao_blur.frag`, `ambient.frag`; `./build.sh` and `./build.sh examples` build with zero warnings; `leakcheck: OK: zero leaks of ours`. Bench (`--bench --headless --bench-still --bench-views 1,5 --bench-frames 100`, monolith map): SSAO 1.352 ms (Canyon) / 0.948 ms (Terrace), mean 1.150 ms, GPU total 7.589 ms. Visual check (`hysteria-whitespace`, `--off 1245`, 1280×720): close-up views 9 & 10 show smooth contact darkening anchored at walls/pillars/balconies with no detached bands; 36 m far-strafe video shows 2×2 blockiness and crawling blobs are gone. Not run: `--win`, `--web` (not installed).
+

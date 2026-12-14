@@ -28,6 +28,7 @@
 #include <shaders/cubemap.vert.h>
 #include <shaders/denoiser_atrous.frag.h>
 #include <shaders/denoiser_sparse.frag.h>
+#include <shaders/ssao_blur.frag.h>
 #include <shaders/blur_down.frag.h>
 #include <shaders/blur_up.frag.h>
 #include <shaders/pyramid.frag.h>
@@ -392,6 +393,26 @@ bool r3d_shader_load_prepare_denoiser_sparse(r3d_shader_custom_t* custom)
     SET_SAMPLER(denoiserSparse, uSourceTex, R3D_SHADER_SAMPLER_SOURCE_2D_0);
     SET_SAMPLER(denoiserSparse, uNormalTex, R3D_SHADER_SAMPLER_BUFFER_NORMAL);
     SET_SAMPLER(denoiserSparse, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
+
+    return true;
+}
+
+// Monolith patch 48: SSAO's blur (ssao_blur.frag); its sharpness values are constants there
+bool r3d_shader_load_prepare_ssao_blur(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+
+    DECL_SHADER(r3d_shader_prepare_ssao_blur_t, prepare, ssaoBlur);
+    LOAD_SHADER(ssaoBlur, SCREEN_VERT, SSAO_BLUR_FRAG);
+
+    SET_UNIFORM_BUFFER(ssaoBlur, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
+
+    GET_LOCATION(ssaoBlur, uDirection);
+
+    USE_SHADER(ssaoBlur);
+    SET_SAMPLER(ssaoBlur, uSourceTex, R3D_SHADER_SAMPLER_SOURCE_2D_0);
+    SET_SAMPLER(ssaoBlur, uNormalTex, R3D_SHADER_SAMPLER_BUFFER_NORMAL);
+    SET_SAMPLER(ssaoBlur, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
 
     return true;
 }
@@ -2087,6 +2108,7 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(prepare.fogSunVol);
     UNLOAD_SHADER(prepare.downsample);
     UNLOAD_SHADER(prepare.ssao);
+    UNLOAD_SHADER(prepare.ssaoBlur);
     UNLOAD_SHADER(prepare.ssil);
     UNLOAD_SHADER(prepare.ssgi);
     UNLOAD_SHADER(prepare.ssr);

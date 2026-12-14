@@ -203,30 +203,33 @@ void main()
     vec4 io = vec4(0.0, 0.0, 0.0, 1.0);
     if (uSsil.enabled || uSsao.enabled || uSsgi.enabled)
     {
-        const float kMinNdotV = 0.05;
-        const float kDepthEdgeToleranceMeters = 0.05;
-        float depthSharpness = max(NoV, kMinNdotV) / kDepthEdgeToleranceMeters;
-        S_UpsampleWeights uw = S_ComputeUpsampleWeights(uDepthTex, vTexCoord, depth, depthSharpness);
-
-        if (uSsil.enabled)
+        if (uSsil.enabled || uSsgi.enabled)
         {
-            io = S_Upsample(uSsilTex, uw);
-            io.rgb = C_UnTonemap(io.rgb);
-            io.rgb *= uSsil.giIntensity;
-            io.a = pow(io.a, uSsil.aoPower);
+            const float kMinNdotV = 0.05;
+            const float kDepthEdgeToleranceMeters = 0.05;
+            float depthSharpness = max(NoV, kMinNdotV) / kDepthEdgeToleranceMeters;
+            S_UpsampleWeights uw = S_ComputeUpsampleWeights(uDepthTex, vTexCoord, depth, depthSharpness);
+
+            if (uSsil.enabled)
+            {
+                io = S_Upsample(uSsilTex, uw);
+                io.rgb = C_UnTonemap(io.rgb);
+                io.rgb *= uSsil.giIntensity;
+                io.a = pow(io.a, uSsil.aoPower);
+            }
+
+            if (uSsgi.enabled)
+            {
+                vec3 gi = S_Upsample(uSsgiTex, uw).rgb;
+                gi = C_UnTonemap(gi) * uSsgi.intensity;
+                io.rgb += gi;
+            }
         }
 
         if (uSsao.enabled)
         {
-            float ao = S_Upsample(uSsaoTex, uw).r;
+            float ao = texelFetch(uSsaoTex, pixCoord, 0).r;
             io.a *= pow(ao, uSsao.power);
-        }
-
-        if (uSsgi.enabled)
-        {
-            vec3 gi = S_Upsample(uSsgiTex, uw).rgb;
-            gi = C_UnTonemap(gi) * uSsgi.intensity;
-            io.rgb += gi;
         }
 
         orm.x *= io.a;
