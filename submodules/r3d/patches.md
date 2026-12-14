@@ -5741,3 +5741,19 @@ Files: `CMakeLists.txt`, `src/modules/r3d_target.c`, `src/modules/r3d_shader.h`,
 
 **Verification** (desktop, GTX 1660 Ti, NVIDIA 620.85.02, i5-10400F). `check_r3d_shaders.py` and `--es` pass for `ssao.frag`, `ssao_blur.frag`, `ambient.frag`; `./build.sh` and `./build.sh examples` build with zero warnings; `leakcheck: OK: zero leaks of ours`. Bench (`--bench --headless --bench-still --bench-views 1,5 --bench-frames 100`, monolith map): SSAO 1.352 ms (Canyon) / 0.948 ms (Terrace), mean 1.150 ms, GPU total 7.589 ms. Visual check (`hysteria-whitespace`, `--off 1245`, 1280×720): close-up views 9 & 10 show smooth contact darkening anchored at walls/pillars/balconies with no detached bands; 36 m far-strafe video shows 2×2 blockiness and crawling blobs are gone. Not run: `--win`, `--web` (not installed).
 
+
+## Patch 49: SSAO blur reads the centre normal once; no clear before the vertical blur (2026-12-15)
+
+**Symptom.** None in the image: two pieces of redundant work in patch 48's SSAO, found by reading the code for its cost on an integrated GPU (Intel HD Graphics 5500: the SSAO pass went from ~7.5 to ~21.6 ms at `--quality low --ao ssao`, 1920 x 1006).
+
+**Cause.**
+- `ssao_blur.frag` fetched and decoded the centre normal twice per pass: `V_GetViewNormal(uNormalTex, pixCoord)` and `V_GetWorldNormal(uNormalTex, pixCoord)` read the same texel.
+- `pass_prepare_ssao` cleared `R3D_TARGET_SSAO_0` again before the vertical blur. Its sky texels still hold the first clear (the `GL_GREATER` test against the z = 1 screen triangle keeps every pass off them) and the vertical blur rewrites every other texel.
+
+**Fix.**
+- `shaders/prepare/ssao_blur.frag`: `cnWorld` first, then `cn = V_GetViewNormal(cnWorld)` (the same `normalize(mat3(uView.view) * n)`).
+- `src/r3d_draw.c`: `R3D_TARGET_BIND_LOAD` instead of `R3D_TARGET_BIND_CLEAR` for the vertical blur.
+
+Files: `shaders/prepare/ssao_blur.frag`, `src/r3d_draw.c`.
+
+**Verification** (laptop, Intel HD Graphics 5500, Mesa 25.2.8, i5-5300U). `./build.sh`, `./build.sh examples` zero warnings. Pixel-identical against 5889f43: every viewpoint of pine_forest (5) and hysteria-whitespace (12) at ultra (full SSAO + blur) and low, the raw SSAO buffer (`--output-mode ssao`) of each, and a `--reload-test` (52 pairs, 0 changed pixels); `--dump-boxes` identical. Bench (`--bench --headless --bench-still --bench-views 1,2 --bench-frames 100`, pine_forest, `--quality low --ao ssao --fx ssao.samples=16`, 3 interleaved pairs, screening): SSAO pass -0.73 ms (**-3.2 %**; pairs -0.89 / -0.72 / -0.58), frame within noise. Not run: `glslangValidator`, `--win`, `--web` (not installed here).

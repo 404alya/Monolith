@@ -90,7 +90,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 | ultra | nothing |
 | high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting, 3 sun cascades, 16 shadow taps |
 | medium | high + half the fog steps, 4096 shadow map, 2 sun cascades |
-| low | no AO, no bloom, no SSR, half the fog steps, 2048 shadow map, 2 sun cascades, 8 shadow taps |
+| low | no AO (SSAO turned back on uses 8 samples), no bloom, no SSR, half the fog steps, 2048 shadow map, 2 sun cascades, 8 shadow taps |
 
 **Sun cascades** (fewer: cheaper, coarser near shadows) and **Shadow taps** (8 / 16 / 32: grainier to smoother soft edges) restart the renderer, about a second.
 

@@ -2507,7 +2507,9 @@ r3d_target_t pass_prepare_ssao(void)
 
     R3D_RENDER_SCREEN();
 
-    R3D_TARGET_BIND_CLEAR(0, true, R3D_TARGET_SSAO_0);
+    // Monolith patch 49: no clear: the sky texels of SSAO_0 still hold the first clear (the
+    // depth test kept every pass off them) and this pass rewrites every other texel
+    R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_SSAO_0);
     R3D_SHADER_BIND_SAMPLER(prepare.ssaoBlur, uSourceTex, r3d_target_get(R3D_TARGET_SSAO_1));
     R3D_SHADER_SET_VEC2(prepare.ssaoBlur, uDirection, (Vector2){ 0.0f, 1.0f });
 

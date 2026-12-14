@@ -18722,7 +18722,8 @@ void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
 // docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the detail distance,
 // on in every preset); high trades SSAO + SSIL for the baked
 // occlusion volume and bakes the fog's sun visibility; medium also halves the fog march steps
-// with a 4096 shadow map; low has no AO, bloom or SSR and a 2048 shadow map. The sun's
+// with a 4096 shadow map; low has no AO (SSAO turned back on takes 8 samples), bloom or SSR
+// and a 2048 shadow map. The sun's
 // cascades and wide-edge taps scale too (R3D patch 44, measured 2026-12-13): ultra the map's
 // cascades and 32 taps, high 3 cascades and 16 taps, medium 2 and 16, low 2 and 8 (one map would bring back
 // the penumbra stripes near the camera for ~3 % of low's GPU time: the developer's choice). Every preset
@@ -18744,6 +18745,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
     switch (level) {
     case MS_QUALITY_LOW:
         q.ao = MS_AO_OFF;
+        q.ssaoSamples = 8;          // only when SSAO is turned back on: half the taps of full-res SSAO (patch 48)
         q.bloom = false;
         q.ssr = -1;                 // off even where the map has it (~-14% on an integrated GPU)
         q.shadowSize = 2048;

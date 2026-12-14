@@ -319,7 +319,7 @@ The panel has a preset selector, rows for display, shadows, ambient occlusion, f
 | ultra | nothing: the map exactly (its sun cascades, 16 shadow taps) |
 | high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting, 3 sun cascades with 16 shadow taps |
 | medium | high + half the fog steps, 4096 shadow map, 2 sun cascades |
-| low | no AO, no bloom, no SSR, baked fog with half the steps, 2048 shadow map, 2 sun cascades with 8 shadow taps |
+| low | no AO (SSAO turned back on uses 8 samples), no bloom, no SSR, baked fog with half the steps, 2048 shadow map, 2 sun cascades with 8 shadow taps |
 
 **Sun cascades** split the sun's shadow into shells around the camera (the map's `shadow.cascades`, [map-format.md](map-format.md)): fewer cost less per pixel and make near shadows coarser; one is a single map over the whole range, whose soft edges show stripes about a texel wide near the camera (so even low keeps two). **Shadow taps** is how many samples a near cascade's wide soft edge takes: 8 leaves a fine grain, 16 is smooth from a step away, 32 is the smoothest and costs the most (+0.3 ms on a GTX 1660 Ti at 1080p against +0.1 ms for 16).
 

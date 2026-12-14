@@ -675,3 +675,12 @@ monolith at ultra (3 rounds): GPU total 4.819 -> 4.824 (+0.1 %, noise), `vfog ra
 **Low ships with 2 cascades** (the developer's choice after the images): low with 2 cascades against 1, both 8 taps, 2 interleaved rounds: GPU total 1.476 -> 1.523 ms (+3.2 %), `ambient` 0.290 -> 0.294; so low is about -13 % against base. Machine C (the integrated-GPU laptop) not measured yet: `sun-shadow-presets-check.md`.
 
 Look: high and medium differ from base in 0.02 % of the pixels on average over every viewpoint (at most 0.20 % by more than 8 grey levels); low with a single map brings back the penumbra stripes near the camera (10.8 % of the pixels in the hysteria-whitespace repro view, 1.5 % on average).
+
+## Full-res SSAO at low (R3D patches 48, 49, 2026-12-14/15, machine C)
+
+Machine C (HD 5500, Mesa 25.2.8, i5-5300U, Linux 6.8, plugged in), headless 1920 × 1006, pine_forest, `--quality low --ao ssao` (SSAO on, SSIL off). Cool-down below 63 °C before every run. Reports `build/linux/benchmark/2026-12-14_2256*` … `2026-12-15_0020*` (local).
+
+- **Patch 48 (5889f43) against its parent**, full spinning runs, 3 interleaved pairs: frame +10.05 / +12.27 / +12.04 ms (**+11.5 ms, +17.6 %**; 65.4 → 76.8 ms); SSAO pass 7.47 → 21.64 ms (×2.9); depth pyramid −0.98 (SSAO alone no longer needs levels above 1); ambient −2.74 (texelFetch instead of the upsample); untimed rest +0.38. Per view the new SSAO is nearly flat (16.6–23.8 ms): a full-screen cost (4× the pixels, level-0 R32F taps), not scene-dependent.
+- **Fetches per pixel after patch 48** (code reading): ssao.frag 17 depth + 1 normal; each blur pass 3 depth + 3–4 normal + 3 AO; ambient 1. The blur is half the fetches.
+- **Patch 49** (one centre-normal fetch in the blur, no clear before the vertical blur; pixel-identical), `--bench-still --bench-views 1,2 --bench-frames 100`, `--fx ssao.samples=16`, 3 pairs (screening): SSAO −0.73 ms (−3.2 %), frame within noise.
+- **8 samples** (the low preset's `ssao_samples` since 2026-12-15, used only when SSAO is turned back on), same runs: SSAO 22.16 → 16.41 ms (−5.75 ms, −26 %), frame ≈ −6 ms. Halving the taps saves only a quarter: ~10 ms of the pass is the fixed part (centre fetches, the two blur passes, clears), the next place to look (e.g. the vertical blur folded into the ambient pass; not measured).
