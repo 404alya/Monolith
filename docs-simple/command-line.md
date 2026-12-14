@@ -35,6 +35,7 @@ Set these before starting the editor.
 | Variable | Meaning |
 |---|---|
 | `MONOLITH_TERMINAL` | terminal for the coordinator, e.g. `"kitty --single-instance"`; else `TERMINAL`, else the first of alacritty, kitty, foot, wezterm, xterm found |
+| `MONOLITH_AI` | the AI program: `claude`, `opencode` or `codex` ([other AI models](ai-programs.md)) |
 | `MONOLITH_CLAUDE` | path of the `claude` program (else `PATH`, then `~/.local/bin/claude`) |
 | `MONOLITH_CLAUDE_FALLBACK` | a second Claude account for when the first hits its usage limit, e.g. `CLAUDE_CONFIG_DIR=~/.claude-personal` (several accounts separated by `;`) |
 | `MONOLITH_ORGANIZE_LINES` | the line limit per map-text file above which the queue organizes a map into parts (default 1500; `0` turns it off) |

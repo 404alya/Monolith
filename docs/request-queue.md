@@ -2,7 +2,7 @@
 
 Short version for people: [docs-simple/how-it-works.md](../docs-simple/how-it-works.md).
 
-Every request goes through a queue on disk, worked through by one long-lived Claude Code session, the **coordinator**, which hands each request to a subagent. `MONOLITH_LAUNCH=per-request` switches to one terminal and session per request instead. The coordinator's own instructions are `.claude/skills/coordinator/SKILL.md`.
+Every request goes through a queue on disk, worked through by one long-lived Claude Code session, the **coordinator**, which hands each request to a subagent. `MONOLITH_LAUNCH=per-request` switches to one terminal and session per request instead. The coordinator's own instructions are `.claude/skills/coordinator/SKILL.md`. With another AI program than Claude Code ([ai-programs.md](ai-programs.md)) a program, [`request-runner`](code/request-runner.md), takes the coordinator's place: the same queue, states and rules, one session of the AI program per request instead of a subagent, and a check of the result before `done`.
 
 ## 1. Parts
 
@@ -31,7 +31,7 @@ Every request goes through a queue on disk, worked through by one long-lived Cla
 
 Transitions: `queued → claimed → (question ↔ claimed) → done | failed | cancelled`, and `claimed → queued` (requeue after a restart). After `queued` **only the coordinator writes `state`**: the editor asks for a cancel by creating **`requests/<id>/cancel`** (one line, the time), so editor and coordinator never race on the same file. The single exception: when no coordinator holds the lock, the editor turns a `queued` bundle with a cancel straight into `cancelled` (+ `result.md`) itself, since nobody else can.
 
-**`requests/<id>/request.json`** (bundle format 10, `.claude/skills/map-request/bundle-reference.md`): `build/tools/request-queue` reads it line by line (`prompt`, `model`, the first `"package":` line), and the editor's restore reads `slug`, `map.path` and `camera` the same way. A request on a map with variations records the variation on screen on one line of its own, `"variation": { "number": 1, "name": "winter" }` ([variations.md](variations.md) §8.4): it starts with its own key, so none of those reads can take it for theirs; the session that carries the request reads it (and `request.md`'s line under the view).
+**`requests/<id>/request.json`** (bundle format 11, `.claude/skills/map-request/bundle-reference.md`): `build/tools/request-queue` reads it line by line (`prompt`, `model`, the first `"package":` line), and the editor's restore reads `slug`, `map.path` and `camera` the same way. A request on a map with variations records the variation on screen on one line of its own, `"variation": { "number": 1, "name": "winter" }` ([variations.md](variations.md) §8.4): it starts with its own key, so none of those reads can take it for theirs; the session that carries the request reads it (and `request.md`'s line under the view).
 
 **`requests/.coordinator/`** (dot folder: invisible to `ls`-based tools such as the leak check's cleanup):
 - `lock`: held (Linux: `flock(2)`) by the wrapper around the coordinator's `claude` for as long as it runs. "Is a coordinator running?" = "is the lock held?"; the kernel drops it when the process dies, however it dies.
@@ -98,7 +98,7 @@ A queued request starts (oldest first) only when no other running request uses t
 
 ### Models
 
-Every request runs on one of three tiers: **fast** (`haiku`), **default** (`sonnet`), **heavy** (`opus`); `MONOLITH_MODEL_FAST` / `_DEFAULT` / `_HEAVY` rename them. The editor records the tier and model in `request.json` `model`; the coordinator passes `model.name` as the subagent's `model` (a name containing `haiku` / `sonnet` / `opus` / `fable` maps to that alias; anything else means "omit `model`": the subagent inherits the coordinator's). `build/tools/request-queue list` prints the mapped value (`agent-model=`) and who chose the tier (`classifier=`).
+Every request runs on one of three tiers: **fast** (`haiku`), **default** (`sonnet`), **heavy** (`opus`); `MONOLITH_MODEL_FAST` / `_DEFAULT` / `_HEAVY` rename them. The editor records the tier and model in `request.json` `model`; the coordinator passes `model.name` as the subagent's `model` (a name containing `haiku` / `sonnet` / `opus` / `fable` maps to that alias; anything else means "omit `model`": the subagent inherits the coordinator's). With another AI program the name is passed on as it is. A bundle made for another program than the one running now (`"program"` in `model`; none: `claude`) runs on the current program's model for its tier, and its `result.md` says so. `build/tools/request-queue list` prints the mapped value (`agent-model=`) and who chose the tier (`classifier=`).
 
 **Who chooses the tier.** First the overrides, which skip the classifier:
 - a leading `@fast` / `@default` / `@heavy` (or `@haiku` / `@sonnet` / `@opus`) in the prompt picks the tier and is stripped from the bundle's prompt;
@@ -223,15 +223,15 @@ The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00
 **The bundle.**
 - **The id** is `<YYYY-MM-DD_HHMMSS>_organize-<package folder name>` (slug `organize-<name>`). Two in the same second get `-2`, `-3` and so on.
 - **The files** are `request.json`, `request.md` and then `state` (`queued <time> coordinator`), written last as the editor does, so no reader sees a half-written bundle. There is no `view.png`, selection, region or camera.
-- **`request.json`** (format 10, with one extra top-level key):
+- **`request.json`** (format 11, with one extra top-level key):
   ```
   {
-    "format": 10,
+    "format": 11,
     "kind": "organize",
     "id": "<id>",
     "slug": "organize-<name>",
     "created": "<YYYY-MM-DD HH:MM:SS>",
-    "instructions": "Read CLAUDE.md and .claude/skills/organize-map/SKILL.md in the repository root first, then carry out request.md. When done, write <requests>/<id>/result.md; its first line is a one-line summary.",
+    "instructions": "Read AGENTS.md and .claude/skills/organize-map/SKILL.md in the repository root first, then carry out request.md. When done, write <requests>/<id>/result.md; its first line is a one-line summary.",
     "resultFile": "<requests>/<id>/result.md",
     "prompt": "Organize <name>: split its map-text files over <n> lines into parts by area (fixed task, written by request-queue)",
     "model": { "tier": "default", "name": "<MONOLITH_MODEL_DEFAULT or sonnet>", "reason": "organize request: fixed tier", "override": true, "source": "organize", "classifier": "override", "classifierModel": null, "classifierAccount": null, "seconds": null },
@@ -245,7 +245,7 @@ The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00
   ```
   `"kind"` sits at the top level with **two spaces of indent** on its own line. Readers match exactly the line `  "kind": "organize",`, because an edit bundle's `hit` has a nested `"kind"` of its own (four spaces). A bundle without that line is an edit request, as before. The first `"package":` line is the one the queue already reads.
 - **`request.md`** is the fixed task. It names the package, the measured files with their lines and groups, the limit and the skill to follow, `.claude/skills/organize-map/SKILL.md`, and gives the same `DONE:` / `FAILED:` / `QUESTION` reply rules as an edit request. No text in it comes from a prompt, a coordinator or a subagent: only numbers, paths the queue measured and the package folder's name.
-- **Tier and model:** the default tier, by name `MONOLITH_MODEL_DEFAULT` (`sonnet`). The listing's `agent-model=` follows from it as for any bundle.
+- **Tier and model:** the default tier, by name `MONOLITH_MODEL_DEFAULT` (`sonnet`; with another AI program that program's, or `""` when none is set, and `model` ends with `"program": "<name>"`). The listing's `agent-model=` follows from it as for any bundle.
 
 **When it is made.** The coordinator runs `organize <id>` right after `finish <id> done`, and only then: never after a failed or cancelled request, never after an organize bundle (the command checks all three on its own), and never before a request starts, so a developer's request never waits for it. A request already queued on the package runs first (oldest first, one bundle per package at a time), and the organize bundle runs after it. The bundle is scheduled like every other bundle (§5: one bundle per package at a time, at most 3 subagents, code requests alone), and it is a map bundle of its package. The coordinator tells the developer in one line: `Organizing <package>: <n> files over <limit> lines (CTRL+K to cancel).` It is claimed, finished, committed in the package's repository and cancelled like any bundle. Its `finish` commits the whole split as one commit (§4a), so `git revert` takes it back.
 

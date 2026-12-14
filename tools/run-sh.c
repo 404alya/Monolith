@@ -1,6 +1,6 @@
 // tools/run-sh.c -> build/run-sh.o: the shell every Claude session's commands run through (the PreToolUse
 // hook in .claude/settings.json). It behaves like `bash -c` but first checks the command line against the
-// guard rails (CLAUDE.md) and refuses with "run-sh: refused: <rule>: <word>; <what to do instead>", exit 126.
+// guard rails (AGENTS.md) and refuses with "run-sh: refused: <rule>: <word>; <what to do instead>", exit 126.
 // A guard against ordinary mistakes, not a sandbox: the checks are simple on purpose. Every decision goes to
 // build/run-sh/log; a benchmark holds build/run-sh/bench.lock. Written on nob.h with tools/tool.h.
 // Reference: docs/code/run-sh.md
@@ -168,9 +168,9 @@ static char *Adopt(char *heap)
                     "use `gio trash <path>`"
 #define HINT_GAME "run monolith only with --shot <file>, --dump-boxes, --dump-scene, --dump-scene-diff, " \
                   "--dump-entities, --tri-report, --apply-edits, --inspect-model, --new-map, --export, --compile, " \
-                  "--classify, --bake-surface, --flatten-variation, --dump-collision or --bench --headless (CLAUDE.md)"
+                  "--classify, --bake-surface, --flatten-variation, --dump-collision or --bench --headless (AGENTS.md)"
 #define HINT_STAY "write only inside the repo or under /tmp/ (your scratchpad)"
-#define HINT_SLOP "`.slop/` holds the developer's slop.nvim markers, not project content (CLAUDE.md): don't read, " \
+#define HINT_SLOP "`.slop/` holds the developer's slop.nvim markers, not project content (AGENTS.md): don't read, " \
                   "search or change it; leave it out of searches (`grep --exclude-dir=.slop`, `rg -g '!.slop'`)"
 
 // The characters that make a word uncheckable: what bash would expand (variables, substitutions, globs,
@@ -714,7 +714,7 @@ static void CheckGame(const char *word, const char **a, size_t n, bool vsync)
     if (Has(a, n, "--bench")) {
         gBench = true;
         if (!Has(a, n, "--headless")) {
-            Refuse(RULE_BENCH, Fmt("%s --bench", word), "add --headless (CLAUDE.md, the benchmarking skill)");
+            Refuse(RULE_BENCH, Fmt("%s --bench", word), "add --headless (AGENTS.md, the benchmarking skill)");
         }
         if (!vsync) {
             Refuse(RULE_BENCH, Fmt("%s --bench", word),
@@ -801,7 +801,7 @@ static void RuleScreen(const Command *c)
 {
     const char *b = Base(c->w[0]);
     if (strcmp(b, "xdotool") == 0 || strcmp(b, "wmctrl") == 0) {
-        Refuse(RULE_SCREEN, b, "never move windows, focus or workspaces (CLAUDE.md); `i3-msg -t get_tree` reads the tree");
+        Refuse(RULE_SCREEN, b, "never move windows, focus or workspaces (AGENTS.md); `i3-msg -t get_tree` reads the tree");
         return;
     }
     if (strcmp(b, "i3-msg") != 0 && strcmp(b, "swaymsg") != 0) return;
@@ -872,7 +872,7 @@ static void RuleGuard(const Segment *seg)
 }
 
 // Rule "leave .slop alone": any word or > / >> target naming a path inside `.slop/`. `git add` is fine
-// (every commit includes `.slop/`, CLAUDE.md).
+// (every commit includes `.slop/`, AGENTS.md).
 static void RuleSlop(const Segment *seg)
 {
     Command c;
@@ -894,7 +894,7 @@ static void CheckSegment(const char **cwd, const Segment *seg)
     for (size_t i = 0; i < seg->words.count; i++) {
         if (strncmp(seg->words.items[i], "MONOLITH_ALLOW_WINDOW=", 22) == 0) {
             Refuse(RULE_WINDOW, "MONOLITH_ALLOW_WINDOW",
-                   "never set it: a session must not open a window (CLAUDE.md); run monolith with --shot <file> "
+                   "never set it: a session must not open a window (AGENTS.md); run monolith with --shot <file> "
                    "or another windowless flag");
         }
     }
@@ -920,7 +920,7 @@ static void CheckSegment(const char **cwd, const Segment *seg)
         for (size_t i = 1; i < c.n; i++) {
             if (strncmp(c.w[i], "MONOLITH_ALLOW_WINDOW", 21) == 0) {
                 Refuse(RULE_WINDOW, "MONOLITH_ALLOW_WINDOW",
-                       "never set it: a session must not open a window (CLAUDE.md)");
+                       "never set it: a session must not open a window (AGENTS.md)");
             }
             if (IsVsyncOff(c.w[i])) gLineVsync = true;
         }
@@ -966,6 +966,17 @@ static const char *StateDir(void)
     return d && d[0] ? d : Fmt("%s/build/run-sh", gToolRoot);
 }
 
+// Appends text with \, tab and newline escaped (\\, \t, \n): one field of a tab-separated line.
+static void StrAddEscaped(Str *line, const char *text)
+{
+    for (const char *p = text; *p; p++) {
+        if (*p == '\\') StrAddC(line, "\\\\");
+        else if (*p == '\n') StrAddC(line, "\\n");
+        else if (*p == '\t') StrAddC(line, "\\t");
+        else PUSH(line, *p);
+    }
+}
+
 // Appends one line to the log (docs/code/run-sh.md#the-log: the format). A log that can't be written is skipped
 // silently: the command still runs (the log is for auditing, not a guard).
 static void LogDecision(const char *mode, const char *command, const char *cwd, const char *decision)
@@ -988,12 +999,7 @@ static void LogDecision(const char *mode, const char *command, const char *cwd, 
     StrAddC(&line, Fmt("%04d-%02d-%02dT%02d:%02d:%02d\t%s\t%s\t%s\t", tm.tm_year + 1900, tm.tm_mon + 1,
                        tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, mode, decision ? decision : "allowed",
                        cwd ? cwd : "?"));
-    for (const char *p = command; *p; p++) {
-        if (*p == '\\') StrAddC(&line, "\\\\");
-        else if (*p == '\n') StrAddC(&line, "\\n");
-        else if (*p == '\t') StrAddC(&line, "\\t");
-        else PUSH(&line, *p);
-    }
+    StrAddEscaped(&line, command);
     PUSH(&line, '\n');
     // one write() with O_APPEND: lines of sessions running at once don't interleave
     int fd = open(Fmt("%s/log", dir), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
@@ -1036,7 +1042,7 @@ static int CheckAndRun(bool run, int argc, char **argv)
     const char *refusal = Decide(command, where);
     if (run && !refusal && gBench && !TakeBenchLock()) {
         refusal = "run-sh: refused: " RULE_BENCH ": --bench; another benchmark is running (one at a time, "
-                  "CLAUDE.md): wait for it to end";
+                  "AGENTS.md): wait for it to end";
     }
     LogDecision(run ? "-c" : "--check", command, where, refusal);
     if (!run || refusal) {
@@ -1326,8 +1332,27 @@ static bool RewriteInMode(const char *mode, bool all)
     return !(strcmp(mode, "default") == 0 || strcmp(mode, "acceptEdits") == 0 || strcmp(mode, "plan") == 0);
 }
 
-// run-sh.o --hook [--rewrite all]: the PreToolUse answer for one tool call (docs/code/run-sh.md#the-hook).
-static int Hook(bool rewriteAll)
+// $MONOLITH_GUARD_PROOF names a file: one line per command the hook decided, "allowed" or "refused", a tab,
+// the command (docs/code/run-sh.md#the-proof-file). Whoever started the session compares it with the commands
+// the program reports, so a hook that was skipped is noticed. False when the line can't be written.
+static bool WriteProof(const char *command, bool refused)
+{
+    const char *path = getenv("MONOLITH_GUARD_PROOF");
+    if (!path || !path[0]) return true;
+    Str line = {0};
+    StrAddC(&line, refused ? "refused\t" : "allowed\t");
+    StrAddEscaped(&line, command);
+    PUSH(&line, '\n');
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    bool ok = write(fd, line.items, line.count) == (ssize_t)line.count;
+    return close(fd) == 0 && ok;
+}
+
+// run-sh.o --hook [codex | --rewrite all]: the PreToolUse answer for one tool call
+// (docs/code/run-sh.md#the-hook). allowWord: the rewrite also says permissionDecision "allow" (Codex takes
+// no updatedInput without it).
+static int Hook(bool rewriteAll, bool allowWord)
 {
     // the tool call's JSON, all of stdin
     Nob_String_Builder in = {0};
@@ -1364,6 +1389,11 @@ static int Hook(bool rewriteAll)
     // the decision: deny, pass unchanged, or rewrite
     const char *refusal = Decide(command, cwd);
     LogDecision(Fmt("--hook %s", tool), command, cwd, refusal);
+    if (!WriteProof(command, refusal != NULL)) {
+        ToolErr("--hook: can't write the proof file $MONOLITH_GUARD_PROOF (%s); the call is blocked.", strerror(errno));
+        FreeAll();
+        return 2;
+    }
     if (refusal) {
         HookDeny(refusal);
         FreeAll();
@@ -1376,7 +1406,9 @@ static int Hook(bool rewriteAll)
 
     // the rewrite: tool_input with "command" replaced, every other member copied as it was written
     Str out = {0};
-    StrAddC(&out, "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{");
+    StrAddC(&out, "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",");
+    if (allowWord) StrAddC(&out, "\"permissionDecision\":\"allow\",");
+    StrAddC(&out, "\"updatedInput\":{");
     for (size_t i = 0; i < input->members.count; i++) {
         const JMember *m = &input->members.items[i];
         if (i) PUSH(&out, ',');
@@ -1404,6 +1436,7 @@ static void Usage(void)
             "usage: run-sh.o -c '<command line>' [arg0 [args...]]   check, then run it with bash -c\n"
             "       run-sh.o --check '<command line>'             only print the decision\n"
             "       run-sh.o --hook [--rewrite unprompted|all]    the PreToolUse hook (JSON on stdin)\n"
+            "       run-sh.o --hook codex                         the same, its answers in Codex's form\n"
             "The rules, the log (build/run-sh/log) and the limits: docs/code/run-sh.md.\n");
 }
 
@@ -1420,10 +1453,11 @@ int main(int argc, char **argv)
 
     if (argc >= 3 && strcmp(argv[1], "-c") == 0) return CheckAndRun(true, argc, argv);
     if (argc == 3 && strcmp(argv[1], "--check") == 0) return CheckAndRun(false, argc, argv);
-    if (argc == 2 && strcmp(argv[1], "--hook") == 0) return Hook(false);
+    if (argc == 2 && strcmp(argv[1], "--hook") == 0) return Hook(false, false);
+    if (argc == 3 && strcmp(argv[1], "--hook") == 0 && strcmp(argv[2], "codex") == 0) return Hook(false, true);
     if (argc == 4 && strcmp(argv[1], "--hook") == 0 && strcmp(argv[2], "--rewrite") == 0) {
-        if (strcmp(argv[3], "all") == 0) return Hook(true);
-        if (strcmp(argv[3], "unprompted") == 0) return Hook(false);
+        if (strcmp(argv[3], "all") == 0) return Hook(true, false);
+        if (strcmp(argv[3], "unprompted") == 0) return Hook(false, false);
     }
     FreeAll();
     if (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {

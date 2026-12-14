@@ -24,6 +24,7 @@ These are the short pages: what each feature does and how to use it. Each page e
 
 ## Reference
 
+- [Other AI models](ai-programs.md): requests on OpenRouter, DeepSeek, OpenAI and others instead of Claude.
 - [Command line](command-line.md): the flags you'll use most, and the settings file.
 - [Troubleshooting](troubleshooting.md): when something doesn't build, start, render or answer.
 - [How it works](how-it-works.md): the parts of monolith on one page.

@@ -31,6 +31,14 @@
 #include <time.h>
 #include <unistd.h>
 
+// Files a program includes besides this header (relative to the repo root), each followed by a comma: defined
+// by the program before it includes this header, so a change there rebuilds it too (nob.c's BuildTools finds
+// the same files by their names in the program's source).
+#ifndef TOOL_SHARED
+#define TOOL_SHARED
+#endif
+static const char *const gToolShared[] = { TOOL_SHARED NULL };
+
 // #region Program identity and messages
 
 // The program's name as its messages print it ("todo", "request-queue", "run-sh"), set by ToolInit.
@@ -318,7 +326,7 @@ static inline void ToolNeed(const char *name, const char *why)
 #define TOOL_GIO_PACKAGES "Arch: glib2, Debian / Ubuntu: libglib2.0-bin"
 
 // Why the repo needs gio and how to install it: the text after "gio not found in PATH: ".
-#define TOOL_GIO_WHY "the repo deletes only with `gio trash` (CLAUDE.md); install it (" TOOL_GIO_PACKAGES ") and run again"
+#define TOOL_GIO_WHY "the repo deletes only with `gio trash` (AGENTS.md); install it (" TOOL_GIO_PACKAGES ") and run again"
 
 // ToolNeed for gio: every program that deletes anything (ToolTrash) calls it first.
 static inline void ToolNeedGio(void)
@@ -327,7 +335,7 @@ static inline void ToolNeedGio(void)
 }
 
 // `gio trash <path>`: moves the path to the desktop trash (the developer can restore it). The repo's only
-// way to delete anything (CLAUDE.md: never rm). Returns gio's exit status; `quiet` sends gio's own error
+// way to delete anything (AGENTS.md: never rm). Returns gio's exit status; `quiet` sends gio's own error
 // text to /dev/null (callers that print their own message, like `gio trash ... 2>/dev/null || echo ...`).
 // Callers check for gio with ToolNeedGio at their start. As a safeguard for a caller that didn't, a missing
 // gio is also caught here: the reason is printed (even when quiet) and 127 returned, without exiting, so the
@@ -479,6 +487,8 @@ static inline void ToolRebuildSelf(char **argv, const char *source)
     if (strcmp(gToolSelf, home) != 0) return;
     bool stale = false;
     for (size_t i = 0; i < NOB_ARRAY_LEN(deps); i++) stale = stale || ToolNewer(deps[i], gToolSelf);
+    for (size_t i = 0; gToolShared[i]; i++)
+        stale = stale || ToolNewer(nob_temp_sprintf("%s/%s", gToolRoot, gToolShared[i]), gToolSelf);
     if (!stale) return;
 
     if (gToolViaBuild) {

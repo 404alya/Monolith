@@ -1,6 +1,6 @@
 // tools/leakcheck.c -> build/tools/leakcheck: runs monolith's main code paths (and the tools, the examples,
 // run-sh.o) under LeakSanitizer (or ASan + UBSan with --asan) and exits 1 on any leak of ours. Required after
-// any code change (CLAUDE.md). Every run uses a hidden window or none; its scratch files go to the trash.
+// any code change (AGENTS.md). Every run uses a hidden window or none; its scratch files go to the trash.
 // Reference: docs/code/leakcheck.md
 
 #include "tool.h"
@@ -591,6 +591,12 @@ int main(int argc, char **argv)
     unsetenv("MONOLITH_CLASSIFIER_MODEL");
     unsetenv("MONOLITH_CLASSIFIER_FALLBACK");
     unsetenv("MONOLITH_CLASSIFIER_TIMEOUT");
+    // nor the developer's choice of AI program and models
+    unsetenv("MONOLITH_AI");
+    unsetenv("MONOLITH_AI_PROGRAM");
+    unsetenv("MONOLITH_MODEL_FAST");
+    unsetenv("MONOLITH_MODEL_DEFAULT");
+    unsetenv("MONOLITH_MODEL_HEAVY");
     // nor the developer's accounts: the runs with a fallback set their own (and their own requests folder)
     unsetenv("MONOLITH_CLAUDE_FALLBACK");
     unsetenv("MONOLITH_CLAUDE_ENV");

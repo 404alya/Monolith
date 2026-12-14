@@ -1,10 +1,11 @@
-// Launcher: request bundles, the request queue + coordinator session (or one Claude Code terminal
-// per request), polling for result.md
+// Launcher: request bundles, the request queue + coordinator session (or one terminal with the AI
+// program per request), polling for result.md
 #ifndef MONOLITH_LAUNCHER_H
 #define MONOLITH_LAUNCHER_H
 
 #include "common.h"
 #include "designer.h"
+#include "aiprogram.h"
 
 // Model choice per request (the "Model choice" comment in launcher.c; docs/request-queue.md "Models")
 typedef enum { MODEL_TIER_FAST, MODEL_TIER_DEFAULT, MODEL_TIER_HEAVY } ModelTier;
@@ -26,8 +27,10 @@ typedef struct {
 
 // The model a request runs on, who chose it and why (request.md's Model line, request.json "model")
 typedef struct {
+    const AiProgram *program;   // the AI program it runs on; NULL: MONOLITH_AI names none
     ModelTier tier;
-    char name[128];         // value of --model ("" never: falls back to the tier's default)
+    char name[128];         // the program's own name for the model; "": none is passed, the program uses the one
+                            // its own configuration sets (never with claude). For texts: ModelChoiceName
     MonoMsg reason;         // one line, plain ASCII (freed with ModelChoiceFree)
     bool override;          // an @tier token in the prompt chose the tier
     const char *source;     // "classifier", "prompt", "MONOLITH_MODEL" or "MONOLITH_CLAUDE_ARGS"
@@ -44,11 +47,14 @@ typedef struct {
 // left out of that build (nob.c); the stubs at the end stand in for the calls its modules keep
 #if MONOLITH_EDITING
 
+// The model for texts: its name, or "OpenCode's own model" when none is passed. In a TextFormat buffer
+const char *ModelChoiceName(const ModelChoice *c);
 const char *ModelTierName(ModelTier tier);     // "fast" ...; out of range: a bug (assert, NULL under NDEBUG)
 // The overrides: an @token in the prompt, MONOLITH_MODEL, a --model in MONOLITH_CLAUDE_ARGS
 // (MONOLITH_MODEL_* name the tiers). *out is overwritten (not freed first): free it with
 // ModelChoiceFree. Returns
-//   0: an override decided (classifier "override"); *out is final
+//   0: an override decided (classifier "override"), or MONOLITH_AI names no program (classifier "failed",
+//      the reason says it); *out is final
 //   1: no override: the AI classifier decides (*out holds the default tier until then)
 unsigned char LauncherChooseModel(const ModelQuery *q, ModelChoice *out);
 // Frees what the model choice allocated in *c (its reason)
@@ -66,13 +72,13 @@ const char *LauncherNote(void);
 // data: the strokes on a transparent frame) and computes the
 // rest of the bundle. With an override (LauncherChooseModel) it then writes request.md and
 // request.json and queues the bundle for the coordinator, starting one if none runs
-// (MONOLITH_LAUNCH=per-request: launches Claude Code on it in a new terminal). Without one it
+// (MONOLITH_LAUNCH=per-request: opens the AI program on it in a new terminal). Without one it
 // starts the AI classifier instead and returns: LauncherUpdate writes and queues the bundle once
 // the classifier has answered (or failed). Never blocks on a child. Returns
 //   0: queued / sent / classifying (a queued bundle counts even if the coordinator couldn't
 //      start); the one-line HUD text in LauncherNote() ("request queued [n] ...", "request sent
 //      (...) ...", "request classifying [n] ...")
-//   1: not sent; why in MS_LastError() (it names the bundle path if one was written, so the
+//   1: not sent (also when MONOLITH_AI names no program: no bundle then); why in MS_LastError() (it names the bundle path if one was written, so the
 //      developer can run it by hand)
 unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked, Image sketch);
 
@@ -80,8 +86,8 @@ unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked,
 // *warning true), once: NULL until the next one. Valid until the next launcher call.
 const char *LauncherEventNote(bool *warning);
 
-// Removes MONOLITH_ALLOW_WINDOW from this process's environment, so the Claude Code sessions
-// the launcher starts (agents, whose shells set CLAUDECODE) never inherit the override of the
+// Removes MONOLITH_ALLOW_WINDOW from this process's environment, so the AI sessions
+// the launcher starts (agents, whose shells set CLAUDECODE or AI_AGENT) never inherit the override of the
 // editor's window guard. Call once, after main() has read it and before any launch.
 void LauncherScrubEnv(void);
 
@@ -136,7 +142,8 @@ void LauncherCloseOnExit(void);
 // earlier editor runs show again: every queued, claimed or question bundle, and the finished ones (done,
 // failed, cancelled) of the last 20 s (fading out). Numbers in submit order, timers from the real submit,
 // map and camera from request.json (the open-requests warning, R after they finish here). Per-request
-// mode: nothing (its bundles have no state file).
+// mode: nothing (its bundles have no state file). In either mode, a MONOLITH_AI that names no program becomes the
+// event note (LauncherEventNote), so the developer sees it before typing a request.
 void LauncherRestore(void);
 
 // Camera of the most recently finished request, for "fly back" (false if none)
@@ -149,6 +156,7 @@ void LauncherShutdown(void);
 
 #else   // !MONOLITH_EDITING: no requests; the callers refuse before they get here (main.c)
 static inline const char *ModelTierName(ModelTier tier) { (void)tier; return "none"; }
+static inline const char *ModelChoiceName(const ModelChoice *c) { return c->name; }
 static inline void LauncherClassify(const ModelQuery *q, ModelChoice *out)
 {
     (void)q;

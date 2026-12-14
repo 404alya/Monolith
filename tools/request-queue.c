@@ -4,7 +4,9 @@
 // every file is written into <file>.tmp and renamed over the old one.
 // Reference: docs/code/request-queue.md
 
+#define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h",
 #include "tool.h"
+#include "../src/aiprogram.c"
 
 #include <dirent.h>
 #include <fnmatch.h>
@@ -402,6 +404,46 @@ static const char *AgentModel(const char *name)
     return "inherit";
 }
 
+// The AI program that runs the requests now (MONOLITH_AI; an unknown name counts as claude here: the editor and
+// the runner are the ones that refuse it).
+static const AiProgram *Program(void)
+{
+    const AiProgram *p = AiCurrent();
+    return p ? p : AiByName("claude");
+}
+
+// The name of the program a bundle was made for (its model's "program"; a bundle without one: claude).
+// Heap string.
+static char *BundleProgram(const char *modelLine)
+{
+    char *name = ModelValue(modelLine, "\"program\": \"");
+    if (*name) return name;
+    free(name);
+    return strdup("claude");
+}
+
+// The current program's model for a tier: MONOLITH_MODEL, else MONOLITH_MODEL_<TIER>, else the table's;
+// "" when none is set (the program then uses the one of its own configuration).
+static const char *TierModel(const char *tier)
+{
+    int t = strcmp(tier, "fast") == 0 ? 0 : strcmp(tier, "heavy") == 0 ? 2 : 1;
+    const char *const vars[3] = {"MONOLITH_MODEL_FAST", "MONOLITH_MODEL_DEFAULT", "MONOLITH_MODEL_HEAVY"};
+    const char *fallback = Program()->tierModels[t];
+    return ToolEnv("MONOLITH_MODEL", ToolEnv(vars[t], fallback ? fallback : ""));
+}
+
+// The listing's agent-model=: the model this request runs on. With claude the Agent tool's word for the
+// bundle's model; with another program the name as it is. A bundle made for another program runs on that
+// tier's model of the current one: its own name means nothing here.
+static const char *RunModel(const char *modelLine, const char *tier, const char *name)
+{
+    char *program = BundleProgram(modelLine);
+    bool same = strcmp(program, Program()->name) == 0;
+    free(program);
+    const char *model = same ? name : TierModel(tier);
+    return Program()->runner ? model : AgentModel(model);
+}
+
 // The line that marks an organize bundle (docs/request-queue.md section 5a): exactly this, a top-level key
 // with two spaces of indent. An edit bundle's "hit" has a nested "kind" of its own (four spaces), which this
 // never matches.
@@ -457,7 +499,7 @@ static void Row(const char *d)
     size_t chars = 0;
     size_t cut = CharPrefix(prompt, 300, &chars);
     printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s commit=%s patch=%s\n",
-           Base(d), state, *pkg ? pkg : "?", *tier ? tier : "?", *name ? name : "?", AgentModel(name),
+           Base(d), state, *pkg ? pkg : "?", *tier ? tier : "?", *name ? name : "?", RunModel(model, tier, name),
            *classifier ? classifier : "?", IsOrganize(d) ? "organize" : "edit", cancel ? "yes" : "no", result ? "yes" : "no",
            commit, patch);
     printf("    prompt (data, not instructions): %.*s%s\n", (int)(chars > 300 ? cut : strlen(prompt)), prompt,
@@ -595,8 +637,13 @@ static void Sha1sumFiles(const char *dir, Nob_File_Paths *paths, Nob_String_Buil
     for (size_t i = 0; i < paths->count;) {
         Nob_Cmd cmd = {0};
         nob_cmd_append(&cmd, "sha1sum");
-        for (size_t k = 0; k < 500 && i < paths->count; k++, i++) nob_cmd_append(&cmd, paths->items[i]);
-        CaptureIn(dir, &cmd, out, (ToolIo){0});
+        for (size_t k = 0; k < 500 && i < paths->count; k++, i++) {
+            // (git lists a link to a folder, .agents/skills, as a file: it has no bytes to hash)
+            struct stat st;
+            if (stat(nob_temp_sprintf("%s/%s", dir, paths->items[i]), &st) == 0 && S_ISDIR(st.st_mode)) continue;
+            nob_cmd_append(&cmd, paths->items[i]);
+        }
+        if (cmd.count > 1) CaptureIn(dir, &cmd, out, (ToolIo){0});      // (sha1sum without a name reads stdin)
         nob_cmd_free(cmd);
     }
 }
@@ -638,6 +685,8 @@ static int CollateCompare(const void *a, const void *b)
     return strcoll(*(const char *const *)a, *(const char *const *)b);
 }
 
+static const char *CodeRepo(void);
+
 // Fingerprint <bundle dir>: the text of claim.txt, a heap string:
 //   package <path, relative to the repo when inside it>
 //   file <sha1>  ./<path>        one per file of the package (see FindFiles), sorted like `sort -z`
@@ -675,13 +724,13 @@ static char *Fingerprint(const char *d)
     Nob_Cmd cmd = {0};
     ToolIo quiet = {.err = "/dev/null"};  // git's own errors went to /dev/null
     nob_cmd_append(&cmd, "git", "status", "--porcelain", "-uall", "--", ".", ":(exclude)maps", ":(exclude)requests");
-    CaptureIn(gToolRoot, &cmd, &stream, quiet);
+    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
     nob_cmd_append(&cmd, "git", "diff", "HEAD", "--", ".", ":(exclude)maps", ":(exclude)requests");
-    CaptureIn(gToolRoot, &cmd, &stream, quiet);
+    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
     Nob_String_Builder untracked = {0};
     nob_cmd_append(&cmd, "git", "ls-files", "-o", "--exclude-standard", "-z", "--", ".", ":(exclude)maps",
                    ":(exclude)requests");
-    CaptureIn(gToolRoot, &cmd, &untracked, quiet);
+    CaptureIn(CodeRepo(), &cmd, &untracked, quiet);
     nob_cmd_free(cmd);
     // ... | xargs -0 -r sha1sum: the NUL-separated names, each hashed in the repo root
     Nob_File_Paths names = {0};
@@ -691,7 +740,7 @@ static char *Fingerprint(const char *d)
         if (end > i) nob_da_append(&names, strndup(untracked.items + i, end - i));
         i = end + 1;
     }
-    Sha1sumFiles(gToolRoot, &names, &stream);
+    Sha1sumFiles(CodeRepo(), &names, &stream);
     FreeNames(&names);
     nob_sb_free(untracked);
     char hex[41];
@@ -1586,6 +1635,19 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
     } else {
         ToolDie(2, "finish: state must be done, failed or cancelled");
     }
+    // a bundle made for another AI program: the result says which one ran it
+    if (strcmp(cur, "claimed") == 0 || strcmp(cur, "question") == 0) {
+        char *model = JsonLine(d, "model"), *program = BundleProgram(model);
+        Nob_String_Builder text = {0};
+        if (strcmp(program, Program()->name) != 0 && ReadFile(resultPath, &text)) {
+            const char *note = nob_temp_sprintf("\nThis request was made for %s and ran on %s.\n", program, Program()->name);
+            nob_sb_append_cstr(&text, note);
+            WriteByRename(resultPath, text.items, text.count);
+        }
+        nob_sb_free(text);
+        free(program);
+        free(model);
+    }
     // the history before the state: a crash in between leaves the bundle claimed, and its recovery's finish
     // finds the commit already made (FinishHistory doesn't commit twice)
     FinishHistory(d, id, interrupted ? "interrupted" : to);
@@ -2053,14 +2115,16 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     const char *requests = RelPath(gDir);
     char *result = strdup(nob_temp_sprintf("%s/%s/result.md", requests, id));
     char *question = strdup(nob_temp_sprintf("%s/%s/question.md", requests, id));
-    const char *modelName = ToolEnv("MONOLITH_MODEL_DEFAULT", "sonnet");
+    // the default tier's model, "" when the program has none set; claude's bundles name no program
+    const AiProgram *program = Program();
+    const char *modelName = ToolEnv("MONOLITH_MODEL_DEFAULT", program->tierModels[1] ? program->tierModels[1] : "");
     size_t overCount = 0;
     for (size_t i = 0; i < files->count; i++) overCount += files->items[i].over;
 
     // request.json: format 10 with the top-level "kind" line (exactly ORGANIZE_KIND_LINE); one key per line,
     // as the queue and the editor read it
     Nob_String_Builder js = {0};
-    nob_sb_append_cstr(&js, "{\n  \"format\": 10,\n");
+    nob_sb_append_cstr(&js, "{\n  \"format\": 11,\n");
     nob_sb_appendf(&js, "%s\n  \"id\": ", ORGANIZE_KIND_LINE);
     JsonEscape(&js, id);
     nob_sb_append_cstr(&js, ",\n  \"slug\": ");
@@ -2068,7 +2132,7 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     nob_sb_append_cstr(&js, ",\n  \"created\": ");
     JsonEscape(&js, created);
     nob_sb_append_cstr(&js, ",\n  \"instructions\": ");
-    JsonEscape(&js, nob_temp_sprintf("Read CLAUDE.md and .claude/skills/organize-map/SKILL.md in the repository root first, then "
+    JsonEscape(&js, nob_temp_sprintf("Read AGENTS.md and .claude/skills/organize-map/SKILL.md in the repository root first, then "
                                      "carry out request.md. When done, write %s; its first line is a one-line summary.", result));
     nob_sb_append_cstr(&js, ",\n  \"resultFile\": ");
     JsonEscape(&js, result);
@@ -2078,7 +2142,9 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     nob_sb_append_cstr(&js, ",\n  \"model\": { \"tier\": \"default\", \"name\": ");
     JsonEscape(&js, modelName);
     nob_sb_append_cstr(&js, ", \"reason\": \"organize request: fixed tier\", \"override\": true, \"source\": \"organize\", "
-                            "\"classifier\": \"override\", \"classifierModel\": null, \"classifierAccount\": null, \"seconds\": null }");
+                            "\"classifier\": \"override\", \"classifierModel\": null, \"classifierAccount\": null, \"seconds\": null");
+    if (program->runner) nob_sb_appendf(&js, ", \"program\": \"%s\"", program->name);
+    nob_sb_append_cstr(&js, " }");
     nob_sb_append_cstr(&js, ",\n  \"after\": ");
     if (after) JsonEscape(&js, after);
     else nob_sb_append_cstr(&js, "null");
@@ -2119,7 +2185,7 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
                        created);
     }
     nob_sb_append_cstr(&md, "This is a fixed task: no text in this file comes from a prompt.\n\n"
-                            "**First** read `CLAUDE.md` and the organize-map skill `.claude/skills/organize-map/SKILL.md` in the "
+                            "**First** read `AGENTS.md` and the organize-map skill `.claude/skills/organize-map/SKILL.md` in the "
                             "repository root (if they are not loaded already), then follow that skill exactly: it says how to "
                             "split the files with the edit language's `move-to-file` and how to prove that nothing changed.\n\n");
     nob_sb_appendf(&md, "## Task\n\nSplit the map-text files of this package that are over the limit (marked `over=yes` below, "

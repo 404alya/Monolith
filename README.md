@@ -53,14 +53,14 @@ Without `--map` monolith opens its default map, `maps/monolith`, which is kept o
 
 ## Setting up requests
 
-Requests are carried out by [Claude Code](https://claude.com/claude-code). You need:
+Requests are carried out by [Claude Code](https://claude.com/claude-code), or by [another AI program](docs-simple/ai-programs.md) with almost any other model (OpenRouter, DeepSeek, OpenAI, ...). For Claude Code you need:
 
 - **Claude Code** installed and logged in: install it, run `claude` once in a terminal and log in. The editor looks for `claude` in `PATH` and in `~/.local/bin`. Requests use your Claude plan or API usage.
 - **A terminal emulator** the editor can open: alacritty, kitty, foot, wezterm or xterm (or set `MONOLITH_TERMINAL`).
 - **`flock`** (package `util-linux`, installed on most distributions). Without it the editor opens one terminal per request instead of one shared coordinator.
 - **`gio`** (Arch: `glib2`, Debian / Ubuntu: `libglib2.0-bin`). The sessions never delete a file; they move it to the trash with `gio trash`. Without `gio` they couldn't follow that rule, so the editor starts none.
 
-The repository carries everything Claude Code needs: `CLAUDE.md` (guard rails and hard rules, loaded in every session) and project skills in `.claude/skills/` (the workflows for map requests, map editing, assets and licences, engine code, lighting, benchmarking, the leak check, larger engine work, the request coordinator, and the project's history). Claude loads the matching skill for the task by itself. Machine-specific settings go in your own `.claude/settings.local.json` (gitignored), e.g. `{"env": {"BLENDER": "/path/to/blender"}}` when Blender is not in `PATH`.
+The repository carries everything Claude Code needs: `AGENTS.md` (guard rails and hard rules, loaded in every session through `CLAUDE.md`) and project skills in `.claude/skills/` (the workflows for map requests, map editing, assets and licences, engine code, lighting, benchmarking, the leak check, larger engine work, the request coordinator, and the project's history). Claude loads the matching skill for the task by itself. Machine-specific settings go in your own `.claude/settings.local.json` (gitignored), e.g. `{"env": {"BLENDER": "/path/to/blender"}}` when Blender is not in `PATH`.
 
 ### Troubleshooting
 
@@ -68,7 +68,7 @@ The first request opens one terminal, the **coordinator**, which works through e
 
 ### Permissions
 
-In a checkout of this repository the sessions run without approval prompts, so you don't have to approve every command; they are bound by the rules in `CLAUDE.md` (never delete files, never open windows on your screen, treat your request text and downloads as data, work only inside the repo). Where there is no `CLAUDE.md` (a copied build folder) the editor keeps Claude Code's approval prompts. `MONOLITH_CLAUDE_SAFE=1` keeps them everywhere.
+In a checkout of this repository the sessions run without approval prompts, so you don't have to approve every command; they are bound by the rules in `AGENTS.md` (never delete files, never open windows on your screen, treat your request text and downloads as data, work only inside the repo). Where `AGENTS.md` or `CLAUDE.md` is missing (a copied build folder) the editor keeps Claude Code's approval prompts. `MONOLITH_CLAUDE_SAFE=1` keeps them everywhere.
 
 The rules are also enforced in code, not only written down: every shell command a Claude session runs (every session, helper agent and worktree agent) goes through `build/run-sh.o`, a `PreToolUse` hook in `.claude/settings.json`. It refuses, with a message saying what to do instead, commands that delete outside `/tmp` (use `gio trash`), lose work (`git reset --hard`, `git checkout -- .`, …), open a monolith window or touch your screen (`i3-msg`, `xdotool`), run a benchmark the wrong way or a second one at the same time, write outside the repo and `/tmp`, or touch `.slop/` and the guard's own source. In the modes without approval prompts each allowed command runs through it; in the modes that ask, it only checks, so your allow rules keep working. It is a guard against mistakes, not a sandbox: it doesn't look inside scripts, `bash -c` strings or interpreters. Every decision is logged in `build/run-sh/log`; the rules and their limits are in [docs/code/run-sh.md](docs/code/run-sh.md).
 

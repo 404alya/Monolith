@@ -4,7 +4,9 @@
 
 ## How it is used
 
-Set `MONOLITH_CLASSIFIER=build/tools/stub-classifier`. The editor starts it exactly as it starts `claude -p` (the same arguments, the request on stdin, stdout into the bundle's `classifier.json`), and it answers the way Claude Code's `--output-format json` does, so no test ever starts a real Claude run.
+Set `MONOLITH_CLASSIFIER=build/tools/stub-classifier`. The editor starts it exactly as it starts `claude -p` (the same arguments, the request on stdin, stdout into the bundle's `classifier.json`), and it answers the way Claude Code's `--output-format json` does, so no test ever starts a real AI run.
+
+With `MONOLITH_AI=opencode` or `codex` it gets that program's arguments and answers in its form, one JSON event per line. It tells them apart by the first argument: `run` (OpenCode), `exec` (Codex), anything else is `claude`.
 
 ## Environment
 
@@ -16,13 +18,15 @@ What to answer (default: `default`):
 
 | Mode | Answer |
 |---|---|
-| `fast` \| `default` \| `heavy` | A valid answer on that tier, from the `--model` it was given (`modelUsage` names it). The reason has a line break and a non-ASCII letter, which the editor must turn into plain ASCII. |
-| `fallback` | A valid heavy answer from the `--fallback-model` (as if Fable was overloaded). |
+| `fast` \| `default` \| `heavy` | A valid answer on that tier, from the `--model` it was given (`modelUsage` names it; the other programs' events name no model). The reason has a line break and a non-ASCII letter, which the editor must turn into plain ASCII. |
+| `fallback` | A valid heavy answer from the `--fallback-model` (as if Fable was overloaded); `claude` only. |
 | `garbage` | Text that is not JSON; exit 0. |
+| `wrapped` | OpenCode, Codex: a valid answer with text in front of it, which the editor must refuse; exit 0. |
 | `outside` | Valid JSON whose tier is `opus` (outside the schema); exit 0. |
 | `fail` | A message on stderr; exit 1. |
 | `slow` | Sleeps 600 s before answering (the editor's timeout must kill it). |
-| `limit` | Claude Code's result for a run at the usage limit: `is_error: true`, `result` = `You've hit your session limit · resets 3:45pm`; exit 1. |
+| `limit` | Claude Code's result for a run at the usage limit: `is_error: true`, `result` = `You've hit your session limit · resets 3:45pm`; exit 1. OpenCode, Codex: their error event for a usage limit; exit 1. |
+| `login` | OpenCode, Codex: their error event for a wrong API key; exit 1. |
 
 ### `MONOLITH_STUB_LIMITED=<label>[,<label>…]`
 

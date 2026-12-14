@@ -1,6 +1,6 @@
 # `tools/run-sh.c`: the guarded shell
 
-`tools/run-sh.c` builds `build/run-sh.o`, the shell that every Claude session's commands run through. It behaves like `bash -c` (same stdin, stdout, stderr, exit status, signals and background jobs), but first looks at the command line and refuses the ordinary mistakes that break the guard rails in `CLAUDE.md`, with a message that says why and what to use instead.
+`tools/run-sh.c` builds `build/run-sh.o`, the shell that every AI session's commands run through, whichever AI program it is ([ai-programs.md](../ai-programs.md)). It behaves like `bash -c` (same stdin, stdout, stderr, exit status, signals and background jobs), but first looks at the command line and refuses the ordinary mistakes that break the guard rails in `AGENTS.md`, with a message that says why and what to use instead.
 
 It is a guard against mistakes, not a sandbox: the checks are simple on purpose (the developer's call; see [What it doesn't see](#what-it-doesnt-see)). It is written on `nob.h` with `tools/tool.h` ([tool.md](tool.md)). Overview of all the tools: [architecture.md §8](../architecture.md#8-tools).
 
@@ -11,6 +11,7 @@ It is a guard against mistakes, not a sandbox: the checks are simple on purpose 
 | `run-sh.o -c '<command line>' [arg0 [args...]]` | Checks the line. When it passes, `exec`s `bash -c '<command line>' [arg0 [args...]]` (always bash; a `cd` in it doesn't carry over to the next command). A benchmark takes the benchmark lock first. |
 | `run-sh.o --check '<command line>'` | Prints the decision (`run-sh: allowed` or the refusal line) and exits 0 or 126. Runs nothing and takes no lock. |
 | `run-sh.o --hook [--rewrite unprompted\|all]` | The `PreToolUse` hook: the tool call's JSON on stdin, the answer on stdout (see [The hook](#the-hook)). |
+| `run-sh.o --hook codex` | The same for Codex, whose hook wants an explicit "allow" next to a rewritten command. |
 | `run-sh.o --help` | The usage text. |
 
 A refused line prints, on stderr,
@@ -37,6 +38,7 @@ In the command, `\`, tab and newline are escaped (`\\`, `\t`, `\n`). The log is 
 |---|---|
 | `RUN_SH_DIR` | The folder of the log and the benchmark lock (`<dir>/log`, `<dir>/bench.lock`). Default `<repo>/build/run-sh`; the unit test points it at its own folder. |
 | `HOME` | For `~` and a bare `cd`. |
+| `MONOLITH_GUARD_PROOF` | `--hook` only: a file that gets a line for every command it decides (see [The proof file](#the-proof-file)). Unset or empty: none is written. |
 | `__GL_SYNC_TO_VBLANK` / `vblank_mode` | A benchmark needs one of them set to 0: in front of the command (also after `env`), exported earlier in the line, or in `run-sh.o`'s own environment. |
 
 ## Exit codes
@@ -45,14 +47,17 @@ In the command, `\`, tab and newline are escaped (`\\`, `\t`, `\n`). The log is 
 |---|---|
 | `-c` | the command's own status; 126 refused; 127 bash can't start |
 | `--check` | 0 allowed; 126 refused |
-| `--hook` | 0 with the answer; 2 when its input isn't the expected JSON (the call is then blocked) |
+| `--hook` | 0 with the answer; 2 when its input isn't the expected JSON, or the proof file can't be written (the call is then blocked) |
 | any | 2 for a usage error |
 
 ## Callers and building
 
-- The `PreToolUse` hook in `.claude/settings.json` runs `run-sh.o --hook` for every `Bash` and `Monitor` call.
+- The `PreToolUse` hook in `.claude/settings.json` (Claude Code) runs `run-sh.o --hook` for every `Bash` and `Monitor` call.
+- The `PreToolUse` hook in `.codex/hooks.json` (Codex) runs `run-sh.o --hook codex` for every shell command. Codex names its shell tool `Bash` there, also in its "code mode".
+- The plugin `.opencode/plugins/guard.js` (OpenCode) runs `run-sh.o --hook` before every call of the shell tool: a refusal becomes the tool's error, an allowed command is replaced by the rewritten one.
+- All three use the main checkout's `run-sh.o`, also in a worktree, and block the command when it is missing or fails.
 - Built by `./build.sh --tools run-sh`; after that it rebuilds itself when `tools/run-sh.c`, `tools/tool.h` or `nob.h` is newer (`ToolInit`).
-- `tests/unit/run_sh_test.c` (`./build.sh test run_sh`) checks every rule.
+- `tests/unit/run_sh_test.c` (`./build.sh test run_sh`) checks every rule; [`test-guards`](test-guards.md) checks the adapters of Codex and OpenCode with the real programs.
 
 ## How it reads a command
 
@@ -69,9 +74,9 @@ The code is in the regions "Splitting" and "Checking a segment".
 
 ## The rules
 
-Each rule enforces a line of `CLAUDE.md`, and the refusal names the rule.
+Each rule enforces a line of `AGENTS.md`, and the refusal names the rule.
 
-| Rule (as the refusal prints it) | `CLAUDE.md` line it enforces | What it refuses |
+| Rule (as the refusal prints it) | `AGENTS.md` line it enforces | What it refuses |
 |---|---|---|
 | `no deletion outside /tmp` | "Never delete with rm ... gio trash"; "temporary files you created under /tmp" | `rm` / `rmdir` / `unlink` / `shred` with an operand that doesn't resolve under `/tmp/` (never `/tmp` itself) or can't be checked (a word with `$` `` ` `` `*` `?` `[` `{`, or a relative path in an unknown directory); `xargs` feeding one of them; `find -delete` / `-exec rm…` with a root outside `/tmp/`; `git clean` without `-n` / `--dry-run`; `git rm` without `--cached`; `git worktree remove` outside `/tmp/`. `gio trash` is always allowed. |
 | `no lost work` | "Never delete"; the work in the tree is the developer's | `git reset --hard`; `git checkout` with `--`, `.`, `-f` or `--force`; `git restore` without `--staged`; `git stash drop` or `clear`. |
@@ -98,6 +103,7 @@ This is `Resolve` in the code. The path is made absolute against the working dir
 
 These pass unchecked:
 
+- a file named through a wildcard: `cat tools/run-s?.c` or `ls .slo*` isn't recognised as the guard's source or `.slop/`;
 - commands inside nested `bash -c '…'` / `eval` strings, interpreters (`python3 -c`, `awk`), scripts and compiled programs; a command word that only exists after expansion (`$X`, `$(…)`);
 - wrappers other than the listed ones, or a second wrapper (`sudo env rm`);
 - here-documents and here-strings (`bash <<EOF`: the body is skipped), and text inside quotes (`"$(rm x)"`);
@@ -121,7 +127,22 @@ These pass unchecked:
 
 **When it rewrites.** Only in the modes that never ask: `bypassPermissions`, `dontAsk`, `auto`, or no or an unknown mode. In `default`, `acceptEdits` and `plan` an allowed command passes unchanged (an empty answer), because a rewritten one would miss the allow rules and every command would ask; `--rewrite all` rewrites in those modes too. A command that already is exactly `<this run-sh.o> -c '…'` passes unchanged.
 
+**For Codex** (`--hook codex`) the input and the decisions are the same. The answer for a rewritten command has `"permissionDecision": "allow"` next to `"updatedInput"`, because Codex ignores a rewrite without it.
+
 **Which `run-sh.o`.** `<repo>` is this program's own repo: the hook runs `$CLAUDE_PROJECT_DIR/build/run-sh.o`, the main checkout's, even in a worktree agent.
+
+## The proof file
+
+An AI program can skip its hook without a word (Codex does that with a hook the developer hasn't trusted). So whoever starts a session can name a file in `MONOLITH_GUARD_PROOF`, and compare it with the commands the program says it ran: a command without its line didn't pass the guard.
+
+`--hook` appends one line per command it decides, also for a command it passes unchanged:
+
+```
+allowed TAB <command>
+refused TAB <command>
+```
+
+The command is the one the model wrote, before the rewrite, with `\`, tab and newline escaped as in the log (`\\`, `\t`, `\n`). Calls without a command get no line. When the line can't be written, the call is blocked: exit 2, with the reason on stderr. `-c` and `--check` never write to it.
 
 ## Other limits
 

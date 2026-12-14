@@ -1,6 +1,6 @@
 # Contributing
 
-The rules for changing monolith, whether you write the change yourself or with Claude Code. Claude follows the same rules from `CLAUDE.md` and the skills in `.claude/skills/`; this page states them for people. The documentation comes in two sets: the short pages for people in [docs-simple/](docs-simple/README.md), and the complete reference in `docs/` and `docs/code/`, which Claude Code reads and which holds every detail. How the code is organised: [docs/architecture.md](docs/architecture.md).
+The rules for changing monolith, whether you write the change yourself or with Claude Code. Claude follows the same rules from `AGENTS.md` and the skills in `.claude/skills/`; this page states them for people. The documentation comes in two sets: the short pages for people in [docs-simple/](docs-simple/README.md), and the complete reference in `docs/` and `docs/code/`, which Claude Code reads and which holds every detail. How the code is organised: [docs/architecture.md](docs/architecture.md).
 
 ## A code change is done when
 

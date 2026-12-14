@@ -6,6 +6,7 @@
 #include "tool.h"
 
 #include <dirent.h>
+#include <signal.h>
 #include <sys/file.h>
 
 // #region The scratch folder and small helpers
@@ -604,7 +605,7 @@ static void MakeBundle(const char *id, const char *pkg)
     ToolMkdirP(dir);
     FILE *f = fopen(nob_temp_sprintf("%s/request.json", dir), "wb");
     if (f) {
-        fprintf(f, "{\n  \"format\": 10,\n  \"prompt\": \"test %s\",\n  \"package\": \"%s\",\n}\n", id, pkg);
+        fprintf(f, "{\n  \"format\": 11,\n  \"prompt\": \"test %s\",\n  \"package\": \"%s\",\n}\n", id, pkg);
         if (fclose(f) != 0) ToolErr("request.json: %s", strerror(errno));
     }
     f = fopen(nob_temp_sprintf("%s/state", dir), "wb");
@@ -633,7 +634,7 @@ static void MakeDoneBundle(const char *id, const char *slug, const char *map, in
     ToolMkdirP(dir);
     FILE *f = fopen(nob_temp_sprintf("%s/request.json", dir), "wb");
     if (f) {
-        fprintf(f, "{\n  \"format\": 10,\n  \"id\": \"%s\",\n  \"slug\": \"%s\",\n  \"prompt\": \"test %s\",\n"
+        fprintf(f, "{\n  \"format\": 11,\n  \"id\": \"%s\",\n  \"slug\": \"%s\",\n  \"prompt\": \"test %s\",\n"
                    "  \"camera\": {\n    \"eye\": [1.5000, 2.0000, -3.2500],\n    \"yawDeg\": 90.0000,\n    \"pitchDeg\": -10.0000\n  },\n"
                    "  \"map\": {\n    \"path\": \"%s/%s.map\",\n    \"package\": \"%s\"\n  }\n}\n",
                 id, slug, slug, map, strrchr(map, '/') ? strrchr(map, '/') + 1 : map, map);
@@ -884,12 +885,456 @@ static const char *Terminals(void)
     return nob_temp_sprintf("%d", Opened());
 }
 
+// #region The request runner (docs/code/request-runner.md), with build/tools/stub-agent as the AI program
+
+// A running request-runner: started by the test itself, so that it can type into its terminal
+typedef struct {
+    pid_t pid;
+    int in;         // its stdin
+    char *out;      // the file its terminal's text goes to
+} Runner;
+
+// Starts one on the current requests folder (gR), its text appended to <gR>/runner.out
+static Runner StartRunner(void)
+{
+    Runner r = {.out = strdup(nob_temp_sprintf("%s/runner.out", gR))};
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) ToolDie(1, "pipe: %s", strerror(errno));
+    const char *runner = ToolProgram("request-runner");
+    fflush(stdout);
+    r.pid = fork();
+    if (r.pid == 0) {
+        int out = open(r.out, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        setpgid(0, 0);
+        dup2(fds[0], STDIN_FILENO);
+        dup2(out, STDOUT_FILENO);
+        dup2(out, STDERR_FILENO);
+        execl(runner, runner, gR, (char *)NULL);
+        _exit(127);
+    }
+    close(fds[0]);
+    r.in = fds[1];
+    return r;
+}
+
+static void Type(const Runner *r, const char *line)
+{
+    const char *text = nob_temp_sprintf("%s\n", line);
+    // (it may have ended already, after an earlier `stop`)
+    void (*was)(int) = signal(SIGPIPE, SIG_IGN);
+    if (write(r->in, text, strlen(text)) < 0 && errno != EPIPE) Bad("typing into the runner: %s", strerror(errno));
+    signal(SIGPIPE, was);
+}
+
+// Ends it with `signal` (0: types `stop` and lets it end) and waits; returns its exit status
+static int EndRunner(Runner *r, int signal)
+{
+    if (signal) kill(r->pid, signal);
+    else Type(r, "stop");
+    int status = 0;
+    waitpid(r->pid, &status, 0);
+    close(r->in);
+    free(r->out);
+    return ToolStatus(status);
+}
+
+// A package <scratch>/<name>, made by --new-map. Heap string.
+static char *RunnerPackage(const char *name)
+{
+    char *dir = strdup(nob_temp_sprintf("%s/%s", gT, name));
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, gGame, "--new-map", dir);
+    if (ToolRun(&cmd, (ToolIo){.out = nob_temp_sprintf("%s/newmap-%s.out", gT, name), .errToOut = true}) != 0) Bad("--new-map %s", name);
+    nob_cmd_free(cmd);
+    return dir;
+}
+
+// A queued bundle as the editor writes one, for the stub agent: its prompt holds the markers. Its id:
+// <day>_<n as 6 digits>_<slug>, so a smaller number is older. Heap string. program NULL: none named.
+static char *RunnerBundle(int n, const char *slug, const char *pkg, const char *prompt, const char *program)
+{
+    // (a day per program: CheckHistory's clones are named after the id)
+    const char *day = strcmp(ToolEnv("MONOLITH_AI", ""), "codex") == 0 ? "2026-01-02" : "2026-01-01";
+    char *id = strdup(nob_temp_sprintf("%s_%06d_%s", day, n, slug));
+    const char *dir = nob_temp_sprintf("%s/%s", gR, id);
+    ToolMkdirP(dir);
+    AppendLine(nob_temp_sprintf("%s/request.json", dir),
+               nob_temp_sprintf("{\n  \"format\": 11,\n  \"id\": \"%s\",\n  \"slug\": \"%s\",\n  \"prompt\": \"%s\",\n"
+                                "  \"model\": { \"tier\": \"heavy\", \"name\": \"stub/big\", \"reason\": \"test\"%s%s%s },\n"
+                                "  \"map\": {\n    \"path\": \"%s/%s.map\",\n    \"package\": \"%s\"\n  }\n}",
+                                id, slug, prompt, program ? ", \"program\": \"" : "", program ? program : "", program ? "\"" : "",
+                                pkg, strrchr(pkg, '/') + 1, pkg));
+    AppendLine(nob_temp_sprintf("%s/state", dir), "queued 2026-01-01T00:00:00 game");
+    return id;
+}
+
+// Waits until the file holds the text; false after the given seconds
+static bool WaitText(const char *path, const char *text, int seconds)
+{
+    char *file = strdup(path);
+    time_t t0 = time(NULL);
+    bool found;
+    while (!(found = FileHas(file, Contains, text)) && time(NULL) - t0 < seconds) Sleep(0.1);
+    free(file);
+    return found;
+}
+
+// The bundle ended in this state and line 1 of its result.md holds `text`
+static void ExpectEnd(const char *id, const char *state, const char *text, const char *what)
+{
+    const char *ids[] = {id};
+    WaitFor(40, AllFinal, ids, 1);
+    char *line = Head1(nob_temp_sprintf("%s/%s/result.md", gR, id)), *is = StateOf(id);
+    if (strcmp(is, state) == 0 && strstr(line, text)) Ok("%s: %s, \"%s\"", what, state, line);
+    else Bad("%s: %s, \"%s\" (want %s, \"...%s...\")", what, is, line, state, text);
+    free(line);
+    free(is);
+}
+
+// How many of the processes in <bundle>/stub-pids are alive (the stub agent's [hang]); -1 while it hasn't
+// written all three
+static int HangAlive(const char *id)
+{
+    char *text = Slurp(nob_temp_sprintf("%s/%s/stub-pids", gR, id));
+    int lines = 0, alive = 0;
+    for (char *p = text; *p; p += strcspn(p, "\n"), p += *p == '\n') {
+        lines++;
+        alive += kill((pid_t)atol(p), 0) == 0;
+    }
+    free(text);
+    return lines < 3 ? -1 : alive;
+}
+
+static bool WaitHang(const char *id, int want, double seconds)
+{
+    for (double t = 0; t < seconds; t += 0.1, Sleep(0.1)) if (HangAlive(id) == want) return true;
+    return false;
+}
+
+// A new requests folder for the next cases; gLog follows it
+static void RunnerFolder(const char *program, const char *name)
+{
+    gR = strdup(nob_temp_sprintf("%s/requests-%s-%s", gT, program, name));
+    gLog = strdup(nob_temp_sprintf("%s/.coordinator/log", gR));
+    ToolMkdirP(nob_temp_sprintf("%s/.coordinator", gR));
+    setenv("MONOLITH_REQUESTS_DIR", gR, 1);
+}
+
+// All cases of section 12 for one program's output format
+static void RunnerCases(const char *program)
+{
+    const char *R = gR, *L = gLog;
+    bool codex = strcmp(program, "codex") == 0;
+    const char *agentLog = strdup(nob_temp_sprintf("%s/agent-%s.log", gT, program));
+    // the desktop notes: a stand-in that writes its arguments into a file
+    const char *notify = strdup(nob_temp_sprintf("%s/notify-%s", gT, program)), *notes = strdup(nob_temp_sprintf("%s/notes-%s.txt", gT, program));
+    AppendLine(notify, nob_temp_sprintf("#!/bin/sh\necho \"$# $*\" >> '%s'", notes));
+    chmod(notify, 0755);
+    SavedEnv env[] = {
+        SetEnvFor("MONOLITH_AI", program), SetEnvFor("MONOLITH_AI_PROGRAM", ToolProgram("stub-agent")),
+        SetEnvFor("MONOLITH_STUB_AGENT_LOG", agentLog), SetEnvFor("MONOLITH_STUB_WORK", "1.5"),
+        SetEnvFor("MONOLITH_REQUESTS_DIR", gR), SetEnvFor("MONOLITH_CODE_REPO", ""), SetEnvFor("MONOLITH_MODEL_HEAVY", "other/heavy"),
+        SetEnvFor("MONOLITH_NOTIFY", notify), SetEnvFor("MONOLITH_AI_PARALLEL", "3"), SetEnvFor("MONOLITH_AI_TIMEOUT", "60"), SetEnvFor("MONOLITH_AI_IDLE", "10"), SetEnvFor("MONOLITH_MODEL", ""),
+    };
+    // the code repository: a scratch one with a build.sh that warns when the source says so
+    const char *code = strdup(nob_temp_sprintf("%s/runner-code-%s", gT, program));
+    ToolMkdirP(nob_temp_sprintf("%s/src", code));
+    AppendLine(nob_temp_sprintf("%s/src/engine.c", code), "int x;");
+    AppendLine(nob_temp_sprintf("%s/build.sh", code), "#!/bin/sh\nif grep -q WARN src/engine.c; then echo 'src/engine.c:1:1: warning: stub'; fi");
+    chmod(nob_temp_sprintf("%s/build.sh", code), 0755);
+    GitT(NULL, code, "init", "-q", NULL);
+    GitT(NULL, code, "add", "-A", NULL);
+    GitT(NULL, code, "commit", "-q", "-m", "code", NULL);
+    setenv("MONOLITH_CODE_REPO", code, 1);
+    char *A = RunnerPackage(nob_temp_sprintf("%s_a", program)), *B = RunnerPackage(nob_temp_sprintf("%s_b", program));
+
+    Echo("12 (%s). the request runner: scheduling, a question, a code request, cancel, the map history, organize", program);
+    RunnerFolder(program, "main");
+    char *a1 = RunnerBundle(1, "a1", A, "[edit] one", program), *a2 = RunnerBundle(2, "a2", A, "[edit] two", NULL);
+    char *b1 = RunnerBundle(3, "b1", B, "[edit] three", codex ? "opencode" : "codex");
+    Runner run = StartRunner();
+    const char *first[] = {a1, a2, b1};
+    if (!WaitFor(40, AllFinal, first, 3)) Bad("not finished after 40 s (see %s)", run.out);
+    Show(first, 3);
+    if (Overlap(a1, a2) == 1) Ok("same package: one after the other");
+    else Bad("same package: overlap");
+    if (Overlap(a1, b1) == 0) Ok("different packages ran in parallel");
+    else Bad("different packages did not run in parallel");
+    ExpectEnd(a1, "done", "Stub agent:", "an edit");
+    CheckHistory(a1, A, "done", true, false);
+    CheckHistory(a2, A, "done", true, false);
+    if (FileHas(nob_temp_sprintf("%s/%s/result.md", gR, b1), Contains, nob_temp_sprintf("ran on %s.", program)) &&
+        FileHas(agentLog, Contains, "other/heavy") && FileHas(agentLog, Contains, "stub/big"))
+        Ok("a bundle made for another program: this one's heavy model, said in its result");
+    else Bad("a bundle made for another program (see %s)", agentLog);
+    if (FileHas(agentLog, Contains, codex ? "AI_AGENT=1 OPENCODE_DISABLE_CLAUDE_CODE=- proof=yes free=on" : "AI_AGENT=1 OPENCODE_DISABLE_CLAUDE_CODE=1 proof=yes free=on") &&
+        (!codex || FileHas(agentLog, Contains, "run: -c mcp_servers.stub-one.enabled=false -c mcp_servers.stub_two.enabled=false exec ")))
+        Ok("the session's environment%s", codex ? ", the developer's MCP servers off" : "");
+    else Bad("the session's environment (see %s)", agentLog);
+
+    // a code request: found out by the session, then alone; what is newer waits
+    char *c1 = RunnerBundle(4, "c1", A, "[code] engine", NULL), *b2 = RunnerBundle(5, "b2", B, "[edit] beside it", NULL);
+    WaitText(run.out, "needs a code change", 20);
+    char *b3 = RunnerBundle(6, "b3", B, "newer than the code request", NULL);
+    const char *second[] = {c1, b2, b3};
+    if (!WaitFor(60, AllFinal, second, 3)) Bad("not finished after 60 s (see %s)", run.out);
+    Show(second, 3);
+    char *text = Slurp(run.out);
+    const char *alone = strstr(text, "c1: session resumed"), *before = strstr(text, "b2: started"), *after = strstr(text, "b3: started");
+    if (before && alone && after && before < alone && alone < after && strstr(alone, "(code, alone)") && Overlap(c1, b3) == 1)
+        Ok("the code request went on alone, the newer one after it");
+    else Bad("the order around the code request (see %s)", run.out);
+    free(text);
+    struct stat st;
+    if (StateIs(c1, "done") && stat(nob_temp_sprintf("%s/%s/code.patch", gR, c1), &st) == 0 && FileHas(run.out, Contains, "checking its result: ./build.sh"))
+        Ok("its change was built, code.patch is there");
+    else Bad("the code request's build or code.patch (see %s)", run.out);
+    if (codex) {
+        AppendLine(nob_temp_sprintf("%s/src/engine.c", code), "// WARN");
+        char *w1 = RunnerBundle(7, "w1", A, "[code] with a warning", NULL);
+        ExpectEnd(w1, "failed", "./build.sh gives warnings, also after one try to fix it", "a build with warnings");
+        free(w1);
+    }
+
+    // a question: cleaned for the terminal, the answer typed there, never on a command line
+    char *q1 = RunnerBundle(8, "q1", A, "[ask] which", NULL), *b4 = RunnerBundle(9, "b4", B, "meanwhile", NULL);
+    if (WaitText(run.out, "Question for", 20) && StateIs(q1, "question")) Ok("the question is in the terminal, state question");
+    else Bad("no question (see %s)", run.out);
+    char *note = WaitText(notes, "question", 5) ? Slurp(notes) : strdup("");
+    if (strcmp(note, "2 monolith A request has a question: q1\n") == 0) Ok("one desktop note for it: fixed text and the slug");
+    else Bad("the desktop notes: \"%s\"", note);
+    free(note);
+    ExpectEnd(b4, "done", "Stub agent:", "another package goes on meanwhile");
+    Type(&run, "left; $(reboot) please");
+    ExpectEnd(q1, "done", "Stub agent:", "answered");
+    bool passed = FileHas(nob_temp_sprintf("%s/%s/result.md", gR, q1), Contains, "The developer answered: \"left; $(reboot) please\"");
+    char *log = Slurp(agentLog);
+    bool onLine = false;
+    for (char *p = log; (p = strstr(p, "run: ")); p++) {    // the arguments are what stands before " | "
+        const char *reboot = strstr(p, "reboot"), *bar = strstr(p, " | ");
+        onLine = onLine || (reboot && bar && reboot < bar);
+    }
+    free(log);
+    text = Slurp(run.out);
+    if (passed && !onLine && !strchr(text, '\033')) Ok("the answer reached the session through stdin; no control character on the terminal");
+    else Bad("the answer: passed %d, on a command line %d, control character %d", passed, onLine, strchr(text, '\033') != NULL);
+    free(text);
+
+    // a hung program is cancelled, with everything it started
+    char *x1 = RunnerBundle(10, "x1", A, "[edit][hang]", NULL);
+    if (!WaitHang(x1, 3, 20)) Bad("the hung session did not start (see %s)", run.out);
+    AppendLine(nob_temp_sprintf("%s/%s/cancel", gR, x1), "now");
+    ExpectEnd(x1, "cancelled", "Cancelled by the developer", "a hung program, cancelled");
+    if (HangAlive(x1) == 0) Ok("its three processes are gone (one had left the group and its session)");
+    else Bad("%d of the cancelled session's processes live", HangAlive(x1));
+    CheckHistory(x1, A, "cancelled", true, false);
+
+    // organize: a package over the limit
+    char *O = OrganizePackage(nob_temp_sprintf("%s_org", program), 1600, 2, 0, 0);
+    char *o1 = RunnerBundle(11, "o1", O, "a request on a long map", NULL);
+    ExpectEnd(o1, "done", "Stub agent:", "a request on a package over the line limit");
+    if (WaitText(run.out, "1 file over 1500 lines (CTRL+K to cancel).", 10) && WaitText(run.out, "Stub agent: 2", 1)) {
+        time_t t0 = time(NULL);
+        while (!FileHas(run.out, Contains, nob_temp_sprintf("_organize-%s_org done", program)) && time(NULL) - t0 < 20) Sleep(0.2);
+        bool ran = FileHas(run.out, Contains, nob_temp_sprintf("_organize-%s_org done", program));
+        char *made = FindLine(run.out, Contains, "_org: started", false);
+        bool ask = FileHas(agentLog, Contains, "You are an organize subagent");
+        if (made && ran && ask) Ok("the organize request was made, ran with its own prompt and is done");
+        else Bad("the organize request: started %d, done %d, its prompt %d (see %s)", made != NULL, ran, ask, run.out);
+        free(made);
+    } else Bad("no organize request (see %s)", run.out);
+
+    // the runner is killed: its sessions end too; the next one recovers
+    char *h1 = RunnerBundle(12, "h1", A, "[edit][hang] touched", NULL), *h2 = RunnerBundle(13, "h2", B, "[hang] untouched", NULL);
+    if (!WaitHang(h1, 3, 20) || !WaitHang(h2, 3, 20)) Bad("the two hung sessions did not start (see %s)", run.out);
+    EndRunner(&run, SIGKILL);
+    bool gone = WaitHang(h1, 0, 2) && WaitHang(h2, 0, 2);
+    if (gone && StateIs(h1, "claimed") && StateIs(h2, "claimed")) Ok("SIGKILL to the runner: both sessions and their children are gone, both still claimed");
+    else Bad("after SIGKILL: %d and %d processes live", HangAlive(h1), HangAlive(h2));
+    run = StartRunner();
+    ExpectEnd(h1, "failed", "Interrupted", "the next runner: the touched one is reported");
+    time_t t0 = time(NULL);
+    while (HangAlive(h2) < 3 && time(NULL) - t0 < 20) Sleep(0.2);
+    if (FileHas(gLog, Contains, nob_temp_sprintf("requeued %s", h2))) Ok("the untouched one was requeued and runs again");
+    else Bad("%s was not requeued", h2);
+    Type(&run, "status");
+    Type(&run, "cancel 1");
+    ExpectEnd(h2, "cancelled", "Cancelled by the developer", "`cancel 1` typed in the terminal");
+
+    // a login error: the program's message in the result, nothing new until `resume`
+    const char *out = strdup(nob_temp_sprintf("%s/stub-logged-out", gR)), *was = strdup(nob_temp_sprintf("%s/stub-was-out", gR));
+    AppendLine(out, "x");
+    char *l1 = RunnerBundle(14, "l1", A, "logged out", NULL);
+    if (!WaitText(notes, "2 monolith Requests wait: the AI program reported a login error", 20)) Bad("no desktop note for the login error (see %s)", notes);
+    ExpectEnd(l1, "failed", codex ? "Codex login error: unexpected status 401" : "OpenCode login error: stub: no API key", "a login error");
+    char *l2 = RunnerBundle(15, "l2", A, "after it", NULL);
+    Sleep(2.5);
+    bool waited = StateIs(l2, "queued");
+    if (rename(out, was) != 0) Bad("rename: %s", strerror(errno));
+    Type(&run, "resume");
+    ExpectEnd(l2, "done", "Stub agent:", waited ? "the next one waited for `resume`" : "the next one did NOT wait for `resume`");
+    if (!waited) Bad("%s started before `resume`", l2);
+
+    // Codex with a guard nobody has trusted: the request stays queued
+    if (codex) {
+        const char *not = strdup(nob_temp_sprintf("%s/stub-untrusted", gR));
+        AppendLine(not, "x");
+        char *u1 = RunnerBundle(16, "u1", A, "untrusted", NULL);
+        bool told = WaitText(run.out, "then type /hooks", 10);
+        Sleep(1.5);
+        told = told && FileHas(notes, Contains, "Codex doesn't run monolith's guard yet");
+        if (told && StateIs(u1, "queued")) Ok("an untrusted hook: nothing starts, the terminal says what to do");
+        else Bad("an untrusted hook: told %d, queued %d", told, StateIs(u1, "queued"));
+        if (rename(not, was) != 0) Bad("rename: %s", strerror(errno));
+        Type(&run, "resume");
+        ExpectEnd(u1, "done", "Stub agent:", "after trusting it and `resume`");
+        free(u1);
+        free((char *)not);
+    }
+    int ended = EndRunner(&run, 0);
+    if (ended == 0) Ok("`stop`: the runner ended");
+    else Bad("`stop`: exit %d", ended);
+    CheckClean(A);
+
+    // sessions that go wrong, all at once, each on its own package
+    Echo("12b (%s). faults: replies, dead programs, broken maps, the guard, the time limit", program);
+    RunnerFolder(program, "faults");
+    setenv("MONOLITH_AI_PARALLEL", "12", 1);
+    setenv("MONOLITH_STUB_WORK", "0.5", 1);
+    static const struct { const char *slug, *prompt, *state, *line1, *what; int only; } FAULTS[] = {    // only: 1 opencode, 2 codex
+        {"chatty", "[edit][chatty]", "done", "Stub agent:", "a reply outside the rules, with result.md", 0},
+        {"noresult", "[noresult]", "failed", "the session ended without a result.md", "a reply outside the rules, without one", 0},
+        {"die", "[edit][die]", "failed", "ended with an error (status 137): stub: out of luck", "a program that dies, its last words", 0},
+        {"breakfix", "[breakfix]", "done", "Stub agent:", "a map that doesn't load, fixed on the retry", 0},
+        {"break", "[break]", "failed", "the map doesn't load, also after one try to fix it", "a map that doesn't load, not fixed", 0},
+        {"flickerfix", "[flickerfix]", "done", "Stub agent:", "a flickering pair, fixed on the retry", 0},
+        {"flicker", "[flicker]", "failed", "flickering (z-fighting) surfaces, also after one try", "a new flickering pair, not fixed", 0},
+        {"unproved", "[unproved]", "failed", "didn't go through the guard", "a command without its proof line", 0},
+        {"outside", "[outside]", "failed", "changed a file outside the repo", "a file changed outside the repo", 0},
+        {"wrapped", "[wrapped]", "done", "Stub agent:", "a command the model wrote with the guard around it", 0},
+        {"wrongmodel", "[wrongmodel]", "failed", "model not available: Model unavailable: stub/big; check MONOLITH_MODEL", "a wrong model name", 0},
+        {"moved", "[moved]", "failed", "deleted or moved a file with its own file tool", "a file moved with the program's own tool", 2},
+        {"mcp", "[mcp]", "failed", "called a tool of an MCP server", "a call to an MCP server", 2},
+        {"delete", "[delete]", "failed", "deleted or moved a file with its own file tool", "a file deleted with the program's own tool", 2},
+    };
+    char *ids[NOB_ARRAY_LEN(FAULTS)] = {0};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(FAULTS); i++) {
+        if (FAULTS[i].only == (codex ? 1 : 2)) continue;
+        char *pkg = RunnerPackage(nob_temp_sprintf("%s_%s", program, FAULTS[i].slug));
+        ids[i] = RunnerBundle((int)i + 1, FAULTS[i].slug, pkg, FAULTS[i].prompt, NULL);
+        free(pkg);
+    }
+    run = StartRunner();
+    for (size_t i = 0; i < NOB_ARRAY_LEN(FAULTS); i++) {
+        if (!ids[i]) continue;
+        ExpectEnd(ids[i], FAULTS[i].state, FAULTS[i].line1, FAULTS[i].what);
+        free(ids[i]);
+    }
+    EndRunner(&run, 0);
+
+    // a long quiet command outlives the idle limit; the end of a request that can't be written; `resume` after `stop`
+    Echo("12c (%s). the idle limit, a queue that can't write, `stop` and `resume`, a hold", program);
+    RunnerFolder(program, "quiet");
+    setenv("MONOLITH_AI_IDLE", "0.03", 1);
+    char *i1 = RunnerBundle(1, "i1", A, "[quiet]", NULL);
+    run = StartRunner();
+    WaitText(run.out, "i1: started", 10);
+    const char *block = strdup(nob_temp_sprintf("%s/%s/state.tmp", gR, i1)), *moved = strdup(nob_temp_sprintf("%s/%s/state.was", gR, i1));
+    ToolMkdirP(block);      // request-queue writes the state through this name
+    if (WaitText(run.out, "i1: has ended (done), but the queue could not write that", 20) && StateIs(i1, "claimed"))
+        Ok("a 4 s command outlived the idle limit of 1.8 s; a state that can't be written is said, the request stays open");
+    else Bad("the quiet command or the state that can't be written (see %s)", run.out);
+    char *i2 = RunnerBundle(2, "i2", A, "[ask] after stop", NULL);
+    if (rename(block, moved) != 0) Bad("rename: %s", strerror(errno));
+    Type(&run, "stop\nresume");
+    ExpectEnd(i1, "done", "Stub agent:", "written on `resume`");
+    int left = EndRunner(&run, 0);
+    if (left == 0 && StateIs(i2, "queued")) Ok("`resume` did not take back the `stop`: the runner ended, the next request is still queued");
+    else Bad("`stop`, then `resume`: exit %d (see %s/runner.out)", left, gR);
+    // a hold (OpenCode: no model; Codex: no server), with a question open: `stop` ends the runner all the same
+    setenv("MONOLITH_MODEL_HEAVY", "", 1);
+    run = StartRunner();
+    if (!WaitText(run.out, "Question for", 10)) Bad("no question (see %s)", run.out);
+    char *i3 = RunnerBundle(3, "i3", B, codex ? "[offline]" : "[nomodel]", "claude");
+    ExpectEnd(i3, "failed", codex ? "Codex can't reach its server: Reconnecting... waiting for network" : "OpenCode has no model: No model is available", codex ? "a server out of reach" : "no model chosen");
+    if (WaitText(run.out, codex ? "Check the network, or the server's address" : "Set MONOLITH_MODEL, or a model in the program's own configuration", 5) &&
+        (codex ? FileHas(run.out, Contains, "i3: Codex says: Reconnecting...") : FileHas(agentLog, Contains, "free=off"))) Ok("it holds the queue and says what to do");
+    else Bad("the hold (see %s)", run.out);
+    time_t held = time(NULL);
+    left = EndRunner(&run, 0);
+    if (left == 0 && time(NULL) - held < 5 && StateIs(i2, "question")) Ok("`stop` while on hold: the runner ended");
+    else Bad("`stop` while on hold: exit %d after %ld s", left, (long)(time(NULL) - held));
+    setenv("MONOLITH_AI_IDLE", "10", 1);
+    setenv("MONOLITH_MODEL_HEAVY", "other/heavy", 1);
+    free(i1);
+    free(i2);
+    free(i3);
+    free((char *)block);
+    free((char *)moved);
+
+    // the time limit, and a check that can't run (no python3)
+    RunnerFolder(program, "limits");
+    setenv("MONOLITH_AI_TIMEOUT", "0.05", 1);
+    SavedEnv path = SetEnvFor("PATH", NoProgramFolder("python3"));
+    char *t1 = RunnerBundle(1, "t1", A, "[hang]", NULL), *p1 = RunnerBundle(2, "p1", B, "[edit] no python", NULL);
+    run = StartRunner();
+    ExpectEnd(t1, "failed", "stopped after the time limit of 0.05 minutes", "the time limit");
+    ExpectEnd(p1, "done", "Stub agent:", "a check that can't run");
+    if (HangAlive(t1) == 0 && FileHas(nob_temp_sprintf("%s/%s/result.md", gR, p1), Contains, "could not run, or not on everything"))
+        Ok("the hung processes are gone; the check that couldn't run is in result.md");
+    else Bad("after the limits: %d processes live (see %s/%s/result.md)", HangAlive(t1), gR, p1);
+    EndRunner(&run, 0);
+    RestoreEnv(path);
+
+    // through the editor: its submit starts the runner in the (stub) terminal, under the same lock, follows
+    // the request to its final state and closes the idle runner on exit
+    Echo("12d (%s). a submit through the editor", program);
+    RunnerFolder(program, "editor");
+    const char *terminal = strdup(nob_temp_sprintf("%s/terminal-%s.out", gT, program));
+    SavedEnv editor[] = { SetEnvFor("MONOLITH_STUB_RUN", terminal), SetEnvFor("MONOLITH_CLASSIFIER", "off"),
+                          SetEnvFor("MONOLITH_CLOSE_ON_EXIT", "1"), SetEnvFor("MONOLITH_CLOSE_METHOD", "signal") };
+    const char *wait[] = {"--submit-wait", "20"};
+    char *e1 = Submit(A, "@heavy [edit] through the editor", wait, 2);
+    const char *seen = strdup(nob_temp_sprintf("%s/submit-%d.out", gT, gN));
+    if (e1 && StateIs(e1, "done") && FileHas(seen, Contains, nob_temp_sprintf("request %s done: Stub agent:", e1))) Ok("the request ran and the editor saw it end");
+    else Bad("the request through the editor (see %s and %s)", seen, terminal);
+    if (FileHas(terminal, Contains, codex ? "Request runner: Codex" : "Request runner: OpenCode") && !FileHas(terminal, Contains, "sha1sum:")) Ok("the terminal shows the runner, without an error");
+    else Bad("the runner's terminal (see %s)", terminal);
+    if (e1 && FileHas(nob_temp_sprintf("%s/%s/request.md", gR, e1), Contains, "Model: other/heavy (heavy tier)") &&
+        FileHas(nob_temp_sprintf("%s/%s/request.json", gR, e1), Contains, nob_temp_sprintf("\"program\": \"%s\"", program))) Ok("the bundle names the tier's model and the program");
+    else Bad("the bundle's model (see %s/%s)", gR, e1 ? e1 : "");
+    if (FileHas(seen, Contains, "on exit: coordinator closed (idle)")) Ok("the idle runner was closed on exit");
+    else Bad("the runner was not closed on exit (see %s)", seen);
+    for (size_t i = NOB_ARRAY_LEN(editor); i-- > 0; ) RestoreEnv(editor[i]);
+    free(e1);
+    free((char *)terminal);
+    free((char *)seen);
+
+    for (size_t i = NOB_ARRAY_LEN(env); i-- > 0; ) RestoreEnv(env[i]);
+    char *all[] = {a1, a2, b1, c1, b2, b3, q1, b4, x1, o1, h1, h2, l1, l2, t1, p1, A, B, O};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(all); i++) free(all[i]);
+    free((char *)out);
+    free((char *)was);
+    free((char *)code);
+    free((char *)agentLog);
+    free((char *)notify);
+    free((char *)notes);
+    gR = R;
+    gLog = L;
+}
+
+// #endregion
+
 int main(int argc, char **argv)
 {
     ToolInit(argv, "test-coordinator", "test-coordinator");
     // cd "$ROOT": monolith, the bundles' paths and the messages are relative to the repo root
     if (chdir(gToolRoot) != 0) ToolDie(1, "cd %s: %s", gToolRoot, strerror(errno));
-    bool keep = argc > 1 && strcmp(argv[1], "--keep") == 0;
+    bool keep = false, runnerOnly = false;
+    for (int i = 1; i < argc; i++) {
+        keep = keep || strcmp(argv[i], "--keep") == 0;
+        runnerOnly = runnerOnly || strcmp(argv[i], "--runner") == 0;
+    }
 
     // what the test needs: monolith, flock (the editor's lock wrapper uses it), gio (the scratch folder goes to
     // the trash at the end, and the editor refuses to start a coordinator without it), the three programs
@@ -925,6 +1370,7 @@ int main(int argc, char **argv)
     // sections 1-9 count terminals across editor runs: each run leaves the coordinator open (section 10 tests
     // the default, which closes an idle coordinator on exit)
     setenv("MONOLITH_CLOSE_ON_EXIT", "0", 1);
+    setenv("MONOLITH_NOTIFY", "", 1);   // no notes on the developer's desktop (section 12 has a stub for them)
     unsetenv("MONOLITH_CLOSE_METHOD");
     unsetenv("MONOLITH_STUB_LOG");
     unsetenv("MONOLITH_CLAUDE_ARGS");
@@ -951,6 +1397,7 @@ int main(int argc, char **argv)
     size_t rootLen = strlen(rootSlash);
 
     Echo("test-coordinator: scratch folder %s", gT + rootLen);
+    if (runnerOnly) goto runner;
     // three fresh map packages in the scratch folder (it is under build/, which the repo ignores, so --new-map
     // makes each a repository): map_a clean, map_b with hand edits before its first request, map_c made
     // without git in PATH (a plain folder that its first claim turns into a repository)
@@ -1526,9 +1973,9 @@ int main(int argc, char **argv)
             char *E1 = Submit(A, "test classifier limit submit", waitE, 2);
             const char *json = nob_temp_sprintf("%s/%s/request.json", gR, E1 ? E1 : "");
             const char *md = nob_temp_sprintf("%s/%s/request.md", gR, E1 ? E1 : "");
-            if (FileHas(json, Contains, "\"classifierAccount\": \"fallback-config\"") && FileHas(json, Contains, "\"format\": 10") &&
-                FileHas(md, Contains, " on fallback-config in ") && FileHas(md, Contains, "(fast tier, chosen by the AI classifier")) {
-                Ok("submit: the bundle says the fallback classified it (request.json classifierAccount, request.md Model line)");
+            if (FileHas(json, Contains, "\"classifierAccount\": \"fallback-config\"") && FileHas(json, Contains, "\"format\": 11") &&
+                FileHas(json, Contains, "\"program\": \"claude\"") && FileHas(md, Contains, "Model: haiku (fast tier)") && !FileHas(md, Contains, "chosen by")) {
+                Ok("submit: the bundle says the fallback classified it (request.json classifierAccount; request.md names only the tier and model)");
             } else {
                 Bad("submit: the bundle's model fields (see %s)", json);
             }
@@ -2085,6 +2532,11 @@ int main(int argc, char **argv)
         free((char *)gR);
         gR = R1;
     }
+
+runner:
+    // 12. the request runner, which takes the coordinator's place for every other AI program
+    RunnerCases("opencode");
+    RunnerCases("codex");
 
     // the main repo: the queue never touched its HEAD, index or status
     {

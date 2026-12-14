@@ -2,7 +2,7 @@
 
 `tools/request-queue.c` keeps the request queue on disk for the coordinator session (`.claude/skills/coordinator/SKILL.md`; the design is in [request-queue.md](../request-queue.md)). It is built by `./build.sh --tools request-queue` into `build/tools/request-queue`. It replaced `tools/request-queue.sh` (2026-11-13) and behaves exactly like it: the same subcommands, the same output byte for byte (the coordinator session and people read it), the same files written, the same exit codes. Overview of all the tools: [architecture.md §8](../architecture.md#8-tools).
 
-The editor writes a bundle's `requests/<id>/state` = `queued` (and `requests/<id>/cancel` when the developer cancels); every later state change goes through this program, run by the coordinator only.
+The editor writes a bundle's `requests/<id>/state` = `queued` (and `requests/<id>/cancel` when the developer cancels); every later state change goes through this program, run by the coordinator only (the coordinator session, or [`request-runner`](request-runner.md) for every other AI program).
 
 ## Subcommands
 
@@ -48,9 +48,11 @@ It never deletes anything (no `rm`): every file is written whole into `<file>.tm
 | Variable | Use |
 |---|---|
 | `MONOLITH_REQUESTS_DIR` | The requests folder (tests); default `<repo>/requests`. |
-| `MONOLITH_CODE_REPO` | Tests only: the repository `base-code` and `code.patch` are taken from; default the repo root. |
+| `MONOLITH_CODE_REPO` | Tests only: the repository the code state, `base-code` and `code.patch` are taken from; default the repo root. |
 | `MONOLITH_ORGANIZE_LINES` | `organize`: the lines a map-text file may have (default 1500; `0` turns the check off; anything but a whole number >= 0 is said on stderr and the default used). |
-| `MONOLITH_MODEL_DEFAULT` | `organize`: the model name of the default tier written into the organize bundle (default `sonnet`). |
+| `MONOLITH_AI` | The AI program that runs the requests (`claude` when unset). With another one than `claude`, `agent-model=` is the model's name as it is, empty when none is set, and an organize bundle's `model` gets `"program": "<name>"`. |
+| `MONOLITH_MODEL_DEFAULT` | `organize`: the model name of the default tier written into the organize bundle (default: the program's, `sonnet` for `claude`, empty for the others). |
+| `MONOLITH_MODEL`, `MONOLITH_MODEL_FAST` / `_DEFAULT` / `_HEAVY` | The model of a bundle that was made for another program (its `model` has a `"program"`; none means `claude`): it runs on the current program's model for its tier, and `finish` adds a line to `result.md` that says so. |
 | `MONOLITH_ACCOUNT` | The session's account label (set by the editor while `MONOLITH_CLAUDE_FALLBACK` is set): the account `limit` / `switch` mark, and the one `recover` names. |
 | `LC_ALL` / `LC_CTYPE` / `LC_COLLATE` | As for the script's tools: the prompt is cut at 300 characters of the locale (bash's `${#prompt}`), bundles are listed in the locale's order (bash's glob), the package's files are sorted like `sort -z` and the changes like `sort -u`. |
 

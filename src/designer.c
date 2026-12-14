@@ -3256,7 +3256,7 @@ void DesignerDrawPrompt(Designer *d, int w, int h)
         if (d->sketchCount > 0)
             snprintf(regions + rn, sizeof(regions) - rn, " + %d sketch%s", d->sketchCount, d->sketchCount == 1 ? "" : "es");
         int hy = ty + (PROMPT_HEADER_H - 8 - UiLineHeight(UI_S)) / 2;
-        const char *title = d->promptNote == PROMPT_NOTE_NONE ? "Request for Claude"
+        const char *title = d->promptNote == PROMPT_NOTE_NONE ? "Request for the AI"
                           : d->promptNote == PROMPT_NOTE_NEW ? "New note (editor only)" : "Note text (editor only)";
         UiTextBold(title, tx, hy, UI_S, UI_INK);
         if (d->promptNote != PROMPT_NOTE_NONE)

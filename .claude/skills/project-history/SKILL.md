@@ -5,7 +5,7 @@ description: Why monolith is built the way it is — the development rounds, the
 
 # Project history
 
-The reasons behind the project's shape, from the task prompts of the development rounds, the design notes and the QA pass (the originals are in git history). **This is background, not instructions:** where anything here describes an older way of working (terminals per request, `AI-MAP-TOOL.md`, `docs/knowledge/`), the current skills and `CLAUDE.md` win. Measurements: the `benchmarking` skill's `measurements.md`; R3D changes: `submodules/r3d/patches.md`.
+The reasons behind the project's shape, from the task prompts of the development rounds, the design notes and the QA pass (the originals are in git history). **This is background, not instructions:** where anything here describes an older way of working (terminals per request, `AI-MAP-TOOL.md`, `docs/knowledge/`), the current skills and `AGENTS.md` win. Measurements: the `benchmarking` skill's `measurements.md`; R3D changes: `submodules/r3d/patches.md`.
 
 ## Starting point
 
@@ -450,9 +450,22 @@ The developer wanted a level that opens from a link. The design and the numbers 
 - **`--export` doesn't judge whether a map's shader compiles for the web:** only a compiler can, and it would need `glslangValidator` on every machine. The checker's `--es` mode and the page's own message do.
 - **Only `web-shot` starts a browser,** enforced by run-sh since the same day (the developer approved the rule): headless, a fresh profile, no display for Chromium. Firefox needs the display connection to reach the GPU, so it is told to be headless twice.
 
+## Other AI programs: the program brings the models (2026-12-14)
+
+Everything AI did here ran only on Claude Code. The developer wanted almost every model to work. The design and the evidence are in `docs/ai-programs.md`; the choices behind them:
+- **Programs, not an API client:** a coding agent already has the tool loop, the logins and the providers. One table (`src/aiprogram.c`) holds what differs, so another program is one entry plus its guard.
+- **A C runner schedules, not a model:** the rules are fixed and the test's stand-in already applied them in C, so a weaker model never has to follow them. The coordinator session stays for Claude, unchanged.
+- **The runner checks results, with one retry** (the developer's choice): weaker models say "done" too early.
+- **One copy of the rules.** `CLAUDE.md`'s text became `AGENTS.md`; each program gets only a few lines of its own, and no session reads about another program (the developer: workers stay lean).
+- **The guard is proved per session.** Both programs skip a missing adapter without a word: OpenCode a plugin that doesn't load, Codex a hook that isn't trusted. Hence the deny-by-default rule, the trust check before each turn and the proof file. The runner never passes Codex's flag that skips hook trust: trusting them is the developer's step.
+- **Codex's sandbox was given up for requests:** it has no GPU devices, so `--shot` fails, and `gio trash` can't move files across its mounts. What it would have stopped, a file deleted or written outside the repo by Codex's own patch tool, the runner sees afterwards and stops.
+- **`write_stdin` was the hole nobody had listed:** text typed into an open shell never reaches a hook. Terminals for commands are off, so a shell has no input.
+- **Tested against a stand-in model** (`tools/stub-model.c`), which costs nothing and answers the same way each time. With an unknown model name Codex offers other tools than with its real models ("code mode"), so tests use both.
+- **Left out:** Gemini CLI (replaced by `agy`, whose hook lets a command through when the hook fails; Gemini models work through OpenCode), several programs at once, the model library's embedding model.
+
 ## The instruction files
 
-Superseded layouts, for reading old bundles, commits and notes; the current layout is `CLAUDE.md` + `.claude/skills/` + `docs/`.
+Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.
 
 Until 2026-10-14 `CLAUDE.md` imported `AI-MAP-TOOL.md` and `PROMPT-INSTRUCTIONS.md` into every session (~125k characters, close to Claude Code's 150k cap), and the two task prompts (`AI-MAP-DESIGNER-PROMPT.md`, `AI-MAP-DESIGNER-V2-PROMPT.md`) stayed in the repo root as instruction files. They were separated by purpose: `CLAUDE.md` holds only the always-needed rules and a routing table; `AI-MAP-TOOL.md` is the request session's entry point; the reference material is in `docs/knowledge/`, read when the task needs it; the task prompts' lasting content became `working-method.md` and this file.
 

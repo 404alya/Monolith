@@ -36,3 +36,4 @@
 17772047173317008903 - bug: R3D include edits do not rebuild shaders EmbedShaders.cmake depends only on the shader file: after an edit in shaders/include, touch the .frag files using it.
 17454066327124322993 - bug: R3D program with sun and probes draws black A plain R3D program (no runtime), custom sky, probes: sun-facing surfaces are black. Seen on HEAD, desktop.
 7184609825319949511 - task: check sun shadow presets on machine C R3D patch 44 cost and look on the Intel HD 5500 laptop: .claude/skills/benchmarking/sun-shadow-presets-check.md
+1328228620571311949 - bug: one viewpoint renders differently on every run hysteria-whitespace --view 13 (TV room): up to 4000 px differ between runs of one build, also at c72aff0 (2026-12-14)

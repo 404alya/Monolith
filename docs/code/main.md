@@ -4,7 +4,7 @@ monolith is an AI-assisted map designer with deterministic edits, for 3D levels 
 
 The level is a map package (`maps/<name>/`): a plain-text `<name>.map` of boxes, models, materials, lights and environment, plus its design brief `MAP.md`, shaders, models, textures and `ASSETS.md`. The format is described in [monolith_scene.md](monolith_scene.md) (the scene runtime). The scene runtime (`runtime/monolith_scene.h`) loads, draws and hot-reloads the package while the editor runs. The default map is `maps/monolith/`.
 
-In spectator mode you point at things, select boxes and models or drag out screen regions, and type a request. The editor writes `requests/<id>/` and queues it for the request coordinator: one Claude Code session in its own terminal, which the editor starts when none runs (`.claude/skills/coordinator`) and which hands each request to a subagent (`.claude/skills/map-request`).
+In spectator mode you point at things, select boxes and models or drag out screen regions, and type a request. The editor writes `requests/<id>/` and queues it for the request coordinator: one Claude Code session (with another AI program, `MONOLITH_AI`: `build/tools/request-runner`) in its own terminal, which the editor starts when none runs (`.claude/skills/coordinator`) and which hands each request to a subagent (`.claude/skills/map-request`).
 
 Engine reference: [architecture.md](../architecture.md).
 
@@ -107,7 +107,7 @@ The selection survives map hot reloads: objects are matched by identical geometr
 
 ### The prompt box (ENTER)
 
-ENTER opens the request prompt box. In the box: type, BACKSPACE/DELETE (CTRL+BACKSPACE: a word), LEFT/RIGHT/UP/DOWN, HOME/END (with CTRL: the whole text), CTRL+V paste, SHIFT+ENTER new line, ENTER send to Claude Code, ESC cancel (discards the text). While the box is open every editor key and the camera are frozen and the mouse cursor is free. If sending fails, the box stays open with the text.
+ENTER opens the request prompt box. In the box: type, BACKSPACE/DELETE (CTRL+BACKSPACE: a word), LEFT/RIGHT/UP/DOWN, HOME/END (with CTRL: the whole text), CTRL+V paste, SHIFT+ENTER new line, ENTER send, ESC cancel (discards the text). While the box is open every editor key and the camera are frozen and the mouse cursor is free. If sending fails, the box stays open with the text.
 
 ### Snip mode (C)
 
@@ -439,7 +439,7 @@ In `--submit`, `--type` and `--classify` text, a literal `\n` becomes a new line
 
 **`--model-picker-key <enter|close>`.** Once the thumbnails are rendered, presses ENTER (place the selected model at the crosshair's point, as at the cursor; the shot follows 20 frames later, so it must equal `--apply-edits` of the `add` the log prints) or ESC (closed; the shot is that frame). Exit 1 if ENTER is refused.
 
-**`--classify "text"`.** Runs the launcher's model choice for this prompt and prints it (tier, model, classifier, classifier model, `classifier account` only with `MONOLITH_CLAUDE_FALLBACK`, reason, seconds, source), then exits without opening a window: the overrides, else the AI classifier (one `claude -p` on Fable, Opus as fallback; `launcher.c` "Model choice", `classifier.c`, [classifier.md](classifier.md)), run to its end. Context: the loaded map (its objects, `MAP.md`), the `--select` lines, the `--region`, `--sketch` and `--volume` counts and a crosshair hit.
+**`--classify "text"`.** Runs the launcher's model choice for this prompt and prints it (tier, model, classifier, classifier model, `program` only with another AI program than `claude`, `classifier account` only with `MONOLITH_CLAUDE_FALLBACK`, reason, seconds, source), then exits without opening a window: the overrides, else the AI classifier (one run of the AI program, for `claude` `claude -p` on Fable, Opus as fallback; `launcher.c` "Model choice", `classifier.c`, [classifier.md](classifier.md)), run to its end. Context: the loaded map (its objects, `MAP.md`), the `--select` lines, the `--region`, `--sketch` and `--volume` counts and a crosshair hit.
 
 ## Environment
 
@@ -447,18 +447,20 @@ Read by `launcher.c` ([launcher.md](launcher.md)), except the driver variables a
 
 | Variable | Meaning |
 |---|---|
-| `MONOLITH_LAUNCH` | `coordinator` (default: one coordinator session takes every request from a queue, [request-queue.md](../request-queue.md)) or `per-request` (a new terminal with its own Claude Code session per request, as before) |
-| `MONOLITH_COORDINATOR_MODEL` | the coordinator's model (default sonnet) |
+| `MONOLITH_AI` | the AI program: `claude` (default), `opencode`, `codex` ([ai-programs.md](../ai-programs.md), [aiprogram.md](aiprogram.md)). Another value starts nothing: a note at the start and at each request lists the names. The `MONOLITH_CLAUDE*` variables below apply to `claude` only |
+| `MONOLITH_AI_PROGRAM` | the program file for `opencode` / `codex` (default: `PATH`, then their own install folder) |
+| `MONOLITH_LAUNCH` | `coordinator` (default: one coordinator session takes every request from a queue, [request-queue.md](../request-queue.md)) or `per-request` (a new terminal with its own AI session per request, as before) |
+| `MONOLITH_COORDINATOR_MODEL` | the coordinator's model (`claude` only, default sonnet) |
 | `MONOLITH_CLAUDE_FALLBACK` / `MONOLITH_CLAUDE_ENV` / `MONOLITH_LIMIT_RETRY` | the usage-limit fallback accounts, the main account's assignments, the seconds an unknown reset counts ([command-line.md](../command-line.md), [request-queue.md](../request-queue.md) "Usage limit") |
-| `MONOLITH_TERMINAL` | terminal to open for Claude Code: program name or path + optional args, e.g. `"kitty --single-instance"` |
+| `MONOLITH_TERMINAL` | terminal to open for the AI program: program name or path + optional args, e.g. `"kitty --single-instance"` |
 | `TERMINAL` | used if `MONOLITH_TERMINAL` is unset; else the first of alacritty, kitty, foot, wezterm, xterm in `PATH`. In an AI agent's shell (`CLAUDECODE` / `AI_AGENT`) no terminal opens unless `MONOLITH_TERMINAL` is set (a stub) or `MONOLITH_ALLOW_WINDOW`: the request stays queued |
 | `MONOLITH_CLAUDE_ARGS` | extra Claude Code flags, split on whitespace (default none), after `--allow-dangerously-skip-permissions --dangerously-skip-permissions --model <name>`, on the coordinator's (per-request: the request's) command line; a `--model` in them replaces the chosen model (both the coordinator's and the one recorded for each request) |
 | `MONOLITH_MODEL` | one model for every request (an override: no classifier runs) |
-| `MONOLITH_MODEL_FAST` / `_DEFAULT` / `_HEAVY` | model of each tier (default haiku / sonnet / opus). Without an override the AI classifier picks the tier per request (one `claude -p`, [request-queue.md](../request-queue.md) "Models"); a leading `@fast` / `@default` / `@heavy` (or `@haiku` / `@sonnet` / `@opus`) in the prompt picks it instead and is stripped from the bundle's prompt |
-| `MONOLITH_CLASSIFIER` | the classifier program (default: the claude program below), or `off` (every request without an override runs on the default tier). In an AI agent's shell it is off unless this names a program (tests: `build/tools/stub-classifier`) |
-| `MONOLITH_CLASSIFIER_MODEL` / `_FALLBACK` | its model and the fallback when that one is overloaded or not available (default fable / opus) |
+| `MONOLITH_MODEL_FAST` / `_DEFAULT` / `_HEAVY` | model of each tier, in the AI program's own names (`claude`: default haiku / sonnet / opus; the others: none passed, the program's own model). Without an override the AI classifier picks the tier per request (one run of the AI program, [request-queue.md](../request-queue.md) "Models"); a leading `@fast` / `@default` / `@heavy` (or `@haiku` / `@sonnet` / `@opus`) in the prompt picks it instead and is stripped from the bundle's prompt |
+| `MONOLITH_CLASSIFIER` | the classifier's program file (default: the AI program), or `off` (every request without an override runs on the default tier). In an AI agent's shell it is off unless this names a program (tests: `build/tools/stub-classifier`) |
+| `MONOLITH_CLASSIFIER_MODEL` / `_FALLBACK` | its model and the fallback when that one is overloaded or not available (`claude`: default fable / opus; the others: the fast tier's model, no fallback) |
 | `MONOLITH_CLASSIFIER_TIMEOUT` | seconds before the classifier is stopped (default 30); its failure or timeout gives the default tier |
-| `MONOLITH_CLAUDE_SAFE=1` | drop those two permission flags (also dropped when the working folder has no `CLAUDE.md`) |
+| `MONOLITH_CLAUDE_SAFE=1` | drop those two permission flags (also dropped when the working folder has no `CLAUDE.md` or no `AGENTS.md`) |
 | `MONOLITH_ALLOW_WINDOW=1` | open the editor window even in an AI agent's shell (`CLAUDECODE` or `AI_AGENT` set), where it otherwise refuses every mode that would show it |
 | `MONOLITH_WORKSPACE` | i3/sway workspace for the terminal (default 10, empty = don't move) |
 | `MONOLITH_CLOSE_ON_EXIT` | coordinator mode: unless `0`, the coordinator's terminal closes when the editor quits and no bundle in `requests/` is queued, claimed or question (whichever run started it). Per-request mode: `1` (non-empty, not `0`) closes the finished requests' terminals |

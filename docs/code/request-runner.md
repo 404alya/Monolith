@@ -1,0 +1,95 @@
+# `tools/request-runner.c`: the request queue without a coordinator session
+
+`build/tools/request-runner <requests folder>` runs the request queue for every AI program but Claude Code ([ai-programs.md](../ai-programs.md)). It sits in the coordinator's terminal, under the same lock, and does what the coordinator session does for Claude: it applies the scheduling rules of the `coordinator` skill (§4), starts one session of the AI program per request, shows questions, and changes state only through [`request-queue`](request-queue.md). Because the rules are fixed, no model is needed for them. Built by `./build.sh --tools request-runner`.
+
+## What it needs
+
+| Needed | When it is missing |
+|---|---|
+| `MONOLITH_AI` names a program other than `claude`, and the program is found | exit 1 with the reason |
+| The two prompts for sessions, and the sentence that replaces "Do not change code" for a code request, in `.claude/skills/coordinator/SKILL.md` §7 (the only copy) | exit 1, nothing started |
+| `gio` (sessions delete only with `gio trash`) | exit 1 |
+| The coordinator lock: held by the editor's wrapper, whose pid is in `.coordinator/pid` and which is this program's parent; started by hand, the runner takes the lock itself | exit 1 when another coordinator has it |
+
+`stop` ends it with exit 0. A wrong argument: exit 2.
+
+## What it types on the terminal, and what you can type
+
+Each request has a number, in the order the runner saw them (not the editor's numbers).
+
+| Typed | Effect |
+|---|---|
+| `status` | the open requests and what each is doing |
+| `pause` / `resume` | start nothing new / go on. `resume` also ends a hold (below), but not a `stop` |
+| `stop` | start nothing new; the runner ends when the claimed requests have. On hold it waits only for sessions that still run; the next runner takes up the rest |
+| `cancel <n>` | cancels a request, as CTRL+K in the editor does |
+| `answer <n> <text>` | answers a question. With one open question, any line that isn't a command is its answer |
+
+Text from questions, results and errors is data: control characters are removed before it is printed. When stdin isn't a terminal and ends, the runner goes on without it.
+
+**Desktop notes.** The sessions have no terminal, so the runner says when the developer is needed: `notify-send "monolith" "<text>"` when a question waits, when nothing new starts because of an error (login, usage limit, no connection, no model), and when Codex doesn't run the guard. The text is fixed, plus at most the bundle's slug. `MONOLITH_NOTIFY` names another program; empty turns the notes off. A missing program is ignored, one that hangs is ended after 5 seconds, and the runner never waits for it.
+
+## One request
+
+1. **Claim** (`request-queue claim`), then a `--dump-scene` of its map as it is (`session/scene-before.txt`).
+2. **Session** ([agentproc.md](agentproc.md)), in the repo root, with the prompt of the skill's §7 on stdin, on the listing's `agent-model=`.
+3. **The reply**: the last line counts, else the first; `**` and similar marks don't matter.
+
+| Reply | What happens |
+|---|---|
+| `DONE`, `FAILED`, or anything outside the rules | by `result.md`: there, the checks below and then `done`; missing, `failed` |
+| `QUESTION` (with a `question.md`) | state `question`, line 1 on the terminal; the answer goes to the resumed session through stdin |
+| `NEEDS-CODE` | stays claimed; nothing new starts; resumed once no other request is open |
+| the program ends with an error | `failed`, with the program's own message on line 1 (the error it reported, else the last line of its stderr) |
+
+**The hold.** An error that the next request would run into as well also holds the queue: nothing new starts until `resume`, and the terminal says what to do. These are a login error, a usage limit, a server that can't be reached, and no model at all (OpenCode without `MONOLITH_MODEL*` and without one in its own configuration). A wrong model *name* doesn't hold, since it may be one tier's only; line 1 then says to check `MONOLITH_MODEL*`.
+
+4. **Checks** of what changed since the claim:
+
+| Changed | Check |
+|---|---|
+| code, by a request that runs alone | `./build.sh` ends without an error and without `warning:`. The changed sources under `src/`, `runtime/` and `submodules/r3d/` get a new time first, so they are compiled again: the session has usually built them already, and the compiler warns only about what it compiles |
+| the map, or the code | the map loads (`--dump-scene`), then `check_zfight.py <after> --before <before>` finds no new pair |
+
+A fault: the session is resumed **once** with the check's output. A second one: `failed`, the output in `result.md`, the change stays (a map change is committed as for every failed request; a code change is taken back with `git apply -R` and the bundle's `code.patch`). A check that can't run (`check_zfight.py` exit 2, no `python3`, no dump from before) is noted in `result.md` and doesn't fail the request. A check that takes longer than 10 minutes counts as one that can't run, except the build, where it is a fault. Code that changed under a request that does *not* run alone is the developer's own work: only noted, since a build there would disturb the other requests.
+
+5. `finish done`, then `request-queue organize <id>`, as the coordinator does.
+
+**A session is stopped at once** and its request fails when
+
+- a command it reports has no line in its proof file, so it didn't go through the guard;
+- it deleted a file outside `/tmp`, or changed one outside the repo and `/tmp`, with its own file tools, or a file it changed is gone right after (Codex reports a move as a change of the old path, without the new one);
+- it called a tool of an MCP server;
+- it runs longer than `MONOLITH_AI_TIMEOUT`, or does nothing for `MONOLITH_AI_IDLE`. While a shell command runs, the idle clock stands still, however long and quiet it is. `Reconnecting...` and the like count as nothing; the first one is shown on the terminal, and a session that ends this way holds the queue. Each turn of a session counts on its own.
+
+## Codex and its hook
+
+Codex skips a hook that isn't trusted, without a word. Before every turn the runner asks `codex app-server` for `hooks/list` (no model is called) and goes on only when the project's own `PreToolUse` hook from `.codex/hooks.json`, the one that runs `run-sh.o --hook codex`, is listed, enabled and `trusted`. Otherwise the request stays queued and the terminal says what to do: open `codex` in the repo once, trust the project, type `/hooks` and trust monolith's hooks, then type `resume` here. There is no switch that turns this off. The app server ends without an answer when its stdin ends, so the runner keeps the pipe open until the answer is there.
+
+## When the queue can't write
+
+Every change of state is checked on disk and tried twice. If the end of a request can't be written, the terminal says so and the request stays open, with its package taken; the runner tries again every 30 seconds and on `resume`. If only `question` or `claimed` can't be written, it says so and goes on.
+
+## When the runner ends
+
+However it ends, its sessions and everything they started are killed ([agentproc.md](agentproc.md)). The next runner's `request-queue start` recovers the claimed requests ([request-queue.md §4](../request-queue.md#4-recovery)). One that already had a `result.md` becomes `done`, with a line saying that it was not checked.
+
+## Environment
+
+| Variable | Use |
+|---|---|
+| `MONOLITH_AI` | the AI program (`opencode`, `codex`) |
+| `MONOLITH_AI_PROGRAM` | another file for it (tests: [stub-agent.md](stub-agent.md)) |
+| `MONOLITH_AI_PARALLEL` | sessions at once (default 3) |
+| `MONOLITH_AI_TIMEOUT` | minutes one turn may take (default 60; fractions allowed) |
+| `MONOLITH_AI_IDLE` | minutes without a sign of life, shell commands not counted (default 10) |
+| `MONOLITH_NOTIFY` | the program for desktop notes (default `notify-send`; empty: none) |
+| `MONOLITH_CODE_REPO` | tests only: the repository whose `build.sh` is run |
+
+It sets `AI_AGENT=1` for everything it starts, so monolith refuses to open a window.
+
+## Files
+
+In the bundle, besides the queue's own: `session/` with each turn's files ([agentproc.md](agentproc.md)), `scene-before.txt`, `scene-after.txt`, `build-log.txt`, `zfight-log.txt`, and the dumps' `-log.txt`. In `.coordinator/`: `codex-hooks.jsonl`, Codex's last answer.
+
+Tested by [`test-coordinator`](test-coordinator.md), section 12.

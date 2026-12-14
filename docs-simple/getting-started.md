@@ -50,14 +50,14 @@ The map reloads whenever its files change, so you can edit the `.map` text in an
 
 ## 3. Set up requests
 
-[Claude Code](https://claude.com/claude-code) carries out requests. You need:
+[Claude Code](https://claude.com/claude-code) carries out requests ([other AI models](ai-programs.md) work too). You need:
 
 - **Claude Code**, installed and logged in: run `claude` once in a terminal. The editor looks for it in `PATH` and in `~/.local/bin`. Requests use your Claude plan or API usage.
 - **A terminal** the editor can open: alacritty, kitty, foot, wezterm or xterm (or set `MONOLITH_TERMINAL`).
 - **`flock`** (package `util-linux`, on most systems already). Without it you get one terminal per request instead of one shared one.
 - **`gio`** (Arch: `glib2`, Debian / Ubuntu: `libglib2.0-bin`). Claude never deletes a file: it moves it to the trash with `gio trash`. Without `gio` the editor starts none.
 
-In a checkout of this repository Claude runs without approval prompts, bound by the rules in `CLAUDE.md` (never delete files, never open windows on your screen, work only inside the repo). A copied build folder without `CLAUDE.md` keeps the approval prompts, as does `MONOLITH_CLAUDE_SAFE=1`.
+In a checkout of this repository Claude runs without approval prompts, bound by the rules in `AGENTS.md` (never delete files, never open windows on your screen, work only inside the repo). A copied build folder without `AGENTS.md` or `CLAUDE.md` keeps the approval prompts, as does `MONOLITH_CLAUDE_SAFE=1`.
 
 ## 4. First walk
 

@@ -17,7 +17,7 @@ R3D's sky and screen shaders (`R3D_LoadSkyShader`, `R3D_LoadScreenShader`) aren'
 
 ## 2. Validate every changed shader
 
-`CLAUDE.md`: shaders pass `glslangValidator`. NVIDIA accepts GLSL that AMD and Intel reject, so a shader that renders here can still fail on another GPU. Use the two checkers in this folder; both exit 1 on a failure and print the errors with the source's line numbers.
+`AGENTS.md`: shaders pass `glslangValidator`. NVIDIA accepts GLSL that AMD and Intel reject, so a shader that renders here can still fail on another GPU. Use the two checkers in this folder; both exit 1 on a failure and print the errors with the source's line numbers.
 
 ```bash
 python3 -I .claude/skills/shaders/check_surface_shader.py maps/<name>/shaders/*.glsl   # surface shaders

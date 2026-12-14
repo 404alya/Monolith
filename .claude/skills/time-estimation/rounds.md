@@ -154,3 +154,24 @@ Task prompt: `/tmp/monolith-task-prompts/2026-12-12_web-export.md`. Plan: the le
 | **Total** | **~5.5 h (4.5–7.5 h)** | **~3 h (13:17–16:20)**, with two short developer waits | |
 
 Why it was off: the browser side was the great unknown and went well: R3D compiled almost at once, and each WebGL error named its cause. The port was one connected piece of reading and editing, which an agent split would only have slowed. The verifier paid for itself (a broken page for a texture named like a licence), and so did a like-for-like control in the A/B (a base built in its own tree).
+
+## 2026-12-14: AI work on almost any AI model, round 1 (OpenCode, Codex, the request runner)
+
+Task prompt: `/tmp/monolith-task-prompts/2026-12-14_any-ai-model.md`. Plan: the lead (checks of both programs, shared program table, guard, merges, docs), streams A (editor), B (runner) and C (guards, instructions) in worktrees, one verifier, stream B again for the fixes.
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Reading, stand-in model | 15–23 min | ~3 min (14:08–14:11) | the developer installed the programs meanwhile |
+| Checking both programs, adapters, program table, design note | 25–48 min | ~14 min (14:11–14:25) | about 60 short runs of 1–8 s |
+| Three worktrees with builds, briefs | 8–13 min | ~4 min (14:25–14:29) | 3 builds, 3 min |
+| Streams in parallel | 35–55 min | 30 min (14:29–14:59): C 14, A 25, B 30 | `test-coordinator` 5 min a run, now with the runner's cases |
+| Three merges and their faults | 18–26 min | ~19 min (14:55–15:18, partly beside B) | `test-coordinator` 3 times |
+| Verifier | 12–18 min | 20 min, beside the unit tests and the docs | |
+| Unit tests (17) | 11–24 min | 15 min, beside the verifier | |
+| Documentation | 25–40 min | ~5 min beside the verifier | |
+| Fixes of the verifier's 10 findings | not estimated | ~15 min (15:39–15:55) | |
+| Final tree: builds, guards, shots, `test-coordinator` | 5–7 min | 8 min (15:55–16:03) | |
+| Leak check | 9 min | 8 min (16:03–16:11) | |
+| **Total** | **158–255 min** | **~125 min (14:08–16:13)** | |
+
+Why it was off: checking the programs was the great unknown and went fast, because the stand-in model answers in a second and every question became one small script. The phases after the streams ran beside each other. What was missing in the estimate: the fixes after the verifier (10 findings, 2 of them serious), as in every round with one.

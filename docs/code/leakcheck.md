@@ -2,7 +2,7 @@
 
 `tools/leakcheck.c` runs monolith's main code paths under LeakSanitizer (or ASan + UBSan) and exits 1 on any leak of ours. It is built by `./build.sh --tools leakcheck` into `build/tools/leakcheck`. It replaced `tools/leakcheck.sh` (2026-11-13) with the same runs, arguments, environment, expected exit codes, output lines and exit codes. Overview of all the tools: [architecture.md §8](../architecture.md#8-tools).
 
-**Standing rule** (`CLAUDE.md`): after any change to code (C, shaders, build), the leak check must report zero leaks before the change counts as done. Map-only edits don't need it.
+**Standing rule** (`AGENTS.md`): after any change to code (C, shaders, build), the leak check must report zero leaks before the change counts as done. Map-only edits don't need it.
 
 ## Usage
 
@@ -126,4 +126,4 @@ Set for the runs (and put back after each):
 
 ## Called by
 
-Every session after a code change (`CLAUDE.md`, the `leak-check` skill), and the developer.
+Every session after a code change (`AGENTS.md`, the `leak-check` skill), and the developer.

@@ -8,7 +8,7 @@ argument-hint: <package folder or .map file>
 
 Monolith reads exactly one map format (`MS_FORMAT_VERSION` in `runtime/monolith_scene.h`). An older map is migrated here, on request: rewritten step by step by the rules in `versions.md` (next to this file; read the entries you apply in full), and every step proven against a build of the commit that last read the old format. Nothing is written next to the map unless every proof passes.
 
-**Rules for the whole procedure** (with the guard rails in `CLAUDE.md`):
+**Rules for the whole procedure** (with the guard rails in `AGENTS.md`):
 - Never `rm`, `rmdir`, `unlink`, `find -delete`, `git worktree remove` or `prune`, not even in `/tmp`. Scratch folders get fresh names and are kept; list them in the report.
 - Never a visible window. Run every binary, old or current, only with `--dump-boxes`, `--dump-scene`, `--dump-scene-diff` or `--shot` (old builds may lack the agent-shell window guard). Never `MONOLITH_ALLOW_WINDOW`.
 - One old-commit build at a time (each builds R3D: about a minute on 8+ cores, longer elsewhere).

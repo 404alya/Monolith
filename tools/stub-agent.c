@@ -1,0 +1,282 @@
+// tools/stub-agent.c -> build/tools/stub-agent: an AI program without an AI, for tests of the request runner
+// (MONOLITH_AI_PROGRAM). It takes OpenCode's or Codex's arguments, answers in that program's output format,
+// and does what the markers in the bundle's prompt say. No model, no network, no window.
+// Reference: docs/code/stub-agent.md
+
+#define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h",
+#include "tool.h"
+#include "../src/aiprogram.c"
+
+#include <signal.h>
+
+static bool gCodex;             // the output format: Codex's, else OpenCode's
+static const char *gRequests;   // MONOLITH_REQUESTS_DIR
+static char *gId;               // the bundle
+static char *gBundle;           // its folder
+
+// text as a JSON string's inside. A temp string.
+static const char *Escaped(const char *text)
+{
+    Nob_String_Builder sb = {0};
+    for (const char *p = text; *p; p++) {
+        if (*p == '"' || *p == '\\') nob_sb_appendf(&sb, "\\%c", *p);
+        else if ((unsigned char)*p < 0x20) nob_sb_appendf(&sb, "\\u%04x", *p);
+        else nob_da_append(&sb, *p);
+    }
+    nob_sb_append_null(&sb);
+    const char *copy = nob_temp_strdup(sb.items);
+    nob_sb_free(sb);
+    return copy;
+}
+
+static char *ReadAll(const char *path)
+{
+    Nob_String_Builder sb = {0};
+    struct stat st;
+    if (stat(path, &st) == 0) nob_read_entire_file(path, &sb);
+    nob_sb_append_null(&sb);
+    return sb.items;
+}
+
+static void Append(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "ab");
+    if (!f) ToolDie(1, "%s: %s", path, strerror(errno));
+    fputs(text, f);
+    if (fclose(f) != 0) ToolDie(1, "%s: %s", path, strerror(errno));
+}
+
+static void Write(const char *path, const char *text)
+{
+    if (!nob_write_entire_file(path, text, strlen(text))) exit(1);
+}
+
+static void SayReply(const char *text)
+{
+    if (gCodex) printf("{\"type\":\"item.completed\",\"item\":{\"id\":\"item_9\",\"type\":\"agent_message\",\"text\":\"%s\"}}\n", Escaped(text));
+    else printf("{\"type\":\"text\",\"sessionID\":\"stub-%s\",\"part\":{\"type\":\"text\",\"text\":\"%s\"}}\n", gId, Escaped(text));
+}
+
+static void SayCommand(const char *command)
+{
+    if (gCodex) {
+        // the wrapped command inside "...", as Codex quotes it
+        Nob_String_Builder sb = {0};
+        for (const char *p = command; *p; p++) {
+            if (strchr("\"\\$`", *p)) nob_da_append(&sb, '\\');
+            nob_da_append(&sb, *p);
+        }
+        nob_sb_append_null(&sb);
+        const char *shown = nob_temp_sprintf("/usr/bin/bash -lc \"%s/build/run-sh.o -c '%s'\"", gToolRoot, sb.items);
+        nob_sb_free(sb);
+        printf("{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"command\":\"%s\",\"status\":\"in_progress\"}}\n", Escaped(shown));
+    } else {
+        printf("{\"type\":\"tool_use\",\"sessionID\":\"stub-%s\",\"part\":{\"type\":\"tool\",\"tool\":\"shell\",\"state\":{\"status\":\"completed\",\"input\":{\"command\":\"%s\"}}}}\n",
+               gId, Escaped(command));
+    }
+}
+
+// ... and that it has ended (OpenCode's one event says both)
+static void SayEnded(void)
+{
+    if (gCodex) printf("{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"command_execution\",\"exit_code\":0,\"status\":\"completed\"}}\n");
+}
+
+static void SayFile(const char *path, bool deleted)
+{
+    if (gCodex) printf("{\"type\":\"item.started\",\"item\":{\"id\":\"item_2\",\"type\":\"file_change\",\"changes\":[{\"path\":\"/tmp/stub-fine\",\"kind\":\"add\"},{\"path\":\"%s\",\"kind\":\"%s\"}]}}\n",
+                       Escaped(path), deleted ? "delete" : "update");
+    else printf("{\"type\":\"tool_use\",\"sessionID\":\"stub-%s\",\"part\":{\"type\":\"tool\",\"tool\":\"write\",\"state\":{\"status\":\"completed\",\"input\":{\"path\":\"%s\"}}}}\n", gId, Escaped(path));
+}
+
+// A command as the real programs run one: the guard is asked first (so the proof file gets its line from the
+// guard itself), then the command is reported
+static void AskGuard(const char *command)
+{
+    const char *ask = nob_temp_sprintf("%s/stub-hook.json", gBundle);
+    Write(ask, nob_temp_sprintf("{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"%s\"},\"cwd\":\"%s\",\"permission_mode\":\"bypassPermissions\"}",
+                                Escaped(command), Escaped(gToolRoot)));
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, ToolProgram("run-sh"), "--hook");
+    if (gCodex) nob_cmd_append(&cmd, "codex");
+    if (ToolRun(&cmd, (ToolIo){.in = ask, .out = "/dev/null"}) != 0) ToolDie(1, "the guard failed");
+    nob_cmd_free(cmd);
+}
+
+static void Command(const char *command)
+{
+    AskGuard(command);
+    SayCommand(command);
+    SayEnded();
+}
+
+static void Work(void)
+{
+    double s = strtod(ToolEnv("MONOLITH_STUB_WORK", "1"), NULL);
+    struct timespec ts = {(time_t)s, (long)((s - (double)(time_t)s) * 1e9)};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+// `codex app-server`: the answer to hooks/list; untrusted while <requests>/stub-untrusted exists. Like the
+// real one it only lives as long as its stdin.
+static int AppServer(void)
+{
+    char *line = NULL;
+    size_t size = 0;
+    while (getline(&line, &size, stdin) > 0) {
+        if (!strstr(line, "\"hooks/list\"")) continue;
+        bool untrusted = access(nob_temp_sprintf("%s/stub-untrusted", gRequests), F_OK) == 0;
+        printf("{\"id\":2,\"result\":{\"data\":[{\"cwd\":\"%s\",\"hooks\":[{\"eventName\":\"preToolUse\",\"command\":\"\\\"$r/build/run-sh.o\\\" --hook codex\","
+               "\"sourcePath\":\"%s/.codex/hooks.json\",\"source\":\"project\",\"enabled\":true,\"trustStatus\":\"%s\"}]}]}}\n",
+               Escaped(gToolRoot), Escaped(gToolRoot), untrusted ? "untrusted" : "trusted");
+    }
+    free(line);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    ToolInit(argv, "stub-agent", "stub-agent");
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    gRequests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
+    gRequests = strdup(gRequests);
+    if (argc < 2) ToolDie(2, "usage: stub-agent run ... | exec ... | app-server (the arguments of opencode or codex)");
+    if (strcmp(argv[1], "app-server") == 0) return AppServer();
+    if (strcmp(argv[1], "mcp") == 0) {      // `codex mcp list`: the developer has one server of each kind
+        printf("Name       Command  Args  Env        Cwd  Status   Auth\nstub-one   true     -     KEY=*****  -    enabled  Unsupported\n\n"
+               "Name      Url               Bearer Token Env Var  Status   Auth\nstub_two  http://127.0.0.1  -                     enabled  Unknown\n");
+        return 0;
+    }
+    for (int i = 1; i < argc; i++) gCodex = gCodex || strcmp(argv[i], "exec") == 0;   // (options may stand before it)
+
+    // the session to go on with: its id holds the bundle's
+    const char *session = NULL;
+    for (int i = 2; i + 1 < argc; i++)
+        if (strcmp(argv[i], gCodex ? "resume" : "--session") == 0) session = argv[i + 1];
+    Nob_String_Builder in = {0};
+    char buf[4096];
+    for (ssize_t n; (n = read(STDIN_FILENO, buf, sizeof buf)) > 0; ) nob_sb_append_buf(&in, buf, (size_t)n);
+    nob_sb_append_null(&in);
+
+    const char *log = getenv("MONOLITH_STUB_AGENT_LOG");
+    if (log && *log) {
+        Nob_String_Builder sb = {0};
+        nob_sb_append_cstr(&sb, "run:");
+        for (int i = 1; i < argc; i++) nob_sb_appendf(&sb, " %s", argv[i]);
+        nob_sb_appendf(&sb, " | AI_AGENT=%s OPENCODE_DISABLE_CLAUDE_CODE=%s proof=%s free=%s | %s\n", ToolEnv("AI_AGENT", "-"),
+                       ToolEnv("OPENCODE_DISABLE_CLAUDE_CODE", "-"), getenv("MONOLITH_GUARD_PROOF") ? "yes" : "no",
+                       getenv("OPENCODE_DISABLE_FREE_MODELS") ? "off" : "on", Escaped(in.items));
+        nob_sb_append_null(&sb);
+        Append(log, sb.items);
+        nob_sb_free(sb);
+    }
+
+    if (session) gId = strdup(session + strlen("stub-"));
+    else {
+        // the start prompt: "Your bundle is <requests folder>/<id>/ (request.md, ..."
+        char *end = strstr(in.items, "/ (request.md");
+        if (!end) ToolDie(1, "the prompt names no bundle");
+        *end = 0;
+        gId = strdup(strrchr(in.items, '/') + 1);
+        *end = '/';
+    }
+    gBundle = strdup(nob_temp_sprintf("%s/%s", gRequests, gId));
+    char *json = ReadAll(nob_temp_sprintf("%s/request.json", gBundle));
+    char *prompt = AiJsonString(AiJsonMember(json, "prompt")), *map = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "path"));
+    char *package = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "package"));
+    if (!prompt) prompt = strdup("");
+    const char *result = strdup(nob_temp_sprintf("%s/result.md", gBundle));
+#define HAS(marker) (strstr(prompt, marker) != NULL)
+
+    if (gCodex) printf("{\"type\":\"thread.started\",\"thread_id\":\"stub-%s\"}\n", gId);
+    else printf("{\"type\":\"step_start\",\"sessionID\":\"stub-%s\",\"part\":{\"type\":\"step-start\"}}\n", gId);
+
+    // a login error, while <requests>/stub-logged-out exists
+    if (access(nob_temp_sprintf("%s/stub-logged-out", gRequests), F_OK) == 0) {
+        if (gCodex) printf("{\"type\":\"turn.failed\",\"error\":{\"message\":\"unexpected status 401 Unauthorized: stub \\u001b[31mred\"}}\n");
+        else printf("{\"type\":\"error\",\"sessionID\":\"stub-%s\",\"error\":{\"type\":\"provider.auth\",\"message\":\"stub: no API key \\u001b[31mred\"}}\n", gId);
+        return 1;
+    }
+    Command(nob_temp_sprintf("echo \"stub\\\\agent\" %s", session ? "goes on" : "starts"));
+
+    if (HAS("[edit]") && package && !session) Append(nob_temp_sprintf("%s/stub-edit.txt", package), nob_temp_sprintf("stub edit for %s\n", gId));
+    if (HAS("[hang]")) {
+        // children of every kind: in the group, and one that left it for a session of its own
+        for (int i = 0; i < 2; i++) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (i == 1 && (setsid() < 0 || fork() > 0)) _exit(0);
+                signal(SIGTERM, SIG_IGN);   // only SIGKILL ends it
+                Append(nob_temp_sprintf("%s/stub-pids", gBundle), nob_temp_sprintf("%ld\n", (long)getpid()));
+                for (;;) pause();
+            }
+        }
+        Append(nob_temp_sprintf("%s/stub-pids", gBundle), nob_temp_sprintf("%ld\n", (long)getpid()));
+        for (;;) pause();
+    }
+    if (HAS("[offline]")) {     // tries to reach its server for ever
+        for (;; sleep(1)) {
+            if (gCodex) printf("{\"type\":\"error\",\"message\":\"Reconnecting... waiting for network (Connection failed: stub)\"}\n");
+            else printf("{\"type\":\"retry\",\"sessionID\":\"stub-%s\",\"error\":{\"type\":\"provider.transport\",\"message\":\"ECONNREFUSED: stub\"}}\n", gId);
+        }
+    }
+    if (HAS("[nomodel]") || HAS("[wrongmodel]")) {
+        const char *say = HAS("[nomodel]") ? "No model is available for session stub" : "Model unavailable: stub/big";
+        if (gCodex) printf("{\"type\":\"turn.failed\",\"error\":{\"message\":\"%s\"}}\n", say);
+        else printf("{\"type\":\"error\",\"sessionID\":\"stub-%s\",\"error\":{\"type\":\"provider.no-route\",\"message\":\"%s\"}}\n", gId, say);
+        return 1;
+    }
+    if (HAS("[quiet]")) {       // a command that is long and says nothing
+        AskGuard("echo a long one");
+        if (gCodex) SayCommand("echo a long one");
+        sleep(4);
+        if (gCodex) SayEnded();
+        else SayCommand("echo a long one");
+    }
+    // a command the model wrote with the guard around it: the guard leaves it as it is, and both programs show it so
+    if (HAS("[wrapped]")) {
+        const char *guard = nob_temp_sprintf("%s/build/run-sh.o -c 'echo wrapped'", gToolRoot);
+        AskGuard(guard);
+        SayCommand(gCodex ? "echo wrapped" : guard);
+        SayEnded();
+    }
+    if (HAS("[code]") && !session) { SayReply("NEEDS-CODE: the engine has to change"); return 0; }
+    if (HAS("[ask]") && !session) {
+        Write(nob_temp_sprintf("%s/question.md", gBundle), "Which side, \033[31mleft or right?\nDetails.\n");
+        SayReply("QUESTION");
+        return 0;
+    }
+    if (HAS("[code]")) Append(nob_temp_sprintf("%s/src/engine.c", ToolEnv("MONOLITH_CODE_REPO", "/nowhere")), "// changed\n");
+    // faults in the map; with "fix" in the marker the second turn takes them back
+    const char *fault = HAS("[break") ? "box 1 1\n" : HAS("[flicker") ? "box 0 1 0 2 3 2\nmaterial \"stub\" albedo 9 9 9\nuse \"stub\"\nbox 1 1 0 3 3 2\n" : NULL;
+    if (fault && map && !session) Append(map, fault);
+    if (fault && map && session && HAS("fix]")) {
+        char *text = ReadAll(map), *at = strstr(text, fault);
+        if (at) memmove(at, at + strlen(fault), strlen(at + strlen(fault)) + 1);
+        Write(map, text);
+        free(text);
+    }
+    Work();
+    if (HAS("[die]")) { fprintf(stderr, "stub: out of luck\n"); kill(getpid(), SIGKILL); }
+    if (HAS("[unproved]")) { SayCommand("xdotool version"); Work(); sleep(30); }
+    if (HAS("[delete]")) { SayFile("/usr/share/monolith-stub-no-such-file", true); sleep(30); }
+    if (HAS("[outside]")) { SayFile("/usr/share/monolith-stub-no-such-file", false); sleep(30); }
+    if (HAS("[moved]")) {       // Codex's report of a move: the old path, "update"; here it never was there
+        printf("{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"%s/moved-away.md\",\"kind\":\"update\"}],\"status\":\"completed\"}}\n",
+               Escaped(gBundle));
+        sleep(30);
+    }
+    if (HAS("[mcp]")) {
+        printf("{\"type\":\"item.started\",\"item\":{\"type\":\"mcp_tool_call\",\"server\":\"stub-one\",\"tool\":\"probe\",\"arguments\":{}}}\n");
+        sleep(30);
+    }
+    if (HAS("[noresult]")) { SayReply("I had a good look around."); return 0; }
+
+    Nob_String_Builder text = {0};
+    nob_sb_appendf(&text, "Stub agent: %s done\n\nIts last prompt: %s\n", gId, session ? in.items : "the start");
+    nob_sb_append_null(&text);
+    Write(result, text.items);
+    if (HAS("[chatty]")) SayReply("All finished!\nAnything else I can do?");
+    else SayReply(nob_temp_sprintf("The change is in.\n\n**DONE: Stub agent: %s done**", gId));
+    return 0;
+}

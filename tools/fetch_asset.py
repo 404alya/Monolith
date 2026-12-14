@@ -284,7 +284,7 @@ def Mismatches(expected, rec):
 
 def Discard(paths):
     """Move refused files out of the way: to the trash, or, where gio can't trash (it refuses /tmp, a system
-    internal mount), delete them, which CLAUDE.md allows only for scratch files under /tmp. Returns how."""
+    internal mount), delete them, which AGENTS.md allows only for scratch files under /tmp. Returns how."""
     paths = [pathlib.Path(x) for x in paths]
     try:
         Trash(paths)

@@ -4,6 +4,8 @@ Short version for people: [docs-simple/glossary.md](../docs-simple/glossary.md).
 
 Terms used across these pages, in alphabetical order.
 
+**AI program:** the command-line coding agent that does the work and talks to the model: Claude Code, OpenCode or Codex (`MONOLITH_AI`, [ai-programs.md](ai-programs.md)).
+
 **AO volume, baked AO** (`--ao baked`): ambient occlusion computed once per map load into a 3D texture around the boxes, instead of per frame (SSAO / SSIL). Cheaper and stable when the camera turns; a quality trade-off used by the high and medium presets.
 
 **Barrier:** an invisible wall, a `barrier x0 y0 z0 x1 y1 z1 [rot y p r]` line: it stops the player exactly like a box of that shape but is never drawn, casts no shadow and changes nothing in the look. Spectator mode shows the barriers as a red overlay (**O**); **H** in edit mode places one ([map-format.md](map-format.md) §2.1, [user-guide.md](user-guide.md#barriers-h-o)). The opposite of a `collide off` material (drawn, but not blocking).

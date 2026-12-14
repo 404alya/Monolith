@@ -5,7 +5,7 @@ argument-hint: <what the developer wants>
 
 Draft a task prompt for this round of monolith engine or feature work: $ARGUMENTS
 
-Read `CLAUDE.md` and the `large-engine-work` skill (`.claude/skills/large-engine-work/SKILL.md`) first, and the sources the goal touches, so the prompt names real files and flags. Show the draft to the developer; don't start the work.
+Read `AGENTS.md` and the `large-engine-work` skill (`.claude/skills/large-engine-work/SKILL.md`) first, and the sources the goal touches, so the prompt names real files and flags. Show the draft to the developer; don't start the work.
 
 **This session only reads and drafts: it never writes or changes anything in the repo** — no code, shaders, build files, maps, skills, docs or TODO lists, not even a "small fix" spotted while reading, and no builds, `--apply-edits` or other commands that write into the repo. The only file it writes is the draft below. If the developer asks for a change during the session, say it belongs in the round the prompt starts (or a new session) and add it to the draft instead.
 
@@ -13,7 +13,7 @@ Read `CLAUDE.md` and the `large-engine-work` skill (`.claude/skills/large-engine
 
 **The time estimate is part of the draft** (the developer, 2026-12-11: they want it before the round starts). Once the draft file is written, run the **`time-estimator` subagent** (`Agent` with `subagent_type: "time-estimator"`, in the background while you show the draft) with the draft file's path and the plan it names (phases, agents, how often each check runs). It reads `.claude/skills/time-estimation/rounds.md` itself. Add its table as the draft's **last section, *Time estimate***, both in the file and in what you show: the date, its table (step, minutes, tool waits, basis, with *guess* where no measured row exists), the decision points, the total, the leaner and faster plans and the biggest uncertainty. When a revised draft changes its phases, agents or checks, run the estimator again and replace the section; a change of wording only keeps it. `/simple-task-prompt` drafts get no estimate.
 
-A task prompt for a new round only needs what is new; the `large-engine-work` skill, the hard rules (`CLAUDE.md`), the other skills and the documentation (`docs/`) are already the agent's knowledge. A good task prompt has:
+A task prompt for a new round only needs what is new; the `large-engine-work` skill, the hard rules (`AGENTS.md`), the other skills and the documentation (`docs/`) are already the agent's knowledge. A good task prompt has:
 
 1. **Goal**: what the developer wants, as numbered outcomes, and why.
 2. **Scope**: what may change (files, R3D, a map's look: normally not) and what must not.

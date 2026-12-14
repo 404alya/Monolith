@@ -123,7 +123,7 @@ static void Forbid(const char *what, const char *pattern, bool word)
     free(full);
 }
 
-// `gio trash <path>`: the desktop trash is the repo's only way to delete (CLAUDE.md). Returns gio's exit
+// `gio trash <path>`: the desktop trash is the repo's only way to delete (AGENTS.md). Returns gio's exit
 // status; its own error text is discarded (the caller says what to do by hand).
 static int Trash(const char *path)
 {
@@ -177,7 +177,7 @@ int main(int argc, char **argv)
     if (!dir) {
         if (!InPath("gio")) {
             fprintf(stderr, "export_strip_test: gio not found in PATH: the repo deletes only with `gio trash` "
-                            "(CLAUDE.md); install it (Arch: glib2, Debian / Ubuntu: libglib2.0-bin) and run again\n");
+                            "(AGENTS.md); install it (Arch: glib2, Debian / Ubuntu: libglib2.0-bin) and run again\n");
             return 1;
         }
         char *game = Format("%s/build/linux/monolith", root);

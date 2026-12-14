@@ -52,7 +52,13 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **A request stays `queued`.** Requests on the same map run one at a time, and a request that needs code changes runs alone; at most three run at once. A request whose map has an earlier request asking a question (`[?]` in the HUD) waits until you answer in the coordinator terminal. If that terminal was closed, the next submit opens a new one, which picks up the queue. `requests/.coordinator/log` shows what the coordinator did.
 
-**The coordinator asks for approval of every command.** The working folder has no `CLAUDE.md` (a copied build folder), or `MONOLITH_CLAUDE_SAFE` is set. Run the editor from a checkout of the repo.
+**Requests with another AI program wait or fail** (`MONOLITH_AI`; [setup](ai-programs.md)). The coordinator's terminal says why:
+- *Codex doesn't run the guard:* run `codex` in the repository, trust the project, type `/hooks`, trust monolith's hooks, then type `resume` in the terminal.
+- *a login error or a usage limit:* log in (`opencode auth login`, `codex login`) or add credit, then type `resume`. Send the failed request again.
+- *the context is too small:* the model needs at least 128 000 tokens; a local server has its own setting for it.
+- *a command without its line in the proof file:* the program ran a command past the guard, so the session was stopped. Check what `result.md` lists.
+
+**The coordinator asks for approval of every command.** The working folder lacks `AGENTS.md` or `CLAUDE.md` (a copied build folder), or `MONOLITH_CLAUDE_SAFE` is set. Run the editor from a checkout of the repo.
 
 **`--new-map`: `warning: git not found` or `no git identity`.** The package was created without history. Install git or set `git config --global user.name "…"` and `user.email`, then run the commands the warning names.
 

@@ -1,18 +1,29 @@
 # `src/launcher.c`: request bundles, the request queue and coordinator, polling for `result.md`
 
-A submitted request becomes a self-contained folder `requests/<YYYY-MM-DD_HHMMSS>_<slug>/`: `view.png`, `view-marked.png`, `region-<n>.png` per screen region, `sketch.png` when strokes were drawn (format 9), `request.md`, `request.json` (bundle format 10, `.claude/skills/map-request/bundle-reference.md`). A request on a map with variations records the variation on screen (format 10, [variations.md](../variations.md) §8.4): `MdVariation` writes a line under the view in `request.md` (an italic sentence: which variation, and that its variant keys are for what changes in it only, the base line for what changes everywhere; in variation 0, that the map has variations), `WriteRequestJsonParts` a one-line `"variation": { "number", "name" }` after `images`, and the reproduce command (`shotCmd`, `reproduce.argv`) gets `--variation <n>`. Maps without variations write neither.
+A submitted request becomes a self-contained folder `requests/<YYYY-MM-DD_HHMMSS>_<slug>/`: `view.png`, `view-marked.png`, `region-<n>.png` per screen region, `sketch.png` when strokes were drawn (format 9), `request.md`, `request.json` (bundle format 11, `.claude/skills/map-request/bundle-reference.md`). A request on a map with variations records the variation on screen (format 10, [variations.md](../variations.md) §8.4): `MdVariation` writes a line under the view in `request.md` (an italic sentence: which variation, and that its variant keys are for what changes in it only, the base line for what changes everywhere; in variation 0, that the map has variations), `WriteRequestJsonParts` a one-line `"variation": { "number", "name" }` after `images`, and the reproduce command (`shotCmd`, `reproduce.argv`) gets `--variation <n>`. Maps without variations write neither.
 
 **Pivots and group ids** ([movable-objects.md](../movable-objects.md) §9) in `request.md`'s *Selection*: one line per selected object whose line writes a pivot (`MdPivot`: as written, and the world point), and a group's id / pivot after its name in a line's heading (`MdGroupKeys`); maps without them write exactly what they did. `request.json` has no field for them.
 
 **Maps with imports** ([map-format.md](../map-format.md) §2.10). Every map line the bundle names is a *line key* (`LineKey`: the map-text file index in the high 32 bits, the line in the low ones), so objects are grouped per line of their own file (selection, region and volume tallies, a `repeat` line's copies) and a line of a part never meets the same number in the main file. `PutLine` writes a key as `41` for the main file (bundles of maps without imports are byte for byte what they were, apart from the format number and `map.files`) and `parts/lake.map:41` for a part; `request.json` keeps every `line` a number and adds `"mapFile"` for a part's line. The *Map* section (`WriteMapFilesMd`, only with imports) lists every file with its size, own FNV-1a 64 and the import line that reached it, a command printing each file's hash and one recomputing the combined `scene->hash` by the formula in [monolith_scene.md](monolith_scene.md) "Imports"; `request.json` `map.files` lists the same files for every map (one entry without imports). Format 8 added `map.files`, `mapFile`, `firstMapFile` / `lastMapFile`.
 
-The model is chosen per request (fast / default / heavy tier): by an override, else by the AI classifier, one `claude -p` per request run in the background (regions "Model choice" and "Classifying", `src/classifier.c`, [classifier.md](classifier.md)). `request.md`, `request.json` and `state` are written once it has answered.
+The model is chosen per request (fast / default / heavy tier): by an override, else by the AI classifier, one run of the AI program per request in the background (regions "Model choice" and "Classifying", `src/classifier.c`, [classifier.md](classifier.md)). `request.md`, `request.json` and `state` are written once it has answered.
 
 The user's prompt never goes on a command line: it only lives in the bundle (and on the classifier's stdin), and every process is started from an argv array (no shell).
 
 Linux only: the other platforms' build is view-only and leaves this file out (`nob.c`; the stubs in `launcher.h`; `MONOLITH_EDITING` in `common.h`).
 
-## Two ways to hand the bundle to Claude Code
+## The AI program
+
+`MONOLITH_AI` picks it: `claude` (default), `opencode` or `codex` ([ai-programs.md](../ai-programs.md), the table in [aiprogram.md](aiprogram.md)). An unknown value starts nothing: `LauncherSubmit` refuses before it writes a bundle, `LauncherRestore` puts the same text into the event note at startup, and both list the names. Claude's command lines, flags and accounts are in `launcher.c`; everything below that names `claude`, its flags or its accounts applies to that program only.
+
+With another program:
+- **Coordinator mode:** the coordinator's terminal runs, inside the same wrapper (lock, pid file, title, mark, closing), `env <every MONOLITH_AI* and MONOLITH_MODEL* variable> MONOLITH_AI_PROGRAM=<the file found> build/tools/request-runner <requests folder>`. The variables are on the command line because a terminal daemon (`kitty --single-instance`) doesn't pass the editor's environment on. `ProgramArgs` checks the AI program and the runner first; a missing one is the usual `coordinator: not started: <why>`.
+- **Per-request mode:** `env AI_AGENT=1 …` + `AiInteractiveArgs`. `AI_AGENT` makes monolith refuse visible windows in the session's shells; OpenCode also gets `OPENCODE_DISABLE_CLAUDE_CODE=1`.
+- **Models:** with no name set for a tier, `ModelChoice.name` is empty, no model is passed, and `ModelChoiceName` gives the text for the HUD, the log and `request.md` (`OpenCode's own model`).
+
+`request.md`'s `Model:` line has only the session's model and tier. `request.json` `model` has the rest: `program`, the reason, who chose, the classifier's model, account and time.
+
+## Two ways to hand the bundle to the AI program
 
 `MONOLITH_LAUNCH` picks one.
 
@@ -29,7 +40,7 @@ claude <permission flags> --model $MONOLITH_COORDINATOR_MODEL (default sonnet) [
 
 Later requests only go into the queue; they never open a window. The coordinator (`build/tools/request-queue`) claims bundles, hands each to a subagent on the request's model and writes every later state (claimed, question, done, failed, cancelled). The HUD follows `state` + `result.md`. Without `flock` (util-linux) the editor falls back to per-request mode.
 
-`Launch` checks, in this order, the terminal, `claude` (`FindClaude`) and `gio` (`FindProgram("gio")`: the sessions delete only with `gio trash`, `CLAUDE.md`, so a session without it couldn't follow the rules). When one is missing no terminal opens; for the coordinator the HUD shows `coordinator: not started: <why> (the requests stay queued)` (e.g. `gio not found in PATH (the sessions delete only with gio trash): install glib2 / libglib2.0-bin`), the note and the log say the same (`monolith: coordinator not started: …`), and the request starts with the next submit once the program is there. The editor keeps running.
+`Launch` checks, in this order, the terminal, `claude` (`FindClaude`) and `gio` (`FindProgram("gio")`: the sessions delete only with `gio trash`, `AGENTS.md`, so a session without it couldn't follow the rules). When one is missing no terminal opens; for the coordinator the HUD shows `coordinator: not started: <why> (the requests stay queued)` (e.g. `gio not found in PATH (the sessions delete only with gio trash): install glib2 / libglib2.0-bin`), the note and the log say the same (`monolith: coordinator not started: …`), and the request starts with the next submit once the program is there. The editor keeps running.
 
 ### Per-request
 
@@ -58,7 +69,7 @@ This is the behaviour before 2026-10-24.
 
 ### Permissions
 
-Every session starts with `--allow-dangerously-skip-permissions --dangerously-skip-permissions`, so the developer isn't asked to approve each command; the guard rails live in `CLAUDE.md` and the coordinator / map-request skills (`.claude/skills/`) instead. `MONOLITH_CLAUDE_SAFE=1` (any value but empty or `0`) drops the two flags. So does a working directory without `CLAUDE.md` (a copied build folder): with no guard rails to read, the session keeps Claude Code's approval prompts.
+Every session starts with `--allow-dangerously-skip-permissions --dangerously-skip-permissions`, so the developer isn't asked to approve each command; the guard rails live in `AGENTS.md` (which `CLAUDE.md` loads) and the coordinator / map-request skills (`.claude/skills/`) instead. `MONOLITH_CLAUDE_SAFE=1` (any value but empty or `0`) drops the two flags. So does a working directory without `CLAUDE.md` or without `AGENTS.md` (a copied build folder): with no guard rails to read, the session keeps Claude Code's approval prompts.
 
 ### Model
 
@@ -71,7 +82,7 @@ Region "Accounts"; [request-queue.md](../request-queue.md) "Usage limit and the 
 - `Launch` and the classifier put `env MONOLITH_ACCOUNT=<label> NAME=value …` before `claude` (`AccountWords`, in the argv built before the fork), and `Launch` adds `--settings` with the `StopFailure` hook (`LIMIT_HOOK_SETTINGS`), which runs `build/tools/request-queue limit --hook`.
 - `StartCoordinator` writes `requests/.coordinator/account` (`<label> <time>`) and adds `Account: <label> (…)` as the prompt's last line.
 - `CoordinatorLimitCheck` (from `CoordinatorCheck`, every 2 s): a limit line for the running coordinator's account that is newer than its start → SIGTERM to the wrapper's process group (pid from `requests/.coordinator/pid`, written by `COORDINATOR_WRAPPER`, checked against `/proc/<pid>/cmdline`), SIGKILL after 3 s, `StartCoordinator` once the lock is free.
-- `ClassifierFallback`: a classifier run that failed on the limit (`Classifier.limited`) marks its account (`error=classifier`, the reset from `ParseReset`) and runs again on the next account (`ClassifierRestart`); `ModelChoice.classifierAccount` records the account (`request.json` `model.classifierAccount`, the `Model:` line).
+- `ClassifierFallback`: a classifier run that failed on the limit (`Classifier.limited`) marks its account (`error=classifier`, the reset from `ParseReset`) and runs again on the next account (`ClassifierRestart`); `ModelChoice.classifierAccount` records the account (`request.json` `model.classifierAccount`).
 
 ### Extra Claude Code flags
 

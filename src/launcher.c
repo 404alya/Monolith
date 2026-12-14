@@ -1,7 +1,7 @@
 // Launcher: request bundles, the request queue + coordinator session, polling for result.md
 //
-// A submitted request becomes a self-contained folder requests/<id>/, handed to Claude Code
-// through the coordinator's queue (default) or a terminal per request (MONOLITH_LAUNCH). The
+// A submitted request becomes a self-contained folder requests/<id>/, handed to the AI program
+// (MONOLITH_AI, src/aiprogram.h) through the coordinator's queue (default) or a terminal per request (MONOLITH_LAUNCH). The
 // user's prompt never goes on a command line: it lives only in the bundle (and the classifier's
 // stdin), and every process is started from an argv array (no shell). Linux only.
 // Reference: docs/code/launcher.md
@@ -391,7 +391,8 @@ static const char *const COLLIDE_NAMES[] = { "aabb", "none", "box" };
 // an account with assignments runs as `env NAME=value ... claude ...` (built before the fork). Only
 // while a fallback exists: every session gets MONOLITH_ACCOUNT=<label>, the coordinator and the
 // per-request terminals the StopFailure hook (LIMIT_HOOK_SETTINGS) that appends to the limit marker
-// requests/.coordinator/limit, and AccountChoose picks the first account not limited. Nothing is
+// requests/.coordinator/limit, and AccountChoose picks the first account not limited. All of it is
+// claude's: with another AI program there is only main, without assignments. Nothing is
 // read from or written into any account's config dir: CLAUDE_CONFIG_DIR is only a value passed on.
 
 static bool FindProgram(const char *name, char *out, int outSize);
@@ -556,7 +557,14 @@ static bool LabelAccount(Account *a, int i)
     return a->accountWord && a->configDir;
 }
 
-// Reads MONOLITH_CLAUDE_ENV and MONOLITH_CLAUDE_FALLBACK once. A malformed variable is ignored as a
+// Is claude the AI program? MONOLITH_CLAUDE* and the accounts apply to it only
+static bool AiIsClaude(void)
+{
+    const AiProgram *ai = AiCurrent();
+    return ai && !ai->runner;
+}
+
+// Reads MONOLITH_CLAUDE_ENV and MONOLITH_CLAUDE_FALLBACK once (claude only). A malformed variable is ignored as a
 // whole (accountWarn names it); out of memory leaves only main.
 static void AccountsInit(void)
 {
@@ -565,13 +573,13 @@ static void AccountsInit(void)
     Account *main = MS_PUSH(accounts, accountCount, accountCap);
     if (!main) return;
     memset(main, 0, sizeof(*main));
-    const char *menv = getenv("MONOLITH_CLAUDE_ENV");
+    const char *menv = AiIsClaude() ? getenv("MONOLITH_CLAUDE_ENV") : NULL;
     if (menv && *menv && !ParseAccount(menv, strlen(menv), main)) {
         MsgSetf(&accountWarn, "MONOLITH_CLAUDE_ENV ignored: %s", MS_LastError());
         FreeAccount(main);
     }
     if (!LabelAccount(main, 0)) { FreeAccount(main); accountCount = 0; return; }
-    const char *fb = getenv("MONOLITH_CLAUDE_FALLBACK");
+    const char *fb = AiIsClaude() ? getenv("MONOLITH_CLAUDE_FALLBACK") : NULL;
     bool envFound = FindProgram("env", envProgram, sizeof(envProgram));
     if (!envFound) envProgram[0] = 0;
     if (!envFound && main->assignCount) {
@@ -844,15 +852,16 @@ static bool ClaudeFor(int i, char *out, int outSize)
 // #region Model choice
 // ======================================================================================
 //
-// Each request runs on one of three tiers: fast (default model `haiku`), default (`sonnet`),
-// heavy (`opus`); Claude Code's aliases, so they follow the latest model of each family.
-// MONOLITH_MODEL_FAST / _DEFAULT / _HEAVY rename the tiers. docs/request-queue.md, "Models".
+// Each request runs on one of three tiers: fast, default, heavy. With claude their models are
+// `haiku`, `sonnet` and `opus`, Claude Code's aliases, so they follow the latest model of each family;
+// the other AI programs have no such names, so none is passed and the program's own configuration
+// decides. MONOLITH_MODEL_FAST / _DEFAULT / _HEAVY name the tiers' models, in the program's own names. docs/request-queue.md, "Models".
 // Overrides, strongest first, skip the classifier: --model in MONOLITH_CLAUDE_ARGS (no second
 // --model is added); MONOLITH_MODEL=<name> (one model for every request); a leading @fast /
 // @default / @heavy (or @haiku / @sonnet / @opus) in the prompt picks the tier and is stripped
 // from the prompt written to the bundle.
-// Without an override a separate AI classifier decides: one `claude -p` per request (Fable,
-// Opus as its fallback; src/classifier.c), started by LauncherSubmit and polled from
+// Without an override a separate AI classifier decides: one run of the AI program per request (claude:
+// `claude -p` on Fable, Opus as its fallback; the others: the fast tier's model; src/classifier.c), started by LauncherSubmit and polled from
 // LauncherUpdate (region "Classifying"), never waited for. Its failure, its timeout,
 // MONOLITH_CLASSIFIER=off, cancel and quit all give the default tier. There are no word-list
 // rules, not even as a fallback: words alone misjudge requests ("make this simple chair" is a
@@ -861,10 +870,9 @@ static bool ClaudeFor(int i, char *out, int outSize)
 
 // One entry per ModelTier, in enum order (a tier added without its entries fails the assert)
 static const char *const TIER_NAMES[] = { "fast", "default", "heavy" };
-static const char *const TIER_MODELS[] = { "haiku", "sonnet", "opus" };
 static const char *const TIER_ENV[] = { "MONOLITH_MODEL_FAST", "MONOLITH_MODEL_DEFAULT", "MONOLITH_MODEL_HEAVY" };
 _Static_assert(sizeof(TIER_NAMES) / sizeof(TIER_NAMES[0]) == MODEL_TIER_HEAVY + 1 &&
-               sizeof(TIER_MODELS) / sizeof(TIER_MODELS[0]) == MODEL_TIER_HEAVY + 1 &&
+               sizeof(((AiProgram *)0)->tierModels) / sizeof(char *) == MODEL_TIER_HEAVY + 1 &&
                sizeof(TIER_ENV) / sizeof(TIER_ENV[0]) == MODEL_TIER_HEAVY + 1,
                "every ModelTier needs its name, model and variable");
 
@@ -882,22 +890,52 @@ static const char *EnvOr(const char *name, const char *fallback)
     return v && *v ? v : fallback;
 }
 
-// The tier and its model name (MONOLITH_MODEL_<TIER> or the alias)
+const char *ModelChoiceName(const ModelChoice *c)
+{
+    if (c->name[0]) return c->name;
+    return c->program ? TextFormat("%s's own model", c->program->title) : "none";
+}
+
+// The model of a tier: MONOLITH_MODEL_<TIER>, else the program's default, else "" (its own model)
+static const char *TierModel(const AiProgram *ai, ModelTier tier)
+{
+    const char *own = ai ? ai->tierModels[tier] : NULL;
+    return EnvOr(TIER_ENV[tier], own ? own : "");
+}
+
 static void SetTier(ModelChoice *m, ModelTier tier)
 {
     m->tier = tier;
-    snprintf(m->name, sizeof(m->name), "%s", EnvOr(TIER_ENV[tier], TIER_MODELS[tier]));
+    snprintf(m->name, sizeof(m->name), "%s", TierModel(m->program, tier));
+}
+
+// MONOLITH_AI names no AI program: what is wrong and what there is, as the launcher's error (MS_LastError)
+static const char *UnknownProgram(void)
+{
+    MonoMsg names = { 0 };
+    for (int i = 0; i < AI_PROGRAM_COUNT; i++) MsgAppendf(&names, "%s%s", i ? ", " : "", AI_PROGRAMS[i].name);
+    MS_SetError("MONOLITH_AI='%s' is no AI program monolith knows (%s); nothing is started", EnvOr("MONOLITH_AI", ""), MsgText(&names));
+    MsgFree(&names);
+    return MS_LastError();
 }
 
 // 0: an override decided (classifier "override"); 1: the classifier must decide (*out holds the
-// default tier until then, and everything the overrides found: addFlag, promptSkip, droppedModelArg)
+// default tier until then, and everything the overrides found: addFlag, promptSkip, droppedModelArg).
+// An unknown MONOLITH_AI is final too: no model, classifier "failed"
 unsigned char LauncherChooseModel(const ModelQuery *q, ModelChoice *out)
 {
     memset(out, 0, sizeof(*out));
     out->source = "classifier";
     out->addFlag = true;
     out->seconds = -1.0;
+    out->program = AiCurrent();
     const char *prompt = q->prompt ? q->prompt : "";
+    if (!out->program) {
+        out->tier = MODEL_TIER_DEFAULT;
+        out->classifier = "failed";
+        MsgSetf(&out->reason, "%s", UnknownProgram());
+        return 0;
+    }
 
     // Leading @token: only when some text follows it
     const char *p = prompt;
@@ -927,9 +965,9 @@ unsigned char LauncherChooseModel(const ModelQuery *q, ModelChoice *out)
         else MsgSetStatic(&out->reason, "MONOLITH_MODEL fixes the model");
         out->source = "MONOLITH_MODEL";
     }
-    // A --model (or --model=x) in MONOLITH_CLAUDE_ARGS wins; no second --model then
-    ArgList args;
-    ClaudeArgs(&args, &out->droppedModelArg, true);
+    // A --model (or --model=x) in MONOLITH_CLAUDE_ARGS wins (claude only); no second --model then
+    ArgList args = { 0 };
+    if (AiIsClaude()) ClaudeArgs(&args, &out->droppedModelArg, true);
     for (int i = 0; i < args.count; i++) {
         const char *m = NULL;
         if (strcmp(args.tok[i], "--model") == 0 && i + 1 < args.count) m = args.tok[i + 1];
@@ -961,7 +999,7 @@ static void ModelWithout(ModelChoice *m, const char *classifier, const char *why
     SetTier(m, MODEL_TIER_DEFAULT);
     m->classifier = classifier;
     MsgSetf(&m->reason, "%s", why);
-    TraceLog(strcmp(classifier, "off") == 0 ? LOG_INFO : LOG_WARNING, "monolith: model %s (default tier: %s)", m->name, why);
+    TraceLog(strcmp(classifier, "off") == 0 ? LOG_INFO : LOG_WARNING, "monolith: model %s (default tier: %s)", ModelChoiceName(m), why);
 }
 
 // A finished classifier run into the choice: its tier (default when it failed) and reason
@@ -980,7 +1018,7 @@ static bool AgentShell(void);
 
 // Which classifier program runs, if any. 0: run `out`; 1: off (*why: a literal); 2: not found
 // (*why: a literal; logged with the name)
-static unsigned char ClassifierProgram(int account, char *out, int outSize, const char **why)
+static unsigned char ClassifierProgram(const AiProgram *ai, int account, char *out, int outSize, const char **why)
 {
     const char *env = getenv("MONOLITH_CLASSIFIER");
     if (env && strcmp(env, "off") == 0) { *why = "classifier off (MONOLITH_CLASSIFIER=off)"; return 1; }
@@ -990,23 +1028,77 @@ static unsigned char ClassifierProgram(int account, char *out, int outSize, cons
         *why = "AI classifier failed (MONOLITH_CLASSIFIER not found)";
         return 2;
     }
-    // An AI agent's shell never starts a real Claude run by accident (tests name the stub)
+    // An AI agent's shell never starts a real AI run by accident (tests name the stub)
     if (AgentShell()) { *why = "classifier off (an AI agent's shell: set MONOLITH_CLASSIFIER)"; return 1; }
+    if (ai->runner) {
+        char *path = AiFind(ai);
+        if (path) snprintf(out, outSize, "%s", path);
+        free(path);
+        if (path) return 0;
+        *why = "AI classifier failed (the AI program was not found)";
+        return 2;
+    }
     if (ClaudeFor(account, out, outSize)) return 0;
     *why = "AI classifier failed (claude not found in PATH or ~/.local/bin)";
     return 2;
 }
 
-// The classifier's command for account i: the account's env words (heap array of pointers into the
-// account, *count of them) and its program. False: no program (*why) or out of memory (*why NULL)
-static bool ClassifierCommand(int i, char ***words, int *count, char *program, int programSize, const char **why)
+// The repo root without its trailing '/', as a heap string (NULL: out of memory)
+static char *RootFolder(void)
 {
-    *words = NULL;
-    *count = 0;
+    size_t n = strlen(rootDir);
+    return MonoStrf("%.*s", (int)(n > 1 && rootDir[n - 1] == '/' ? n - 1 : n), rootDir);
+}
+
+// The classifier's command, with the heap memory `tool` points into
+typedef struct {
+    ClassifierTool tool;
+    char **words;               // tool.pre: pointers into the account, literals and `folder`
+    char *folder, *promptFile;
+    char path[4096];
+} ClassifierRun;
+
+static void FreeClassifierRun(ClassifierRun *r)
+{
+    free(r->words);
+    free(r->folder);
+    free(r->promptFile);
+}
+
+// Fills r for account i and the bundle folder dir (free it with FreeClassifierRun, also after false).
+// False: no program (*why) or out of memory (*why NULL).
+// claude runs where the editor does, after the account's env words. The others read their setup from the
+// folder they run in, so `env -C` sets it: OpenCode the repo root, where its agent `classify` is defined (and
+// nothing of Claude Code's, which it would read otherwise); Codex the bundle folder (the repo's AGENTS.md is
+// no use to a classifier, AiClassifyArgs)
+static bool ClassifierCommand(ClassifierRun *r, const AiProgram *ai, int i, const char *dir, const char **why)
+{
+    memset(r, 0, sizeof(*r));
     *why = NULL;
-    if (ClassifierProgram(i, program, programSize, why) != 0) return false;
-    if (!(*words = malloc(sizeof(char *) * (AccountWordCount(i) + 1)))) return false;
-    *count = AccountWords(i, *words);
+    if (ClassifierProgram(ai, i, r->path, sizeof(r->path), why) != 0) return false;
+    char *root = RootFolder();
+    r->promptFile = root ? AiClassifierFile(ai, root) : NULL;
+    r->words = malloc(sizeof(char *) * (AccountWordCount(i) + 5));
+    if (!r->promptFile || !r->words) { free(root); return false; }
+    int n = AccountWords(i, r->words);
+    if (ai->runner) {
+        bool inRepo = strcmp(ai->name, "opencode") == 0;
+        r->folder = MS_StrDup(inRepo ? root : dir);
+        if (!r->folder) { free(root); return false; }
+        if (!envProgram[0]) { free(root); *why = "AI classifier failed (no env program in PATH)"; return false; }
+        r->words[n++] = envProgram;
+        r->words[n++] = "-C";
+        r->words[n++] = r->folder;
+        if (inRepo) r->words[n++] = "OPENCODE_DISABLE_CLAUDE_CODE=1";
+        // (without a model's name OpenCode would pick a free hosted one by itself: the request's text must
+        // not go to a provider nobody chose)
+        const char *model = EnvOr("MONOLITH_CLASSIFIER_MODEL", TierModel(ai, MODEL_TIER_FAST));
+        if (inRepo && !(model && *model)) r->words[n++] = "OPENCODE_DISABLE_FREE_MODELS=1";
+    }
+    free(root);
+    r->tool = (ClassifierTool){ .ai = ai, .path = r->path, .pre = (const char *const *)r->words, .preCount = n,
+                                .model = EnvOr("MONOLITH_CLASSIFIER_MODEL", TierModel(ai, MODEL_TIER_FAST)),
+                                .promptFile = r->promptFile };
     return true;
 }
 
@@ -1021,27 +1113,23 @@ static void ModelAccount(ModelChoice *m, int account)
 // 1 = decided at once (m is final: off, not found, or the start failed)
 static unsigned char StartClassifier(Classifier *c, ModelChoice *m, const ModelQuery *q, const char *dir, int *account)
 {
-    char program[4096];
+    ClassifierRun run;
     const char *why = NULL;
-    char **words = NULL;
-    int wordCount = 0;
     *account = AccountChoose();
-    if (!ClassifierCommand(*account, &words, &wordCount, program, sizeof(program), &why)) {
+    if (!ClassifierCommand(&run, m->program, *account, dir, &why)) {
         if (!why) why = "AI classifier failed (out of memory)";
         ModelWithout(m, strncmp(why, "classifier off", 14) == 0 ? "off" : "failed", why);
-        free(words);
+        FreeClassifierRun(&run);
         return 1;
     }
-    char *promptFile = MonoStrf("%stools/classifier-prompt.md", rootDir);
     ClassifierQuery cq = {
         .prompt = (q->prompt ? q->prompt : "") + m->promptSkip, .package = q->package,
         .boxes = q->boxes, .models = q->models, .brief = q->brief,
         .selected = q->selected, .regions = q->regions, .volumes = q->volumes, .hit = q->hit,
         .sketches = q->sketches, .snips = q->snips,
     };
-    unsigned char r = ClassifierStart(c, &cq, dir, (const char *const *)words, wordCount, program, promptFile);
-    free(promptFile);
-    free(words);
+    unsigned char r = ClassifierStart(c, &cq, dir, &run.tool);
+    FreeClassifierRun(&run);
     if (r != 0) {                               // 1: failed to start (c is done)
         ModelFromClassifier(m, c);
         ModelAccount(m, *account);
@@ -1069,19 +1157,15 @@ static unsigned char ClassifierFallback(Classifier *c, int *account)
     if (from && to && rename(from, to) != 0) TraceLog(LOG_WARNING, "monolith: classifier: rename %s: %s", from, strerror(errno));
     free(from);
     free(to);
-    char program[4096];
+    ClassifierRun run;
     const char *why = NULL;
-    char **words = NULL;
-    int wordCount = 0;
     unsigned char r = 1;
-    char *promptFile = MonoStrf("%stools/classifier-prompt.md", rootDir);
-    if (ClassifierCommand(next, &words, &wordCount, program, sizeof(program), &why)) {
+    if (ClassifierCommand(&run, c->ai, next, c->dir, &why)) {
         TraceLog(LOG_INFO, "monolith: classifier: usage limit on %s, running it again on %s", accounts[*account].label, accounts[next].label);
-        r = ClassifierRestart(c, (const char *const *)words, wordCount, program, promptFile);
+        r = ClassifierRestart(c, &run.tool);
         *account = next;
     }
-    free(words);
-    free(promptFile);
+    FreeClassifierRun(&run);
     return r;
 }
 
@@ -1865,12 +1949,12 @@ static void MdVariation(FILE *f)
 static void WriteRequestMdBody(FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(f, "Request `%s`, submitted %s from the monolith map designer. Bundle format 10: besides the "
+    fprintf(f, "Request `%s`, submitted %s from the monolith map designer. Bundle format 11: besides the "
                "crosshair hit and the selected objects it may contain **screen regions** the developer "
                "dragged over the frame, **sketches** (strokes drawn over it) and **volumes**, boxes marked in world space "
                "(see *Screen regions*, *Sketches* and *Volumes* below and `.claude/skills/map-request/bundle-reference.md`).\n\n",
                B->id, B->created);
-    fprintf(f, "**First** read `CLAUDE.md` and the map-request skill `.claude/skills/map-request/SKILL.md` in the repository root (if they "
+    fprintf(f, "**First** read `AGENTS.md` and the map-request skill `.claude/skills/map-request/SKILL.md` in the repository root (if they "
                "are not loaded already); they explain the workflow, the map format and how to verify an edit. "
                "Then carry out the request below.\n\n"
                "**When you are done**, write `requests/%s/result.md`. Its **first line is a one-line "
@@ -2444,11 +2528,11 @@ static void WriteSketchesJson(FILE *f, const DesignRequest *r)
 static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(head, "{\n  \"format\": 10,\n  \"id\": "); JsonStr(head, B->id);
+    fprintf(head, "{\n  \"format\": 11,\n  \"id\": "); JsonStr(head, B->id);
     fprintf(head, ",\n  \"slug\": "); JsonStr(head, B->slug);
     fprintf(head, ",\n  \"created\": "); JsonStr(head, B->created);
     fprintf(head, ",\n  \"instructions\": ");
-    JsonStr(head, TextFormat("Read CLAUDE.md and .claude/skills/map-request/SKILL.md in the repository root first, then carry out the "
+    JsonStr(head, TextFormat("Read AGENTS.md and .claude/skills/map-request/SKILL.md in the repository root first, then carry out the "
                              "prompt. When done, write requests/%s/result.md; its first line is a one-line summary.", B->id));
     fprintf(head, ",\n  \"resultFile\": "); JsonStr(head, TextFormat("requests/%s/result.md", B->id));
     fprintf(head, ",\n  \"mapReloadedSinceSnapshot\": %s", B->stale ? "true" : "false");
@@ -2635,21 +2719,11 @@ static bool RenderBundleText(const Bundle *B, BundleText *t)
     return true;
 }
 
-// The Model line's words after the model name: "(heavy tier, chosen by the AI classifier
-// claude-fable-5-2 in 2.4 s: <reason>)", "(default tier: <reason>)"
-static void MdModelChoice(FILE *f, const ModelChoice *m)
-{
-    bool other = m->classifierAccount[0] && strcmp(m->classifierAccount, "main") != 0;
-    if (m->classifier && strcmp(m->classifier, "ai") == 0)
-        fprintf(f, "(%s tier, chosen by the AI classifier %s%s%s in %.1f s: %s)", MsgNameOr(ModelTierName(m->tier)),
-                m->classifierModel[0] ? m->classifierModel : "(model unknown)", other ? " on " : "", other ? m->classifierAccount : "",
-                m->seconds, MsgText(&m->reason));
-    else fprintf(f, "(%s tier: %s)", MsgNameOr(ModelTierName(m->tier)), MsgText(&m->reason));
-}
-
 static void JsonModelChoice(FILE *f, const ModelChoice *m)
 {
-    fprintf(f, ",\n  \"model\": { \"tier\": \"%s\", \"name\": ", MsgNameOr(ModelTierName(m->tier))); JsonStr(f, m->name);
+    // (request-queue finds the name right behind the tier; "name": "" = the program's own model)
+    fprintf(f, ",\n  \"model\": { \"program\": \"%s\"", m->program ? m->program->name : "none");
+    fprintf(f, ", \"tier\": \"%s\", \"name\": ", MsgNameOr(ModelTierName(m->tier))); JsonStr(f, m->name);
     fprintf(f, ", \"reason\": "); JsonStr(f, MsgText(&m->reason));
     fprintf(f, ", \"override\": %s, \"source\": \"%s\"", m->override ? "true" : "false", m->source);
     fprintf(f, ", \"classifier\": \"%s\", \"classifierModel\": ", m->classifier ? m->classifier : "failed");
@@ -2669,9 +2743,10 @@ static bool WriteBundleFiles(const char *dir, const char *slug, const BundleText
     snprintf(path, sizeof(path), "%srequest.md", dir);
     FILE *f = fopen(path, "wb");
     if (!f) return false;
-    fprintf(f, "# Map edit request: %s\n\nModel: %s ", slug, m->name);
-    MdModelChoice(f, m);
-    fprintf(f, "\n\n%s", t->md);
+    // (the session's own tier and model, nothing about how or by which other model they were chosen: that is in
+    // request.json)
+    fprintf(f, "# Map edit request: %s\n\nModel: %s (%s tier)\n\n%s", slug, ModelChoiceName(m),
+            MsgNameOr(ModelTierName(m->tier)), t->md);
     bool ok = !ferror(f);
     ok &= fclose(f) == 0;
     snprintf(path, sizeof(path), "%srequest.json", dir);
@@ -2954,6 +3029,11 @@ void LauncherUpdate(float dt)
 
     CoordinatorCheck();
 
+    // The request runner checks a result after result.md is there, and may send it back or fail it: with it
+    // a queued request has ended only when its state says so
+    const AiProgram *ai = AiCurrent();
+    bool checked = ai && ai->runner;
+
     for (int i = 0; i < reqCount; i++) {
         OpenRequest *q = &reqs[i];
         if (!q->used || q->done || q->classifying) continue;
@@ -2964,6 +3044,7 @@ void LauncherUpdate(float dt)
             if (strcmp(q->state, "question") == 0 && !ReadFirstLine(q, "question.md", NULL, q->summary, (int)sizeof(q->summary)))
                 snprintf(q->summary, sizeof(q->summary), "see the coordinator terminal");
         }
+        if (checked && q->queue && !final) continue;
         bool result = ReadResult(q);
         if (!result && !final) continue;
         if (!result) snprintf(q->summary, sizeof(q->summary), "%s (no result.md)", q->state);
@@ -3090,7 +3171,7 @@ static void RequestTitle(const char *id, const char *slug, char *out, int outSiz
     else snprintf(out, outSize, "monolith-claude: %s %s", slug, id);
 }
 
-// Every Claude Code session starts with these (when its folder has CLAUDE.md), unless MONOLITH_CLAUDE_SAFE is set
+// Every Claude Code session starts with these (when its folder has its rules, SkipPermissions), unless MONOLITH_CLAUDE_SAFE is set
 // (to anything but "" or "0")
 static const char *const SKIP_PERMISSION_FLAGS[] = {
     "--allow-dangerously-skip-permissions", "--dangerously-skip-permissions",
@@ -3104,18 +3185,23 @@ static bool ClaudeSafe(void)
 }
 
 // The permission flags are passed only where the session can read its guard rails: the
-// working directory (rootDir) must hold CLAUDE.md. Without it (a copied build folder)
+// working directory (rootDir) must hold CLAUDE.md, which loads AGENTS.md, and AGENTS.md, which
+// has the rules. Without them (a copied build folder)
 // the session keeps Claude Code's approval prompts, and the log says why once.
 static bool SkipPermissions(void)
 {
     if (ClaudeSafe()) return false;
-    char *claudeMd = MonoStrf("%sCLAUDE.md", rootDir);     // (rootDir can fill TextFormat's 1 KB)
-    bool found = claudeMd && FileExists(claudeMd);
-    free(claudeMd);
-    if (found) return true;
+    static const char *const RULES[] = { "CLAUDE.md", "AGENTS.md" };
+    const char *missing = NULL;
+    for (int i = 0; i < 2 && !missing; i++) {
+        char *path = MonoStrf("%s%s", rootDir, RULES[i]);       // (rootDir can fill TextFormat's 1 KB)
+        if (!path || !FileExists(path)) missing = RULES[i];
+        free(path);
+    }
+    if (!missing) return true;
     static bool warned = false;
     if (!warned) {
-        TraceLog(LOG_WARNING, "monolith: no CLAUDE.md in %s: Claude Code sessions keep their approval prompts", rootDir);
+        TraceLog(LOG_WARNING, "monolith: no %s in %s: Claude Code sessions keep their approval prompts", missing, rootDir);
         warned = true;
     }
     return false;
@@ -3278,13 +3364,75 @@ static const char COORDINATOR_WRAPPER[] =
     "if [ $st -ne 0 ]; then echo \"monolith: the coordinator exited with status $st; this window closes in 30 s\"; sleep 30; fi\n"
     "exit $st\n";
 
+// The words of `env` in front of another AI program: a terminal that hands the window to a daemon
+// (kitty --single-instance) doesn't pass this process's environment on. The runner gets every MONOLITH_AI* and
+// MONOLITH_MODEL* variable, with the program's file as found here (another PATH or folder there can't change
+// it), and starts the sessions itself; a session of its own gets what makes monolith
+// refuse visible windows in its shells and, for OpenCode, keeps Claude Code's files out.
+static void ProgramEnv(const AiProgram *ai, AiArgs *a, const char *path, const char *model, bool coordinator)
+{
+    AiArg(a, envProgram);
+    if (coordinator) {
+        for (char **e = environ; *e; e++)
+            if (strncmp(*e, "MONOLITH_AI", 11) == 0 || strncmp(*e, "MONOLITH_MODEL", 14) == 0 ||
+                strncmp(*e, "MONOLITH_NOTIFY=", 16) == 0) AiArg(a, *e);
+        char *file = MonoStrf("%s=%s", ai->pathEnv, path);      // (after the inherited one: the last wins)
+        if (file) AiArg(a, file);
+        else a->failed = true;
+        free(file);
+        return;
+    }
+    AiArg(a, "AI_AGENT=1");
+    if (strcmp(ai->name, "opencode") != 0) return;
+    AiArg(a, "OPENCODE_DISABLE_CLAUDE_CODE=1");
+    if (!model || !*model) AiArg(a, "OPENCODE_DISABLE_FREE_MODELS=1");     // (as for the classifier: ClassifierCommand)
+}
+
+// The command line of an AI program other than claude, from its `env` on: for the coordinator's terminal
+// `request-runner <requests folder>`, which starts a session per request; else the program opened on one
+// request. Checks the program in both cases, so the HUD can say what is missing (the runner looks for it
+// again). False: MS_SetError says why.
+static bool ProgramArgs(const AiProgram *ai, const char *prompt, const char *model, bool coordinator, AiArgs *a)
+{
+    char *runner = NULL, *folder = NULL, *path = AiFind(ai);
+    bool ok = false;
+    const char *named = getenv(ai->pathEnv);
+    if (!envProgram[0]) { MS_SetError("no env program in PATH"); goto done; }
+    if (!path) {
+        if (named && *named) MS_SetError("%s '%s' from $%s not found", ai->title, named, ai->pathEnv);
+        else MS_SetError("%s not found (%s in PATH, or ~/%s): install it, or set %s to its file", ai->title, ai->command, ai->home, ai->pathEnv);
+        goto done;
+    }
+    ProgramEnv(ai, a, path, model, coordinator);
+    if (coordinator) {
+        runner = MonoStrf("%sbuild/tools/request-runner", rootDir);
+        size_t n = strlen(requestsDir);
+        folder = MonoStrf("%.*s", (int)(n > 1 && requestsDir[n - 1] == '/' ? n - 1 : n), requestsDir);
+        if (runner && access(runner, X_OK) != 0) {
+            MS_SetError("%s needs build/tools/request-runner, which is missing: run ./build.sh --tools request-runner", ai->title);
+            goto done;
+        }
+        if (runner && folder) { AiArg(a, runner); AiArg(a, folder); }
+    } else AiInteractiveArgs(ai, a, path, model, prompt);
+    ok = !a->failed && (!coordinator || (runner && folder));
+    if (!ok) MS_SetError("out of memory");
+done:
+    free(runner);
+    free(folder);
+    free(path);
+    return ok;
+}
+
 // Opens a terminal titled `title` running [env words of the account] claude [flags] [--settings
 // <the limit hook>] [--model model] [extra] prompt in the repo root; lock != NULL: the coordinator,
-// wrapped in COORDINATOR_WRAPPER with that lock file. account: an index into accounts[] (region
+// wrapped in COORDINATOR_WRAPPER with that lock file. Another AI program: ProgramArgs' command line
+// in its place (the coordinator's prompt and model are claude's). account: an index into accounts[] (region
 // "Accounts"; 0 = main). mark: the i3 / sway mark for its window (MarkAndMove). Fills t (pid, mark).
 static bool Launch(const char *title, const char *mark, const char *prompt, const char *model, const char *lock,
                    int account, TermWindow *t)
 {
+    const AiProgram *ai = AiCurrent();
+    if (!ai) { UnknownProgram(); return false; }
     if (AgentShellRefuses()) return false;
     // Terminal: env override (program + extra args) or the first known one in PATH
     ArgList term = { 0 }, args = { 0 };
@@ -3322,14 +3470,17 @@ static bool Launch(const char *title, const char *mark, const char *prompt, cons
     char **argv = NULL;
     bool ok = false;
     char claude[4096];
+    AiArgs other = { 0 };       // the command line of a program that isn't claude
     AccountsInit();
     if (account < 0 || account >= accountCount) account = 0;
-    if (!ClaudeFor(account, claude, sizeof(claude))) {
+    if (ai->runner) {
+        if (!ProgramArgs(ai, prompt, model, lock != NULL, &other)) goto fail;
+    } else if (!ClaudeFor(account, claude, sizeof(claude))) {
         if (accountCount && accounts[account].program) MS_SetError("program '%s' of account %s not found", accounts[account].program, accounts[account].label);
         else MS_SetError("claude not found in PATH or ~/.local/bin (or MONOLITH_CLAUDE)");
         goto fail;
     }
-    // Request sessions delete only with `gio trash` (CLAUDE.md): a session without gio can't follow the
+    // Request sessions delete only with `gio trash` (AGENTS.md): a session without gio can't follow the
     // rules, so none starts (the coordinator's requests stay queued until gio is installed)
     char gio[4096];
     if (!FindProgram("gio", gio, sizeof(gio))) {
@@ -3343,11 +3494,11 @@ static bool Launch(const char *title, const char *mark, const char *prompt, cons
     snprintf(dir, sizeof(dir), "%s", rootDir);
     size_t dl = strlen(dir);
     if (dl > 1 && dir[dl - 1] == '/') dir[dl - 1] = 0;
-    if (!ClaudeArgs(&args, NULL, false)) { MS_SetError("out of memory"); goto fail; }
+    if (!ai->runner && !ClaudeArgs(&args, NULL, false)) { MS_SetError("out of memory"); goto fail; }
     char **extra = args.tok;
     int extraCount = args.count;
     // (allocated before the fork: the child may only call async-signal-safe functions)
-    argv = malloc(sizeof(char *) * (termCount + 8 + 4 + AccountWordCount(account) + SKIP_PERMISSION_COUNT + 2 + 2 + extraCount + 4));
+    argv = malloc(sizeof(char *) * (termCount + 8 + 4 + AccountWordCount(account) + SKIP_PERMISSION_COUNT + 2 + 2 + extraCount + 4 + other.count));
     if (!argv) { MS_SetError("out of memory"); goto fail; }
     int n = 0;
     for (int i = 0; i < termCount; i++) argv[n++] = termTok[i];
@@ -3356,14 +3507,18 @@ static bool Launch(const char *title, const char *mark, const char *prompt, cons
     if (ts->dirFlag) { argv[n++] = (char *)ts->dirFlag; argv[n++] = dir; }
     if (ts->exec) argv[n++] = (char *)ts->exec;
     if (lock) { argv[n++] = "/bin/sh"; argv[n++] = "-c"; argv[n++] = (char *)COORDINATOR_WRAPPER; argv[n++] = (char *)lock; }
-    n += AccountWords(account, argv + n);
-    argv[n++] = claude;
-    bool skip = SkipPermissions();
-    for (int i = 0; i < SKIP_PERMISSION_COUNT && skip; i++) argv[n++] = (char *)SKIP_PERMISSION_FLAGS[i];
-    if (AccountsActive()) { argv[n++] = "--settings"; argv[n++] = (char *)LIMIT_HOOK_SETTINGS; }
-    if (model) { argv[n++] = "--model"; argv[n++] = (char *)model; }
-    for (int i = 0; i < extraCount; i++) argv[n++] = extra[i];
-    argv[n++] = (char *)prompt;
+    if (ai->runner) {
+        for (size_t i = 0; i < other.count; i++) argv[n++] = other.items[i];
+    } else {
+        n += AccountWords(account, argv + n);
+        argv[n++] = claude;
+        bool skip = SkipPermissions();
+        for (int i = 0; i < SKIP_PERMISSION_COUNT && skip; i++) argv[n++] = (char *)SKIP_PERMISSION_FLAGS[i];
+        if (AccountsActive()) { argv[n++] = "--settings"; argv[n++] = (char *)LIMIT_HOOK_SETTINGS; }
+        if (model) { argv[n++] = "--model"; argv[n++] = (char *)model; }
+        for (int i = 0; i < extraCount; i++) argv[n++] = extra[i];
+        argv[n++] = (char *)prompt;
+    }
     argv[n] = NULL;
 
     // exec failures in the child are reported through a close-on-exec pipe: a successful
@@ -3421,6 +3576,7 @@ static bool Launch(const char *title, const char *mark, const char *prompt, cons
     ok = true;
 fail:
     free(argv);
+    AiArgsFree(&other);
     FreeArgs(&args);
     FreeArgs(&term);
     return ok;
@@ -3701,7 +3857,8 @@ void LauncherCloseOnExit(void)
 // as its last file; then, unless requests/.coordinator/lock is held, one terminal titled
 // "monolith-claude: coordinator" runs COORDINATOR_WRAPPER + claude [permission flags]
 // --model $MONOLITH_COORDINATOR_MODEL (default sonnet) [MONOLITH_CLAUDE_ARGS] "<fixed
-// prompt naming .claude/skills/coordinator/SKILL.md>". The coordinator (build/tools/request-queue) claims bundles
+// prompt naming .claude/skills/coordinator/SKILL.md>"; with another AI program (MONOLITH_AI) it
+// runs build/tools/request-runner <requests folder> in claude's place, under the same wrapper. The coordinator (build/tools/request-queue) claims bundles
 // and hands each to a subagent; after "queued" only it writes state (claimed, question,
 // done, failed, cancelled). The editor asks for a cancel with requests/<id>/cancel, and turns
 // a queued bundle into "cancelled" itself only while no coordinator holds the lock.
@@ -3992,6 +4149,11 @@ static void RestoreBundle(const char *id, time_t now, const char *how)
 
 void LauncherRestore(void)
 {
+    if (!AiCurrent()) {
+        MsgSetf(&eventNote, "%s", UnknownProgram());
+        TraceLog(LOG_WARNING, "monolith: %s", MsgText(&eventNote));
+        eventFresh = eventWarn = true;
+    }
     if (!QueueMode()) return;       // per-request bundles have no state file
     InitPaths();
     launcherActive = true;
@@ -4606,7 +4768,9 @@ void LauncherClassify(const ModelQuery *q, ModelChoice *out)
         free(tmpl);
         return;
     }
-    char *dir = MonoStrf("%s/", tmpl);
+    char *real = realpath(tmpl, NULL);      // (absolute: the classifier may run in another folder)
+    char *dir = real ? MonoStrf("%s/", real) : NULL;
+    free(real);
     Classifier c = { 0 };
     int account = 0;
     if (dir && StartClassifier(&c, out, q, dir, &account) == 0) {     // 0: running
@@ -4615,8 +4779,8 @@ void LauncherClassify(const ModelQuery *q, ModelChoice *out)
         ModelAccount(out, account);
     } else if (!dir) ModelWithout(out, "failed", "AI classifier failed (out of memory)");
     ClassifierFree(&c);
-    static const char *const FILES[] = { "classifier-input.txt", "classifier.json", "classifier.log" };
-    for (int k = 0; k < 3; k++) {
+    static const char *const FILES[] = { "classifier-input.txt", "classifier.json", "classifier.log", "classifier-schema.json" };
+    for (int k = 0; k < 4; k++) {
         char *f = MonoStrf("%s/%s", tmpl, FILES[k]);
         if (f) unlink(f);
         free(f);
@@ -4655,12 +4819,32 @@ static void NoteModel(const ModelChoice *m)
     else MsgAppendf(&note, " (%s)", MsgText(&m->reason));
 }
 
+// A request whose terminal didn't open: the command that runs it, in the log
+static void LogByHand(const ModelChoice *m, const char *prompt)
+{
+    if (!m->program->runner) {
+        TraceLog(LOG_WARNING, "monolith: run it by hand: cd '%s' && claude --model %s \"%s\"", rootDir, m->name, prompt);
+        return;
+    }
+    AiArgs a = { 0 };
+    MonoMsg line = { 0 };
+    AiInteractiveArgs(m->program, &a, m->program->command, m->name, prompt);
+    for (size_t i = 0; i < a.count; i++) {
+        char word[600];         // (fixed flags, the model's name and RequestPrompt's text)
+        ShellQuote(a.items[i], word, sizeof(word));
+        MsgAppendf(&line, " %s", word);
+    }
+    TraceLog(LOG_WARNING, "monolith: run it by hand: cd '%s' &&%s", rootDir, MsgText(&line));
+    MsgFree(&line);
+    AiArgsFree(&a);
+}
+
 // The bundle's model is known: writes request.md and request.json, then queues the bundle
 // (coordinator mode) or opens its terminal (per-request mode).
 // 0: queued / sent (note); 1: not (err, logged)
 static unsigned char FinishBundle(OpenRequest *q, const BundleText *t, const ModelChoice *m)
 {
-    TraceLog(LOG_INFO, "monolith: request %s: model %s (%s tier, classifier %s: %s)", q->id, m->name, MsgNameOr(ModelTierName(m->tier)),
+    TraceLog(LOG_INFO, "monolith: request %s: model %s (%s tier, classifier %s: %s)", q->id, ModelChoiceName(m), MsgNameOr(ModelTierName(m->tier)),
              m->classifier ? m->classifier : "?", MsgText(&m->reason));
     if (!WriteBundleFiles(q->dir, q->slug, t, m)) {
         MS_SetError("cannot write the request bundle %s (disk full?)", q->dir);
@@ -4671,7 +4855,7 @@ static unsigned char FinishBundle(OpenRequest *q, const BundleText *t, const Mod
     // Coordinator mode: queued even when the coordinator can't start (the next one takes
     // it), so the prompt box closes; a second Enter would only queue it twice
     if (QueueMode()) {
-        if (QueueBundle(q, "request", m->name) != 0) return 1;     // (err; logged)
+        if (QueueBundle(q, "request", ModelChoiceName(m)) != 0) return 1;     // (err; logged)
     } else {
         char title[300], mark[160], prompt[300];
         RequestTitle(q->id, q->slug, title, sizeof(title));
@@ -4681,10 +4865,10 @@ static unsigned char FinishBundle(OpenRequest *q, const BundleText *t, const Mod
         if (!q->term.launched) {
             MS_SetError("launch failed: %s. Bundle kept: %s", MS_LastError(), q->dir);
             TraceLog(LOG_WARNING, "monolith: %s", MS_LastError());
-            TraceLog(LOG_WARNING, "monolith: run it by hand: cd '%s' && claude --model %s \"%s\"", rootDir, m->name, prompt);
+            LogByHand(m, prompt);
             return 1;
         }
-        MsgSetf(&note, "request sent (%s): %s (Claude Code opens in a new terminal)", m->name, q->id);
+        MsgSetf(&note, "request sent (%s): %s (%s opens in a new terminal)", ModelChoiceName(m), q->id, m->program->title);
     }
     NoteModel(m);
     if (m->droppedModelArg) MsgAppendf(&note, "; a --model without a name in MONOLITH_CLAUDE_ARGS was ignored");
@@ -4699,6 +4883,10 @@ unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked,
         return 1;
     }
     InitPaths();
+    if (!AiCurrent()) {
+        TraceLog(LOG_WARNING, "monolith: %s", UnknownProgram());
+        return 1;
+    }
     launcherActive = true;
     Bundle *Bp = calloc(1, sizeof(Bundle));
     if (!Bp) { MS_SetError("out of memory"); return 1; }

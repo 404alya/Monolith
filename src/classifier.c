@@ -1,4 +1,4 @@
-// The AI classifier: one `claude -p` run per request that picks its tier (docs/request-queue.md,
+// The AI classifier: one run of the AI program per request that picks its tier (docs/request-queue.md,
 // "Models"; the launcher decides when to run it, launcher.c region "Model choice").
 //
 // A child process started through nob.h (argv list, no shell), polled without ever sleeping.
@@ -23,9 +23,11 @@
 #define PROMPT_MAX_BYTES    8000    // of the request text on stdin (the length line gives the whole)
 #define REASON_MAX_BYTES    200
 #define MODEL_MAX_BYTES     64
+#define ERROR_MAX_BYTES     200     // of an AI program's own error message, in the reason
 #define JSON_MAX_DEPTH      64
 
-// The answer's shape, given to --json-schema (Claude Code validates the structured output with it)
+// The answer's shape, given to the programs that take a schema (claude's --json-schema, which validates the
+// structured output with it; Codex's --output-schema, as a file)
 static const char ANSWER_SCHEMA[] =
     "{\"type\":\"object\",\"properties\":{\"tier\":{\"type\":\"string\",\"enum\":[\"fast\",\"default\",\"heavy\"]},"
     "\"reason\":{\"type\":\"string\"}},\"required\":[\"tier\",\"reason\"],\"additionalProperties\":false}";
@@ -78,6 +80,7 @@ static void Finish(Classifier *c, bool ok, int tier)
     c->tier = ok ? tier : 1;
     c->seconds = Now() - c->start;
     c->pid = 0;
+    if (!ok) { free(c->model); c->model = NULL; }       // (no model answered)
 }
 
 // A failure: Finish + the reason "AI classifier failed (<why>)" (why is printf-formatted)
@@ -249,6 +252,7 @@ typedef struct {
     char *tier, *reason;
     char *model;            // the modelUsage key with the most output tokens
     double modelTokens;
+    bool extra;             // the tier's object has a key the schema doesn't
     Nob_String_Builder text;    // the "result" string and the "errors" strings, one per line (error text)
 } Answer;
 
@@ -280,6 +284,7 @@ static bool ReadStructured(Json *j, Answer *a)
         if (!JsonString(j, &key) || !JsonEat(j, ':')) { nob_sb_free(key); return false; }
         bool ok;
         char **slot = strcmp(key.items, "tier") == 0 ? &a->tier : strcmp(key.items, "reason") == 0 ? &a->reason : NULL;
+        a->extra |= slot == NULL;
         JsonWs(j);
         if (slot && j->p < j->end && *j->p == '"') {
             free(*slot);
@@ -399,6 +404,65 @@ static bool IsLimitText(const char *text)
     return limit;
 }
 
+// The run failed by its exit status, for the reason
+static void FailStatus(Classifier *c, int status)
+{
+    if (WIFEXITED(status)) Fail(c, "exit %d; see classifier.log", WEXITSTATUS(status));
+    else if (WIFSIGNALED(status)) Fail(c, "killed by signal %d", WTERMSIG(status));
+    else Fail(c, "ended with status %d", status);
+}
+
+// The tier of an answer (its index), or -1: outside the schema
+static int AnswerTier(const Answer *a)
+{
+    for (int t = 0; t < 3 && a->tier && a->reason; t++) if (strcmp(a->tier, TIER_WORDS[t]) == 0) return t;
+    return -1;
+}
+
+// An answer within the schema: the run's result. The model is c->model
+static void Accept(Classifier *c, const Answer *a, int tier)
+{
+    char *reason = PlainAscii(a->reason, REASON_MAX_BYTES);
+    if (reason && reason[0]) MsgSetf(&c->reason, "%s", reason);
+    else MsgSetStatic(&c->reason, "(no reason given)");
+    free(reason);
+    Finish(c, true, tier);
+    TraceLog(LOG_INFO, "monolith: classifier: %s tier from %s in %.1f s: %s", TIER_WORDS[tier], c->model ? c->model : "?",
+             c->seconds, MsgText(&c->reason));
+}
+
+// ReadResult for the programs whose output is a line of JSON per event (AiReadLine): the model's last text
+// must be the answer's JSON object and nothing else. Their usage limits switch no account, so they are
+// failures like any other, with the program's own message as the reason.
+static void ReadEvents(Classifier *c, char *text, bool exitOk, int status)
+{
+    AiReport r = { 0 };
+    for (char *line = text, *next; line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        AiReadLine(c->ai, &r, line);
+    }
+    if (r.error) {
+        char *why = PlainAscii(r.error, ERROR_MAX_BYTES);
+        Fail(c, "%s: %s", c->ai->title, why ? why : "an error");
+        free(why);
+    } else if (!exitOk) FailStatus(c, status);
+    else if (!r.reply) Fail(c, "%s gave no answer", c->ai->title);
+    else {
+        Answer a = { 0 };
+        Json j = { .p = r.reply, .end = r.reply + strlen(r.reply) };
+        JsonWs(&j);
+        bool json = j.p < j.end && *j.p == '{' && ReadStructured(&j, &a);
+        JsonWs(&j);
+        int tier = AnswerTier(&a);
+        if (!json || j.p != j.end) Fail(c, "the answer is not just the JSON object");
+        else if (tier < 0 || a.extra) Fail(c, "the answer is outside the schema");
+        else Accept(c, &a, tier);
+        FreeAnswer(&a);
+    }
+    AiReportFree(&r);
+}
+
 // The process ended (exited 0 when exitOk; else `status` says how, for the reason): read
 // classifier.json and finish the run. A failed `claude -p` still prints its result object, so the
 // file is read either way: a usage limit is told apart from other failures by its text.
@@ -408,10 +472,16 @@ static void ReadResult(Classifier *c, bool exitOk, int status)
     Nob_String_Builder sb = { 0 };
     bool read = path && nob_read_entire_file(path, &sb);
     free(path);
+    if (read) nob_sb_append_null(&sb);
+    if (c->ai->runner) {
+        if (read) ReadEvents(c, sb.items, exitOk, status);
+        else Fail(c, "no classifier.json");
+        nob_sb_free(sb);
+        return;
+    }
     Answer a = { 0 };
     bool json = false;
     if (read) {
-        nob_sb_append_null(&sb);
         json = ReadAnswer(sb.items, sb.count - 1, &a);
     }
     nob_sb_free(sb);
@@ -424,23 +494,16 @@ static void ReadResult(Classifier *c, bool exitOk, int status)
         return;
     }
     if (!exitOk) {
-        if (WIFEXITED(status)) Fail(c, "exit %d; see classifier.log", WEXITSTATUS(status));
-        else if (WIFSIGNALED(status)) Fail(c, "killed by signal %d", WTERMSIG(status));
-        else Fail(c, "ended with status %d", status);
+        FailStatus(c, status);
         FreeAnswer(&a);
         return;
     }
     if (!read) { Fail(c, "no classifier.json"); FreeAnswer(&a); return; }
-    int tier = -1;
-    for (int t = 0; t < 3 && a.tier; t++) if (strcmp(a.tier, TIER_WORDS[t]) == 0) tier = t;
+    int tier = AnswerTier(&a);
     if (!json) Fail(c, "the answer is not JSON");
     else if (a.isError) Fail(c, "Claude Code reported an error");
-    else if (tier < 0 || !a.reason) Fail(c, "the answer is outside the schema");
+    else if (tier < 0) Fail(c, "the answer is outside the schema");
     else {
-        char *reason = PlainAscii(a.reason, REASON_MAX_BYTES);
-        if (reason && reason[0]) MsgSetf(&c->reason, "%s", reason);
-        else MsgSetStatic(&c->reason, "(no reason given)");
-        free(reason);
         free(c->model);
         c->model = NULL;
         if (a.model) {
@@ -448,9 +511,7 @@ static void ReadResult(Classifier *c, bool exitOk, int status)
             c->model = PlainAscii(a.model, MODEL_MAX_BYTES);
             for (char *p = c->model; p && *p; p++) if (!isalnum((unsigned char)*p) && !strchr("._-", *p)) *p = '_';
         }
-        Finish(c, true, tier);
-        TraceLog(LOG_INFO, "monolith: classifier: %s tier from %s in %.1f s: %s", TIER_WORDS[tier], c->model ? c->model : "?",
-                 c->seconds, MsgText(&c->reason));
+        Accept(c, &a, tier);
     }
     FreeAnswer(&a);
 }
@@ -488,27 +549,47 @@ static bool WriteInput(const char *path, const ClassifierQuery *q)
     return fclose(f) == 0 && ok;
 }
 
+// <dir>classifier-schema.json: the answer's schema as a file, for the programs that want one
+static bool WriteSchema(const char *path)
+{
+    FILE *f = path ? fopen(path, "wb") : NULL;
+    if (!f) return false;
+    bool ok = fprintf(f, "%s\n", ANSWER_SCHEMA) > 0;
+    return fclose(f) == 0 && ok;
+}
+
 // Starts the run on <c->dir>classifier-input.txt (written already): the clock, the timeout, the
 // process. 0: started; 1: failed (c is done)
-static unsigned char Run(Classifier *c, const char *const *pre, int preCount, const char *program, const char *promptFile)
+static unsigned char Run(Classifier *c, const ClassifierTool *tool)
 {
-    const char *dir = c->dir;
+    const char *dir = c->dir, *program = tool->path, *promptFile = tool->promptFile;
     char *in = MonoStrf("%sclassifier-input.txt", dir);
     char *out = MonoStrf("%sclassifier.json", dir);
     char *err = MonoStrf("%sclassifier.log", dir);
+    char *schema = MonoStrf("%sclassifier-schema.json", dir);
+    AiArgs args = { 0 };        // (the command points into it until it has started)
     Nob_Cmd cmd = { 0 };
     Nob_Procs procs = { 0 };
     unsigned char result = 1;
-    if (!in || !out || !err) { Fail(c, "out of memory"); goto done; }
+    if (!in || !out || !err || !schema) { Fail(c, "out of memory"); goto done; }
     if (!promptFile || !FileExists(promptFile)) { Fail(c, "no prompt file %s", promptFile ? promptFile : "(none)"); goto done; }
 
-    for (int i = 0; i < preCount; i++) nob_cmd_append(&cmd, pre[i]);
-    nob_cmd_append(&cmd, program, "-p",
-                   "--model", EnvOr("MONOLITH_CLASSIFIER_MODEL", "fable"),
-                   "--fallback-model", EnvOr("MONOLITH_CLASSIFIER_FALLBACK", "opus"),
-                   "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
-                   "--output-format", "json", "--json-schema", ANSWER_SCHEMA,
-                   "--system-prompt-file", promptFile);
+    for (int i = 0; i < tool->preCount; i++) nob_cmd_append(&cmd, tool->pre[i]);
+    if (tool->ai->runner) {
+        if (!WriteSchema(schema)) { Fail(c, "cannot write %s", schema); goto done; }
+        AiClassifyArgs(tool->ai, &args, program, tool->model, promptFile, schema);
+        AiServersOff(tool->ai, &args, program);
+        if (args.failed) { Fail(c, "out of memory"); goto done; }
+        for (size_t i = 0; i < args.count; i++) nob_cmd_append(&cmd, args.items[i]);
+        if (tool->model && *tool->model) c->model = PlainAscii(tool->model, strlen(tool->model));
+    } else {
+        nob_cmd_append(&cmd, program, "-p",
+                       "--model", EnvOr("MONOLITH_CLASSIFIER_MODEL", "fable"),
+                       "--fallback-model", EnvOr("MONOLITH_CLASSIFIER_FALLBACK", "opus"),
+                       "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+                       "--output-format", "json", "--json-schema", ANSWER_SCHEMA,
+                       "--system-prompt-file", promptFile);
+    }
     if (!nob_cmd_run(&cmd, .async = &procs, .stdin_path = in, .stdout_path = out, .stderr_path = err) || procs.count != 1) {
         Fail(c, "could not start %s", program);
         goto done;
@@ -519,9 +600,11 @@ static unsigned char Run(Classifier *c, const char *const *pre, int preCount, co
 done:
     nob_cmd_free(cmd);
     nob_da_free(procs);
+    AiArgsFree(&args);
     free(in);
     free(out);
     free(err);
+    free(schema);
     return result;
 }
 
@@ -543,11 +626,11 @@ static void Reset(Classifier *c)
     c->timeout = end && *end == 0 && timeout > 0.0 ? timeout : DEFAULT_TIMEOUT;
 }
 
-unsigned char ClassifierStart(Classifier *c, const ClassifierQuery *q, const char *dir, const char *const *pre,
-                              int preCount, const char *program, const char *promptFile)
+unsigned char ClassifierStart(Classifier *c, const ClassifierQuery *q, const char *dir, const ClassifierTool *tool)
 {
     ClassifierFree(c);
     Reset(c);
+    c->ai = tool->ai;
     if (!(c->dir = MS_StrDup(dir))) { Fail(c, "out of memory"); return 1; }
     gamePid = getpid();
     nob_set_log_handler(NobLog);
@@ -556,16 +639,17 @@ unsigned char ClassifierStart(Classifier *c, const ClassifierQuery *q, const cha
     if (!in) Fail(c, "out of memory");
     else if (!written) Fail(c, "cannot write %s", in);
     free(in);
-    return written ? Run(c, pre, preCount, program, promptFile) : 1;
+    return written ? Run(c, tool) : 1;
 }
 
-unsigned char ClassifierRestart(Classifier *c, const char *const *pre, int preCount, const char *program, const char *promptFile)
+unsigned char ClassifierRestart(Classifier *c, const ClassifierTool *tool)
 {
     if (!c->done || !c->dir) return 1;
     Reset(c);
+    c->ai = tool->ai;
     gamePid = getpid();
     nob_set_log_handler(NobLog);
-    return Run(c, pre, preCount, program, promptFile);
+    return Run(c, tool);
 }
 
 unsigned char ClassifierPoll(Classifier *c)

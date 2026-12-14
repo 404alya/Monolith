@@ -47,7 +47,11 @@ monolith/
 ├── compile_commands.json        # clangd's compilation database, written by ./build.sh (gitignored; CONTRIBUTING.md, Editor setup)
 ├── README.md, CONTRIBUTING.md, LICENSE (MIT)
 ├── TODOs                        # the maintainer's bug and task list (build/tools/todo; CONTRIBUTING.md, Bugs and tasks)
-├── CLAUDE.md                    # Claude Code: guard rails, hard rules, index of skills (always loaded)
+├── AGENTS.md                    # the rules of every AI session: guard rails, hard rules, index of skills (always loaded)
+├── CLAUDE.md                    # Claude Code: imports AGENTS.md, plus what only its sessions need
+├── prompts/<program>/           # the other AI programs: what only their sessions need (docs/ai-programs.md)
+├── .opencode/, .codex/          # their settings and the adapters to the guard, build/run-sh.o
+├── .agents/skills               # link to .claude/skills
 ├── .claude/TODOs                # the AI's bug and task list: what Claude Code sessions found or deferred (build/tools/ai-todo)
 ├── .claude/skills/<topic>/      # Claude Code: workflows and lessons (map-request, engine-code, ...), loaded per task
 ├── .claude/commands/            # Claude Code: slash commands (/task-prompt, /simple-task-prompt)
@@ -253,7 +257,7 @@ How requests travel from the editor to Claude Code (the queue on disk, the coord
 - **Map format:** boxes are axis-aligned unless turned with `rot` (any rotation about their centre), with per-face 0–1 UVs (textures stretch); models are static (no animation or skins); instances are rebuilt on every reload; code changes and `shadow.size` need a restart (or the panel's renderer restart).
 - **Models:** picking hits triangles, collision uses AABBs; `noGpu` loads import model files on the CPU only to check them (bounds and `origin` shifts are final only in GPU loads); FBX / DAE references aren't followed for hot reload or export; the AO volume ignores models.
 - **Interactive input** (clicks, drags, typing, paste, Esc, the panel, camera freezing) is tested only by hand.
-- **Launcher** is Linux only (the view-only build has none); workspace moves and closing are i3 / sway only. In copied build folders `requests/` and Claude Code's working directory are the executable's folder (no sources, no `CLAUDE.md`).
+- **Launcher** is Linux only (the view-only build has none); workspace moves and closing are i3 / sway only. In copied build folders `requests/` and Claude Code's working directory are the executable's folder (no sources, no `AGENTS.md`).
 - **Request flow:** coordinator mode: a bundle stays queued when the coordinator can't start (the HUD says why; the next submit tries again), and the prompt box closes. Per-request mode: a failed launch keeps the bundle and the text; Enter again writes a second bundle (trash the stale one). The coordinator itself has only been tested through the stub; its HUD can't show other editor runs' requests. A terminal process exiting early (kitty `--single-instance`, wezterm mux) is reported, not a failure; closing then needs the i3 / sway mark.
 - **Upstream R3D** builds are compile-checked only.
 - **Ideas:** decals (`r3d_decal.h`); height-dependent fog for hazy outdoor views; shadow cascades and cheaper fog lookups (`.claude/skills/benchmarking/measurements.md`).
@@ -340,11 +344,14 @@ The repo's small programs are C11 on the vendored nob.h, one file each, like the
 | `tools/stub-coordinator.sh` | `tools/stub-coordinator.c` | `build/tools/stub-coordinator` | `MONOLITH_CLAUDE` in `test-coordinator` |
 | (new) | `tools/stub-classifier.c` | `build/tools/stub-classifier` | `MONOLITH_CLASSIFIER` in launcher tests and the leak check |
 | `tools/test-coordinator.sh` | `tools/test-coordinator.c` | `build/tools/test-coordinator` | `engine-code`, `large-engine-work`, `CONTRIBUTING.md` |
-| `tools/leakcheck.sh` | `tools/leakcheck.c` | `build/tools/leakcheck` | every code change (`CLAUDE.md`, `leak-check`) |
+| `tools/leakcheck.sh` | `tools/leakcheck.c` | `build/tools/leakcheck` | every code change (`AGENTS.md`, `leak-check`) |
 | `tools/bench-export-ab.sh` | `tools/bench-export-ab.c` | `build/tools/bench-export-ab` | `benchmarking` |
 | (new) | `tools/web-shot.c` ([code/web-shot.md](code/web-shot.md)) | `build/tools/web-shot` | checks of a web export (`./build.sh --web`); the only program that starts a browser |
 | `tools/old-monolith.sh` | `tools/old-monolith.c` (its `rm` / `rmdir` / `unlink` stand-ins that only log are the same binary, called by those names) | `build/tools/old-monolith` | `migrate-map` |
-| (new) | `tools/run-sh.c` | `build/run-sh.o` | the `PreToolUse` hook in `.claude/settings.json`: every shell command of a Claude session |
+| (new) | `tools/run-sh.c` | `build/run-sh.o` | every shell command of an AI session: the hooks in `.claude/settings.json` and `.codex/hooks.json`, the plugin in `.opencode/plugins/` |
+| (new) | `tools/ai-prompt.c` ([code/ai-prompt.md](code/ai-prompt.md)) | `build/tools/ai-prompt` | the start hooks in `.codex/hooks.json` |
+| (new) | `tools/stub-model.c` ([code/stub-model.md](code/stub-model.md)) | `build/tools/stub-model` | `test-guards`, and tests of the AI programs by hand |
+| (new) | `tools/test-guards.c` ([code/test-guards.md](code/test-guards.md)) | `build/tools/test-guards` | after a change to an adapter, a prompt or the guard, and after an update of OpenCode or Codex |
 | (new) | `tools/library.c` (links the vendored SQLite, sqlite-vec and llama.cpp: [code/library.md](code/library.md); rebuilds itself through `./build.sh --tools library`, `ToolInitBuilt`) | `build/tools/library` | request sessions choosing a model (`docs/model-library.md` §9), building the catalog, the leak check, `./build.sh test library` |
 
 **Call sites:** `tools/<name>.sh [args]` becomes `build/tools/<name> [args]`; `examples/build.sh [mode]` becomes `./build.sh examples [mode]`; `tests/unit/<name>_test.sh` becomes `./build.sh test <name>`; `MONOLITH_TERMINAL=tools/stub-terminal.sh` becomes `MONOLITH_TERMINAL=build/tools/stub-terminal`, `MONOLITH_CLAUDE=tools/stub-coordinator.sh` becomes `MONOLITH_CLAUDE=build/tools/stub-coordinator`. Output text, modes, arguments, environment variables, exit codes and files written are those of the scripts; only a message's `<name>.sh:` prefix and the usage text name the program instead.

@@ -968,6 +968,90 @@ static void TestGioHint(void)
     free(saved), free(stand), free(found), free(missing);
 }
 
+// `--hook codex` (both builds): stdout must be `want` exactly
+static void HookCodex(const char *name, const char *input, const char *want)
+{
+    const char *bins[] = {gPlain, gSan};
+    for (size_t b = 0; b < 2; b++) {
+        char *argv[] = {(char *)bins[b], "--hook", "codex", NULL};
+        Result r = Run(argv, gRoot, input);
+        Expect(r.code == 0 && strcmp(r.out.s, want) == 0, "hook codex [%s] %s: exit %d\n     got:  %s\n     want: %s\n     err: %s",
+               b ? "san" : "plain", name, r.code, r.out.s, want, r.err.s);
+        ResultFree(&r);
+    }
+}
+
+// Codex's form: its rewrite needs permissionDecision "allow"; everything else is as without the word.
+static void TestHookCodex(void)
+{
+    char *w = Wrapped("ls src");
+    char *in = Sprintf("{\"cwd\":\"%s\",\"permission_mode\":\"bypassPermissions\",\"model\":\"m\",\"tool_name\":\"Bash\","
+                       "\"tool_input\":{\"command\":\"ls src\"}}", gRoot);
+    char *want = Sprintf("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\","
+                         "\"updatedInput\":{\"command\":%s}}}\n", w);
+    HookCodex("allowed", in, want);
+    free(in), free(want), free(w);
+
+    // a mode that asks: no answer, so Codex's own approval still runs ("allow" would skip it)
+    in = Sprintf("{\"cwd\":\"%s\",\"permission_mode\":\"default\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls src\"}}", gRoot);
+    HookCodex("a mode that asks", in, "");
+    free(in);
+
+    in = Sprintf("{\"cwd\":\"%s\",\"permission_mode\":\"bypassPermissions\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"xdotool version\"}}", gRoot);
+    const char *bins[] = {gPlain, gSan};
+    for (size_t b = 0; b < 2; b++) {
+        char *argv[] = {(char *)bins[b], "--hook", "codex", NULL};
+        Result r = Run(argv, gRoot, in);
+        Expect(r.code == 0 && strstr(r.out.s, "\"permissionDecision\":\"deny\"") && strstr(r.out.s, "run-sh: refused: never touch the screen: xdotool"),
+               "hook codex refused: exit %d, %s", r.code, r.out.s);
+        ResultFree(&r);
+    }
+    free(in);
+    HookCodex("another tool", "{\"tool_name\":\"apply_patch\",\"tool_input\":{\"command\":\"*** Begin Patch\"}}", "");
+}
+
+// MONOLITH_GUARD_PROOF: a line per decided command, also when the answer is empty; a line that can't be
+// written blocks the call
+static void TestProof(void)
+{
+    const char *bins[] = {gPlain, gSan};
+    for (size_t b = 0; b < 2; b++) {
+        char *path = Sprintf("%s/proof-%zu", gScratch, b);
+        unlink(path);
+        setenv("MONOLITH_GUARD_PROOF", path, 1);
+        const char *commands[][2] = { { "bypassPermissions", "printf 'a\\\\n'\\n\\tls" }, { "default", "ls" }, { "bypassPermissions", "xdotool version" } };
+        for (size_t i = 0; i < 3; i++) {
+            char *in = Sprintf("{\"cwd\":\"%s\",\"permission_mode\":\"%s\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"%s\"}}",
+                               gRoot, commands[i][0], commands[i][1]);
+            char *argv[] = {(char *)bins[b], "--hook", i ? NULL : "codex", NULL};
+            Result r = Run(argv, gRoot, in);
+            Expect(r.code == 0, "proof: exit %d: %s", r.code, r.err.s);
+            ResultFree(&r);
+            free(in);
+        }
+        char text[512] = "";
+        FILE *f = fopen(path, "rb");
+        if (f) {
+            size_t n = fread(text, 1, sizeof text - 1, f);
+            text[n] = 0;
+            fclose(f);
+        }
+        const char *want = "allowed\tprintf 'a\\\\n'\\n\\tls\nallowed\tls\nrefused\txdotool version\n";
+        Expect(strcmp(text, want) == 0, "proof file: got\n%s     want\n%s", text, want);
+        unlink(path);
+        free(path);
+
+        setenv("MONOLITH_GUARD_PROOF", "/tmp/no-such-folder/proof", 1);
+        char *in = Sprintf("{\"cwd\":\"%s\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}", gRoot);
+        char *argv[] = {(char *)bins[b], "--hook", NULL};
+        Result r = Run(argv, gRoot, in);
+        Expect(r.code == 2 && r.out.n == 0, "proof that can't be written: exit %d, '%s'", r.code, r.out.s);
+        ResultFree(&r);
+        free(in);
+    }
+    unsetenv("MONOLITH_GUARD_PROOF");
+}
+
 // #endregion
 
 int main(int argc, char **argv)
@@ -985,6 +1069,7 @@ int main(int argc, char **argv)
     char *state = Sprintf("%s/state", gOut);
     setenv("RUN_SH_DIR", state, 1);
     free(state);
+    unsetenv("MONOLITH_GUARD_PROOF");     // (a session with a proof file may run this test)
     gScratch = Sprintf("/tmp/claude-%u/run-sh-test", (unsigned)getuid());
     MkdirP(gScratch);
     char *link = Sprintf("%s/link-to-repo", gScratch);
@@ -1010,6 +1095,8 @@ int main(int argc, char **argv)
     TestPassThrough();
     TestBenchLock();
     TestHook();
+    TestHookCodex();
+    TestProof();
     TestLog();
     TestGioHint();
     printf("run_sh_test: -c, lock, hook, log, gio hint: %d passed, %d failed\n", gPassed - passedBefore,

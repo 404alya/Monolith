@@ -19,6 +19,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [groupspanel.md](groupspanel.md) | `src/groupspanel.c`: the groups panel (F6) |
 | [keyhints.md](keyhints.md) | `src/keytable.c`, `src/keyhints.c`: the one key table (panel, strip, [../keys.md](../keys.md)), the context, the HUD's key-hint strip |
 | [varview.md](varview.md) | `src/varview.c`: the editor's view of a map's variations (Y, ALT+Y, SHIFT+O, the HUD line, the overlay) |
+| [aiprogram.md](aiprogram.md) | `src/aiprogram.c`: the table of AI programs (`MONOLITH_AI`): argument lists, reading their output, prompt files |
 | [classifier.md](classifier.md) | `src/classifier.c`: the AI classifier that picks a request's model |
 | [input.md](input.md) | `src/input.c`: the keyboard / mouse shim and input scripts |
 | [ui.md](ui.md) | `src/ui.c`: fonts, the atlas, shapes and text layout of the editor UI |
@@ -44,9 +45,15 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [leakcheck.md](leakcheck.md) | `tools/leakcheck.c`: the leak check: what it runs, how leaks are classified |
 | [tool.md](tool.md) | `tools/tool.h`: what every tool shares |
 | [request-queue.md](request-queue.md) | `tools/request-queue.c`: the request queue on disk |
+| [request-runner.md](request-runner.md) | `tools/request-runner.c`: runs the queue for every AI program but Claude Code |
+| [agentproc.md](agentproc.md) | `tools/agentproc.h`: one session of an AI program: start, read, resume, stop |
+| [stub-agent.md](stub-agent.md) | `tools/stub-agent.c`: a fake AI program |
 | [test-coordinator.md](test-coordinator.md) | `tools/test-coordinator.c`: end-to-end test of the request queue |
 | [stub-coordinator.md](stub-coordinator.md) | `tools/stub-coordinator.c`: a fake request coordinator |
 | [stub-classifier.md](stub-classifier.md) | `tools/stub-classifier.c`: a fake AI classifier |
+| [stub-model.md](stub-model.md) | `tools/stub-model.c`: a stand-in for an AI model, answering from a script |
+| [test-guards.md](test-guards.md) | `tools/test-guards.c`: the guard and the prompts of OpenCode and Codex, checked with the real programs |
+| [ai-prompt.md](ai-prompt.md) | `tools/ai-prompt.c`: prints an AI program's own prompt |
 | [stub-terminal.md](stub-terminal.md) | `tools/stub-terminal.c`: a fake terminal |
 | [profile.md](profile.md) | `tools/profile.c`: CPU profile of a monolith run |
 | [bench-export-ab.md](bench-export-ab.md) | `tools/bench-export-ab.c`: A/B benchmark of two exports |

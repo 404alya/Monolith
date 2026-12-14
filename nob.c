@@ -1157,17 +1157,22 @@ static const char *gR3dDir;  // $R3D_DIR, default <root>/submodules/r3d, used as
 // written. The plain build doesn't build these (./build.sh is unchanged); after one ./build.sh --tools each
 // program rebuilds itself when its source changed (ToolRebuildSelf in tools/tool.h).
 static const char *TOOLS[] = {
-    "run-sh",            // every shell command of a Claude session goes through it: guard rails (CLAUDE.md)
+    "run-sh",            // every shell command of an AI session goes through it: guard rails (AGENTS.md)
     "todo",              // the developer's task list, TODOs
     "ai-todo",           // the AI's task list, .claude/TODOs
     "stub-terminal",     // MONOLITH_TERMINAL stand-in for launcher tests: no window
     "request-queue",     // the request queue on disk, run by the coordinator session
+    "request-runner",    // runs the queue for every AI program but Claude Code (docs/ai-programs.md)
+    "stub-agent",        // an AI program stand-in: answers in either program's output format, no model
     "stub-coordinator",  // MONOLITH_CLAUDE stand-in: the coordinator's scheduling rules without Claude
     "stub-classifier",   // MONOLITH_CLASSIFIER stand-in: the AI classifier's answers without Claude
+    "stub-model",        // an AI model stand-in: an OpenAI-compatible server that answers from a script
     "test-coordinator",  // end-to-end test of the queue and the coordinator launch
-    "leakcheck",         // every main code path under LeakSanitizer (CLAUDE.md: after every code change)
+    "leakcheck",         // every main code path under LeakSanitizer (AGENTS.md: after every code change)
     "bench-export-ab",   // interleaved A/B benchmark pairs of two exports
     "old-monolith",      // builds monolith as it was at an older commit (the migrate-map skill)
+    "test-guards",       // the AI programs' adapters to the guard and their prompts, against stub-model
+    "ai-prompt",         // prints an AI program's own prompt (prompts/<program>/), for its start hook
     "web-shot",          // a web export's viewpoint in a headless browser, as a PNG with the page's log
     "library",           // the model catalog library/library.db: ingest, embed, search (docs/model-library.md).
                          // The only program that links vendored libraries (SQLite, sqlite-vec, llama.cpp):
@@ -1313,6 +1318,15 @@ static const UnitTest UNIT_TESTS[] = {
         .name = "msg",
         .sources = (const char *[]){"tests/unit/msg_test.c", NULL},
         .includes = (const char *[]){"src", NULL},
+    },
+    {
+        // the table of AI programs (src/aiprogram.c, tests/unit/aiprogram_test.c; docs/code/aiprogram.md): every
+        // argument list, recorded output of the programs, prompt files, the JSON reader. No AI program runs.
+        // Plain C on libc: needs no ./build.sh first.
+        .name = "aiprogram",
+        .sources = (const char *[]){"tests/unit/aiprogram_test.c", "src/aiprogram.c", NULL},
+        .includes = (const char *[]){"src", NULL},
+        .args = (const char *[]){"{out}", NULL},
     },
     {
         // the editor's key table (src/keytable.c, tests/unit/keytable_test.c; docs/code/keyhints.md): sections,
@@ -1793,14 +1807,14 @@ static int BuildWindows(int argc, char **argv)
                    "-DR3D_BUILD_TYPE_NAME=\"Release\"",
                    nob_temp_sprintf("-I%s/runtime", gRoot), "-DMS_PATCHED_R3D", "-DMONOLITH_EDITOR");
     // The Windows build is the view-only editor (MONOLITH_EDITING 0, src/common.h): the launcher and its AI
-    // classifier (POSIX, Linux only) are left out; launcher.h gives the stubs it links against.
+    // classifier (POSIX, Linux only) are left out, with their table of AI programs (aiprogram.c); launcher.h gives the stubs it links against.
     Nob_Cmd sources = {0};
     AppendGlob(&sources, nob_temp_sprintf("%s/src/*.c", gRoot));
     size_t kept = 0;
     for (size_t k = 0; k < sources.count; k++) {
         const char *base = strrchr(sources.items[k], '/');
         base = base ? base + 1 : sources.items[k];
-        if (strcmp(base, "launcher.c") != 0 && strcmp(base, "classifier.c") != 0) sources.items[kept++] = sources.items[k];
+        if (strcmp(base, "launcher.c") != 0 && strcmp(base, "classifier.c") != 0 && strcmp(base, "aiprogram.c") != 0) sources.items[kept++] = sources.items[k];
     }
     sources.count = kept;
     AppendGlob(&sources, nob_temp_sprintf("%s/runtime/*.c", gRoot));
@@ -2406,6 +2420,22 @@ static void ToolCommand(Nob_Cmd *cmd, const char *source, const char *binary)
                    "-O1", "-o", binary, source);
 }
 
+// The files several programs in tools/ include (a program names them in its TOOL_SHARED, tools/tool.h): is one
+// that this source includes newer than its binary?
+static bool SharedNewer(const char *source, const char *binary)
+{
+    static const char *const SHARED[] = { "src/aiprogram.c", "src/aiprogram.h", "tools/agentproc.h" };
+    Nob_String_Builder text = {0};
+    bool newer = false;
+    if (nob_read_entire_file(source, &text)) {
+        nob_sb_append_null(&text);
+        for (size_t i = 0; i < NOB_ARRAY_LEN(SHARED); i++)
+            newer = newer || (strstr(text.items, SHARED[i]) && NewerThan(nob_temp_sprintf("%s/%s", gRoot, SHARED[i]), binary));
+    }
+    nob_sb_free(text);
+    return newer;
+}
+
 // ./build.sh --tools [name...]: builds every program in TOOLS (or only the ones named) that is missing or
 // older than its source, tools/tool.h or nob.h; a second run compiles nothing. Each compile goes through
 // RunTimed into a temporary file that is then renamed over the binary, so a program started at the same
@@ -2448,7 +2478,7 @@ static int BuildTools(int argc, char **argv)
         }
         // up to date: the binary exists and nothing it is built from is newer
         if (IsRegularFile(binary) && !NewerThan(source, binary) && !NewerThan(header, binary) &&
-            !NewerThan(nobH, binary)) {
+            !NewerThan(nobH, binary) && !SharedNewer(source, binary)) {
             continue;
         }
         // the compile, into <binary>.tmp.<pid>, then renamed into place

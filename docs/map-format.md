@@ -11,7 +11,7 @@ Everything inside a map package: the folder layout, the design brief (`MAP.md`) 
 ```
 maps/<name>/
 ├── <name>.map     geometry, models, materials, lights, environment, spawn, viewpoints (format 3)
-├── MAP.md         the design brief: the map's style and rules (Claude reads it first on every request)
+├── MAP.md         the design brief: the map's style and rules (read first on every request)
 ├── shaders/       surface shaders the map's materials use (e.g. maps/monolith/shaders/concrete.glsl)
 ├── models/        model files (+ the .bin / textures a .gltf names), each with a <file>.asset.md sidecar
 ├── textures/      textures (PNG, JPG; HDR panoramas for the sky)
@@ -30,9 +30,9 @@ maps/<name>/
 
 Free-form Markdown with these sections (the `--new-map` template has them): *Style and mood*, *Scale and walkability* (player, steps, headroom, typical dimensions, routes that must stay walkable), *Materials and palette* (each material and what it is for, colours, how dark or bright albedos may be), *Lighting and atmosphere* (sun, sky, fog, lights, and why), *Rules for new content* (boxes or models, how models are restyled, polygon and texture budgets), *Groups and landmarks*. Examples: `maps/monolith/MAP.md` (brutalist, boxes only, one procedural concrete shader), `maps/pine_forest/MAP.md` (stylised low-poly, models restyled to a flat palette).
 
-The brief is what keeps a map consistent: every request on the map is carried out in its style, and Claude updates it when a request adds a landmark, a group or a material.
+The brief is what keeps a map consistent: every request on the map is carried out in its style, and it is updated when a request adds a landmark, a group or a material.
 
-- **New maps.** `monolith --new-map <name>` creates `maps/<name>/` (an argument with a `/` creates the package in that folder instead, e.g. a scratch draft): a 200 × 200 m ground slab (group `ground`), the plain grey `"default"` material, the built-in environment written out as `env` lines (daylight), a `spawn`, two viewpoints, empty `shaders/ models/ textures/`, an empty `ASSETS.md`, the package `.gitignore` and a `MAP.md` **template** with placeholders, and makes the folder a git repository with one commit (`Create <name> with monolith --new-map`; without git, without a git identity, or in a folder inside another repository's work tree that doesn't ignore it, the package is still created, with one warning line saying what to run). Fill in the brief yourself, or send a first request that describes the map ("a foggy pine forest at dusk", "a neon market street at night, wet asphalt, stalls on both sides"): Claude writes the brief from it and then builds to it. In Claude Code, `/new-map <name> <description>` does both first steps at once: it runs `--new-map`, writes the brief from the description and sets the `env` lines and the `"default"` material (the ground) to match, without building any geometry; `/new-map <name>` alone is the same as `--new-map`.
+- **New maps.** `monolith --new-map <name>` creates `maps/<name>/` (an argument with a `/` creates the package in that folder instead, e.g. a scratch draft): a 200 × 200 m ground slab (group `ground`), the plain grey `"default"` material, the built-in environment written out as `env` lines (daylight), a `spawn`, two viewpoints, empty `shaders/ models/ textures/`, an empty `ASSETS.md`, the package `.gitignore` and a `MAP.md` **template** with placeholders, and makes the folder a git repository with one commit (`Create <name> with monolith --new-map`; without git, without a git identity, or in a folder inside another repository's work tree that doesn't ignore it, the package is still created, with one warning line saying what to run). Fill in the brief yourself, or send a first request that describes the map ("a foggy pine forest at dusk", "a neon market street at night, wet asphalt, stalls on both sides"): the session writes the brief from it and then builds to it. In an AI session in this repository, `/new-map <name> <description>` does both first steps at once: it runs `--new-map`, writes the brief from the description and sets the `env` lines and the `"default"` material (the ground) to match, without building any geometry; `/new-map <name>` alone is the same as `--new-map`.
 
 ### 1.3 Format versions
 
@@ -41,10 +41,10 @@ The current map format is **3**, and it is the only one monolith reads. Every ma
 **An older map** is refused when it loads, with a message that names the map and the way out:
 
 ```
-maps/old/old.map:1: map format 2 is older than this monolith (3): run /migrate-map maps/old/old.map in Claude Code (docs/map-format.md §1.3)
+maps/old/old.map:1: map format 2 is older than this monolith (3): run /migrate-map maps/old/old.map … (docs/map-format.md §1.3)
 ```
 
-To bring it to the current format, run `/migrate-map <package>` (or the `.map` file) in Claude Code in this repository. The migration rewrites the map one format step at a time and proves each step against a build of the last monolith that read the old format: the box list, the scene dump and shots from every viewpoint must come out identical. If that old build can't be made, or any proof fails, it refuses and leaves the map untouched. On success it keeps the original next to the new file as `<name>.map.v<N>` (N: the old format), which you can remove once you no longer need it.
+To bring it to the current format, run `/migrate-map <package>` (or the `.map` file) in an AI session in this repository. The migration rewrites the map one format step at a time and proves each step against a build of the last monolith that read the old format: the box list, the scene dump and shots from every viewpoint must come out identical. If that old build can't be made, or any proof fails, it refuses and leaves the map untouched. On success it keeps the original next to the new file as `<name>.map.v<N>` (N: the old format), which you can remove once you no longer need it.
 
 **A newer map** (`map format N is newer than this monolith (3): update monolith`) was written for a later monolith: update monolith.
 
@@ -379,7 +379,7 @@ Splitting a map changes nothing it shows: the same lines in one file and split o
 
 ### 2.11 Notes: text for whoever edits the map
 
-A `note` line puts a text at a point in the world that only the editor shows: what a spot is for, what is still missing, a rule for one corner of the map. It is for whoever edits the map (people and Claude reading the `.map`), never part of the game.
+A `note` line puts a text at a point in the world that only the editor shows: what a spot is for, what is still missing, a rule for one corner of the map. It is for whoever edits the map (people and AI sessions reading the `.map`), never part of the game.
 
 ```
 note "door to the cellar goes here" 12 1.5 -4

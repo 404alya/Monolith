@@ -1,0 +1,6 @@
+# Codex's settings for this repo (docs/ai-programs.md). They load once the project is trusted.
+
+[features]
+# No terminal for commands: text typed into an open shell (write_stdin) doesn't pass the hook in hooks.json,
+# so a command could get around the guard
+unified_exec_tty = false
