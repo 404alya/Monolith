@@ -74,6 +74,7 @@ uniform bool uSunEnabled;
 uniform bool uSunMinMax;                        //< uShadowDirMinMaxTex is valid
 uniform mat4 uSunFarViewProj;                   //< local patch 50: the sun's far map (uSunFar.w >= 0)
 uniform vec4 uSunFar;                           //< depth bias, slope bias, softness (uv), layer (-1: none)
+uniform float uSunFarFogDist;                   //< local patch 51: no sun shadow past it (the fog hides it)
 
 // Local patch 26: without SSR this pass also does compose.frag's work (scene = radiance +
 // specular): it reads the two targets (emission and the lights pass) and writes the scene

@@ -2835,6 +2835,20 @@ static const r3d_light_data_t* deferred_sun(void)
     return NULL;
 }
 
+// Local patch 51: the eye distance past which the distance fog leaves less than 1/1024 of a surface
+// (fog.frag's FogFactor, the same distance), so the ambient pass skips the sun's shadow there
+static float sun_far_fog_dist(void)
+{
+    const R3D_EnvFog* fog = &R3D.environment.fog;
+    const float ln1024 = 6.931472f;
+    switch (fog->mode) {
+    case R3D_FOG_LINEAR: return fog->end - (fog->end - fog->start) / 1024.0f;
+    case R3D_FOG_EXP2: return fog->density > 0.0f ? sqrtf(ln1024) / fog->density : FLT_MAX;
+    case R3D_FOG_EXP: return fog->density > 0.0f ? ln1024 / fog->density : FLT_MAX;
+    default: return FLT_MAX;
+    }
+}
+
 void pass_deferred_lights(void)
 {
     /* --- Setup OpenGL pipeline --- */
@@ -2974,6 +2988,7 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
             ? (Vector4){ sun->farDepthBias, sun->farSlopeBias, sun->farSoftness, (float)sun->farLayer }
             : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
         if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
+        if (far) R3D_SHADER_SET_FLOAT(deferred.ambient, uSunFarFogDist, sun_far_fog_dist());
     }
 
     R3D_RENDER_SCREEN();

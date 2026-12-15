@@ -1179,6 +1179,7 @@ typedef struct {
   r3d_shader_uniform_int_t uSunMinMax;
   r3d_shader_uniform_mat4_t uSunFarViewProj; //< local patch 50: the sun's far map
   r3d_shader_uniform_vec4_t uSunFar;
+  r3d_shader_uniform_float_t uSunFarFogDist; //< local patch 51
   r3d_shader_uniform_sampler_t uRadianceTex; //< local patch 26: compose fused
   r3d_shader_uniform_sampler_t uSpecularTex;
   r3d_shader_uniform_int_t uCompose;

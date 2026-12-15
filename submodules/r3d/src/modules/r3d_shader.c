@@ -1562,6 +1562,7 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
     GET_LOCATION(ambient, uSunMinMax);
     GET_LOCATION(ambient, uSunFarViewProj);     // local patch 50
     GET_LOCATION(ambient, uSunFar);
+    GET_LOCATION(ambient, uSunFarFogDist);      // local patch 51
 
     // Local patch 26: compose fused
     SET_SAMPLER(ambient, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_RADIANCE);

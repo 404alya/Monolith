@@ -5776,3 +5776,115 @@ The app side (`runtime/monolith_scene.c`): `SunPushFar` (the content bounds, a s
 Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_light.h`, `src/modules/r3d_light.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `shaders/deferred/ambient.frag`, `shaders/include/wrap/light.glsl`.
 
 **Verification** (desktop, see the bench line for the GPU). `./build.sh`, `./build.sh examples` zero warnings; `check_r3d_shaders.py` (GL and `--es`) every shader ok. Far off (`shadow_far = off`): every viewpoint of caravan-game (8), hysteria-whitespace (12), monolith (7) and pine_forest (5), 32 shots, 0 changed pixels against the build before; `--dump-boxes` identical on all four. Far on: hysteria-whitespace 0 px (nothing past 75 m), pine_forest ≤ 240 px of 1 level, caravan-game 258–8579 px, monolith 0–92083 px (the far buildings' window recesses and rocks get shadows; most changed pixels are 1–2 levels of bloom and SSIL spreading them; 50528 pixels darker and 10 lighter by more than 3 on monolith view 7, as the crossfade can only darken). `--reload-test` monolith and caravan-game view 3: identical. A live edit (`--edit-script`, a 80 m wall moved 12 m) redraws the far map. Bench (GTX 1660 Ti, driver 620.85.02, i5-10400F; `--bench --headless --bench-still --bench-frames 150`, ultra, far off against on, 3 interleaved pairs, screening): the `ambient` pass +0.011 ms on caravan-game views 2, 4 (+2.8 %) and +0.020 ms on monolith views 3, 7 (+3.9 %), the same sign in every pair; GPU total and frame time within noise. Memory: one more directional layer (32 MB at ultra's M = 4096). Not run: `--win` (no MinGW here), `--web`; the `Restamp` stamping path (the script runs took the full-upload path).
+
+## Patch 51: no sun shadow where the distance fog hides the surface (2026-12-16)
+
+**Symptom.** On an Intel HD 5500 (Mesa 25.2.8, 1366 × 768, low) patch 50 cost the `ambient` pass +0.52 ms (+7.7 %) over 8 viewpoints of pine_forest (5 of its own, 3 added 120–250 m out), up to +0.88 ms (+15 %) at the far ones, for 1–2 levels of change: its `fog.mode exp2`, `fog.density 0.022` leaves 1/1024 of a surface at 119 m.
+
+**Cause.** The far map is read wherever `fadeDist > 0.75 range`, also where the fog pass then covers the surface completely.
+
+**Fix.** `src/r3d_draw.c`: `sun_far_fog_dist()`, the eye distance past which the distance fog (fog.frag's `FogFactor` of the same distance) leaves less than 1/1024 of the surface (linear: `end - (end - start) / 1024`; exp2: `sqrt(ln 1024) / density`; exp: `ln 1024 / density`; off: `FLT_MAX`), set as `uSunFarFogDist` with the far map (`src/modules/r3d_shader.h/.c`, `shaders/deferred/ambient.frag`). `shaders/include/wrap/light.glsl`: in `L_SampleShadowDir` under `L_SUN_FAR`, with a far map, past 75 % of the range and past that distance the shadow is 1 with no lookup. Without a far map nothing changes. Two versions that were slower on the HD 5500 (the ambient shader is SIMD8 with 5:18 spills there): returning the near path instead (past the range it still samples the last cascade before its fade makes it 1: ambient +0.2 ms at the far views against patch 50) and computing the fog factor in the shader (the `uFog` reads were +4 memory sends per pixel, +50 instructions: again slower than patch 50). The uniform compare is +8 instructions, no sends.
+
+Files: `src/r3d_draw.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `shaders/deferred/ambient.frag`, `shaders/include/wrap/light.glsl`.
+
+```diff
+diff --git a/shaders/deferred/ambient.frag b/shaders/deferred/ambient.frag
+index f54e24a..0cf8a9a 100644
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -74,6 +74,7 @@ uniform bool uSunEnabled;
+ uniform bool uSunMinMax;                        //< uShadowDirMinMaxTex is valid
+ uniform mat4 uSunFarViewProj;                   //< local patch 50: the sun's far map (uSunFar.w >= 0)
+ uniform vec4 uSunFar;                           //< depth bias, slope bias, softness (uv), layer (-1: none)
++uniform float uSunFarFogDist;                   //< local patch 51: no sun shadow past it (the fog hides it)
+ 
+ // Local patch 26: without SSR this pass also does compose.frag's work (scene = radiance +
+ // specular): it reads the two targets (emission and the lights pass) and writes the scene
+diff --git a/shaders/include/wrap/light.glsl b/shaders/include/wrap/light.glsl
+index 33c23ec..db412a0 100644
+--- a/shaders/include/wrap/light.glsl
++++ b/shaders/include/wrap/light.glsl
+@@ -356,7 +356,8 @@ float L_SampleShadowDirNear(Light light, vec3 Pws, float fadeDist, float eyeDist
+ 
+ #ifdef L_SUN_FAR
+ // Local patch 50: the sun's far map at Pws (the includer declares uSunFarViewProj and uSunFar: depth
+-// bias, slope bias, PCF radius in uv units, layer), faded out over its own edge, without the opacity
++// bias, slope bias, PCF radius in uv units, layer; patch 51: uSunFarFogDist), faded out over its own
++// edge, without the opacity
+ float L_SampleShadowFar(vec3 Pws, float NoL, mat2 diskRot)
+ {
+     vec4 Pls = uSunFarViewProj * vec4(Pws, 1.0);
+@@ -379,9 +380,13 @@ float L_SampleShadowFar(vec3 Pws, float NoL, mat2 diskRot)
+ // over the same band, so it alone shadows past the range. The fade d is the near shadow's distance fade
+ // (L_ShadowDirFade): near = 1 - d e o (1 - s), so near - (1 - d)(1 - far) = mix(far, 1 - e o (1 - s), d),
+ // the crossfade of the edge-faded near shadow and the far one. Past the range the near lookups are skipped.
++// Past uSunFarFogDist (local patch 51: the distance fog leaves less than 1/1024 of the surface there, so no
++// shadow can show) it is 1 without a lookup: the near path past the range still samples the last cascade
++// before its fade makes it 1, which cost more than the far map.
+ float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
+ {
+ #ifdef L_SUN_FAR
++    if (uSunFar.w >= 0.0 && fadeDist > light.range * 0.75 && eyeDist > uSunFarFogDist) return 1.0;
+     if (uSunFar.w >= 0.0 && fadeDist > light.range * 0.75)
+     {
+         float d = smoothstep(light.range, light.range * 0.75, fadeDist);
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 6e97aed..4184a58 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -1562,6 +1562,7 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
+     GET_LOCATION(ambient, uSunMinMax);
+     GET_LOCATION(ambient, uSunFarViewProj);     // local patch 50
+     GET_LOCATION(ambient, uSunFar);
++    GET_LOCATION(ambient, uSunFarFogDist);      // local patch 51
+ 
+     // Local patch 26: compose fused
+     SET_SAMPLER(ambient, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_RADIANCE);
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index 3afc944..c4b36f1 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -1179,6 +1179,7 @@ typedef struct {
+   r3d_shader_uniform_int_t uSunMinMax;
+   r3d_shader_uniform_mat4_t uSunFarViewProj; //< local patch 50: the sun's far map
+   r3d_shader_uniform_vec4_t uSunFar;
++  r3d_shader_uniform_float_t uSunFarFogDist; //< local patch 51
+   r3d_shader_uniform_sampler_t uRadianceTex; //< local patch 26: compose fused
+   r3d_shader_uniform_sampler_t uSpecularTex;
+   r3d_shader_uniform_int_t uCompose;
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index df2999e..4565a4d 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -2835,6 +2835,20 @@ static const r3d_light_data_t* deferred_sun(void)
+     return NULL;
+ }
+ 
++// Local patch 51: the eye distance past which the distance fog leaves less than 1/1024 of a surface
++// (fog.frag's FogFactor, the same distance), so the ambient pass skips the sun's shadow there
++static float sun_far_fog_dist(void)
++{
++    const R3D_EnvFog* fog = &R3D.environment.fog;
++    const float ln1024 = 6.931472f;
++    switch (fog->mode) {
++    case R3D_FOG_LINEAR: return fog->end - (fog->end - fog->start) / 1024.0f;
++    case R3D_FOG_EXP2: return fog->density > 0.0f ? sqrtf(ln1024) / fog->density : FLT_MAX;
++    case R3D_FOG_EXP: return fog->density > 0.0f ? ln1024 / fog->density : FLT_MAX;
++    default: return FLT_MAX;
++    }
++}
++
+ void pass_deferred_lights(void)
+ {
+     /* --- Setup OpenGL pipeline --- */
+@@ -2974,6 +2988,7 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
+             ? (Vector4){ sun->farDepthBias, sun->farSlopeBias, sun->farSoftness, (float)sun->farLayer }
+             : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
+         if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
++        if (far) R3D_SHADER_SET_FLOAT(deferred.ambient, uSunFarFogDist, sun_far_fog_dist());
+     }
+ 
+     R3D_RENDER_SCREEN();
+```
+
+**Verification** (laptop: Intel HD Graphics 5500 (BDW GT2), Mesa 25.2.8, i5-5300U, on mains). `./build.sh` zero warnings; the ambient shader compiles on Mesa with no GL errors (`INTEL_DEBUG=fs`: 3436 → 3444 instructions, sends and spills unchanged). Shots against patch 50 (1600 × 900): hysteria-whitespace, 12 viewpoints × low and ultra, 0 changed pixels; pine_forest's 5 viewpoints plus 3 at 120–250 m, variations base and winter × low and ultra, 0 to 217 pixels changed by 1–2 levels, one pixel at a tree tip against the sky by 7 (low, view 5); blizzard 0. Bench (`--bench --headless`, full runs, 1366 × 768 headless build, `preset = low`, pine_forest with the 3 far viewpoints, 3 interleaved pairs against patch 50), ambient pass, paired medians: far views −0.19 / −0.58 / −0.92 ms (−2.7 / −8.1 / −15.1 %, the same sign in every pair), the map's own 5 views within ±0.2 ms; all views −0.27 ms (−3.6 %); frame time within the noise (±1 ms between pairs). Not run: `check_r3d_shaders.py` (no glslangValidator on this machine), `--win` (no MinGW), `--web` (no Emscripten), maps/monolith (not on this machine).

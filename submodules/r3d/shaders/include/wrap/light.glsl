@@ -356,7 +356,8 @@ float L_SampleShadowDirNear(Light light, vec3 Pws, float fadeDist, float eyeDist
 
 #ifdef L_SUN_FAR
 // Local patch 50: the sun's far map at Pws (the includer declares uSunFarViewProj and uSunFar: depth
-// bias, slope bias, PCF radius in uv units, layer), faded out over its own edge, without the opacity
+// bias, slope bias, PCF radius in uv units, layer; patch 51: uSunFarFogDist), faded out over its own
+// edge, without the opacity
 float L_SampleShadowFar(vec3 Pws, float NoL, mat2 diskRot)
 {
     vec4 Pls = uSunFarViewProj * vec4(Pws, 1.0);
@@ -379,9 +380,13 @@ float L_SampleShadowFar(vec3 Pws, float NoL, mat2 diskRot)
 // over the same band, so it alone shadows past the range. The fade d is the near shadow's distance fade
 // (L_ShadowDirFade): near = 1 - d e o (1 - s), so near - (1 - d)(1 - far) = mix(far, 1 - e o (1 - s), d),
 // the crossfade of the edge-faded near shadow and the far one. Past the range the near lookups are skipped.
+// Past uSunFarFogDist (local patch 51: the distance fog leaves less than 1/1024 of the surface there, so no
+// shadow can show) it is 1 without a lookup: the near path past the range still samples the last cascade
+// before its fade makes it 1, which cost more than the far map.
 float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
 {
 #ifdef L_SUN_FAR
+    if (uSunFar.w >= 0.0 && fadeDist > light.range * 0.75 && eyeDist > uSunFarFogDist) return 1.0;
     if (uSunFar.w >= 0.0 && fadeDist > light.range * 0.75)
     {
         float d = smoothstep(light.range, light.range * 0.75, fadeDist);
