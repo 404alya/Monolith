@@ -461,6 +461,7 @@ Everything AI did here ran only on Claude Code. The developer wanted almost ever
 - **Codex's sandbox was given up for requests:** it has no GPU devices, so `--shot` fails, and `gio trash` can't move files across its mounts. What it would have stopped, a file deleted or written outside the repo by Codex's own patch tool, the runner sees afterwards and stops.
 - **`write_stdin` was the hole nobody had listed:** text typed into an open shell never reaches a hook. Terminals for commands are off, so a shell has no input.
 - **Tested against a stand-in model** (`tools/stub-model.c`), which costs nothing and answers the same way each time. With an unknown model name Codex offers other tools than with its real models ("code mode"), so tests use both.
+- **Round 2 (2026-12-15): helper agents through one tool.** The programs start, continue and isolate subagents in different ways, so `build/tools/agent-run` does it the same way for all but Claude Code, which keeps its Agent tool. Workers outlive the shell command that starts them but not the session: one supervisor per session watches the session's process. The skills say *what* ("start a subagent in its own worktree"), each program's prompt *how*. Commands and agents keep one copy in `.claude/`.
 - **Left out:** Gemini CLI (replaced by `agy`, whose hook lets a command through when the hook fails; Gemini models work through OpenCode), several programs at once, the model library's embedding model.
 
 ## The instruction files

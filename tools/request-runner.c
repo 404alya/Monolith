@@ -468,82 +468,10 @@ static void Done(Request *r)
 
 // #region Starting a session
 
-// Codex skips a hook the developer hasn't trusted, without a word, and its shell commands then run unguarded.
-// So before every session it is asked for the hooks it would run here (`codex app-server`, hooks/list; no
-// model is called). true: the project's own guard is among them, enabled and trusted.
-static bool CodexTrusted(void)
-{
-    const char *folder = nob_temp_sprintf("%s/.coordinator", gDir);
-    const char *out = nob_temp_sprintf("%s/codex-hooks.jsonl", folder), *err = nob_temp_sprintf("%s/codex-hooks.err", folder);
-    // a worktree's hooks are the main checkout's
-    Nob_Cmd git = {0};
-    Nob_String_Builder common = {0};
-    nob_cmd_append(&git, "git", "-C", gToolRoot, "rev-parse", "--path-format=absolute", "--git-common-dir");
-    ToolCapture(&git, &common, (ToolIo){.err = "/dev/null"});
-    nob_cmd_free(git);
-    nob_sb_append_null(&common);
-    char *end = strstr(common.items, "/.git\n");
-    if (end) *end = 0;
-
-    // it leaves without an answer when its stdin ends: keep the pipe open until the answer is there
-    int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0) return false;
-    Nob_String_Builder ask = {0};
-    nob_sb_append_cstr(&ask, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"monolith\",\"version\":\"1\"}}}\n"
-                             "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"hooks/list\",\"params\":{\"cwds\":[\"");
-    for (const char *p = gToolRoot; *p; p++) {
-        if (*p == '"' || *p == '\\') nob_da_append(&ask, '\\');
-        nob_da_append(&ask, *p);
-    }
-    nob_sb_append_cstr(&ask, "\"]}}\n");
-    AiArgs args = {0};
-    AiArg(&args, gProgramPath);
-    AiArg(&args, "app-server");
-    AgentProc proc = {0};
-    bool ok = write(fds[1], ask.items, ask.count) == (ssize_t)ask.count && AgentProcStart(&proc, &args, gToolRoot, fds[0], out, err);
-    bool trusted = false, answered = false;
-    for (double start = AgentClock(); ok && !answered && AgentClock() - start < 20; ) {
-        bool ended = AgentProcEnded(&proc);
-        char *text = Text(proc.files[0]);
-        for (char *line = text, *next; (next = strchr(line, '\n')); line = next) {
-            *next++ = 0;
-            const char *id = AiJsonMember(line, "id"), *data = AiJsonMember(AiJsonMember(line, "result"), "data");
-            if (!id || atoi(id) != 2) continue;
-            answered = true;
-            for (const char *folderOf; (folderOf = AiJsonElement(&data)); ) {
-                const char *hooks = AiJsonMember(folderOf, "hooks");
-                for (const char *h; (h = AiJsonElement(&hooks)); ) {
-                    char *source = AiJsonString(AiJsonMember(h, "sourcePath")), *command = AiJsonString(AiJsonMember(h, "command"));
-                    const char *enabled = AiJsonMember(h, "enabled");
-                    bool ours = source && (strcmp(source, nob_temp_sprintf("%s/.codex/hooks.json", gToolRoot)) == 0 ||
-                                           strcmp(source, nob_temp_sprintf("%s/.codex/hooks.json", common.items)) == 0);
-                    trusted = trusted || (ours && command && strstr(command, "run-sh.o") && strstr(command, "--hook codex") &&
-                                          AiJsonIs(AiJsonMember(h, "eventName"), "preToolUse") && enabled &&
-                                          strncmp(enabled, "true", 4) == 0 && AiJsonIs(AiJsonMember(h, "trustStatus"), "trusted"));
-                    free(command);
-                    free(source);
-                }
-            }
-        }
-        free(text);
-        if (ended) break;
-        nanosleep(&(struct timespec){0, 50 * 1000000L}, NULL);
-    }
-    close(fds[0]);
-    close(fds[1]);
-    AgentProcStop(&proc);
-    while (!AgentProcEnded(&proc)) nanosleep(&(struct timespec){0, 20 * 1000000L}, NULL);
-    AgentProcFree(&proc);
-    AiArgsFree(&args);
-    nob_sb_free(ask);
-    nob_sb_free(common);
-    return trusted;
-}
-
 // May a session start now? When not, says what the developer has to do, and nothing starts until `resume`.
 static bool GuardReady(void)
 {
-    if (strcmp(gProgram->name, "codex") != 0 || CodexTrusted()) return true;
+    if (strcmp(gProgram->name, "codex") != 0 || AgentCodexTrusted(gProgramPath, gToolRoot, nob_temp_sprintf("%s/.coordinator", gDir))) return true;
     Hold("Codex doesn't run monolith's guard here yet. Open `codex` in the repo once, trust the project, then type /hooks "
          "and trust monolith's hooks. Then type `resume` here.", "Codex doesn't run monolith's guard yet: the request terminal says what to do");
     return false;

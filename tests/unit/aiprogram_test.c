@@ -114,6 +114,10 @@ static void TestArgs(const AiProgram *cl, const AiProgram *oc, const AiProgram *
     ExpectArgs("codex request, its own model", &a, "/b/codex|exec|--json|-s|danger-full-access|" CX_ALONE "|-");
     AiRequestArgs(cx, &a, "/b/codex", "m", "id-1");
     ExpectArgs("codex request, resumed", &a, "/b/codex|exec|--json|-s|danger-full-access|" CX_ALONE "|-m|m|resume|id-1|-");
+    AiReadOnlyArgs(oc, &a, "/b/opencode", "p/m", NULL);
+    ExpectArgs("opencode reader", &a, "/b/opencode|run|--standalone|--format|json|--auto|--agent|readonly|--model|p/m");
+    AiReadOnlyArgs(cx, &a, "/b/codex", NULL, "id-1");
+    ExpectArgs("codex reader, resumed", &a, "/b/codex|exec|--json|-s|read-only|" CX_ALONE "|resume|id-1|-");
 
     AiInteractiveArgs(oc, &a, "opencode", NULL, "do it");
     ExpectArgs("opencode interactive, its own model", &a, "opencode|mini|--standalone|--prompt|do it");
@@ -132,6 +136,9 @@ static void TestArgs(const AiProgram *cl, const AiProgram *oc, const AiProgram *
 
     AiRequestArgs(cl, &a, "claude", NULL, NULL);
     Expect("claude has no request form here", a.failed);
+    AiArgsFree(&a);
+    AiReadOnlyArgs(cl, &a, "claude", NULL, NULL);
+    Expect("claude has no reader form here", a.failed);
     AiArgsFree(&a);
     AiInteractiveArgs(cl, &a, "claude", NULL, "x");
     Expect("claude has no interactive form here", a.failed);

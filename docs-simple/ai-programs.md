@@ -47,6 +47,8 @@ Sending requests works as always. The terminal shows a small program instead of 
 | `cancel 2` | cancel request 2 |
 | `pause`, `resume` | stop starting new requests, go on |
 
+Helper agents and the commands (`/task-prompt` and the others) work with every program.
+
 If the login fails or your credit runs out, the queue stops and the terminal says why. Fix it, then type `resume`.
 
 Local models (Ollama, LM Studio) should work through OpenCode, but nobody has tested them yet.

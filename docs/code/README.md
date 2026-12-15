@@ -46,6 +46,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [tool.md](tool.md) | `tools/tool.h`: what every tool shares |
 | [request-queue.md](request-queue.md) | `tools/request-queue.c`: the request queue on disk |
 | [request-runner.md](request-runner.md) | `tools/request-runner.c`: runs the queue for every AI program but Claude Code |
+| [agent-run.md](agent-run.md) | `tools/agent-run.c`: helper agents for OpenCode and Codex sessions: start, wait, resume, stop; and its test `tools/test-agent-run.c` |
 | [agentproc.md](agentproc.md) | `tools/agentproc.h`: one session of an AI program: start, read, resume, stop |
 | [stub-agent.md](stub-agent.md) | `tools/stub-agent.c`: a fake AI program |
 | [test-coordinator.md](test-coordinator.md) | `tools/test-coordinator.c`: end-to-end test of the request queue |

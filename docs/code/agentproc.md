@@ -1,16 +1,18 @@
 # `tools/agentproc.h`: one session of an AI program
 
-`tools/agentproc.h` starts, reads, resumes and stops one session of an AI program that runs without a person. It is header-only, used by [`request-runner`](request-runner.md), on `tool.h` and the table of programs (`src/aiprogram.h`).
+`tools/agentproc.h` starts, reads, resumes and stops one session of an AI program that runs without a person. It is header-only, used by [`request-runner`](request-runner.md) and [`agent-run`](agent-run.md), on `tool.h` and the table of programs (`src/aiprogram.h`).
 
 ## Use
 
 ```c
-AgentSession s = { .program = program, .path = file, .folder = folder, .dir = root, .model = "" };
+AgentSession s = { .program = program, .path = file, .folder = folder, .dir = root, .model = "", .readOnly = false };
 AgentStart(&s, prompt);             // a new session; again later: the next turn of the same one
 while (!AgentPoll(&s)) ...;         // a few times a second; true: ended, and all its output is read
 s.report.reply, s.report.error, s.fault, s.proc.status
 AgentSessionFree(&s);
 ```
+
+`readOnly` starts a helper that may only read (`AiReadOnlyArgs`, [aiprogram.md](aiprogram.md)) instead of a request session.
 
 `AgentProc` below it is one process of any kind (the runner's checks use it): `AgentProcStart`, `AgentProcEnded`, `AgentProcStop`. Nothing here waits.
 
@@ -51,3 +53,7 @@ A process group and `PR_SET_PDEATHSIG` reach only the program itself. A shell it
 - it ends when nothing below it is left, with the program's exit status.
 
 What a session asks another service to start (a D-Bus daemon, `gvfsd-trash`) isn't below it and stays.
+
+## Codex and its hook
+
+`AgentCodexTrusted(program, dir, folder)` asks Codex (`codex app-server`, `hooks/list`; no model is called) whether monolith's guard hook would run in `dir`: listed, enabled and `trusted`, from `.codex/hooks.json` of the repo, of `dir` or of the main checkout (Codex gives a worktree the main checkout's project hooks). Its answer goes to `<folder>/codex-hooks.jsonl`. The runner and `agent-run` ask before every turn of a Codex session.

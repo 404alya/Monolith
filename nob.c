@@ -1163,6 +1163,7 @@ static const char *TOOLS[] = {
     "stub-terminal",     // MONOLITH_TERMINAL stand-in for launcher tests: no window
     "request-queue",     // the request queue on disk, run by the coordinator session
     "request-runner",    // runs the queue for every AI program but Claude Code (docs/ai-programs.md)
+    "agent-run",         // helper agents for an OpenCode or Codex session: start, wait, resume, stop
     "stub-agent",        // an AI program stand-in: answers in either program's output format, no model
     "stub-coordinator",  // MONOLITH_CLAUDE stand-in: the coordinator's scheduling rules without Claude
     "stub-classifier",   // MONOLITH_CLASSIFIER stand-in: the AI classifier's answers without Claude
@@ -1172,6 +1173,7 @@ static const char *TOOLS[] = {
     "bench-export-ab",   // interleaved A/B benchmark pairs of two exports
     "old-monolith",      // builds monolith as it was at an older commit (the migrate-map skill)
     "test-guards",       // the AI programs' adapters to the guard and their prompts, against stub-model
+    "test-agent-run",    // agent-run's helpers on stub-agent: start, wait, resume, stop, limits, the session's end
     "ai-prompt",         // prints an AI program's own prompt (prompts/<program>/), for its start hook
     "web-shot",          // a web export's viewpoint in a headless browser, as a PNG with the page's log
     "library",           // the model catalog library/library.db: ingest, embed, search (docs/model-library.md).

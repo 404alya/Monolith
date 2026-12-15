@@ -30,9 +30,9 @@ const AiProgram AI_PROGRAMS[] = {
     { .name = "claude", .title = "Claude Code", .command = "claude", .home = ".local/bin/claude",
       .pathEnv = "MONOLITH_CLAUDE", .tierModels = { "haiku", "sonnet", "opus" }, .runner = false },
     { .name = "opencode", .title = "OpenCode", .command = "opencode", .home = ".opencode/bin/opencode",
-      .pathEnv = "MONOLITH_AI_PROGRAM", .runner = true },
+      .pathEnv = "MONOLITH_AI_PROGRAM", .runner = true, .sessionEnv = "OPENCODE_SESSION_ID" },
     { .name = "codex", .title = "Codex", .command = "codex", .home = ".local/bin/codex",
-      .pathEnv = "MONOLITH_AI_PROGRAM", .startsReported = true, .runner = true },
+      .pathEnv = "MONOLITH_AI_PROGRAM", .startsReported = true, .runner = true, .sessionEnv = "CODEX_THREAD_ID" },
 };
 const int AI_PROGRAM_COUNT = (int)(sizeof(AI_PROGRAMS) / sizeof(AI_PROGRAMS[0]));
 
@@ -157,25 +157,36 @@ static void CodexUnattended(AiArgs *a)
             "-c", "agents.enabled=false", "--disable", "goals", "-c", "web_search=\"disabled\"", "-c", "skills.bundled.enabled=false");
 }
 
-void AiRequestArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *session)
+static void RequestArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *session, bool readOnly)
 {
     bool named = model && *model;
     AiArg(a, path);
     if (AiIs(p, "opencode")) {
         // --standalone: a server of its own, with this environment and in this process group (the shared
         // background service has neither). The agent `request` is in .opencode/opencode.json.
-        AI_ARGS(a, "run", "--standalone", "--format", "json", "--auto", "--agent", "request");
+        AI_ARGS(a, "run", "--standalone", "--format", "json", "--auto", "--agent", readOnly ? "readonly" : "request");
         if (named) AI_ARGS(a, "--model", model);
         if (session) AI_ARGS(a, "--session", session);
     } else if (AiIs(p, "codex")) {
         // No sandbox of Codex's: inside it there is no GPU (--shot) and no `gio trash`
-        // (docs/ai-programs.md); the guard is the hook in .codex/hooks.json
-        AI_ARGS(a, "exec", "--json", "-s", "danger-full-access");
+        // (docs/ai-programs.md); the guard is the hook in .codex/hooks.json. A reader gets the sandbox: it
+        // writes nothing, and the hook runs all the same
+        AI_ARGS(a, "exec", "--json", "-s", readOnly ? "read-only" : "danger-full-access");
         CodexUnattended(a);
         if (named) AI_ARGS(a, "-m", model);
         if (session) AI_ARGS(a, "resume", session);
         AiArg(a, "-");
     } else a->failed = true;
+}
+
+void AiRequestArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *session)
+{
+    RequestArgs(p, a, path, model, session, false);
+}
+
+void AiReadOnlyArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *session)
+{
+    RequestArgs(p, a, path, model, session, true);
 }
 
 void AiInteractiveArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *prompt)

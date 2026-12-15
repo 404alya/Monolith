@@ -19,6 +19,8 @@ typedef struct {
                                 // and the program uses the one its own configuration sets
     bool startsReported;        // its output says when a shell command starts (false: only that one has ended)
     bool runner;                // its requests go through build/tools/request-runner (false: the coordinator)
+    const char *sessionEnv;     // set in the shells of its sessions, to the session's id (NULL: agent-run doesn't
+                                // serve it: Claude Code has subagents of its own)
 } AiProgram;
 
 extern const AiProgram AI_PROGRAMS[];
@@ -47,6 +49,11 @@ void AiArgsFree(AiArgs *a);
 // one JSON object per line (AiReadLine). model NULL or "": none is passed. session: the id to go on with, or
 // NULL for a new one. Run it in the repo root. Not for claude (its requests run under the coordinator).
 void AiRequestArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *session);
+
+// The same for a helper that may only read (agent-run --read-only): OpenCode's agent `readonly` (read, glob,
+// grep, skill; no shell, no edit), Codex's own sandbox `-s read-only`. a->failed for a program that can't
+// enforce it.
+void AiReadOnlyArgs(const AiProgram *p, AiArgs *a, const char *path, const char *model, const char *session);
 
 // Turns off every MCP server in Codex's own configuration for this command line (from any function above or
 // below): they come from the developer's settings, and an unattended session calls them without asking. Runs

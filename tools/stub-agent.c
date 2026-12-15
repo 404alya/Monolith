@@ -163,27 +163,36 @@ int main(int argc, char **argv)
         Nob_String_Builder sb = {0};
         nob_sb_append_cstr(&sb, "run:");
         for (int i = 1; i < argc; i++) nob_sb_appendf(&sb, " %s", argv[i]);
-        nob_sb_appendf(&sb, " | AI_AGENT=%s OPENCODE_DISABLE_CLAUDE_CODE=%s proof=%s free=%s | %s\n", ToolEnv("AI_AGENT", "-"),
+        nob_sb_appendf(&sb, " | AI_AGENT=%s OPENCODE_DISABLE_CLAUDE_CODE=%s proof=%s free=%s worker=%s | %s\n", ToolEnv("AI_AGENT", "-"),
                        ToolEnv("OPENCODE_DISABLE_CLAUDE_CODE", "-"), getenv("MONOLITH_GUARD_PROOF") ? "yes" : "no",
-                       getenv("OPENCODE_DISABLE_FREE_MODELS") ? "off" : "on", Escaped(in.items));
+                       getenv("OPENCODE_DISABLE_FREE_MODELS") ? "off" : "on", ToolEnv("MONOLITH_AGENT_RUN_WORKER", "-"), Escaped(in.items));
         nob_sb_append_null(&sb);
         Append(log, sb.items);
         nob_sb_free(sb);
     }
 
+    // the start prompt: "Your bundle is <requests folder>/<id>/ (request.md, ..."; else a helper's brief (agent-run)
+    char *end = session ? NULL : strstr(in.items, "/ (request.md");
     if (session) gId = strdup(session + strlen("stub-"));
-    else {
-        // the start prompt: "Your bundle is <requests folder>/<id>/ (request.md, ..."
-        char *end = strstr(in.items, "/ (request.md");
-        if (!end) ToolDie(1, "the prompt names no bundle");
+    else if (end) {
         *end = 0;
         gId = strdup(strrchr(in.items, '/') + 1);
         *end = '/';
+    } else gId = strdup(nob_temp_sprintf("brief-%ld", (long)getpid()));
+    bool brief = strncmp(gId, "brief-", 6) == 0;
+    char *json = NULL, *prompt = NULL, *map = NULL, *package = NULL;
+    if (brief) {
+        // a helper: its markers are in the brief or the message, its files go into the folder it runs in
+        gBundle = getcwd(NULL, 0);
+        prompt = strdup(in.items);
+        json = strdup("");
+    } else {
+        gBundle = strdup(nob_temp_sprintf("%s/%s", gRequests, gId));
+        json = ReadAll(nob_temp_sprintf("%s/request.json", gBundle));
+        prompt = AiJsonString(AiJsonMember(json, "prompt"));
+        map = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "path"));
+        package = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "package"));
     }
-    gBundle = strdup(nob_temp_sprintf("%s/%s", gRequests, gId));
-    char *json = ReadAll(nob_temp_sprintf("%s/request.json", gBundle));
-    char *prompt = AiJsonString(AiJsonMember(json, "prompt")), *map = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "path"));
-    char *package = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "package"));
     if (!prompt) prompt = strdup("");
     const char *result = strdup(nob_temp_sprintf("%s/result.md", gBundle));
 #define HAS(marker) (strstr(prompt, marker) != NULL)
@@ -271,6 +280,39 @@ int main(int argc, char **argv)
         sleep(30);
     }
     if (HAS("[noresult]")) { SayReply("I had a good look around."); return 0; }
+    if (brief) {
+        if (HAS("[fail]")) {    // the program's own error
+            if (gCodex) printf("{\"type\":\"turn.failed\",\"error\":{\"message\":\"stub: it went wrong\"}}\n");
+            else printf("{\"type\":\"error\",\"sessionID\":\"stub-%s\",\"error\":{\"type\":\"unknown\",\"message\":\"stub: it went wrong\"}}\n", gId);
+            return 1;
+        }
+        Nob_String_Builder reply = {0};
+        size_t line = strcspn(in.items, "\n");
+        nob_sb_appendf(&reply, "Stub helper %s %s: %.*s\n\nin %s, \033[31mred", gId, session ? "resumed" : "done", (int)(line > 200 ? 200 : line),
+                       in.items, gBundle);
+        if (HAS("[start]")) {   // a helper that tries to start one of its own
+            const char *file = nob_temp_sprintf("%s/stub-brief.txt", gBundle);
+            Write(file, "a helper's helper\n");
+            AskGuard(nob_temp_sprintf("build/tools/agent-run start %s", file));
+            // (again without the variable that marks a helper: its supervisor above it still does)
+            Nob_Cmd cmd = {0};
+            for (int i = 0; i < 2; i++) {
+                if (i == 1) unsetenv("MONOLITH_AGENT_RUN_WORKER");
+                cmd.count = 0;
+                nob_cmd_append(&cmd, nob_temp_sprintf("%s/build/tools/agent-run", gToolRoot), "start", file);
+                Nob_String_Builder out = {0};
+                int status = ToolCapture(&cmd, &out, (ToolIo){.errToOut = true});
+                nob_sb_append_null(&out);
+                nob_sb_appendf(&reply, "\nagent-run start: status %d: %s", status, out.items);
+                nob_sb_free(out);
+            }
+            nob_cmd_free(cmd);
+        }
+        nob_sb_append_null(&reply);
+        SayReply(reply.items);
+        nob_sb_free(reply);
+        return 0;
+    }
 
     Nob_String_Builder text = {0};
     nob_sb_appendf(&text, "Stub agent: %s done\n\nIts last prompt: %s\n", gId, session ? in.items : "the start");

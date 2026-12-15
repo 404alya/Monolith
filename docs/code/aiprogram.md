@@ -17,6 +17,7 @@ Claude Code's command lines are not here: they stay in `launcher.c` and `classif
 | `tierModels` | the models of the fast, default and heavy tier without `MONOLITH_MODEL_*`. Only `claude` has some; the others use the model of their own configuration |
 | `startsReported` | its output says when a shell command starts (Codex); OpenCode only reports one that has ended |
 | `runner` | its requests go through `build/tools/request-runner` instead of a coordinator session |
+| `sessionEnv` | the variable the program sets in its sessions' shells, to the session's id (`OPENCODE_SESSION_ID`, `CODEX_THREAD_ID`): how [`agent-run`](agent-run.md) finds the calling session. NULL for `claude` |
 
 `AiCurrent()` is the program `MONOLITH_AI` names: `claude` when unset or empty, NULL for a name that isn't in the table.
 
@@ -27,6 +28,7 @@ Claude Code's command lines are not here: they stay in `launcher.c` and `classif
 | Function | For | OpenCode | Codex |
 |---|---|---|---|
 | `AiRequestArgs` | one request without a person; prompt on stdin, events on stdout | `run --standalone --format json --auto --agent request` | `exec --json -s danger-full-access` + the limits below |
+| `AiReadOnlyArgs` | the same for a helper that may only read ([agent-run.md](agent-run.md)) | `… --agent readonly` (read, glob, grep, skill) | `exec --json -s read-only` + the limits below |
 | `AiInteractiveArgs` | a session in a terminal | `mini --standalone --prompt …` | `-s workspace-write -a on-request` |
 | `AiClassifyArgs` | the classifier: one answer, no tools | `run … --agent classify --title classify` | `exec --json --ephemeral -s read-only` + the limits, no shell tool, the prompt as the model's instructions, `--output-schema` |
 

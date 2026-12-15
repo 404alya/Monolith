@@ -25,6 +25,17 @@
         { "action": "shell", "resource": "*/build/run-sh.o -c *", "effect": "allow" }
       ]
     },
+    "readonly": {
+      "mode": "primary",
+      "description": "A helper that only reads: no shell, no edits",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "skill", "resource": "*", "effect": "allow" }
+      ]
+    },
     "classify": {
       "mode": "primary",
       "description": "Picks the tier of a request; text only",

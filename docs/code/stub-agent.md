@@ -1,6 +1,6 @@
 # `tools/stub-agent.c`: an AI program without an AI
 
-`build/tools/stub-agent` stands in for `opencode` or `codex` in tests of the [request runner](request-runner.md): `MONOLITH_AI_PROGRAM=build/tools/stub-agent`. No model, no network, no window. Built by `./build.sh --tools stub-agent`.
+`build/tools/stub-agent` stands in for `opencode` or `codex` in tests of the [request runner](request-runner.md) and of [`agent-run`](agent-run.md): `MONOLITH_AI_PROGRAM=build/tools/stub-agent`. No model, no network, no window. Built by `./build.sh --tools stub-agent`.
 
 | Arguments | It plays |
 |---|---|
@@ -29,4 +29,6 @@ It finds the bundle in the prompt on stdin, has one harmless command allowed by 
 | `[unproved]` | reports a command the guard never saw (it doesn't run it) |
 | `[delete]`, `[outside]` | reports a file deleted, or changed outside the repo (it touches none) |
 
-While `<requests>/stub-logged-out` exists, every run ends with a login error. `MONOLITH_STUB_AGENT_LOG=<file>` gets a line per run: its arguments, the environment a session is given, and the prompt.
+**A helper's brief** (a prompt that names no bundle, from `agent-run`): its markers are in the brief or the message, its files go into the folder it runs in, and it replies `Stub helper brief-<pid> done: <first line of the prompt>` (`resumed:` on a later turn) with an escape sequence in it. `[die]`, `[hang]`, `[quiet]`, `[unproved]` work as above; `[fail]` ends with the program's own error; `[start]` runs `agent-run start` itself and adds its status and output to the reply.
+
+While `<requests>/stub-logged-out` exists, every run ends with a login error. `MONOLITH_STUB_AGENT_LOG=<file>` gets a line per run: its arguments, the environment a session is given (`worker=` is `MONOLITH_AGENT_RUN_WORKER`), and the prompt.

@@ -175,3 +175,19 @@ Task prompt: `/tmp/monolith-task-prompts/2026-12-14_any-ai-model.md`. Plan: the 
 | **Total** | **158–255 min** | **~125 min (14:08–16:13)** | |
 
 Why it was off: checking the programs was the great unknown and went fast, because the stand-in model answers in a second and every question became one small script. The phases after the streams ran beside each other. What was missing in the estimate: the fixes after the verifier (10 findings, 2 of them serious), as in every round with one.
+
+## 2026-12-15: AI work on almost any AI model, round 2 (`agent-run`, commands, the estimator)
+
+Plan: the lead (pull and rebase, design of `agent-run`, wording of the skills, commands and prompts, merge, docs), stream D (`agent-run`, its test, a scripted round per program), one verifier, stream D again for the fixes.
+
+| Phase | Estimated | Measured (clock, from file times) | Tool waits in it |
+|---|---|---|---|
+| Pull, rebase, rebuild; reading; Codex reinstalled (the scratch folder was gone after a restart); brief for D, worktree | 6–9 min | ~3 min (08:50–08:53) | rebuild after the R3D changes ~1 min |
+| Stream D | 20–35 min | ~25 min (08:53–~09:18) | its test ~30 s; scripted rounds of both programs |
+| Merge D, wording, prompts, docs | 6–9 min + 10–15 min docs | ~4 min (09:18–09:22), the wording partly beside D | builds |
+| Verifier | 10–15 min | ~18 min (09:23–~09:41), with checks of Claude Code's estimator and worktree agents beside it | |
+| Fixes of the verifier's findings | not estimated | ~14 min (09:41–09:55) | `test-agent-run` ~1 min, real runs |
+| Final tree: builds, tests, shots, leak check | 25–40 min | ~45 min (09:58–10:43): unit tests 15 min, leak check 9 min, `test-coordinator` twice (the first run failed because the lead edited this file meanwhile, which the queue rightly saw as a code change) | |
+| **Total** | **77–123 min** | **~115 min (08:50–10:45)** | |
+
+Why it was off: one stream of ~1500 lines in ~25 min fits the agent-stream row. The fixes after the verifier again took about as long as the verifier itself (2 serious findings of 9); the final checks are most of the round.

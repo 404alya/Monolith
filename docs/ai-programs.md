@@ -43,6 +43,8 @@ Every shell command goes through `build/run-sh.o` ([code/run-sh.md](code/run-sh.
 
 **What request sessions don't get:** subagents, web search, the account's connected apps and plugins, and the MCP servers of your own configuration. Sessions you start by hand keep your MCP servers.
 
+**Helper agents** (`build/tools/agent-run`) are sessions of the same program with the same guard, prompts and proof file. A helper can't start helpers, at most 4 run at once, and they end with the session that started them. `--read-only` helpers run in OpenCode's agent `readonly` (read, search, skills only) or in Codex's read-only sandbox. Codex doesn't report a read-only helper's shell commands, so the proof file can't be checked there; the sandbox and the trust check still hold.
+
 ## 3. What was checked
 
 `build/tools/test-guards` ([code/test-guards.md](code/test-guards.md)) repeats the checks of the guard and the prompts; run it after an update of OpenCode or Codex. The first check, by hand:
@@ -124,7 +126,8 @@ The address above is Ollama's; LM Studio's is `http://localhost:1234/v1`. Then u
 - The terminal shows the request runner, not a session: type `status`, `pause`, `resume`, `stop`, `cancel <n>`, or the answer to a question.
 - The runner checks a result before it counts as done: the map must load and have no new flickering faces, a code change must build without warnings. The model gets one try to fix a fault.
 - A session ends after 60 minutes, or 10 without any output.
-- Work with several agents isn't supported yet: the skills and commands for it are used with Claude Code, and the other programs do their work in one session.
+- Helper agents (rounds with several agents, the `time-estimator`) run through `build/tools/agent-run` ([code/agent-run.md](code/agent-run.md)) instead of Claude Code's Agent tool. Each program's prompt has the table of its commands.
+- The commands `/task-prompt`, `/simple-task-prompt` and `/finish-task` stay in `.claude/commands/` (`.opencode/commands` is a link to it). When the developer types one, the session reads its file; it isn't confirmed that OpenCode's own interface expands them.
 - No switch to a second account at a usage limit: the queue stops, says why, and goes on after `resume`.
 
 ## 6. Models tried

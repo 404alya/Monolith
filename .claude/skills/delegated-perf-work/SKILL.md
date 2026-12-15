@@ -12,12 +12,12 @@ still follows the `benchmarking` skill; every change still follows its own skill
 
 ## 1. Who does what
 
-| Job | Model, effort | Notes |
+| Job | Model tier, effort | Notes |
 |---|---|---|
-| Read the code: how the thing is built, cost per pixel / per draw, which passes draw it | Haiku, high | read-only, no monolith runs |
-| Distance sweep, on/off, cost floor, A/B | Haiku, medium | the GPU job: **one at a time**, never next to another bench or shot run |
-| Mechanical change (reorder, flag, map key) with a pixel proof | Haiku, high | give the exact edit in the brief |
-| Design-heavy change (a bake, a new code path, R3D) | Sonnet, high (or the main session) | the main session writes the design first |
+| Read the code: how the thing is built, cost per pixel / per draw, which passes draw it | fast, high | read-only, no monolith runs |
+| Distance sweep, on/off, cost floor, A/B | fast, medium | the GPU job: **one at a time**, never next to another bench or shot run |
+| Mechanical change (reorder, flag, map key) with a pixel proof | fast, high | give the exact edit in the brief |
+| Design-heavy change (a bake, a new code path, R3D) | default, high (or the main session) | the main session writes the design first |
 
 Run the code reader and a GPU job in parallel; never two GPU jobs. Full runs take ~4 min each, so
 a 6-run A/B is ~25 min: launch it in the background and keep working on non-GPU steps (docs, skill,

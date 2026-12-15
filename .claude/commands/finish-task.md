@@ -22,7 +22,7 @@ Run these and keep the output for the report:
 
 ## 3. Ask once
 
-Use AskUserQuestion with one question listing what you'd remove, grouped as:
+Ask the developer one question listing what you'd remove, grouped as:
 
 - **Local, done:** worktrees and branches you'd remove without further ado.
 - **On GitHub:** merged remote branches you'd delete (`git push origin --delete`). This changes the shared repo, so it always needs the developer's yes.

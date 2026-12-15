@@ -97,15 +97,16 @@ static inline void AgentKeep(char **argv, const char *dir, int in, int out, int 
         dup2(in, STDIN_FILENO);
         dup2(out, STDOUT_FILENO);
         dup2(err, STDERR_FILENO);
+        close_range(3, ~0U, 0);     // nothing else of its caller's: only its three streams
         if (chdir(dir) == 0) execv(argv[0], argv);
         fprintf(stderr, "%s: %s\n", argv[0], strerror(errno));
         _exit(127);
     }
     if (main < 0) _exit(126);
-    // the keeper holds no stream of the terminal or of the session
+    // the keeper holds no stream of the terminal or of the session, and no other descriptor of its caller's
     int null = open("/dev/null", O_RDWR);
     for (int fd = 0; null >= 0 && fd < 3; fd++) dup2(null, fd);
-    close(in);
+    close_range(3, ~0U, 0);
 
     int status = 0;
     bool ended = false, told = false;
@@ -265,6 +266,7 @@ typedef struct {
     const char *folder;         // holds <run>-prompt.txt, <run>-output.jsonl, <run>-errors.txt, <run>-guard.txt
     const char *dir;            // where it runs: the repo root, or a worktree of its own
     const char *model;          // "" or NULL: the program's own choice
+    bool readOnly;              // a helper that may only read (AiReadOnlyArgs)
     AgentProc proc;
     AiReport report;            // what the current run has said
     char *session;              // the id to resume, kept over the runs
@@ -320,7 +322,8 @@ static inline bool AgentStart(AgentSession *s, const char *prompt)
     s->proofPath = proof;
 
     AiArgs args = {0};
-    AiRequestArgs(s->program, &args, s->path, s->model, s->session);
+    if (s->readOnly) AiReadOnlyArgs(s->program, &args, s->path, s->model, s->session);
+    else AiRequestArgs(s->program, &args, s->path, s->model, s->session);
     AiServersOff(s->program, &args, s->path);
     // the session's environment; this program's own copy goes back to what it was
     setenv("AI_AGENT", "1", 1);
@@ -439,6 +442,87 @@ static inline bool AgentPoll(AgentSession *s)
     AgentReadProof(s);
     if (s->running) s->active = AgentClock();
     return ended;
+}
+
+// #endregion
+
+// #region Codex and its hook
+
+// Codex skips a hook the developer hasn't trusted, without a word, and its shell commands then run unguarded.
+// So before every session it is asked for the hooks it would run here (`codex app-server`, hooks/list; no
+// model is called). true: the project's own guard is among them, enabled and trusted. program: Codex's file;
+// dir: where the session runs (the repo root or a worktree); folder: gets the answer, codex-hooks.jsonl.
+static inline bool AgentCodexTrusted(const char *program, const char *dir, const char *folder)
+{
+    const char *out = nob_temp_sprintf("%s/codex-hooks.jsonl", folder), *err = nob_temp_sprintf("%s/codex-hooks.err", folder);
+    // a worktree's hooks are the main checkout's
+    Nob_Cmd git = {0};
+    Nob_String_Builder common = {0};
+    nob_cmd_append(&git, "git", "-C", gToolRoot, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    ToolCapture(&git, &common, (ToolIo){.err = "/dev/null"});
+    nob_cmd_free(git);
+    nob_sb_append_null(&common);
+    char *end = strstr(common.items, "/.git\n");
+    if (end) *end = 0;
+
+    // it leaves without an answer when its stdin ends: keep the pipe open until the answer is there
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) { nob_sb_free(common); return false; }
+    Nob_String_Builder ask = {0};
+    nob_sb_append_cstr(&ask, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"monolith\",\"version\":\"1\"}}}\n"
+                             "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"hooks/list\",\"params\":{\"cwds\":[\"");
+    for (const char *p = dir; *p; p++) {
+        if (*p == '"' || *p == '\\') nob_da_append(&ask, '\\');
+        nob_da_append(&ask, *p);
+    }
+    nob_sb_append_cstr(&ask, "\"]}}\n");
+    AiArgs args = {0};
+    AiArg(&args, program);
+    AiArg(&args, "app-server");
+    AgentProc proc = {0};
+    bool ok = write(fds[1], ask.items, ask.count) == (ssize_t)ask.count && AgentProcStart(&proc, &args, dir, fds[0], out, err);
+    bool trusted = false, answered = false;
+    for (double start = AgentClock(); ok && !answered && AgentClock() - start < 20; ) {
+        bool ended = AgentProcEnded(&proc);
+        Nob_String_Builder sb = {0};
+        struct stat st;
+        if (stat(proc.files[0], &st) == 0) nob_read_entire_file(proc.files[0], &sb);
+        nob_sb_append_null(&sb);
+        char *text = sb.items;
+        for (char *line = text, *next; (next = strchr(line, '\n')); line = next) {
+            *next++ = 0;
+            const char *id = AiJsonMember(line, "id"), *data = AiJsonMember(AiJsonMember(line, "result"), "data");
+            if (!id || atoi(id) != 2) continue;
+            answered = true;
+            for (const char *folderOf; (folderOf = AiJsonElement(&data)); ) {
+                const char *hooks = AiJsonMember(folderOf, "hooks");
+                for (const char *h; (h = AiJsonElement(&hooks)); ) {
+                    char *source = AiJsonString(AiJsonMember(h, "sourcePath")), *command = AiJsonString(AiJsonMember(h, "command"));
+                    const char *enabled = AiJsonMember(h, "enabled");
+                    bool ours = source && (strcmp(source, nob_temp_sprintf("%s/.codex/hooks.json", gToolRoot)) == 0 ||
+                                           strcmp(source, nob_temp_sprintf("%s/.codex/hooks.json", dir)) == 0 ||
+                                           strcmp(source, nob_temp_sprintf("%s/.codex/hooks.json", common.items)) == 0);
+                    trusted = trusted || (ours && command && strstr(command, "run-sh.o") && strstr(command, "--hook codex") &&
+                                          AiJsonIs(AiJsonMember(h, "eventName"), "preToolUse") && enabled &&
+                                          strncmp(enabled, "true", 4) == 0 && AiJsonIs(AiJsonMember(h, "trustStatus"), "trusted"));
+                    free(command);
+                    free(source);
+                }
+            }
+        }
+        free(text);
+        if (ended) break;
+        nanosleep(&(struct timespec){0, 50 * 1000000L}, NULL);
+    }
+    close(fds[0]);
+    close(fds[1]);
+    AgentProcStop(&proc);
+    while (!AgentProcEnded(&proc)) nanosleep(&(struct timespec){0, 20 * 1000000L}, NULL);
+    AgentProcFree(&proc);
+    AiArgsFree(&args);
+    nob_sb_free(ask);
+    nob_sb_free(common);
+    return trusted;
 }
 
 // #endregion
