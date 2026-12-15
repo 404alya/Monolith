@@ -38,3 +38,6 @@ maps/*
 # Claude Code: per-developer settings and agent worktrees
 .claude/settings.local.json
 .claude/worktrees/
+
+# slop.nvim's markers (the developer's editor extension): local only
+.slop/

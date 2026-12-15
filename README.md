@@ -103,10 +103,6 @@ The short pages for people, in [docs-simple/](docs-simple/README.md):
 
 The rules for changing monolith: [CONTRIBUTING.md](CONTRIBUTING.md). The complete reference is `docs/*.md` and [docs/code/](docs/code/README.md) (one page per larger source file): every key, flag and format, with the design and implementation notes behind them. Claude Code reads these; each short page links to its full page.
 
-## The `.slop/` folder
-
-`.slop/` holds markers written by the maintainer's slop.nvim editor extension. Each `.slop/<path>.slop` mirrors one file in the repository: `.slop/tools/todo.c.slop` belongs to `tools/todo.c`. It isn't part of monolith itself. Every commit includes it (`git add .slop` before committing), so the markers stay in step with the files they mirror. Claude Code sessions don't read or edit it, and the shell guard (`build/run-sh.o`) refuses commands that touch it.
-
 ## Found a bug or have a suggestion? 
 
 **Email us at [hi@notfound404.dev](mailto:hi@notfound404.dev)**
