@@ -216,6 +216,20 @@ R3DAPI void R3D_PushLightShadowOverRect(R3D_Light light, R3D_ShadowMap map, R3D_
 R3DAPI void R3D_SetPushCascade(int cascade, float endDist);
 
 /**
+ * @brief Makes the next directional-light shadow push the sun's far shadow map.
+ *
+ * Local monolith patch 50 (see patches.md). The sun's cascades end at its range; beyond it the far
+ * map, one caller-fitted directional map (usually the whole level, drawn once), shadows the surfaces
+ * lit in the ambient pass instead: it is crossfaded in over the last quarter of the range, where the
+ * cascades fade out. Call it, then push the far map with R3D_PushLightFixedShadow() (or
+ * R3D_PushLightEx()) after the sun and its cascades, every frame. No light is added: the map is
+ * recorded as the far map of the sun, which must be the last light pushed with a shadow map. For that
+ * one push only (any push clears it, as R3D_SetPushCascade's cascade). Only the deferred ambient pass
+ * (the sun) reads it; the volumetric fog, the lights pass and the forward pass keep the cascades alone.
+ */
+R3DAPI void R3D_SetPushSunFar(void);
+
+/**
  * @brief Bakes the sun visibility the volumetric fog samples into a 3D texture.
  *
  * Local monolith patch (see patches.md). For a static directional light over static

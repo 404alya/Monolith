@@ -72,6 +72,8 @@ uniform CubeArrayShadow uShadowOmniTex;  //< unused, for wrap/light.glsl
 uniform sampler2DArray uShadowDirMinMaxTex;     //< RG = min/max depth per 16x16 texels
 uniform bool uSunEnabled;
 uniform bool uSunMinMax;                        //< uShadowDirMinMaxTex is valid
+uniform mat4 uSunFarViewProj;                   //< local patch 50: the sun's far map (uSunFar.w >= 0)
+uniform vec4 uSunFar;                           //< depth bias, slope bias, softness (uv), layer (-1: none)
 
 // Local patch 26: without SSR this pass also does compose.frag's work (scene = radiance +
 // specular): it reads the two targets (emission and the lights pass) and writes the scene
@@ -89,6 +91,8 @@ uniform bool uCompose;
 // The sun's min/max early-out runs where uSunMinMax says so (see wrap/light.glsl)
 #define L_SHADOW_DIR_MINMAX
 #define L_SUN_MINMAX_ON uSunMinMax
+// Local patch 50: the sun's far map takes over past its range (L_SampleShadowDir)
+#define L_SUN_FAR
 #include <wrap/light.glsl>
 
 // ================================

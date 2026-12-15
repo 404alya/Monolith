@@ -800,6 +800,9 @@ typedef struct {
     float aoVolumeIntensity;    // strength of that occlusion, default 1
     // Sun shadow overrides (quality settings; the defaults keep the map's):
     bool sunShadow;         // default true; false = the sun is pushed without a shadow map
+    bool sunShadowFar;      // default true: past sun.range one map of the whole content shadows the sun-lit
+                            // surfaces (R3D patch 50; the tiles mode with MS_PATCHED_R3D; one more shadow
+                            // layer of VRAM, drawn once per load). false: no sun shadows past the range
     float shadowRange;      // > 0: shadow distance in m (10..2000) instead of the map's sun.range; 0 = the map's
     float shadowSoftness;   // > 0: PCF softness instead of the map's sun.softness; 0 = the map's
     // Draw distance of small objects (a trade-off, on by default): a draw (a material's boxes in
@@ -854,6 +857,7 @@ typedef struct {
     R3D_AntiAliasingMode antiAliasing;  // default FXAA
     // Sun shadow
     bool sunShadow;
+    bool sunShadowFar;              // the far map past the range (MS_RenderSettings.sunShadowFar)
     int shadowSize;                 // px, 0 = the map's shadow.size (an R3D init hint, see above)
     int shadowCascades;             // 1..4, 0 = the map's shadow.cascades (an R3D init hint): fewer cascades
                                     // cost less per pixel, near shadows get coarser

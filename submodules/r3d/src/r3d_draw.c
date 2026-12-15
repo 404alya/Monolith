@@ -598,6 +598,11 @@ void R3D_SetPushCascade(int cascade, float endDist)
     r3d_light_set_push_cascade(cascade, endDist);
 }
 
+void R3D_SetPushSunFar(void)
+{
+    r3d_light_set_push_far();
+}
+
 static float fogSunVolBakeMs;   //< local patch, see pass_scene_fog_sunvol()
 
 // Local patch 11: baked world-space occlusion volume, see R3D_SetWorldOcclusion()
@@ -2963,6 +2968,12 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
         upload_light_block(sun);
         R3D_SHADER_SET_INT(deferred.ambient, uSunMinMax, minMax != 0 ? 1 : 0);
         if (minMax != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uShadowDirMinMaxTex, minMax);
+        // Local patch 50: the sun's far map (layer < 0: none, the shader skips it)
+        bool far = sun->shadowLayer >= 0 && sun->farLayer >= 0;
+        R3D_SHADER_SET_VEC4(deferred.ambient, uSunFar, far
+            ? (Vector4){ sun->farDepthBias, sun->farSlopeBias, sun->farSoftness, (float)sun->farLayer }
+            : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
+        if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
     }
 
     R3D_RENDER_SCREEN();

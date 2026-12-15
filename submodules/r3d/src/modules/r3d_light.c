@@ -463,6 +463,31 @@ static int pushCascade;
 static float pushCascadeEnd;
 static int cascadeEntry = -1;   // index of the light entry whose cascade 0 was pushed (r3d_light_clear: -1)
 
+// Local patch 50 (R3D_SetPushSunFar): the next directional push is the far map of the sun pushed before
+static bool pushFar;
+
+// Local patch 50: the far map goes to the sun pushed before (the last light entry, a directional
+// light with a shadow map, pushed through the cascade logic). Ignored with a warning otherwise
+static void light_dir_record_far(const r3d_light_shadow_cache_t *cache,
+                                 const R3D_ShadowMap *map, int mapLayer) {
+  size_t count = R3D_MOD_LIGHT.listLightData->elemCount;
+  r3d_light_data_t *sun = (count > 0) ? r3d_light_get((int)count - 1) : NULL;
+
+  if (!sun || (int)count - 1 != cascadeEntry || sun->type != R3D_LIGHT_DIR ||
+      sun->shadowLayer < 0) {
+    R3D_TRACELOG(LOG_WARNING,
+                 "Sun far shadow ignored: no directional light with a shadow "
+                 "map before it");
+    return;
+  }
+
+  sun->farViewProj = cache->viewProj;
+  sun->farLayer = mapLayer;
+  sun->farDepthBias = map->depthBias;
+  sun->farSlopeBias = map->slopeBias;
+  sun->farSoftness = map->softness / (float)light_array(R3D_LIGHT_DIR, 0)->size;
+}
+
 // Local patch 41: a cascade k >= 1 is not a light of its own: its map goes into slot k of the
 // sun pushed before (the last light entry, which must be a directional light with cascade k
 // recorded so far). Ignored with a warning otherwise
@@ -505,6 +530,7 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
       .range = light->range,
       .fogEnergy = light->fogEnergy,
       .type = light->type,
+      .farLayer = -1, // local patch 50: no far map until R3D_SetPushSunFar's push
   };
 
   if (map && light->range > 0.0f) {
@@ -537,6 +563,10 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
     }
     if (pushJobsOnly)
       return;
+    if (pushFar) {
+      light_dir_record_far(cache, map, mapLayer);
+      return;
+    }
     if (pushCascade > 0) {
       light_dir_record_cascade(cache, map, mapLayer);
       return;
@@ -560,6 +590,11 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
     data.cascadeSlopeBias[0] = map->slopeBias;
     data.cascadeSoftness[0] = data.shadowSoftness;
   } else {
+    if (pushFar) {
+      R3D_TRACELOG(LOG_WARNING,
+                   "Sun far shadow ignored: it has no valid shadow map");
+      return;
+    }
     if (pushCascade > 0) {
       R3D_TRACELOG(LOG_WARNING,
                    "Shadow cascade %d ignored: it has no valid shadow map",
@@ -579,7 +614,10 @@ static void light_dir_push(const R3D_Light *light, const R3D_ShadowMap *map,
 void r3d_light_set_push_cascade(int cascade, float endDist) {
   pushCascade = R3D_CLAMP(cascade, 0, R3D_LIGHT_CASCADE_MAX - 1);
   pushCascadeEnd = endDist;
+  pushFar = false; // local patch 50: the far flag lasts one push too (every public push ends here)
 }
+
+void r3d_light_set_push_far(void) { pushFar = true; }
 
 static void light_spot_push(const R3D_Light *light, const R3D_ShadowMap *map,
                             const R3D_Frustum *frustum, bool updateShadow) {

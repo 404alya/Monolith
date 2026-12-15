@@ -191,3 +191,17 @@ Plan: the lead (pull and rebase, design of `agent-run`, wording of the skills, c
 | **Total** | **77–123 min** | **~115 min (08:50–10:45)** | |
 
 Why it was off: one stream of ~1500 lines in ~25 min fits the agent-stream row. The fixes after the verifier again took about as long as the verifier itself (2 serious findings of 9); the final checks are most of the round.
+
+## 2026-12-15: the sun's far shadow map (R3D patch 50) and the cascade split past range 100
+
+One session, no streams; code reading by Haiku subagents (two read-only maps of the code, one review).
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Split change (option 1) + build | in the total | done before 21:27 | |
+| R3D patch 50 + runtime + settings | ~60 min | ~10 min (21:27–21:37) | build ~1 min |
+| Shots (3 x 32), review beside them, docs | ~30 min | ~10 min (21:37–21:47) | shots in the background |
+| Bench (12 screening runs), leak check | ~25 min | ~10 min (21:47–21:57) | bench ~3 min, leak check ~6 min |
+| **Total from the choice** | **~105 min (2–3 h with debugging)** | **~30 min (21:27–21:57)** | |
+
+Why it was off: no seam or bias round was needed (the far map's biases follow the cascades' formula, and its first shots showed no acne), and the design was settled before the clock started; the estimate counted two rounds of look fixes that never came.

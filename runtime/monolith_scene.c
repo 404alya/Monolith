@@ -935,6 +935,17 @@ struct MS_Private {
     int sunOverlayTile[SUN_CASCADE_MAX];
     SunShadowTiles tiles;
     SunShadowCache camCache;
+    // The sun's far map (R3D patch 50, MS_RenderSettings.sunShadowFar, tiles mode only): one directional layer
+    // over the content bounds, shadowing past the cascades' range. Loaded on the first push that wants it,
+    // drawn again when the version moves on unless Restamp stamped it
+    R3D_ShadowMap sunFar;
+    bool sunFarLoaded, sunFarFailed;
+    bool sunFarValid;                           // drawn for sunFarVersion, sunFarDir, sunFarBounds
+    unsigned int sunFarVersion;
+    Vector3 sunFarDir;
+    BoundingBox sunFarBounds;                   // the content bounds it covers
+    Vector3 sunFarHalf;                         // its box in light space: half width, half height, half depth
+    Matrix sunFarViewProj;
     unsigned int fogCacheVersion;               // scene version the fog volume was baked for, 0 = none
     unsigned int aoVersion;                     // scene version the occlusion volume was baked for, 0 = none
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
@@ -9848,7 +9859,12 @@ static float FitRadius(float range, float fovy, float aspect)
 // fade-free centre, and the blend band lies in cascade k + 1's tile as well. The layers are
 // M = round16(shadow.size / sqrt(C)) texels per side: 2 C M^2 texels in all, as much as 2 layers of
 // shadow.size, with a texel of 2 R / M per cascade (near the eye much finer, far away coarser than one map).
+// Beyond CASCADE_NEAR_RANGE the split stops following the range: cascade 0 keeps the end it has at that
+// range and the ratio between the ends grows instead (range 400, C = 4: 17, 49, 140, 400 m), so a longer
+// sun.range doesn't coarsen the shadows near the eye. The biases and softness are tuned against the one map
+// of min(range, CASCADE_NEAR_RANGE) for the same reason (SunShadowMap).
 
+#define CASCADE_NEAR_RANGE  100.0f  // m: up to this sun.range the cascade ends are range * 1.8^(k + 1 - C)
 #define SHADOW_EDGE_FADE    0.01f   // SHADOW_DIR_EDGE_FADE in r3d/shaders/include/wrap/light.glsl
 #define TILE_FIT_ASPECT     (16.0f / 9.0f)
 #define TILE_FIT_FOVY       70.0f   // the cameras' fovy
@@ -9914,7 +9930,8 @@ typedef struct {
 } CascadeFit;
 
 // Cascade k of `cascades` for the sun's range. One cascade is TileReach's tile, unchanged. Cascade k ends at
-// range * 1.8^(k + 1 - cascades), so the last one ends at range (see the cascades comment above).
+// range * 1.8^(k + 1 - cascades), so the last one ends at range (see the cascades comment above); past
+// CASCADE_NEAR_RANGE cascade 0 ends where it ends at that range and the ratio stretches to reach the range.
 static CascadeFit CascadeGeometry(float range, int cascades, int k)
 {
     CascadeFit g = { 0 };
@@ -9924,7 +9941,12 @@ static CascadeFit CascadeGeometry(float range, int cascades, int k)
         g.hyst = TILE_HYSTERESIS;
         return g;
     }
-    g.end = range * powf(1.8f, (float)(k + 1 - cascades));
+    if (range <= CASCADE_NEAR_RANGE) {
+        g.end = range * powf(1.8f, (float)(k + 1 - cascades));
+    } else {
+        float first = CASCADE_NEAR_RANGE * powf(1.8f, (float)(1 - cascades));
+        g.end = k == cascades - 1 ? range : first * powf(range / first, (float)k / (float)(cascades - 1));
+    }
     float reach = (0.45f - 0.2f * g.end / range) * g.end;
     g.radius = (g.end + reach) / (1.0f - 2.0f * SHADOW_EDGE_FADE);
     g.halfDepth = g.radius + 0.5f * TILE_Z_EXTENSION;
@@ -10014,8 +10036,10 @@ static int SunShadowTileSelect(SunShadowTiles *t, int cascades, int k, Vector3 s
 }
 
 // Orthographic light-space matrix whose box covers `region` (plus `margin` m on every
-// side; casters toward the sun are pancaked onto its near plane), for the fog bake
-static Matrix SunShadowBoxMatrix(Vector3 sunDir, BoundingBox region, float margin)
+// side; casters toward the sun are pancaked onto its near plane), for the fog bake and the
+// far map. square: the box's width and height are made equal (square texels); halfOut (NULL:
+// not wanted): the box's half sizes across, up and along the sun
+static Matrix SunShadowBoxMatrix(Vector3 sunDir, BoundingBox region, float margin, bool square, Vector3 *halfOut)
 {
     Vector3 dir = Vector3Normalize(sunDir), right, up;
     LightBasis(dir, &right, &up);
@@ -10028,6 +10052,8 @@ static Matrix SunShadowBoxMatrix(Vector3 sunDir, BoundingBox region, float margi
         hi = Vector3Max(hi, l);
     }
     Vector3 half = Vector3Add(Vector3Scale(Vector3Subtract(hi, lo), 0.5f), (Vector3){ margin, margin, margin });
+    if (square) half.x = half.y = fmaxf(half.x, half.y);
+    if (halfOut) *halfOut = half;
     Vector3 mid = Vector3Scale(Vector3Add(hi, lo), 0.5f);
     Vector3 center = Vector3Add(Vector3Add(Vector3Scale(right, mid.x), Vector3Scale(up, mid.y)), Vector3Scale(dir, mid.z));
     Matrix view = MatrixLookAt(Vector3Subtract(center, Vector3Scale(dir, half.z)), center, up);
@@ -14379,11 +14405,11 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .detailDistance = 1.0f };
+                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f };
 #else
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .detailDistance = 1.0f };
+                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f };
 #endif
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
@@ -14469,6 +14495,7 @@ void MS_Unload(MS_Scene *s)
                 for (int i = 0; i < SunTileCount(); i++) R3D_UnloadShadowMap(p->sunShadowBase[i]);
             for (int c = 0; c < SUN_CASCADE_MAX; c++)
                 if (p->sunOverlayLoaded[c]) R3D_UnloadShadowMap(p->sunOverlay[c]);
+            if (p->sunFarLoaded) R3D_UnloadShadowMap(p->sunFar);
             R3D_UnloadMesh(p->cube);
             for (int k = 0; p->shapeMeshLoaded && k < SHAPE_PIECE_COUNT; k++) R3D_UnloadMesh(p->shapeMesh[k]);
         }
@@ -16863,6 +16890,14 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
             }
         p->tiles.version = s->version;
     }
+    if (p->sunFarValid && p->sunFarVersion == oldVersion) {
+        // (also drawn again when the content grew out of the bounds it covers)
+        BoundingBox b = ContentBounds(d), f = p->sunFarBounds;
+        bool inside = b.min.x >= f.min.x && b.min.y >= f.min.y && b.min.z >= f.min.z &&
+                      b.max.x <= f.max.x && b.max.y <= f.max.y && b.max.z <= f.max.z;
+        if (!inside || DirtyHitsMap(p, 0, nd, p->sunFarViewProj)) { p->sunFarValid = false; st->tilesDirty++; }
+        else p->sunFarVersion = s->version;
+    }
 #endif
     if (p->camCache.valid && p->camCache.version == oldVersion) {
         if (DirtyHitsMap(p, 0, nd, p->camCache.viewProj)) { p->camCache.valid = false; st->tilesDirty++; }
@@ -16882,7 +16917,7 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
         if (fogAo) {
             BoundingBox ro = FogCacheRegion(old, p->rs.fogCacheVoxel), rn = FogCacheRegion(d, p->rs.fogCacheVoxel);
             keep = memcmp(&ro, &rn, sizeof(BoundingBox)) == 0 &&
-                   !DirtyHitsMap(p, 0, nd, SunShadowBoxMatrix(d->sunLight.direction, rn, 2.0f));
+                   !DirtyHitsMap(p, 0, nd, SunShadowBoxMatrix(d->sunLight.direction, rn, 2.0f, false, NULL));
         }
         if (keep) p->fogCacheVersion = s->version;
         else st->fogDirty = true;           // baked again by the next MS_DrawGeometry
@@ -18719,13 +18754,13 @@ void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
 
 // --- Graphics quality (MS_Quality, monolith_scene.h)
 // Presets from the measured trade-off knobs (.claude/skills/benchmarking/measurements.md "Trade-off knobs" and
-// docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the detail distance,
-// on in every preset); high trades SSAO + SSIL for the baked
+// docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the detail distance and the
+// sun's far shadow map past its range (R3D patch 50), on in every preset); high trades SSAO + SSIL for the baked
 // occlusion volume and bakes the fog's sun visibility; medium also halves the fog march steps
 // with a 4096 shadow map; low has no AO (SSAO turned back on takes 8 samples), bloom or SSR
 // and a 2048 shadow map. The sun's
 // cascades and wide-edge taps scale too (R3D patch 44, measured 2026-12-13): ultra the map's
-// cascades and 32 taps, high 3 cascades and 16 taps, medium 2 and 16, low 2 and 8 (one map would bring back
+// cascades and 16 taps (R3D patch 47), high 3 cascades and 16 taps, medium 2 and 16, low 2 and 8 (one map would bring back
 // the penumbra stripes near the camera for ~3 % of low's GPU time: the developer's choice). Every preset
 // renders at full resolution: the render scale is never a preset's trade (the developer's
 // choice, 2026-11-15), only a manual setting.
@@ -18734,7 +18769,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
 {
     MS_Quality q = {
         .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .antiAliasing = R3D_ANTI_ALIASING_MODE_FXAA,
-        .sunShadow = true, .shadowTaps = 16, .shadowMode = MS_SHADOW_TILES,     // 16: R3D patch 47
+        .sunShadow = true, .sunShadowFar = true, .shadowTaps = 16, .shadowMode = MS_SHADOW_TILES,     // 16: R3D patch 47
         .ao = MS_AO_FULL,
         .volumetricFog = true, .fogStepScale = 1.0f, .fogLengthScale = 1.0f, .fogCacheSub = 2, .distanceFog = true,
         .bloom = true, .bloomIntensityScale = 1.0f,
@@ -18801,7 +18836,7 @@ bool MS_QualityFromName(const char *name, MS_QualityLevel *level)
 bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
 {
 #define EQ(f) (a->f == b->f)
-    return EQ(renderScale) && EQ(upscale) && EQ(antiAliasing) && EQ(sunShadow) && EQ(shadowSize) &&
+    return EQ(renderScale) && EQ(upscale) && EQ(antiAliasing) && EQ(sunShadow) && EQ(sunShadowFar) && EQ(shadowSize) &&
            EQ(shadowCascades) && EQ(shadowTaps) &&
            EQ(shadowRange) && EQ(shadowSoftness) && EQ(shadowMode) && EQ(ao) && EQ(aoVolumeVoxel) &&
            EQ(aoVolumeIntensity) && EQ(ssaoSamples) && EQ(ssilSamples) && EQ(ssaoRadius) && EQ(ssaoIntensity) &&
@@ -18871,6 +18906,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.renderScale = q->renderScale;
     rs.upscale = q->upscale;
     rs.sunShadow = q->sunShadow;
+    rs.sunShadowFar = q->sunShadowFar;
     rs.shadowRange = q->shadowRange;
     rs.shadowSoftness = q->shadowSoftness;
     rs.shadowMode = q->shadowMode;
@@ -18941,7 +18977,10 @@ static R3D_ShadowMap SunShadowMap(const MS_Private *p, int slot, int cascade, fl
         // The biases are tuned for fileSize texels over 2 Rref (the one-map fit of range) and a depth window
         // Wref = 2 Rref + zExtension. A cascade's texels are 2 R / size, its window 2 R + zExtension, and the
         // bias is metres scaled to the window: all three ratios multiply
-        float rRef = FitRadius(range, TILE_FIT_FOVY, TILE_FIT_ASPECT), wRef = 2.0f * rRef + TILE_Z_EXTENSION;
+        // (past CASCADE_NEAR_RANGE the reference stays the one map of that range: a longer range keeps the
+        // near penumbra and biases in metres)
+        float rRef = FitRadius(fminf(range, CASCADE_NEAR_RANGE), TILE_FIT_FOVY, TILE_FIT_ASPECT);
+        float wRef = 2.0f * rRef + TILE_Z_EXTENSION;
         float rk = CascadeGeometry(range, cascades, cascade).radius, wk = 2.0f * rk + TILE_Z_EXTENSION;
         float texelRatio = (rk / rRef) * ((float)fileSize / (float)size);      // cascade texel / the one map's
         // sun.softness counts texels of the one map of fileSize over 2 Rref: the cascade's PCF radius is the
@@ -18969,6 +19008,30 @@ static R3D_ShadowMap SunShadowMap(const MS_Private *p, int slot, int cascade, fl
     }
     return m;
 }
+
+#ifdef MS_PATCHED_R3D
+// The far map's settings: the cascades' rules (SunShadowMap) for its texels over 2 half.x and its depth
+// window 2 half.z, with a PCF radius of at least SUN_FAR_MIN_SOFTNESS of its texels (the map's
+// softness in metres would be a fraction of one)
+#define SUN_FAR_MIN_SOFTNESS 1.5f
+#define SUN_FAR_MARGIN 2.0f     // m around the content bounds
+
+static R3D_ShadowMap SunFarShadowMap(const MS_Private *p, float range)
+{
+    R3D_ShadowMap m = p->sunFar;
+    if (p->d->units) m.cullMask = R3D_LAYER_01;     // (static casters only: the units have no far overlay)
+    float softness = p->rs.shadowSoftness > 0.0f ? p->rs.shadowSoftness : p->d->env.sun.softness;
+    int size = SunLayerSize(p), fileSize = p->d->env.sun.fileShadowSize;
+    float rRef = FitRadius(fminf(range, CASCADE_NEAR_RANGE), TILE_FIT_FOVY, TILE_FIT_ASPECT);
+    float wRef = 2.0f * rRef + TILE_Z_EXTENSION, wFar = fmaxf(2.0f * p->sunFarHalf.z, 1.0f);
+    float texelRatio = size > 0 ? (p->sunFarHalf.x / rRef) * ((float)fileSize / (float)size) : 1.0f;
+    m.softness = fmaxf(softness / texelRatio, SUN_FAR_MIN_SOFTNESS);
+    float scale = fmaxf(1.0f, texelRatio) * (wRef / wFar);
+    m.depthBias = p->d->env.sun.depthBias * scale;
+    m.slopeBias = p->d->env.sun.slopeBias * scale;
+    return m;
+}
+#endif
 
 // The sun is pushed (and its fog visibility baked)
 static bool SunOn(const MS_Private *p)
@@ -19151,6 +19214,42 @@ static bool SunPushUnits(MS_Private *p, int c, R3D_Light sun, R3D_ShadowMap base
     return false;
 }
 
+#ifdef MS_PATCHED_R3D
+// The sun's far map, pushed after its cascades (R3D_SetPushSunFar): fitted to the content bounds and drawn
+// when the scene's version, the sun's direction or a missing draw asks for it. True when drawn this frame
+static bool SunPushFar(MS_Scene *s, R3D_Light sun)
+{
+    MS_Private *p = s->priv;
+    const SceneData *d = p->d;
+    if (!p->sunFarLoaded) {
+        if (p->sunFarFailed) return false;
+        // (one more directional layer: the array grows once, its layers copied)
+        p->sunFar = R3D_LoadShadowMap(R3D_LIGHT_DIR);
+        p->sunFarLoaded = R3D_IsShadowMapValid(p->sunFar);
+        if (!p->sunFarLoaded) {
+            TraceLog(LOG_WARNING, "monolith_scene: no layer for the sun's far shadow map: no shadows past the range");
+            p->sunFarFailed = true;
+            return false;
+        }
+        p->sunFarValid = false;
+    }
+    bool draw = !p->sunFarValid || p->sunFarVersion != s->version ||
+                memcmp(&p->sunFarDir, &sun.direction, sizeof(Vector3)) != 0;
+    if (draw) {
+        p->sunFarBounds = ContentBounds(d);
+        p->sunFarDir = sun.direction;
+        p->sunFarViewProj = SunShadowBoxMatrix(sun.direction, p->sunFarBounds, SUN_FAR_MARGIN, true, &p->sunFarHalf);
+        p->sunFarValid = true;
+        p->sunFarVersion = s->version;
+        TraceLog(LOG_INFO, "monolith_scene: sun far shadow drawn: %.0f m square, %.1f cm texels",
+                 2.0f * p->sunFarHalf.x, 200.0f * p->sunFarHalf.x / (float)SunLayerSize(p));
+    }
+    R3D_SetPushSunFar();
+    R3D_PushLightFixedShadow(sun, SunFarShadowMap(p, sun.range), p->sunFarViewProj, draw);
+    return draw;
+}
+#endif
+
 // Point / spot light i with its static map `base` (draw: it is stale) or its overlay while a unit is in its
 // range (loaded the first time one is, at the static map's size). A light that moved with its own unit
 // (byUnit) has its map drawn again anyway: then it is drawn once from every caster, the units in its range
@@ -19281,6 +19380,10 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
                 Matrix vp = p->tiles.tile[tile].viewProj;
                 R3D_SetPushCascade(k, g.end);
                 over |= SunPushUnits(p, k, sun, SunShadowMap(p, tile, k, sun.range), &vp, vp, tile, drawn);
+            }
+            if (p->rs.sunShadowFar && sun.range > 0.0f && SunPushFar(s, sun)) {
+                p->stats.sunTileRenders++;
+                update = true;
             }
         }
         else {
@@ -19798,7 +19901,7 @@ void MS_DrawGeometry(MS_Scene *s)
         // (the static draws only: the movable units' draws are on another layer, in no static cache)
         R3D_ShadowMap bake = SunShadowMap(p, slot, -1, d->sunLight.range);     // (its box, not a cascade's: one-map biases)
         bake.cullMask = R3D_LAYER_01;
-        R3D_BakeFogSunVisibility(bake, SunShadowBoxMatrix(d->sunLight.direction, region, 2.0f),
+        R3D_BakeFogSunVisibility(bake, SunShadowBoxMatrix(d->sunLight.direction, region, 2.0f, false, NULL),
                                  region, p->rs.fogCacheVoxel, p->rs.fogCacheSub);
         p->fogCacheVersion = s->version;
         p->stats.fogCacheBakes++;
@@ -19828,6 +19931,7 @@ static void UnitsStamp(MS_Scene *s)
     unsigned int old = s->version++;
     if (p->frameVersion == old) p->frameVersion = s->version;   // (not a load: no first-frame log)
     if (p->tiles.version == old) p->tiles.version = s->version;
+    if (p->sunFarValid && p->sunFarVersion == old) p->sunFarVersion = s->version;
     if (p->camCache.valid && p->camCache.version == old) p->camCache.version = s->version;
     if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
@@ -20857,6 +20961,7 @@ static void VarSwitchCaches(MS_Scene *s, unsigned int was, const SceneData *old,
 #ifdef MS_PATCHED_R3D
         if (p->fogCacheVersion) p->fogCacheVersion = 0;
 #endif
+        p->sunFarValid = false;     // (one far map for every set: drawn for old's sun)
         if (tilesFor == old) {
             for (int i = 0; i < SunTileCount(); i++) p->tiles.tile[i].valid = false;
             p->camCache.valid = false;

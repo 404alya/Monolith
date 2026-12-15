@@ -684,3 +684,14 @@ Machine C (HD 5500, Mesa 25.2.8, i5-5300U, Linux 6.8, plugged in), headless 1920
 - **Fetches per pixel after patch 48** (code reading): ssao.frag 17 depth + 1 normal; each blur pass 3 depth + 3–4 normal + 3 AO; ambient 1. The blur is half the fetches.
 - **Patch 49** (one centre-normal fetch in the blur, no clear before the vertical blur; pixel-identical), `--bench-still --bench-views 1,2 --bench-frames 100`, `--fx ssao.samples=16`, 3 pairs (screening): SSAO −0.73 ms (−3.2 %), frame within noise.
 - **8 samples** (the low preset's `ssao_samples` since 2026-12-15, used only when SSAO is turned back on), same runs: SSAO 22.16 → 16.41 ms (−5.75 ms, −26 %), frame ≈ −6 ms. Halving the taps saves only a quarter: ~10 ms of the pass is the fixed part (centre fetches, the two blur passes, clears), the next place to look (e.g. the vertical blur folded into the ambient pass; not measured).
+
+## The sun's far shadow map (R3D patch 50, 2026-12-15, machine B)
+
+Machine B: GeForce GTX 1660 Ti, driver 620.85.02, Intel i5-10400F, Linux 7.3.8-1-cachyos; headless 1920 x 1006, `--bench --headless --bench-still --bench-frames 150` (**screening**, not full runs), `__GL_SYNC_TO_VBLANK=0`, ultra, one binary with `shadow_far = off` (a `--settings` file: the far map is still drawn once at the load, before the settings apply, and never pushed after) against on, 3 interleaved pairs. `ambient` (the only pass that reads the far map), mean of the pairs:
+
+| Map, views | `ambient` off -> on | pairs | GPU total | Frame time |
+|---|---|---|---|---|
+| caravan-game 2, 4 | 0.386 -> 0.397 ms (**+0.011 ms**, +2.8 %) | +0.013 / +0.010 / +0.009 | +0.08 ms, noise (pairs +0.18 / +0.17 / -0.12) | noise (pairs +1.07 / +0.25 / -0.83) |
+| monolith 3, 7 | 0.510 -> 0.530 ms (**+0.020 ms**, +3.9 %) | +0.019 / +0.021 / +0.020 | noise (-0.10 mean) | noise |
+
+The cost is the pixels between 75 % and 100 % of the range (both lookups) and past it (the far map's alone, the cascades skipped; the min/max early-out decides most of them). The far map's own draw (the whole level, once per load and after an edit that reaches it) was not timed; the shadow min/max pass stays at 0.001 ms. Memory: one more layer of the layer size M (ultra 8192 / 4 cascades: M = 4096, 32 MB at 16 bit; low 2048 / 2: M = 1440, 4 MB) plus its min/max tiles (RG32F, (M / 16)^2 x 8 B: 0.5 MB at M = 4096).

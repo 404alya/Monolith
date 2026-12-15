@@ -352,8 +352,48 @@ int L_CascadeIndex(Light light, float eyeDist)
 }
 
 float L_SampleShadowDirCascade(Light light, vec3 Pws, float fadeDist, float eyeDist, int k, float NoL, mat2 diskRot);
+float L_SampleShadowDirNear(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot);
 
-// Sun shadow at Pws, shared by every caller. fadeDist: the distance of the range fade.
+#ifdef L_SUN_FAR
+// Local patch 50: the sun's far map at Pws (the includer declares uSunFarViewProj and uSunFar: depth
+// bias, slope bias, PCF radius in uv units, layer), faded out over its own edge, without the opacity
+float L_SampleShadowFar(vec3 Pws, float NoL, mat2 diskRot)
+{
+    vec4 Pls = uSunFarViewProj * vec4(Pws, 1.0);
+    vec3 projCoords = Pls.xyz / Pls.w * 0.5 + 0.5;
+    float compareDepth = projCoords.z - (uSunFar.x + uSunFar.y * (1.0 - NoL));
+    int layer = int(uSunFar.w + 0.5);
+
+    bool done;
+    float shadow = L_ShadowDirMinMax(projCoords, compareDepth, layer, uSunFar.z, done);
+    if (!done) shadow = L_ShadowDirTaps(projCoords, compareDepth, layer, uSunFar.z, diskRot);
+
+    vec3 distToBorder = min(projCoords, 1.0 - projCoords);
+    float edgeFade = smoothstep(0.0, SHADOW_DIR_EDGE_FADE, min(distToBorder.x, min(distToBorder.y, distToBorder.z)));
+    return mix(1.0, shadow, edgeFade);
+}
+#endif
+
+// Sun shadow at Pws: the near shadow (the cascades, or the single map) faded out between 75 % and 100 %
+// of the range; with a far map (local patch 50, includers that define L_SUN_FAR) the far map is faded in
+// over the same band, so it alone shadows past the range. The fade d is the near shadow's distance fade
+// (L_ShadowDirFade): near = 1 - d e o (1 - s), so near - (1 - d)(1 - far) = mix(far, 1 - e o (1 - s), d),
+// the crossfade of the edge-faded near shadow and the far one. Past the range the near lookups are skipped.
+float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
+{
+#ifdef L_SUN_FAR
+    if (uSunFar.w >= 0.0 && fadeDist > light.range * 0.75)
+    {
+        float d = smoothstep(light.range, light.range * 0.75, fadeDist);
+        float far = mix(1.0, L_SampleShadowFar(Pws, NoL, diskRot), light.shadowOpacity);
+        if (d <= 0.0) return far;
+        return L_SampleShadowDirNear(light, Pws, fadeDist, eyeDist, NoL, diskRot) - (1.0 - d) * (1.0 - far);
+    }
+#endif
+    return L_SampleShadowDirNear(light, Pws, fadeDist, eyeDist, NoL, diskRot);
+}
+
+// The near sun shadow at Pws, shared by every caller. fadeDist: the distance of the range fade.
 // eyeDist: the distance from the eye to Pws, which picks the cascade. Cascades are
 // spherical shells around the eye, so the choice doesn't depend on the view direction:
 // a camera turn doesn't move the cascade borders or the shadow in them. Across the outer
@@ -361,7 +401,7 @@ float L_SampleShadowDirCascade(Light light, vec3 Pws, float fadeDist, float eyeD
 // so the pixel still fetches 8 taps (L_SUN_CASCADE_BLEND false: no band, cascade k alone). Each
 // side takes its own min/max early-out (local patch 45: its tile fetches cost less than its taps).
 // Unless cascaded (shadowCascades <= 1), the old single-map path.
-float L_SampleShadowDir(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
+float L_SampleShadowDirNear(Light light, vec3 Pws, float fadeDist, float eyeDist, float NoL, mat2 diskRot)
 {
     if (light.shadowCascades <= 1)
     {

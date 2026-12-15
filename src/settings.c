@@ -91,6 +91,9 @@ static const Row ROWS[] = {
     // --- Shadows
     { GFX_GROUP_SHADOWS, 0, "Sun shadow", "sun_shadow", "off: no sun shadows, no shadowed light shafts",
       V_BOOL, OFF(q.sunShadow) },
+    { GFX_GROUP_SHADOWS, 0, "Far shadows", "shadow_far",
+      "past the shadow range one map of the whole level shadows the sun (one more layer of VRAM, drawn once per load)",
+      V_BOOL, OFF(q.sunShadowFar) },
     { GFX_GROUP_SHADOWS, 0, "Shadow map size", "shadow_size",
       "px; 8192 = 3.7 cm texels, 256 MB VRAM; 4096 = 7.4 cm, 64 MB. Restarts the renderer (~1 s)",
       V_INT, OFF(q.shadowSize), OPTS(0, 512, 1024, 2048, 4096, 6144, 8192, 16384), .fmt = "%.0f", .zero = "map's",

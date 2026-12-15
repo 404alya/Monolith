@@ -75,6 +75,10 @@ typedef struct {
     float cascadeDepthBias[R3D_LIGHT_CASCADE_MAX];
     float cascadeSlopeBias[R3D_LIGHT_CASCADE_MAX];
     float cascadeSoftness[R3D_LIGHT_CASCADE_MAX];   // PCF radius of cascade k in uv units (its map's softness / size)
+    // Local patch 50: the sun's far map (R3D_SetPushSunFar), farLayer -1 = none
+    Matrix farViewProj;
+    int farLayer;
+    float farDepthBias, farSlopeBias, farSoftness;  // farSoftness in uv units, as cascadeSoftness
 } r3d_light_data_t;
 
 // Clip box bound of a light without one (local patch 16): every point is inside
@@ -197,6 +201,12 @@ void r3d_light_push_over(const R3D_Light* light, const R3D_ShadowMap* map, const
  * 0..R3D_LIGHT_CASCADE_MAX - 1.
  */
 void r3d_light_set_push_cascade(int cascade, float endDist);
+
+/*
+ * Local patch 50: the next directional push is the sun's far map (cleared, with the cascade, by
+ * r3d_light_set_push_cascade(0, 0) after every public push)
+ */
+void r3d_light_set_push_far(void);
 
 /*
  * Local patch 35: copies face `face` of layer srcLayer into the bound shadow FBO (r3d_light_bind_shadow_fbo
