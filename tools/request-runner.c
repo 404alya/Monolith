@@ -1034,7 +1034,10 @@ int main(int argc, char **argv)
     if (!gProgram) ToolDie(1, "MONOLITH_AI=%s: no such AI program", getenv("MONOLITH_AI"));
     if (!gProgram->runner) ToolDie(1, "%s runs its requests through its own coordinator session, not through this program", gProgram->title);
     gProgramPath = AiFind(gProgram);
-    if (!gProgramPath) ToolDie(1, "%s not found: install `%s`, or set %s to its file", gProgram->title, gProgram->command, gProgram->pathEnv);
+    if (!gProgramPath) {
+        char *why = AiNotFound(gProgram);
+        ToolDie(1, "%s", why ? why : "AI program not found");
+    }
     ToolNeedGio();
 
     // the requests folder: prompts name it relative to the repo when it is inside

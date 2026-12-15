@@ -125,7 +125,7 @@ How the editor starts the AI program. `MONOLITH_CLAUDE*`, `MONOLITH_LIMIT_RETRY`
 | Variable | Meaning |
 |---|---|
 | `MONOLITH_AI` | The AI program that does the work: `claude` (default), `opencode` or `codex` ([ai-programs.md](ai-programs.md)). Any other value: the editor runs, but a request isn't sent; the HUD and the log list the names |
-| `MONOLITH_AI_PROGRAM` | The program file for `opencode` / `codex` (default: searched in `PATH`, then `~/.opencode/bin/opencode` or `~/.local/bin/codex`) |
+| `MONOLITH_AI_PROGRAM` | The program file for `opencode` / `codex` (default: searched in `PATH` as `opencode`, then `opencode2` (OpenCode only), then `~/.opencode/bin/opencode` or `~/.local/bin/codex`; a file that doesn't run `--version` (broken install) is skipped; if none works the editor, the runner and `agent-run` say so, naming what was tried) |
 | `MONOLITH_LAUNCH` | `coordinator` (default: one coordinator session takes the requests from a queue, [request-queue.md](request-queue.md)) or `per-request` (a terminal + session per request). Without `flock` (util-linux): per-request. With `opencode` / `codex` the coordinator's terminal runs `build/tools/request-runner` instead of a session |
 | `MONOLITH_COORDINATOR_MODEL` | The coordinator's model (default `sonnet`); each request's subagent runs on the request's tier model |
 | `MONOLITH_TERMINAL` | Terminal program + optional args (`"kitty --single-instance"`); over `TERMINAL`; else the first of `alacritty`, `kitty`, `foot`, `wezterm`, `xterm` in `PATH`. In an AI agent's shell (`CLAUDECODE` / `AI_AGENT` set) no terminal opens unless `MONOLITH_TERMINAL` is set (e.g. `build/tools/stub-terminal`) or `MONOLITH_ALLOW_WINDOW=1`; the request stays queued |

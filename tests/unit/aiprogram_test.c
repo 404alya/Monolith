@@ -189,7 +189,9 @@ static void TestProgram(const char *out)
     char *dir = realpath(out, NULL), *file = NULL, *path = NULL;
     if (!dir || asprintf(&file, "%s/opencode", dir) < 0 || asprintf(&path, "/nowhere:%s", dir) < 0) exit(1);
     FILE *f = fopen(file, "wb");
-    if (!f || fclose(f) != 0 || chmod(file, 0755) != 0) exit(1);
+    if (!f) exit(1);
+    fputs("#!/bin/sh\nexit 0\n", f);
+    if (fclose(f) != 0 || chmod(file, 0755) != 0) exit(1);
     setenv("PATH", path, 1);
     setenv("HOME", "/nowhere", 1);
     unsetenv("MONOLITH_AI_PROGRAM");
@@ -206,9 +208,45 @@ static void TestProgram(const char *out)
     found = AiFind(AiByName("opencode"));
     ExpectText("a wrong MONOLITH_AI_PROGRAM isn't replaced by the one in PATH", found, NULL);
     unsetenv("MONOLITH_AI_PROGRAM");
+
+    char *broken = NULL, *good = NULL, *bad = NULL, *altFile = NULL, *path2 = NULL;
+    if (asprintf(&broken, "%s/broken", dir) < 0 || asprintf(&good, "%s/good", dir) < 0 ||
+        asprintf(&bad, "%s/opencode", broken) < 0 || asprintf(&altFile, "%s/opencode2", good) < 0 ||
+        asprintf(&path2, "%s:%s", broken, good) < 0) exit(1);
+    mkdir(broken, 0755);
+    mkdir(good, 0755);
+    f = fopen(bad, "wb");
+    if (!f || fclose(f) != 0 || chmod(bad, 0755) != 0) exit(1);
+    f = fopen(altFile, "wb");
+    if (!f) exit(1);
+    fputs("#!/bin/sh\nexit 0\n", f);
+    if (fclose(f) != 0 || chmod(altFile, 0755) != 0) exit(1);
+    setenv("PATH", path2, 1);
+    found = AiFind(AiByName("opencode"));
+    ExpectText("a broken opencode is skipped for opencode2", found, altFile);
+    free(found);
+    setenv("PATH", broken, 1);
+    found = AiFind(AiByName("opencode"));
+    ExpectText("only a broken opencode isn't found", found, NULL);
+    free(found);
+
+    char *why = AiNotFound(AiByName("opencode"));
+    Expect("not found text names opencode2 and MONOLITH_AI_PROGRAM",
+           why && strstr(why, "`opencode2`") && strstr(why, "MONOLITH_AI_PROGRAM"));
+    free(why);
+    setenv("MONOLITH_AI_PROGRAM", "/nowhere/x", 1);
+    why = AiNotFound(AiByName("opencode"));
+    Expect("not found text names the file MONOLITH_AI_PROGRAM gave", why && strstr(why, "/nowhere/x"));
+    free(why);
+    unsetenv("MONOLITH_AI_PROGRAM");
     free(dir);
     free(file);
     free(path);
+    free(broken);
+    free(good);
+    free(bad);
+    free(altFile);
+    free(path2);
 }
 
 static void TestCodex(const AiProgram *cx)

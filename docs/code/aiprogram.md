@@ -13,13 +13,15 @@ Claude Code's command lines are not here: they stay in `launcher.c` and `classif
 | Field | Meaning |
 |---|---|
 | `name`, `title` | the value of `MONOLITH_AI` and the folder `prompts/<name>/`; the name in texts for people |
-| `command`, `home`, `pathEnv` | how `AiFind` finds it: the file `pathEnv` names, else `command` in `PATH`, else `$HOME/<home>`. A `pathEnv` that names no program is an error, not a reason to look further |
+| `command`, `alt`, `home`, `pathEnv` | how `AiFind` finds it: the file `pathEnv` names, else `command` in `PATH`, then `alt` (`opencode2`, OpenCode only), then `$HOME/<home>`. A candidate counts only if it is a regular executable file and runs `--version` with exit status 0; one that doesn't is skipped, and the walk goes on to the next `PATH` folder (a broken npm shim is skipped this way). A `pathEnv` that names no program is an error, not a reason to look further |
 | `tierModels` | the models of the fast, default and heavy tier without `MONOLITH_MODEL_*`. Only `claude` has some; the others use the model of their own configuration |
 | `startsReported` | its output says when a shell command starts (Codex); OpenCode only reports one that has ended |
 | `runner` | its requests go through `build/tools/request-runner` instead of a coordinator session |
 | `sessionEnv` | the variable the program sets in its sessions' shells, to the session's id (`OPENCODE_SESSION_ID`, `CODEX_THREAD_ID`): how [`agent-run`](agent-run.md) finds the calling session. NULL for `claude` |
 
 `AiCurrent()` is the program `MONOLITH_AI` names: `claude` when unset or empty, NULL for a name that isn't in the table.
+
+`AiNotFound` is the sentence for people when `AiFind` finds nothing: the file `pathEnv` names is not an executable file, or it lists every `command`, `alt` and `home` candidate tried (a file that doesn't run `--version` doesn't count) and says to install it or set `pathEnv`.
 
 **A fourth program** needs an entry here, a branch in the three argument functions and in `AiReadLine`, its prompt folder, and a guard that blocks when it fails.
 

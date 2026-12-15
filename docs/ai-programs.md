@@ -85,6 +85,7 @@ Every program uses its own login. monolith never reads, stores or prints a key. 
 ### OpenCode (OpenRouter, DeepSeek and most others)
 
 1. Install it: Arch `sudo pacman -S opencode`, others see [opencode.ai](https://opencode.ai/docs/).
+   monolith looks for `opencode`, then `opencode2` (some installs register it that way) in `PATH`, skipping any file that doesn't run `--version`; to use another file set `MONOLITH_AI_PROGRAM`. If nothing is found the runner and the editor say "OpenCode not found: tried ..." at once.
 2. Log in to the provider: `opencode auth login`, choose it and paste its key.
 3. Find the model's name: `opencode models`. It is always `provider/model`.
 4. Start the editor:

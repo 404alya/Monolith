@@ -1035,7 +1035,7 @@ static unsigned char ClassifierProgram(const AiProgram *ai, int account, char *o
         if (path) snprintf(out, outSize, "%s", path);
         free(path);
         if (path) return 0;
-        *why = "AI classifier failed (the AI program was not found)";
+        *why = "AI classifier failed (the AI program was not found or doesn't run: see MONOLITH_AI_PROGRAM)";
         return 2;
     }
     if (ClaudeFor(account, out, outSize)) return 0;
@@ -3396,11 +3396,11 @@ static bool ProgramArgs(const AiProgram *ai, const char *prompt, const char *mod
 {
     char *runner = NULL, *folder = NULL, *path = AiFind(ai);
     bool ok = false;
-    const char *named = getenv(ai->pathEnv);
     if (!envProgram[0]) { MS_SetError("no env program in PATH"); goto done; }
     if (!path) {
-        if (named && *named) MS_SetError("%s '%s' from $%s not found", ai->title, named, ai->pathEnv);
-        else MS_SetError("%s not found (%s in PATH, or ~/%s): install it, or set %s to its file", ai->title, ai->command, ai->home, ai->pathEnv);
+        char *text = AiNotFound(ai);
+        MS_SetError("%s", text ? text : "out of memory");
+        free(text);
         goto done;
     }
     ProgramEnv(ai, a, path, model, coordinator);

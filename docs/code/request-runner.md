@@ -6,7 +6,7 @@
 
 | Needed | When it is missing |
 |---|---|
-| `MONOLITH_AI` names a program other than `claude`, and the program is found | exit 1 with the reason |
+| `MONOLITH_AI` names a program other than `claude`, and the program is found | exit 1, the message naming the file or every name and folder tried |
 | The two prompts for sessions, and the sentence that replaces "Do not change code" for a code request, in `.claude/skills/coordinator/SKILL.md` §7 (the only copy) | exit 1, nothing started |
 | `gio` (sessions delete only with `gio trash`) | exit 1 |
 | The coordinator lock: held by the editor's wrapper, whose pid is in `.coordinator/pid` and which is this program's parent; started by hand, the runner takes the lock itself | exit 1 when another coordinator has it |

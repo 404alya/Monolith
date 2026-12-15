@@ -13,6 +13,7 @@ typedef struct {
     const char *name;           // the value of MONOLITH_AI, and the folder prompts/<name>/
     const char *title;          // in texts for people: "Claude Code"
     const char *command;        // the program looked for in PATH
+    const char *alt;            // a second name looked for in PATH when `command` isn't there or doesn't run (NULL: none)
     const char *home;           // and, when PATH has none, under $HOME (NULL: nowhere else)
     const char *pathEnv;        // the variable that names another program file (tests: a stub)
     const char *tierModels[3];  // fast, default, heavy without MONOLITH_MODEL_*; NULL: no model is passed
@@ -32,6 +33,8 @@ const AiProgram *AiByName(const char *name);
 
 // Is the program installed? Its absolute path as a heap string, or NULL. Looks at pathEnv, PATH, then home.
 char *AiFind(const AiProgram *p);
+// The sentence for people when AiFind found nothing: the file pathEnv names, or every name and folder tried.
+char *AiNotFound(const AiProgram *p);
 
 // --- Argument lists ---------------------------------------------------------------------------------
 

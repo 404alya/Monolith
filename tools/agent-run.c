@@ -160,7 +160,7 @@ static bool FindSession(const AiProgram **program, pid_t *pid, unsigned long lon
         for (int i = 0; i < AI_PROGRAM_COUNT && !*program; i++) {
             const AiProgram *a = &AI_PROGRAMS[i];
             const char *id = a->sessionEnv ? getenv(a->sessionEnv) : NULL;
-            if (id && *id && strcmp(comm, a->command) == 0) *program = a;
+            if (id && *id && (strcmp(comm, a->command) == 0 || (a->alt && strcmp(comm, a->alt) == 0))) *program = a;
         }
         free(comm);
         if (*program) { *pid = p; return true; }
@@ -1022,7 +1022,10 @@ int main(int argc, char **argv)
         }
     }
     if (!gProgramPath) gProgramPath = AiFind(gProgram);
-    if (!gProgramPath) ToolDie(1, "%s not found: install `%s`, or set %s to its file", gProgram->title, gProgram->command, gProgram->pathEnv);
+    if (!gProgramPath) {
+        char *why = AiNotFound(gProgram);
+        ToolDie(1, "%s", why ? why : "AI program not found");
+    }
     int n = argc - 2;
     char **rest = argv + 2;
     if (strcmp(command, "start") == 0) return Start(n, rest);

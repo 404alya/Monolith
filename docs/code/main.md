@@ -448,7 +448,7 @@ Read by `launcher.c` ([launcher.md](launcher.md)), except the driver variables a
 | Variable | Meaning |
 |---|---|
 | `MONOLITH_AI` | the AI program: `claude` (default), `opencode`, `codex` ([ai-programs.md](../ai-programs.md), [aiprogram.md](aiprogram.md)). Another value starts nothing: a note at the start and at each request lists the names. The `MONOLITH_CLAUDE*` variables below apply to `claude` only |
-| `MONOLITH_AI_PROGRAM` | the program file for `opencode` / `codex` (default: `PATH`, then their own install folder) |
+| `MONOLITH_AI_PROGRAM` | the program file for `opencode` / `codex` (default: `PATH` as `opencode`, then `opencode2` (OpenCode only), then `~/.opencode/bin/opencode` or `~/.local/bin/codex`; a file that doesn't run `--version` is skipped, and if none works the message names what was tried) |
 | `MONOLITH_LAUNCH` | `coordinator` (default: one coordinator session takes every request from a queue, [request-queue.md](../request-queue.md)) or `per-request` (a new terminal with its own AI session per request, as before) |
 | `MONOLITH_COORDINATOR_MODEL` | the coordinator's model (`claude` only, default sonnet) |
 | `MONOLITH_CLAUDE_FALLBACK` / `MONOLITH_CLAUDE_ENV` / `MONOLITH_LIMIT_RETRY` | the usage-limit fallback accounts, the main account's assignments, the seconds an unknown reset counts ([command-line.md](../command-line.md), [request-queue.md](../request-queue.md) "Usage limit") |

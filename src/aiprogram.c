@@ -29,7 +29,7 @@
 const AiProgram AI_PROGRAMS[] = {
     { .name = "claude", .title = "Claude Code", .command = "claude", .home = ".local/bin/claude",
       .pathEnv = "MONOLITH_CLAUDE", .tierModels = { "haiku", "sonnet", "opus" }, .runner = false },
-    { .name = "opencode", .title = "OpenCode", .command = "opencode", .home = ".opencode/bin/opencode",
+    { .name = "opencode", .title = "OpenCode", .command = "opencode", .alt = "opencode2", .home = ".opencode/bin/opencode",
       .pathEnv = "MONOLITH_AI_PROGRAM", .runner = true, .sessionEnv = "OPENCODE_SESSION_ID" },
     { .name = "codex", .title = "Codex", .command = "codex", .home = ".local/bin/codex",
       .pathEnv = "MONOLITH_AI_PROGRAM", .startsReported = true, .runner = true, .sessionEnv = "CODEX_THREAD_ID" },
@@ -67,14 +67,83 @@ static bool AiIsProgram(const char *path)
     return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
 }
 
+// The last program that passed the --version check: repeated AiFind calls don't run it again
+static char *aiRunsPath;
+static struct timespec aiRunsTime;
+static off_t aiRunsSize;
+
+// Does the program file actually run? A broken npm shim may be executable text without a shebang, so check
+// the header, then run `<path> --version` (stdin, stdout and stderr on /dev/null) for at most 5 seconds.
+static bool AiRuns(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    if (aiRunsPath && strcmp(aiRunsPath, path) == 0 && aiRunsTime.tv_sec == st.st_mtim.tv_sec &&
+        aiRunsTime.tv_nsec == st.st_mtim.tv_nsec && aiRunsSize == st.st_size) return true;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char head[4];
+    ssize_t n = 0;
+    while (n < (ssize_t)sizeof head) {
+        ssize_t got = read(fd, head + n, sizeof head - (size_t)n);
+        if (got > 0) n += got;
+        else if (got < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(fd);
+    bool elf = n >= 4 && memcmp(head, "\x7f" "ELF", 4) == 0;
+    bool script = n >= 2 && head[0] == '#' && head[1] == '!';
+    if (!elf && !script) return false;
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        int nul = open("/dev/null", O_RDWR);
+        if (nul < 0 || dup2(nul, STDIN_FILENO) < 0 || dup2(nul, STDOUT_FILENO) < 0 || dup2(nul, STDERR_FILENO) < 0)
+            _exit(127);
+        if (nul > 2) close(nul);
+        char *const args[] = { (char *)path, "--version", NULL };
+        execv(path, args);
+        _exit(127);
+    }
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int status = 0;
+    bool runs = false;
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) { runs = WIFEXITED(status) && WEXITSTATUS(status) == 0; break; }
+        if (done < 0 && errno != EINTR) break;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long ms = (now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (ms >= 5000) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            break;
+        }
+        nanosleep(&(struct timespec){ 0, 10 * 1000 * 1000 }, NULL);
+    }
+    if (runs) {
+        char *copy = strdup(path);
+        if (copy) {
+            free(aiRunsPath);
+            aiRunsPath = copy;
+            aiRunsTime = st.st_mtim;
+            aiRunsSize = st.st_size;
+        }
+    }
+    return runs;
+}
+
 // name as an absolute path: itself when it holds a '/', else the first match in PATH. Heap string or NULL.
-static char *AiInPath(const char *name)
+// With mustRun a candidate that exists but doesn't run is skipped, and the walk goes on.
+static char *AiInPathRun(const char *name, bool mustRun)
 {
     char *cwd = getcwd(NULL, 0), *found = NULL;
     if (strchr(name, '/')) {
         char *path = name[0] == '/' ? strdup(name) : AiText("%s/%s", cwd ? cwd : ".", name);
         free(cwd);
-        if (path && AiIsProgram(path)) return path;
+        if (path && AiIsProgram(path) && (!mustRun || AiRuns(path))) return path;
         free(path);
         return NULL;
     }
@@ -84,7 +153,7 @@ static char *AiInPath(const char *name)
         size_t n = strcspn(d, ":");
         char *path = n && d[0] == '/' ? AiText("%.*s/%s", (int)n, d, name)
                                       : AiText("%s/%.*s/%s", cwd ? cwd : ".", n ? (int)n : 1, n ? d : ".", name);
-        if (path && AiIsProgram(path)) found = path;
+        if (path && AiIsProgram(path) && (!mustRun || AiRuns(path))) found = path;
         else free(path);
         if (!d[n]) break;
         d += n + 1;
@@ -93,16 +162,38 @@ static char *AiInPath(const char *name)
     return found;
 }
 
+static char *AiInPath(const char *name)
+{
+    return AiInPathRun(name, false);
+}
+
 char *AiFind(const AiProgram *p)
 {
     const char *other = getenv(p->pathEnv), *home = getenv("HOME");
     if (other && *other) return AiInPath(other);
-    char *path = AiInPath(p->command);
+    char *path = AiInPathRun(p->command, true);
+    if (!path && p->alt) path = AiInPathRun(p->alt, true);
     if (path || !p->home || !home) return path;
     path = AiText("%s/%s", home, p->home);
-    if (path && AiIsProgram(path)) return path;
+    if (path && AiIsProgram(path) && AiRuns(path)) return path;
     free(path);
     return NULL;
+}
+
+char *AiNotFound(const AiProgram *p)
+{
+    const char *other = getenv(p->pathEnv);
+    if (other && *other)
+        return AiText("%s: %s names '%s', which is not an executable file", p->title, p->pathEnv, other);
+    char *names = p->alt ? AiText("`%s` and `%s`", p->command, p->alt) : AiText("`%s`", p->command);
+    if (!names) return NULL;
+    char *tried = p->home ? AiText("%s in PATH, and ~/%s", names, p->home) : AiText("%s in PATH", names);
+    free(names);
+    if (!tried) return NULL;
+    char *text = AiText("%s not found: tried %s (a file that doesn't run `--version` doesn't count). Install it, or set %s to its file",
+                        p->title, tried, p->pathEnv);
+    free(tried);
+    return text;
 }
 
 // #endregion
