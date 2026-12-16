@@ -4,7 +4,7 @@
 // afterwards (move-to-file.map and every .map below it) are exactly the files of
 // tests/move-to-file-cases/<name>/ (the same set of paths, each file byte for byte).
 // MOVE_TO_FILE_WRITE=1 writes the expected folders instead of comparing (then read them before committing).
-// The copies go into a new folder under $TMPDIR (or /tmp), removed when every case passed (kept, and
+// The copies go into a new folder in the project scratch folder ($MONOLITH_TMP, else ~/tmp-work), removed when every case passed (kept, and
 // named, when one failed): a part a case made must not be there for the next run.
 // Usage: move_to_file_test <repo root>; needs build/linux/monolith.
 #ifndef _GNU_SOURCE
@@ -21,6 +21,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "../../src/scratch.h"
 
 static int gFail = 0;
 
@@ -247,8 +249,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: move_to_file_test <repo root>\n");
         return 2;
     }
-    const char *root = argv[1], *tmp = getenv("TMPDIR");
-    char monolith[4096], pattern[4096], scratch[4096];
+    const char *root = argv[1];
+    char monolith[4096], pattern[4096];
     snprintf(monolith, sizeof(monolith), "%s/build/linux/monolith", root);
     if (access(monolith, X_OK) != 0) {
         fprintf(stderr, "move_to_file_test: %s is missing: run ./build.sh first\n", monolith);
@@ -260,9 +262,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "move_to_file_test: no cases in %s\n", pattern);
         return 1;
     }
-    snprintf(scratch, sizeof(scratch), "%s/move_to_file_test-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
-    if (!mkdtemp(scratch)) {
-        fprintf(stderr, "move_to_file_test: cannot make a folder %s\n", scratch);
+    char *scratch = MonoScratchTemp("move_to_file_test");
+    if (!scratch) {
+        char *want = MonoScratchWanted();
+        fprintf(stderr, "move_to_file_test: cannot make a folder in the scratch folder %s: %s\n",
+                want ? want : "($MONOLITH_TMP, $HOME/tmp-work)", strerror(errno));
+        free(want);
         globfree(&g);
         return 1;
     }
@@ -280,5 +285,6 @@ int main(int argc, char **argv)
     globfree(&g);
     if (gFail) printf("the copies: %s\n", scratch);
     else nftw(scratch, RemoveOne, 16, FTW_DEPTH | FTW_PHYS);
+    free(scratch);
     return gFail;
 }

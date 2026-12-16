@@ -22,7 +22,7 @@ Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubl
 
 **`compiled map version …` or `compiled map of map format …`.** A `.mapb` compiled by another monolith, or from an older map format. Compile it again from its `.map` (`--compile`, or `--export`), migrating the `.map` first if it is older ([compiled-map.md](compiled-map.md)). An exported game is not affected: it ships the runtime that reads its own compiled map ([export.md](export.md)).
 
-**A red `file:line: message` in the HUD.** The map file has an error; the editor keeps showing the last version that loaded. Fix the line and save; to see the error without the editor, run `./build/linux/monolith --dump-boxes /tmp/x.txt --map <map>`.
+**A red `file:line: message` in the HUD.** The map file has an error; the editor keeps showing the last version that loaded. Fix the line and save; to see the error without the editor, run `./build/linux/monolith --dump-boxes ~/tmp-work/x.txt --map <map>`.
 
 **Black or empty window, or a crash at start.** The GPU driver must support OpenGL 3.3 core. On AMD and Intel drivers a surface shader can fail to compile where NVIDIA accepts it; the log names the shader. Check shaders with `glslangValidator` and avoid GLSL built-in names such as `noise1`–`noise4`, `length` or `distance` as identifiers.
 

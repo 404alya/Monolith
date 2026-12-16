@@ -1,6 +1,6 @@
 // web-shot: renders one viewpoint of a web export (<export>/build/web), or with --all every viewpoint of every
 // variation, in a headless browser and saves the page's own canvas as PNGs, with the page's log. The only way a
-// browser is started in this repo: always headless, with a fresh profile under /tmp, never the developer's. It
+// browser is started in this repo: always headless, with a fresh profile in the scratch folder ($MONOLITH_TMP, else ~/tmp-work), never the developer's. It
 // serves the folder on 127.0.0.1 only; the page's shot mode (?shot=1) sends its log and the frames back there.
 // Reference: docs/code/web-shot.md
 
@@ -402,8 +402,11 @@ int main(int argc, char **argv)
     if (o.log && !(run.log = fopen(o.log, "w"))) ToolDie(1, "cannot write %s", o.log);
 
     int port = 0, server = Listen(&port);
-    char profile[] = "/tmp/web-shot-XXXXXX";
-    if (!mkdtemp(profile)) ToolDie(1, "mkdtemp: %s", strerror(errno));
+    char *profile = MonoScratchTemp("web-shot");
+    if (!profile) {
+        char *want = MonoScratchWanted();
+        ToolDie(1, "can't make the browser's profile in the scratch folder %s: %s", want ? want : "($MONOLITH_TMP, $HOME/tmp-work)", strerror(errno));
+    }
 
     Nob_String_Builder url = {0};
     nob_sb_appendf(&url, "http://127.0.0.1:%d/index.html?", port);
@@ -469,6 +472,7 @@ int main(int argc, char **argv)
         nftw(profile, RemoveEntry, 16, FTW_DEPTH | FTW_PHYS);
     }
     if (nob_file_exists(profile) == 1) ToolErr("could not remove the browser's profile %s", profile);
+    free(profile);
     if (run.log) fclose(run.log);
     nob_sb_free(url);
     nob_sb_free(text);

@@ -14,6 +14,7 @@
 #include "ui.h"
 #include "png.h"
 #include "dirscan.h"
+#include "scratch.h"     // MonoScratchTemp: the classifier's temporary folder
 #include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -4761,11 +4762,16 @@ void LauncherClassify(const ModelQuery *q, ModelChoice *out)
     InitPaths();
     if (LauncherChooseModel(q, out) == 0) return;       // 0: an override decided
     // The classifier's three files go into a temporary folder, removed afterwards
-    const char *tmp = EnvOr("TMPDIR", "/tmp");
-    char *tmpl = MonoStrf("%s/monolith-classify-XXXXXX", tmp);
-    if (!tmpl || !mkdtemp(tmpl)) {
-        ModelWithout(out, "failed", "AI classifier failed (no temporary folder)");
-        free(tmpl);
+    // (in the project's scratch folder, src/scratch.h)
+    char *tmpl = MonoScratchTemp("monolith-classify");
+    if (!tmpl) {
+        int e = errno;
+        char *want = MonoScratchWanted();
+        char *why = MonoStrf("AI classifier failed (no temporary folder in the scratch folder %s: %s)",
+                             want ? want : "$MONOLITH_TMP / ~/tmp-work", strerror(e));
+        ModelWithout(out, "failed", why ? why : "AI classifier failed (no temporary folder)");
+        free(why);
+        free(want);
         return;
     }
     char *real = realpath(tmpl, NULL);      // (absolute: the classifier may run in another folder)

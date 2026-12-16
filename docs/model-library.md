@@ -167,7 +167,7 @@ Every message has the form `library: …`. The program is built from `tools/libr
 
 ## 8. Interchange file (`.jsonl`)
 
-There is one JSON object per line, one line per model, sorted by `id`, UTF-8, keys in the order of §3. The files are written into a scratch folder under `/tmp` (e.g. `/tmp/monolith-library/<source>.jsonl`), never into the repo.
+There is one JSON object per line, one line per model, sorted by `id`, UTF-8, keys in the order of §3. The files are written into a scratch folder under `~/tmp-work` (e.g. `~/tmp-work/monolith-library/<source>.jsonl`), never into the repo.
 
 - **Harvest** (`fetch_asset.py <source> catalog --out DIR`) writes every §3 field it knows: `id, source, name, collection, page_url, file_url, path_in_zip, file_hash, hash_kind, zip_sha256, licence, licence_url, attribution, authors, rigged, ik, tags, tris, sx, sy, sz, slots, flat_shaded, textured, factor_colours_only`, plus two fields that are not stored: `preview` (Poly Haven's thumbnail URL, Polyfork's `views.png` render URL, used only to write descriptions) and `source_tags` (raw tags kept for reading). It writes no timestamp, so a second run on an unchanged source gives a byte-identical file.
 - **Describe** (phase 3) adds `category, style, style_desc, shape_desc, use_desc` to each line. The description agents work on a copy in their own scratch folder.

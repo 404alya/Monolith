@@ -58,7 +58,7 @@ It ends
 
 Killed with SIGKILL, its keepers end the helpers at once. A helper still `running` without a supervisor (none holds the lock) is then set to `failed` ("its supervisor ended while it ran") by whichever comes first: `wait`, `list`, `resume`, `stop` or the next supervisor.
 
-**Old sessions:** when a supervisor starts, every other session's folder whose helpers have all ended, the last more than 7 days ago, goes to the trash (`gio trash`; its log says which). Under `/tmp` the trash doesn't work, and the folder stays.
+**Old sessions:** when a supervisor starts, every other session's folder whose helpers have all ended, the last more than 7 days ago, goes to the trash (`gio trash`; its log says which). `test-agent-run` points `XDG_DATA_HOME` into its own folder, so the trash it checks is its own.
 
 **OpenCode without `--standalone`:** with `opencode run` the helpers were seen to end with the session, as with `--standalone`. Not tested: the full-screen interface, whose shell commands may run in OpenCode's background service, which lives on after the session; there the helpers would end only with `stop` or with the service.
 

@@ -1,7 +1,7 @@
 // tools/test-agent-run.c -> build/tools/test-agent-run: tests build/tools/agent-run on stub-agent, in seconds.
 // A "session" is a bash under the name of the program (a link named opencode or codex), which runs the
 // commands the test sends it, so agent-run finds it among its parents as it finds a real session. No model,
-// no network, no window; everything is in /tmp/test-agent-run-<random>/. Ends "test-agent-run: OK" or
+// no network, no window; everything is in <scratch folder>/test-agent-run-<random>/. Ends "test-agent-run: OK" or
 // "test-agent-run: FAILED".
 // Reference: docs/code/agent-run.md
 
@@ -478,8 +478,11 @@ int main(int argc, char **argv)
     ToolProgram("agent-run");
     ToolProgram("stub-agent");
     ToolProgram("run-sh");
-    char scratch[] = "/tmp/test-agent-run-XXXXXX";
-    if (!mkdtemp(scratch)) ToolDie(1, "can't make a folder in /tmp: %s", strerror(errno));
+    char *scratch = MonoScratchTemp("test-agent-run");
+    if (!scratch) {
+        char *want = MonoScratchWanted();
+        ToolDie(1, "can't make a folder in the scratch folder %s: %s", want ? want : "($MONOLITH_TMP, $HOME/tmp-work)", strerror(errno));
+    }
     gT = scratch;
     signal(SIGPIPE, SIG_IGN);
     char *bash = NULL;
@@ -525,6 +528,9 @@ int main(int argc, char **argv)
     setenv("MONOLITH_STUB_AGENT_LOG", Text("%s/agent-log", gT), 1);
     setenv("MONOLITH_STUB_WORK", "0.5", 1);
     setenv("RUN_SH_DIR", Text("%s/run-sh", gT), 1);
+    // gio trash (the supervisor's start trashes an old session) works here: the scratch folder is on the
+    // developer's own file system. Its trash goes into this test's folder, never into the developer's.
+    setenv("XDG_DATA_HOME", Text("%s/xdg-data", gT), 1);
 
     puts("OpenCode");
     TestBasics("opencode", "ses_basic");
@@ -539,11 +545,15 @@ int main(int argc, char **argv)
     TestNoSession();
     char *log = FileText(Text("%s/state/ses_basic/supervisor.log", gT));
     Check(strstr(log, Text("the trash: %s/state/old\n", gT)) && !strstr(log, "/state/young"),
-          "a supervisor's start moves (or tries to: not on /tmp) only the session that ended more than 7 days ago to the trash");
+          "a supervisor's start moves only the session that ended more than 7 days ago to the trash");
+    Check(access(Text("%s/xdg-data/Trash/files/old", gT), F_OK) == 0 && access(Text("%s/state/old", gT), F_OK) != 0 &&
+              access(Text("%s/state/young", gT), F_OK) == 0,
+          "the old session arrived in this test's own trash (%s/xdg-data/Trash), the young one stayed", gT);
 
     if (keep || gFail) printf("The files are in %s\n", gT);
     else {
-        // its own folder under /tmp, where the desktop trash doesn't work
+        // its own folder in the scratch folder: removed as a program (not through the hook), the one place
+        // for a plain delete
         Nob_Cmd cmd = {0};
         nob_cmd_append(&cmd, "rm", "-rf", "--", gT);
         ToolRun(&cmd, (ToolIo){0});

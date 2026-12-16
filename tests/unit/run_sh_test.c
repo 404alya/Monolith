@@ -1,7 +1,8 @@
 // tests/unit/run_sh_test.c: the test of tools/run-sh.c, run by `./build.sh test run_sh` with a plain and a
 // sanitizer build of run-sh.o: the rules table (--check only), -c, the benchmark lock, the log, the hook, the
 // gio hint (a deletion refusal with gio missing from PATH).
-// Its scratch folder /tmp/claude-<uid>/run-sh-test/ is reused between runs.
+// Its scratch folder <the scratch folder>/run-sh-test/ (src/scratch.h: $MONOLITH_TMP, else ~/tmp-work) is reused
+// between runs; run-sh.o runs with MONOLITH_TMP set to it, so <scratch> in the cases is run-sh's scratch folder.
 // Reference: docs/code/run_sh_test.md
 
 #ifndef _GNU_SOURCE  // (UNIT_FLAGS passes -D_GNU_SOURCE)
@@ -20,6 +21,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "../../src/scratch.h"  // MonoScratchDir: where the test's own scratch goes
 
 // #region Small helpers: heap strings, running a program
 
@@ -177,7 +180,7 @@ static Result Run(char *const *argv, const char *cwd, const char *input)
 // #region The test's state
 
 static const char *gPlain, *gSan, *gOut, *gRoot;
-static char *gScratch;  // /tmp/claude-<uid>/run-sh-test
+static char *gScratch;  // <scratch folder>/run-sh-test: run-sh.o's MONOLITH_TMP
 static int gPassed, gFailed;
 
 // Records one check; prints the failure with what came back.
@@ -221,7 +224,7 @@ typedef struct {
     const char *rule;
 } Case;
 
-#define DEL "no deletion outside /tmp"
+#define DEL "no deletion outside the scratch folder"
 #define LOST "no lost work"
 #define WIN "no visible window"
 #define SCREEN "never touch the screen"
@@ -232,7 +235,7 @@ typedef struct {
 #define OK NULL
 
 static const Case CASES[] = {
-    // --- no deletion outside /tmp: the commands, in the repo
+    // --- no deletion outside the scratch folder: the commands, in the repo
     {"rm x", DEL},
     {"rm -rf src", DEL},
     {"rmdir build", DEL},
@@ -279,7 +282,21 @@ static const Case CASES[] = {
     {"echo `rm x`", DEL},
     {"x=$(rm y)", DEL},
     {"cat <(rm x)", DEL},
-    // paths it can't check, and the ways out of /tmp
+    // paths it can't check, and the ways out of the scratch folder (.., a link out of it, the folder itself)
+    {"rm -rf <scratch>/../x", DEL},
+    {"rm -rf <scratch>/a/../../x", DEL},
+    {"cd <scratch> && rm -rf ../x", DEL},
+    {"rm -rf <scratch>", DEL},
+    {"rm -rf <scratch>/", DEL},
+    {"rm -rf <scratch>/.", DEL},
+    {"find <scratch> -name '*.png' -delete", DEL},  // (a root of find is the folder itself)
+    {"rm -rf <scratch>/link-to-root/home", DEL},
+    {"rm -rf <scratch>/link-to-root/", DEL},
+    {"find <scratch>/link-to-root -delete", DEL},
+    {"git worktree remove <scratch>/link-to-root/x", DEL},
+    {"git -C <scratch> worktree remove ../x", DEL},
+    {"rm -rf <scratch>/a src", DEL ": rm src; "},
+    {"rm -rf <scratch>/a \"$HOME/b\"", DEL},
     {"rm -rf /tmp/../home/x", DEL},
     {"rm <scratch>/link-to-repo/file", DEL},
     {"rm -rf <scratch>/link-to-repo/", DEL},
@@ -287,7 +304,7 @@ static const Case CASES[] = {
     {"cd /tmp && rm -rf ../x", DEL},
     {"cd /tmp && rm -rf ../home/x", DEL},
     {"cd <scratch>/link-to-repo && rm -rf src", DEL},
-    {"(cd /tmp && rm -rf y); rm -rf z", DEL ": rm z; "},
+    {"(cd <scratch> && rm -rf y); rm -rf z", DEL ": rm z; "},
     {"echo $(cd /tmp); rm -rf z", DEL ": rm z; "},
     {"cd; rm -rf x", DEL},
     {"cd \"$D\" && rm -rf x", DEL},
@@ -305,6 +322,18 @@ static const Case CASES[] = {
     {"rm -f <scratch>/*.png", DEL},
     {"rm -rf /tmp/{a,../home}", DEL},
     {"rm -rf ~/x", DEL},
+    // under /tmp: refused (the developer, 2026-12-16), with the /tmp hint (it can't be trashed, it empties on reboot)
+    {"rm -rf /tmp/x", DEL ": rm /tmp/x; /tmp is a tmpfs"},
+    {"rm -rf -- /tmp/x", DEL ": rm /tmp/x; /tmp is a tmpfs"},
+    {"rm -rf /tmp/monolith-scratch-1", DEL},
+    {"rmdir /tmp/empty-dir", DEL},
+    {"find /tmp/x -delete", DEL ": find /tmp/x; /tmp is a tmpfs"},
+    {"find /tmp/x -exec rm {} \\;", DEL},
+    {"find /tmp/x -type f -exec rm -f {} +", DEL},
+    {"git worktree remove /tmp/wt-1", DEL ": git worktree remove /tmp/wt-1; /tmp is a tmpfs"},
+    {"git worktree remove --force /tmp/wt-1", DEL},
+    {"cd /tmp && rm -rf ./monolith-x", DEL},
+    {"echo /tmp/x | xargs rm", DEL},
     {"find . -delete", DEL},
     {"find . -name '*.o' -delete", DEL},
     {"find src -exec rm {} \\;", DEL},
@@ -416,14 +445,17 @@ static const Case CASES[] = {
     {"mkdir -p -m 700 /opt/x", STAY},
     {"touch /var/tmp/x", STAY},
     {"cp a <scratch>/link-to-repo/../outside", STAY},
+    {"echo x > <scratch>/../outside", STAY},
+    {"cp a <scratch>/link-to-root/etc/x", STAY},
+    {"echo x > ~/run-sh-test-outside", STAY},
 
     // --- allowed
     // the must-pass list
     {"gio trash x", OK},
     {"gio trash src/old.c build/x", OK},
-    {"rm -rf /tmp/monolith-scratch-1", OK},
+    {"rm -rf <scratch>/monolith-scratch-1", OK},
     {"rm <scratch>/out.png", OK},
-    {"find /tmp/x -delete", OK},
+    {"find <scratch>/x -delete", OK},
     {"./build.sh lsan > /dev/null", OK},
     {"grep -rn rm src", OK},
     {"echo \"rm -rf /\"", OK},
@@ -433,20 +465,21 @@ static const Case CASES[] = {
     {"__GL_SYNC_TO_VBLANK=0 ./build/linux/monolith --bench --headless --note \"what changed\"", OK},
     {"./build/linux/monolith --shot /tmp/x.png --view 2", OK},
     {"i3-msg -t get_tree", OK},
-    // deletions under /tmp
+    // deletions under the scratch folder (each /tmp case above has its twin here)
     {"rm -rf <scratch>/a <scratch>/b", OK},
     {"rm -rf <scratch>/link-to-repo", OK},  // the link itself, not its target
-    {"rm -rf /tmp/x", OK},
-    {"rm -rf -- /tmp/x", OK},
-    {"rmdir /tmp/empty-dir", OK},
-    {"find <scratch> -name '*.png' -delete", OK},
-    {"find /tmp/x -exec rm {} \\;", OK},
-    {"find /tmp/x -type f -exec rm -f {} +", OK},
-    {"git worktree remove /tmp/wt-1", OK},
-    {"git worktree remove --force /tmp/wt-1", OK},
-    {"cd /tmp && rm -rf ./monolith-x", OK},
+    {"rm <scratch>/link-to-root", OK},      // (also a link out of it)
+    {"rm -rf <scratch>/x", OK},
+    {"rm -rf -- <scratch>/x", OK},
+    {"rmdir <scratch>/empty-dir", OK},
+    {"find <scratch>/shots -name '*.png' -delete", OK},
+    {"find <scratch>/x -exec rm {} \\;", OK},
+    {"find <scratch>/x -type f -exec rm -f {} +", OK},
+    {"git worktree remove <scratch>/wt-1", OK},
+    {"git worktree remove --force <scratch>/wt-1", OK},
+    {"cd <scratch> && rm -rf ./monolith-x", OK},
     {"cd <scratch> && rm out.png", OK},
-    {"mkdir -p /tmp/run-sh-test-new-zz && cd /tmp/run-sh-test-new-zz && rm -rf y", OK},
+    {"mkdir -p <scratch>/new-zz && cd <scratch>/new-zz && rm -rf y", OK},
     {"sudo -u root ls", OK},
     {"ln -s a b", OK},
     // the build, git, reading
@@ -500,7 +533,7 @@ static const Case CASES[] = {
     {"i3-msg -t get_tree | head -c 100", OK},
     {"grep -rn MONOLITH_ALLOW_WINDOW src", OK},
     {"echo MONOLITH_ALLOW_WINDOW", OK},
-    // writes in the repo, /tmp and the devices
+    // writes in the repo, the scratch folder, /tmp (still allowed) and the devices
     {"echo hi > /dev/null 2>&1", OK},
     {"ls >&2", OK},
     {"ls 2>&1 | tee build/log.txt", OK},
@@ -509,6 +542,8 @@ static const Case CASES[] = {
     {"echo x > <scratch>/notes.txt", OK},
     {"echo x > \"$OUT/x\"", OK},
     {"cp src/a.c /tmp/x/", OK},
+    {"echo x > /tmp/x.txt", OK},
+    {"mkdir -p /tmp/a/b", OK},
     {"cp -r maps/x <scratch>/", OK},
     {"mv build/x <scratch>/", OK},
     {"touch build/stamp", OK},
@@ -624,14 +659,14 @@ static void TestPassThrough(void)
         // a refused command runs nothing: 126 and the refusal on stderr (the marker's name is new on every
         // run, so nothing has to be deleted). This command really runs if run-sh.o wrongly lets it through,
         // so its deletion must be refused wherever the checkout is (a relative `rm -rf src` is allowed in a
-        // checkout under /tmp, and it once deleted a scratch worktree's src/) and harmless if it ran: an
-        // absolute path outside /tmp that doesn't exist.
+        // checkout under the scratch folder, and it once deleted a scratch worktree's src/) and harmless if
+        // it ran: an absolute path outside the scratch folder that doesn't exist.
         char *marker = Sprintf("%s/refused-ran-%ld-%ld-%zu", gScratch, (long)getpid(), (long)time(NULL), b);
         char *cmd = Sprintf("touch %s; rm -rf /nonexistent-run-sh-test/src", marker);
         char *refused[] = {(char *)bin, "-c", cmd, NULL};
         r = Run(refused, gRoot, NULL);
         struct stat st;
-        Expect(r.code == 126 && strncmp(r.err.s, "run-sh: refused: no deletion outside /tmp: ", 43) == 0 &&
+        Expect(r.code == 126 && strncmp(r.err.s, "run-sh: refused: " DEL ": ", strlen("run-sh: refused: " DEL ": ")) == 0 &&
                    r.out.n == 0 && stat(marker, &st) != 0,
                "-c refused: exit %d, err '%s'", r.code, r.err.s);
         ResultFree(&r);
@@ -843,10 +878,11 @@ static void TestHook(void)
     Hook("Read", "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"/etc/passwd\"}}", "", 0, NULL);
 
     // refused: denied with the reason, in every mode
-    const char *reason = "run-sh: refused: no deletion outside /tmp: rm src; move it to the trash with `gio trash "
-                         "<path>` (rm and the other deletion commands only take literal paths under /tmp/, e.g. your "
-                         "scratchpad)";
+    char *reason = Sprintf("run-sh: refused: " DEL ": rm src; move it to the trash with `gio trash <path>` (rm and "
+                           "the other deletion commands only take literal paths under the scratch folder %s/ "
+                           "($MONOLITH_TMP, else ~/tmp-work))", gScratch);
     char *jr = JsonQuote(reason);
+    free(reason);
     want = Sprintf("%s%s}}\n", deny, jr);
     const char *modes[] = {"bypassPermissions", "default", "acceptEdits", "auto"};
     for (size_t m = 0; m < 4; m++) {
@@ -927,6 +963,7 @@ static void TestGioHint(void)
     } cases[] = {
         {"rm src/x", DEL, true},     {"rm $X", DEL, true},        {"git clean -fd", DEL, true},
         {"git rm src/x", DEL, true}, {"git reset --hard", LOST, false},
+        {"rm /tmp/x", DEL, false},   // (the /tmp hint: leave it, nothing to trash)
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         for (int have = 1; have >= 0; have--) {
@@ -952,10 +989,11 @@ static void TestGioHint(void)
 
     // the hook: the deny reason carries the same text
     setenv("PATH", missing, 1);
-    const char *reason = "run-sh: refused: no deletion outside /tmp: rm src; move it to the trash with `gio trash "
-                         "<path>` (rm and the other deletion commands only take literal paths under /tmp/, e.g. your "
-                         "scratchpad)" NO_GIO;
+    char *reason = Sprintf("run-sh: refused: " DEL ": rm src; move it to the trash with `gio trash <path>` (rm and "
+                           "the other deletion commands only take literal paths under the scratch folder %s/ "
+                           "($MONOLITH_TMP, else ~/tmp-work))" NO_GIO, gScratch);
     char *jr = JsonQuote(reason);
+    free(reason);
     char *want = Sprintf("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\","
                          "\"permissionDecisionReason\":%s}}\n", jr);
     char *in = Sprintf("{\"cwd\":\"%s\",\"permission_mode\":\"bypassPermissions\",\"tool_name\":\"Bash\","
@@ -1054,6 +1092,77 @@ static void TestProof(void)
 
 // #endregion
 
+// The scratch folder's setting (docs/code/run-sh.md#the-scratch-folder), with a home of the test's own: unset
+// (the default $HOME/tmp-work, with `~/tmp-work/../x` and the folder itself refused), and the settings that
+// leave no scratch folder (one that can't be made; `/`, $HOME, or a folder holding the repo): then every
+// deletion is refused and the hint says why; writes into the repo and /tmp stay allowed.
+static void TestScratchSetting(void)
+{
+    char *home = Sprintf("%s/fake-home", gScratch);
+    MkdirP(home);
+    char *file = Sprintf("%s/a-file", gScratch);
+    int fd = open(file, O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) close(fd);
+    char *oldHome = strdup(getenv("HOME") ? getenv("HOME") : "");
+    setenv("HOME", home, 1);
+
+    char *noMake = Sprintf("%s/x", file), *parent = Sprintf("%s/..", gRoot);
+    static const char *const ROOT = "/";
+    // MONOLITH_TMP (NULL: unset), a command line, the expected rule (NULL: allowed), a text the answer must hold
+    struct {
+        const char *tmp, *cmd, *rule, *has;
+    } cases[] = {
+        {NULL, "rm -rf ~/tmp-work/run-sh-probe", NULL, NULL},
+        {NULL, "rm -rf ~/tmp-work/a/b", NULL, NULL},
+        {NULL, "echo x > ~/tmp-work/f", NULL, NULL},
+        {NULL, "rm -rf ~/tmp-work/../x", DEL, "~/tmp-work))"},
+        {NULL, "rm -rf ~/tmp-work", DEL, NULL},
+        {NULL, "rm -rf ~/x", DEL, NULL},
+        {NULL, "echo x > ~/f", STAY, "tmp-work/"},
+        {NULL, "rm -rf /tmp/x", DEL, "/tmp is a tmpfs"},
+        {"~/other", "rm -rf ~/other/x", NULL, NULL},
+        {"~/other", "rm -rf ~/tmp-work/x", DEL, NULL},
+        {noMake, "rm -rf ~/tmp-work/x", DEL, "can't be made"},
+        {noMake, "echo x > /tmp/x.txt", NULL, NULL},
+        {noMake, "echo x > build/x.txt", NULL, NULL},
+        {ROOT, "rm -rf /home/x", DEL, "is / or holds $HOME or the repo"},
+        {home, "rm -rf ~/x", DEL, "is / or holds $HOME or the repo"},
+        {parent, "rm -rf src", DEL, "is / or holds $HOME or the repo"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        if (cases[i].tmp) setenv("MONOLITH_TMP", cases[i].tmp, 1);
+        else unsetenv("MONOLITH_TMP");
+        const char *bins[] = {gPlain, gSan};
+        for (size_t b = 0; b < 2; b++) {
+            char *argv[] = {(char *)bins[b], "--check", (char *)cases[i].cmd, NULL};
+            Result r = Run(argv, gRoot, NULL);
+            bool ok;
+            if (!cases[i].rule) {
+                ok = r.code == 0 && strcmp(r.out.s, "run-sh: allowed\n") == 0;
+            } else {
+                char *want = Sprintf("run-sh: refused: %s: ", cases[i].rule);
+                ok = r.code == 126 && strncmp(r.out.s, want, strlen(want)) == 0 &&
+                     (!cases[i].has || strstr(r.out.s, cases[i].has));
+                free(want);
+            }
+            Expect(ok, "scratch setting [%s] MONOLITH_TMP=%s: %s\n     expected %s%s%s, got exit %d: %s%s",
+                   b ? "san" : "plain", cases[i].tmp ? cases[i].tmp : "(unset)", cases[i].cmd,
+                   cases[i].rule ? cases[i].rule : "allowed", cases[i].has ? " with " : "",
+                   cases[i].has ? cases[i].has : "", r.code, r.out.s, r.err.s);
+            ResultFree(&r);
+        }
+    }
+    // the default was made, mode 0700
+    char *made = Sprintf("%s/tmp-work", home);
+    struct stat st;
+    Expect(stat(made, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700,
+           "scratch setting: %s was made with mode 0700", made);
+
+    setenv("HOME", oldHome, 1);
+    setenv("MONOLITH_TMP", gScratch, 1);
+    free(made), free(noMake), free(parent), free(oldHome), free(file), free(home);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 5) {
@@ -1065,13 +1174,29 @@ int main(int argc, char **argv)
     gSan = argv[2];
     gOut = argv[3];
     gRoot = argv[4];
-    // run-sh.o's log and lock go into the test's folder; the scratch folder under /tmp/claude-<uid>/
+    // run-sh.o's log and lock go into the test's folder; the scratch folder <scratch folder>/run-sh-test is
+    // run-sh.o's MONOLITH_TMP
     char *state = Sprintf("%s/state", gOut);
     setenv("RUN_SH_DIR", state, 1);
     free(state);
     unsetenv("MONOLITH_GUARD_PROOF");     // (a session with a proof file may run this test)
-    gScratch = Sprintf("/tmp/claude-%u/run-sh-test", (unsigned)getuid());
+    char *top = MonoScratchDir();
+    if (!top) {
+        fprintf(stderr, "run_sh_test: no scratch folder ($MONOLITH_TMP, else ~/tmp-work): %s\n", strerror(errno));
+        return 1;
+    }
+    gScratch = Sprintf("%s/run-sh-test", top);
+    free(top);
     MkdirP(gScratch);
+    setenv("MONOLITH_TMP", gScratch, 1);
+    // a link out of the scratch folder, to /
+    char *rootLink = Sprintf("%s/link-to-root", gScratch);
+    struct stat rl;
+    if (lstat(rootLink, &rl) != 0 && symlink("/", rootLink) != 0) {
+        fprintf(stderr, "run_sh_test: can't make %s: %s\n", rootLink, strerror(errno));
+        return 1;
+    }
+    free(rootLink);
     char *link = Sprintf("%s/link-to-repo", gScratch);
     // A link left by an earlier run from another checkout (a worktree) points elsewhere: the cases
     // that go out of the repo through it would then land inside that checkout. Make it point here.
@@ -1099,7 +1224,8 @@ int main(int argc, char **argv)
     TestProof();
     TestLog();
     TestGioHint();
-    printf("run_sh_test: -c, lock, hook, log, gio hint: %d passed, %d failed\n", gPassed - passedBefore,
+    TestScratchSetting();
+    printf("run_sh_test: -c, lock, hook, log, gio hint, scratch setting: %d passed, %d failed\n", gPassed - passedBefore,
            gFailed - failedBefore);
     printf("run_sh_test: %s: %d passed, %d failed\n", gFailed ? "FAILED" : "OK", gPassed, gFailed);
     free(gScratch);

@@ -31,6 +31,9 @@
 #include <time.h>
 #include <unistd.h>
 
+// MonoScratchDir / MonoScratchTemp: the project's scratch folder ($MONOLITH_TMP, else $HOME/tmp-work)
+#include "../src/scratch.h"
+
 // Files a program includes besides this header (relative to the repo root), each followed by a comma: defined
 // by the program before it includes this header, so a change there rebuilds it too (nob.c's BuildTools finds
 // the same files by their names in the program's source).
@@ -461,7 +464,7 @@ static inline const char *ToolProgram(const char *name)
     return path;
 }
 
-// Rebuilds this program when its source (tools/<source>.c), tools/tool.h or nob.h is newer than the binary,
+// Rebuilds this program when its source (tools/<source>.c), tools/tool.h, src/scratch.h or nob.h is newer than the binary,
 // then runs the new binary in place of this process (execv: same pid, arguments, streams; its exit status
 // is the caller's). The compile goes into a temporary file that is renamed over the binary, so a program
 // started at the same moment never runs a half-written file, and two rebuilding at once both end with a
@@ -476,6 +479,7 @@ static inline void ToolRebuildSelf(char **argv, const char *source)
     const char *deps[] = {
         src,
         nob_temp_sprintf("%s/tools/tool.h", gToolRoot),
+        nob_temp_sprintf("%s/src/scratch.h", gToolRoot),
         nob_temp_sprintf("%s/src/vendor/nob/nob.h", gToolRoot),
     };
     struct stat st;

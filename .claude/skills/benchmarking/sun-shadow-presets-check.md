@@ -8,7 +8,7 @@ Base = commit `2e8452f` (the cascades with 32 taps, before patch 44); new = the 
 
 1. `./build.sh`: zero warnings.
 2. `build/tools/old-monolith 2e8452f`: prints the base binary's path (call it `$BASE`; a first build takes a while).
-3. `./build/linux/monolith --map maps/hysteria-whitespace --view 5 --quality <q> --shot /tmp/<q>.png` for low, medium, high, ultra. Each must exit 0 with no shader compile error in its output and a normal picture (not black). This proves the injected `#define R3D_SUN_WIDE_TAPS` (after the `#version` line, `hint_defines` in `r3d_shader.c`) compiles on Mesa at 0, 16 and 32.
+3. `./build/linux/monolith --map maps/hysteria-whitespace --view 5 --quality <q> --shot ~/tmp-work/<q>.png` for low, medium, high, ultra. Each must exit 0 with no shader compile error in its output and a normal picture (not black). This proves the injected `#define R3D_SUN_WIDE_TAPS` (after the `#version` line, `hint_defines` in `r3d_shader.c`) compiles on Mesa at 0, 16 and 32.
 
 ## 2. Look
 

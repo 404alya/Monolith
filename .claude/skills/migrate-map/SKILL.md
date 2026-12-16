@@ -9,7 +9,7 @@ argument-hint: <package folder or .map file>
 Monolith reads exactly one map format (`MS_FORMAT_VERSION` in `runtime/monolith_scene.h`). An older map is migrated here, on request: rewritten step by step by the rules in `versions.md` (next to this file; read the entries you apply in full), and every step proven against a build of the commit that last read the old format. Nothing is written next to the map unless every proof passes.
 
 **Rules for the whole procedure** (with the guard rails in `AGENTS.md`):
-- Never `rm`, `rmdir`, `unlink`, `find -delete`, `git worktree remove` or `prune`, not even in `/tmp`. Scratch folders get fresh names and are kept; list them in the report.
+- Never `rm`, `rmdir`, `unlink`, `find -delete`, `git worktree remove` or `prune`, not even under `~/tmp-work`. Scratch folders get fresh names and are kept; list them in the report.
 - Never a visible window. Run every binary, old or current, only with `--dump-boxes`, `--dump-scene`, `--dump-scene-diff` or `--shot` (old builds may lack the agent-shell window guard). Never `MONOLITH_ALLOW_WINDOW`.
 - One old-commit build at a time (each builds R3D: about a minute on 8+ cores, longer elsewhere).
 - Commands below are for zsh or bash: every variable is quoted. Run anything longer than one command as a script file in the scratch folder with `bash <file>` (the agent shell may refuse compound commands).
@@ -53,7 +53,7 @@ A map can be split over several map-text files: the main `<name>.map` and the pa
 
 4. **Rewrite, one copy per step.** A fresh scratch folder, then a whole-package copy per version, with the map renamed `step-<K>.map` (K = the format it holds), so assets resolve and shots render:
    ```bash
-   S="<scratchpad or /tmp>/migrate-<name>-$(date +%Y%m%d-%H%M%S)"; mkdir "$S"     # must not exist yet
+   S="<scratchpad or ~/tmp-work>/migrate-<name>-$(date +%Y%m%d-%H%M%S)"; mkdir "$S"     # must not exist yet
    N=<map's version>; cp -a "$(dirname "$MAP")" "$S/step-$N"; mv "$S/step-$N/<name>.map" "$S/step-$N/step-$N.map"
    K=$N; cp -a "$S/step-$K" "$S/step-$((K+1))"; mv "$S/step-$((K+1))/step-$K.map" "$S/step-$((K+1))/step-$((K+1)).map"   # then edit it; repeat per step
    ```
@@ -83,7 +83,7 @@ A map can be split over several map-text files: the main `<name>.map` and the pa
      <for rule not covered: the line, quoted>
    map: unchanged (sha256 <hash> before and after); nothing written next to it
    scratch: <scratch folder (kept for inspection), or: none (refused before step 4)>
-   left in /tmp: <what old-monolith listed as left behind, or: reused <folder>, or: nothing>
+   left in ~/tmp-work: <what old-monolith listed as left behind, or: reused <folder>, or: nothing>
    ```
 
 7. **Success only: write.**
@@ -103,7 +103,7 @@ A map can be split over several map-text files: the main `<name>.map` and the pa
      original kept: <name>.map.v<N> (remove it when you no longer need it)
      MAP.md: <updated lines | unchanged>
      ```
-     Then list the scratch folder and what `build/tools/old-monolith` left in `/tmp`.
+     Then list the scratch folder and what `build/tools/old-monolith` left in `~/tmp-work`.
 
 ## The proof script
 

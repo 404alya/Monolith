@@ -20,7 +20,7 @@ It prints a line per check (`ok:` or `FAILED:`) and ends with `test-guards: OK` 
 
 ## How it works
 
-Everything is in `/tmp/test-guards-<random>/`: an empty home for the programs, and a small git repository with copies of `AGENTS.md`, `CLAUDE.md`, the prompts, the skills, the adapters and the guard, plus a worktree of it. The tests break the copies, never the repo's own files. Each run has a folder `run-<n>-<program>/` with the script, the requests the model got, the program's output and the guard's proof file.
+Everything is in `/tmp/test-guards-<random>/`, the one tool folder not in the project scratch folder ([run-sh.md](run-sh.md#the-scratch-folder)): the programs under test read instructions and skills from every folder above the session's (OpenCode reads `.claude/skills/` past the git root), so under `~/tmp-work` they would find the developer's own `~/.claude/` although `HOME` is the test's. In it: an empty home (`MONOLITH_TMP` is unset, so the programs' scratch folder is `<home>/tmp-work`) for the programs, and a small git repository with copies of `AGENTS.md`, `CLAUDE.md`, the prompts, the skills, the adapters and the guard, plus a worktree of it. The tests break the copies, never the repo's own files. Each run has a folder `run-<n>-<program>/` with the script, the requests the model got, the program's output and the guard's proof file.
 
 Codex runs a project's hooks only after the developer has trusted them. The test stands in for that with `--dangerously-bypass-hook-trust` and `--trust`, in its own empty `CODEX_HOME`. monolith itself never passes either.
 

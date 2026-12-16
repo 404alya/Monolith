@@ -20,7 +20,7 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **`compiled map version …` or `compiled map of map format …`.** A `.mapb` made by another monolith. Compile it again from its `.map` with `--compile` ([export](export.md)). An exported game is not affected: it ships the runtime that reads its own map.
 
-**A red `file:line: message` in the HUD.** The map has an error; the editor keeps showing the last version that loaded. Fix the line and save. Without the editor: `./build/linux/monolith --dump-boxes /tmp/x.txt --map <map>` prints the same message.
+**A red `file:line: message` in the HUD.** The map has an error; the editor keeps showing the last version that loaded. Fix the line and save. Without the editor: `./build/linux/monolith --dump-boxes ~/tmp-work/x.txt --map <map>` prints the same message.
 
 **Black or empty window, or a crash at start.** The GPU driver must support OpenGL 3.3 core. On AMD and Intel a surface shader can fail to compile where NVIDIA accepts it; the log names the shader. Avoid GLSL built-in names such as `noise1` to `noise4`, `length` or `distance` as identifiers. In your own program, don't ask for a 4x multisampled window: some drivers show it black.
 

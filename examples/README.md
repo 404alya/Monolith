@@ -52,8 +52,8 @@ The harness redirects the program's `InitWindow`, `R3D_Begin*`, `MS_Draw` and `E
 (see [docs/code/harness.md](../docs/code/harness.md)); nothing in the examples refers to it.
 
 ```sh
-examples/build/linux-test/01_minimal/minimal --shot /tmp/01.png --view 2
-examples/build/linux-test/02_existing_project/after --shot /tmp/02-after.png
+examples/build/linux-test/01_minimal/minimal --shot ~/tmp-work/01.png --view 2
+examples/build/linux-test/02_existing_project/after --shot ~/tmp-work/02-after.png
 ```
 
 Rendering is deterministic: the same build gives the same image on every run. `01_minimal`
@@ -73,7 +73,7 @@ preset renders at full resolution)
 (docs/user-guide.md "Graphics settings"). `01_minimal --quality medium` shows it:
 
 ```sh
-examples/build/linux/01_minimal/minimal --shot /tmp/01-medium.png --view 2 --quality medium
+examples/build/linux/01_minimal/minimal --shot ~/tmp-work/01-medium.png --view 2 --quality medium
 ```
 
 `--quality ultra` (or no `--quality`) renders the same pixels as before. The examples' own

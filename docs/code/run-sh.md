@@ -37,9 +37,40 @@ In the command, `\`, tab and newline are escaped (`\\`, `\t`, `\n`). The log is 
 | Variable | Use |
 |---|---|
 | `RUN_SH_DIR` | The folder of the log and the benchmark lock (`<dir>/log`, `<dir>/bench.lock`). Default `<repo>/build/run-sh`; the unit test points it at its own folder. |
-| `HOME` | For `~` and a bare `cd`. |
+| `HOME` | For `~` and a bare `cd`; the default scratch folder is `$HOME/tmp-work`. |
+| `MONOLITH_TMP` | The scratch folder, when set (see [The scratch folder](#the-scratch-folder)). |
 | `MONOLITH_GUARD_PROOF` | `--hook` only: a file that gets a line for every command it decides (see [The proof file](#the-proof-file)). Unset or empty: none is written. |
 | `__GL_SYNC_TO_VBLANK` / `vblank_mode` | A benchmark needs one of them set to 0: in front of the command (also after `env`), exported earlier in the line, or in `run-sh.o`'s own environment. |
+
+## The scratch folder
+
+Every tool, test and session of monolith puts its temporary files (scratch worktrees, baseline shots, profile data, leak-check runs, test folders, the AI classifier's files, task-prompt drafts) into **one scratch folder**, not `/tmp`: on the developer's machine `/tmp` is a tmpfs, so files there use RAM (next to the GPU, the build and the editor) and are lost on reboot (2026-12-16, the `project-history` skill).
+
+**Where it is.** One function decides it, `MonoScratchDir()` in `src/scratch.h` (header-only; `tools/tool.h` includes it, so every program in `tools/` has it, and `src/launcher.c`), with its Python twin `ScratchDir()` in `tools/fetch_asset.py`:
+
+1. `$MONOLITH_TMP` when it is set and not empty (a leading `~/` means `$HOME`);
+2. else `$HOME/tmp-work`;
+3. created when missing, with its missing parents, mode `0700`;
+4. made absolute with `realpath` (links resolved);
+5. when it can't be made (a part is a file, no permission, neither variable set) the answer is an **error**: the tool says so and stops. It never falls back to `/tmp`.
+
+`MonoScratchDir()` returns a heap string the caller frees (NULL with `errno` set on failure). `TMPDIR` is not used: it is often `/tmp`.
+
+**A tool's scratch** is a subfolder `<scratch>/<tool>-XXXXXX` made with `mkdtemp` (`MonoScratchTemp("<tool>")` in `src/scratch.h`), removed by the tool when it is done unless it is meant to be kept (then the tool prints its path). Paths are heap strings built from the scratch folder: no fixed `"/tmp/…XXXXXX"` templates. The one exception is `test-guards`: its folder stays `/tmp/test-guards-XXXXXX`, because the AI programs it runs read instructions and skills from every folder above the session's, and under `$HOME` that includes the developer's own `~/.claude/` ([test-guards.md](test-guards.md)).
+
+**What run-sh allows there** (the rules below):
+- `rm`, `rmdir`, `unlink`, `shred`, `find -delete` / `-exec rm` and `git worktree remove` with paths that resolve strictly under the scratch folder (never the folder itself);
+- writes (`>`, `cp` / `mv` targets, `tee`, `mkdir`, `touch`) into the scratch folder, the repo, and `/tmp`.
+
+A scratch folder that is `/`, `$HOME`, or contains `$HOME` or the repo is not used for deletion: run-sh then allows no deletion at all and says why. When the folder can't be made, run-sh likewise allows no deletion and its refusal names the error.
+
+**`/tmp` after the change** (the developer, 2026-12-16): writes under `/tmp` stay allowed (the Claude Code harness keeps its own scratchpad under `/tmp/claude-<uid>/`, and programs outside our control use `TMPDIR`), but **deletion under `/tmp` is refused**. `gio trash` can't trash on `/tmp` (a "system internal mount"); `/tmp` is emptied on reboot, so leftovers there are left alone, and new scratch goes to the scratch folder.
+
+**Worktrees under the scratch folder** can't pass the run-sh test (`./build.sh test run_sh`, and the leak check's run of it): run-sh allows deletion there, so the test's cases that expect a refusal inside the repo fail. Run that test in the main checkout after a merge. (The same held for `/tmp` before.)
+
+**Cleanup.** Nothing empties the scratch folder by itself (it is on disk). The `finish-task` command lists its folders older than 7 days and offers `rm -rf` for the session's own.
+
+**Optional, per machine:** setting `"TMPDIR": "<home>/tmp-work"` in your own `.claude/settings.local.json` (`"env": {…}`) moves the harness and other programs off the tmpfs too. It is not set in a tracked file.
 
 ## Exit codes
 
@@ -56,7 +87,7 @@ In the command, `\`, tab and newline are escaped (`\\`, `\t`, `\n`). The log is 
 - The `PreToolUse` hook in `.codex/hooks.json` (Codex) runs `run-sh.o --hook codex` for every shell command. Codex names its shell tool `Bash` there, also in its "code mode".
 - The plugin `.opencode/plugins/guard.js` (OpenCode) runs `run-sh.o --hook` before every call of the shell tool: a refusal becomes the tool's error, an allowed command is replaced by the rewritten one.
 - All three use the main checkout's `run-sh.o`, also in a worktree, and block the command when it is missing or fails.
-- Built by `./build.sh --tools run-sh`; after that it rebuilds itself when `tools/run-sh.c`, `tools/tool.h` or `nob.h` is newer (`ToolInit`).
+- Built by `./build.sh --tools run-sh`; after that it rebuilds itself when `tools/run-sh.c`, `tools/tool.h`, `src/scratch.h` or `nob.h` is newer (`ToolInit`).
 - `tests/unit/run_sh_test.c` (`./build.sh test run_sh`) checks every rule; [`test-guards`](test-guards.md) checks the adapters of Codex and OpenCode with the real programs.
 
 ## How it reads a command
@@ -78,26 +109,34 @@ Each rule enforces a line of `AGENTS.md`, and the refusal names the rule.
 
 | Rule (as the refusal prints it) | `AGENTS.md` line it enforces | What it refuses |
 |---|---|---|
-| `no deletion outside /tmp` | "Never delete with rm ... gio trash"; "temporary files you created under /tmp" | `rm` / `rmdir` / `unlink` / `shred` with an operand that doesn't resolve under `/tmp/` (never `/tmp` itself) or can't be checked (a word with `$` `` ` `` `*` `?` `[` `{`, or a relative path in an unknown directory); `xargs` feeding one of them; `find -delete` / `-exec rm…` with a root outside `/tmp/`; `git clean` without `-n` / `--dry-run`; `git rm` without `--cached`; `git worktree remove` outside `/tmp/`. `gio trash` is always allowed. |
+| `no deletion outside the scratch folder` | "Never delete with rm ... gio trash"; "temporary files you created under `~/tmp-work`" | `rm` / `rmdir` / `unlink` / `shred` with an operand that doesn't resolve strictly under [the scratch folder](#the-scratch-folder) (never the folder itself) or can't be checked (a word with `$` `` ` `` `*` `?` `[` `{`, or a relative path in an unknown directory); `xargs` feeding one of them; `find -delete` / `-exec rm…` with a root not strictly under it; `git clean` without `-n` / `--dry-run`; `git rm` without `--cached`; `git worktree remove` outside it. Under `/tmp` every deletion is refused, with its own hint (`/tmp` can't be trashed and empties on reboot: leave it). With no usable scratch folder every deletion is refused and the hint says why. `gio trash` is always allowed. |
 | `no lost work` | "Never delete"; the work in the tree is the developer's | `git reset --hard`; `git checkout` with `--`, `.`, `-f` or `--force`; `git restore` without `--staged`; `git stash drop` or `clear`. |
 | `no visible window` | "Never open a visible window" | monolith (`monolith`, `monolith.exe`, also as wine's program; `build.sh [--win] run`; `nob run`) without `--shot`, `--dump-boxes`, `--dump-scene`, `--dump-scene-diff`, `--dump-entities`, `--tri-report`, `--apply-edits`, `--inspect-model`, `--new-map`, `--export`, `--compile`, `--classify`, `--bake-surface`, `--flatten-variation`, `--dump-collision` or `--bench --headless` (old-monolith builds lack monolith's own guard); the plain examples (`examples/build/linux/`, `win/`; their test builds `linux-test/` and `linux-lsan/` are fine); a word starting `MONOLITH_ALLOW_WINDOW=`, or `export` / `declare` / `typeset` / `readonly` / `local MONOLITH_ALLOW_WINDOW…`; a browser (`firefox`, `chromium`, `google-chrome…`, `brave`, … the list `BROWSERS`) or a launcher that opens one (`xdg-open`, `emrun`), also headless, except `--version` / `--help`: only [`web-shot`](web-shot.md) starts a browser. |
 | `never touch the screen` | "Never switch the developer's workspace, desktop or window focus" | `i3-msg` / `swaymsg` other than `-t get_*` without a payload; `xdotool`; `wmctrl`. |
 | `benchmarks` | "only --bench --headless, one at a time ... __GL_SYNC_TO_VBLANK=0 and --note" | monolith's `--bench` without `--headless`, without vsync off (see [Environment](#environment)) or without `--note "<text>"`; an example test build's `--bench` without vsync off; a second benchmark while one runs (see below). |
-| `stay in the repo` | "Work only inside the repo, plus your own scratch folders under `/tmp`" (a download folder is written only by `tools/fetch_asset.py`, which run-sh doesn't see) | an absolute path (or `~`) outside the repo and `/tmp` as a `>` / `>>` target, as the last operand of `cp` / `mv`, or as an operand of `tee` / `mkdir` / `touch`. `/dev/null`, `/dev/std*`, `/dev/tty` and `/dev/fd/N` are fine. |
+| `stay in the repo` | "Work only inside the repo, plus your own scratch folders under `~/tmp-work`" (a download folder is written only by `tools/fetch_asset.py`, which run-sh doesn't see) | an absolute path (or `~`) outside the repo, the scratch folder and `/tmp` as a `>` / `>>` target, as the last operand of `cp` / `mv`, or as an operand of `tee` / `mkdir` / `touch`. `/dev/null`, `/dev/std*`, `/dev/tty` and `/dev/fd/N` are fine. |
 | `leave .slop alone` | "`.slop/` is not project content" | any word or `>` / `>>` target naming a path with a `.slop` component (`.slop`, `.slop/x`, `<root>/.slop/x`). `git add .slop`, `--exclude-dir=.slop` and `rg -g '!.slop'` are fine; a recursive search of the repo that doesn't exclude it isn't seen. |
 | `the guard's source` | reading the guard's source needs the developer's approval (`.claude/settings.json` asks for the Read tool) | any word or `>` / `>>` target whose last component is `run-sh.c`. Building (`./build.sh --tools run-sh`), the test and `git add` are fine. |
 
 **When `gio` is missing.** Every deletion refusal says to use `gio trash` (the `rm` and unseen-path hints, `git clean`, `git rm`). When `gio` is not in `PATH`, that advice is a dead end, so the refusal gets `; gio not found in PATH: install it (Arch: glib2, Debian / Ubuntu: libglib2.0-bin)` at its end, and the session stops and tells the developer instead of looking for another way to delete. The refusal itself is the same (exit 126, same rule); `PATH` is searched only when a refusal's hint names `gio trash` (`Refuse` in the code), never for an allowed command. For example, with `gio` missing:
 
 ```
-run-sh: refused: no deletion outside /tmp: rm src/x; move it to the trash with `gio trash <path>` (rm and the other deletion commands only take literal paths under /tmp/, e.g. your scratchpad); gio not found in PATH: install it (Arch: glib2, Debian / Ubuntu: libglib2.0-bin)
+run-sh: refused: no deletion outside the scratch folder: rm src/x; move it to the trash with `gio trash <path>` (rm and the other deletion commands only take literal paths under the scratch folder /home/<you>/tmp-work/ ($MONOLITH_TMP, else ~/tmp-work)); gio not found in PATH: install it (Arch: glib2, Debian / Ubuntu: libglib2.0-bin)
 ```
 
 **The benchmark lock.** `-c` takes an exclusive `flock` on `<RUN_SH_DIR>/bench.lock` through a file descriptor without `O_CLOEXEC` before it `exec`s bash, so bash and every child hold the lock until the run ends (this also covers `bench-export-ab`). A second benchmark started meanwhile is refused. `--check` doesn't look at the lock.
 
-## How under /tmp is decided
+## How "under the scratch folder" is decided
 
-This is `Resolve` in the code. The path is made absolute against the working directory, then walked: each existing component is replaced by its realpath (links followed, `..` taken physically), and the rest is handled lexically. The last component isn't followed (`rm` removes a link, not its target) unless the path ends in `/`, or for `find` roots and `git worktree remove`. The result must start with `/tmp/`.
+This is `Resolve` in the code. The path is made absolute against the working directory, then walked: each existing component is replaced by its realpath (links followed, `..` taken physically), and the rest is handled lexically. The last component isn't followed (`rm` removes a link, not its target) unless the path ends in `/`, or for `find` roots and `git worktree remove`. The result must lie strictly under the scratch folder (`MonoScratchDir`, resolved the same way): `~/tmp-work/../x` and a link from the scratch folder to elsewhere (`rm -r ~/tmp-work/link/`) are refused; `rm ~/tmp-work/link` removes only the link and is allowed. The scratch folder is looked up once per command line (`Scratch` in the code), and only when a check needs it.
+
+The refusals, for example (the scratch folder at its default):
+
+```
+run-sh: refused: no deletion outside the scratch folder: rm ~/x; move it to the trash with `gio trash <path>` (rm and the other deletion commands only take literal paths under the scratch folder /home/<you>/tmp-work/ ($MONOLITH_TMP, else ~/tmp-work))
+run-sh: refused: no deletion outside the scratch folder: rm /tmp/x; /tmp is a tmpfs that empties on reboot and gio can't trash there: leave it; put scratch files under the scratch folder /home/<you>/tmp-work/ ($MONOLITH_TMP, else ~/tmp-work), where rm is allowed
+run-sh: refused: stay in the repo: > ~/f; write only inside the repo, under the scratch folder /home/<you>/tmp-work/ ($MONOLITH_TMP, else ~/tmp-work) or under /tmp/
+```
 
 ## What it doesn't see
 
@@ -108,7 +147,7 @@ These pass unchecked:
 - wrappers other than the listed ones, or a second wrapper (`sudo env rm`);
 - here-documents and here-strings (`bash <<EOF`: the body is skipped), and text inside quotes (`"$(rm x)"`);
 - destroying a file's content: `> file`, `truncate`, `cp /dev/null file`, `sed -i`;
-- two-step deletions: `mv <repo file> /tmp/x` then `rm /tmp/x`, or a link made and deleted through;
+- two-step deletions: `mv <repo file> ~/tmp-work/x` then `rm ~/tmp-work/x`, or a link made and deleted through;
 - a `cd` that fails, or runs in a pipeline, after `||` or in the background (it still counts);
 - windows of other programs (image viewers), a browser started by a script or program, or monolith copied and run under another name.
 

@@ -25,8 +25,8 @@ an exported game: the runtime without its editor parts.
 ```sh
 examples/build/linux/07_variations/variations                        # V map, G camp, T tent
 examples/build/linux/07_variations/variations --variation night --cycle 2   # the map's next variation every 2 s
-examples/build/linux-test/07_variations/variations --shot /tmp/v.png --check  # test build: a shot + the self-check
-examples/build/linux-test/07_variations/variations --shot /tmp/camp.png --variation summer --camp winter --view 3
+examples/build/linux-test/07_variations/variations --shot ~/tmp-work/v.png --check  # test build: a shot + the self-check
+examples/build/linux-test/07_variations/variations --shot ~/tmp-work/camp.png --variation summer --camp winter --view 3
 ```
 
 `--check` prints and checks (exit status 1 when one fails): the lookups; an unknown variation

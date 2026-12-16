@@ -22,7 +22,7 @@ The global flags may stand anywhere on the line.
 
 | Flag | Meaning |
 |---|---|
-| `--db PATH` | The database (default `<repo>/library/library.db`). Tests and scratch work use databases under `/tmp`. |
+| `--db PATH` | The database (default `<repo>/library/library.db`). Tests and scratch work use databases under the scratch folder (`~/tmp-work`). |
 | `--embedder llama\|stub` | `llama` (default): Qwen3-Embedding-0.6B through llama.cpp, the GGUF checked first. `stub`: a vector from a SHA-256 stream of the text, no model needed (tests). A database remembers which one made its vectors (`meta.embedder`); `search`, `eval` and `embed --missing` refuse vectors of the other one. |
 | `--now YYYY-MM-DD` | The date written into `indexed_at` (default: today, local time). Tests pin it. |
 | `--timing` | On stderr: the model load, the query embedding and the whole search (`search`), the model load (`embed`). |

@@ -1,6 +1,6 @@
 # `tools/web-shot.c`: pictures of a web export
 
-`tools/web-shot.c` renders a web export ([export.md](../export.md#in-a-browser)) in a headless browser and saves the page's own canvas as PNGs, with the page's log. It is the only way a browser is started in this repo: always headless, with a fresh profile under `/tmp` that is removed afterwards, never the developer's. Overview of all the tools: [architecture.md §8](../architecture.md#8-tools).
+`tools/web-shot.c` renders a web export ([export.md](../export.md#in-a-browser)) in a headless browser and saves the page's own canvas as PNGs, with the page's log. It is the only way a browser is started in this repo: always headless, with a fresh profile in the scratch folder (`$MONOLITH_TMP`, else `~/tmp-work`) that is removed afterwards, never the developer's. Overview of all the tools: [architecture.md §8](../architecture.md#8-tools).
 
 ## Usage
 

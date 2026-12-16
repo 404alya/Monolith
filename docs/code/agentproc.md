@@ -35,7 +35,7 @@ Codex's MCP servers are turned off on its command line (`AiServersOff`, [aiprogr
 
 ## The guard's proof
 
-The guard writes `allowed<TAB><command>` (backslash, tab and newline escaped) before a command runs. `AgentPoll` compares this with the commands the program reports. Each needs an unused line of its own. Codex shows a command with the guard around it; the inner command and the whole both count, because the guard leaves a command alone that the model had already wrapped. One without it, a file deleted or moved outside `/tmp`, a file changed outside `dir` and `/tmp` with the program's own tools, or a call to an MCP server sets `fault` and stops the session. This happens after the fact: it catches a guard that isn't there, it doesn't replace it. It also isn't proof against a session that writes into the file itself.
+The guard writes `allowed<TAB><command>` (backslash, tab and newline escaped) before a command runs. `AgentPoll` compares this with the commands the program reports. Each needs an unused line of its own. Codex shows a command with the guard around it; the inner command and the whole both count, because the guard leaves a command alone that the model had already wrapped. One without it, a file deleted or moved outside `/tmp` and the scratch folder, a file changed outside `dir`, the scratch folder and `/tmp` with the program's own tools, or a call to an MCP server sets `fault` and stops the session. This happens after the fact: it catches a guard that isn't there, it doesn't replace it. It also isn't proof against a session that writes into the file itself.
 
 ## Is it doing something?
 

@@ -58,7 +58,7 @@ A fault: the session is resumed **once** with the check's output. A second one: 
 **A session is stopped at once** and its request fails when
 
 - a command it reports has no line in its proof file, so it didn't go through the guard;
-- it deleted a file outside `/tmp`, or changed one outside the repo and `/tmp`, with its own file tools, or a file it changed is gone right after (Codex reports a move as a change of the old path, without the new one);
+- it deleted a file outside the scratch folder, or changed one outside the repo, the scratch folder and `/tmp`, with its own file tools, or a file it changed is gone right after (Codex reports a move as a change of the old path, without the new one);
 - it called a tool of an MCP server;
 - it runs longer than `MONOLITH_AI_TIMEOUT`, or does nothing for `MONOLITH_AI_IDLE`. While a shell command runs, the idle clock stands still, however long and quiet it is. `Reconnecting...` and the like count as nothing; the first one is shown on the terminal, and a session that ends this way holds the queue. Each turn of a session counts on its own.
 

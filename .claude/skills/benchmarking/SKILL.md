@@ -51,7 +51,7 @@ P=build/linux-profile/profile
 $P spin -- --bench --headless --note "profile: spinning"                        # frames
 $P still -- --bench --headless --bench-still --frame-reuse --note "profile: still"
 $P hud -- --bench --headless --bench-window 4 --note "profile: HUD + overlay"
-$P load -- --shot /tmp/x.png --view 1 --reload-test maps/<name>             # load + hot reload
+$P load -- --shot ~/tmp-work/x.png --view 1 --reload-test maps/<name>             # load + hot reload
 $P --report benchmark/profile/<dir>          # the report again (same binary)
 $P --report-only <perf.txt> [--bench REPORT.md] [--finish-site Run+0x…] [--all] [--top N]   # a report of any perf.txt, to stdout
 ```

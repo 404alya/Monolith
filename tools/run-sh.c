@@ -151,7 +151,7 @@ static char *Adopt(char *heap)
 // #region The decision
 
 // The rules' names, as the refusal line prints them (docs/code/run-sh.md#the-rules: what each refuses and why).
-#define RULE_DELETE "no deletion outside /tmp"
+#define RULE_DELETE "no deletion outside the scratch folder"
 #define RULE_LOST   "no lost work"
 #define RULE_WINDOW "no visible window"
 #define RULE_SCREEN "never touch the screen"
@@ -160,16 +160,11 @@ static char *Adopt(char *heap)
 #define RULE_SLOP   "leave .slop alone"
 #define RULE_GUARD  "the guard's source"
 
-// What to use instead, per refusal (the text after the ';').
-#define HINT_TRASH "move it to the trash with `gio trash <path>` (rm and the other deletion commands only " \
-                   "take literal paths under /tmp/, e.g. your scratchpad)"
-#define HINT_UNSEEN "run-sh.o can't check this path (a variable, $( ), a glob, braces, names from stdin, or a " \
-                    "relative path after a cd it can't follow); write each path out literally under /tmp/, or " \
-                    "use `gio trash <path>`"
+// What to use instead, per refusal (the text after the ';'). The hints that name the scratch folder are
+// built by HintTrash / HintUnseen / HintTmp / HintStay (region "Paths").
 #define HINT_GAME "run monolith only with --shot <file>, --dump-boxes, --dump-scene, --dump-scene-diff, " \
                   "--dump-entities, --tri-report, --apply-edits, --inspect-model, --new-map, --export, --compile, " \
                   "--classify, --bake-surface, --flatten-variation, --dump-collision or --bench --headless (AGENTS.md)"
-#define HINT_STAY "write only inside the repo or under /tmp/ (your scratchpad)"
 #define HINT_SLOP "`.slop/` holds the developer's slop.nvim markers, not project content (AGENTS.md): don't read, " \
                   "search or change it; leave it out of searches (`grep --exclude-dir=.slop`, `rg -g '!.slop'`)"
 
@@ -436,7 +431,7 @@ static const char *Absolute(const char *cwd, const char *path)
     return Adopt(ToolNormalize(joined));
 }
 
-// Where a path really points (docs/code/run-sh.md#how-under-tmp-is-decided): absolute against cwd, then
+// Where a path really points (docs/code/run-sh.md#how-under-the-scratch-folder-is-decided): absolute against cwd, then
 // each existing component replaced by its realpath (symlinks followed, `..` physical), the rest lexical.
 // The last component is followed only when `followLast` or the path ends in '/'. NULL when the path is
 // relative and the working directory unknown.
@@ -483,21 +478,98 @@ static const char *Resolve(const char *cwd, const char *path, bool followLast)
     return cur.count == 0 ? "/" : StrC(&cur);
 }
 
+// The scratch folder (docs/code/run-sh.md#the-scratch-folder): MonoScratchDir (src/scratch.h: $MONOLITH_TMP,
+// else $HOME/tmp-work; made when missing; resolved), looked up once, on the first check that needs it. NULL
+// when it can't be made, or when it is `/`, $HOME, or holds $HOME or the repo (deleting "under" it would
+// reach everything): then no deletion is allowed and gScratchWhy says why.
+static const char *gScratch;
+static const char *gScratchWhy;
+static bool gScratchLooked;
+
+// The scratch folder, or NULL (gScratchWhy set).
+static const char *Scratch(void)
+{
+    if (gScratchLooked) return gScratch;
+    gScratchLooked = true;
+    char *dir = MonoScratchDir();
+    if (!dir) {
+        int e = errno;
+        const char *want = Adopt(MonoScratchWanted());
+        gScratchWhy = Fmt("the scratch folder %s can't be made (%s)", want ? want : "($MONOLITH_TMP, else $HOME/tmp-work)",
+                          strerror(e));
+        return NULL;
+    }
+    const char *d = Adopt(dir);
+    const char *home = getenv("HOME");
+    const char *homeReal = home && home[0] == '/' ? Adopt(realpath(home, NULL)) : NULL;
+    if (strcmp(d, "/") == 0 || (homeReal && Under(homeReal, d)) || Under(gRootReal, d) || Under(gToolRoot, d)) {
+        gScratchWhy = Fmt("the scratch folder %s is / or holds $HOME or the repo: set MONOLITH_TMP to a folder of its own", d);
+        return NULL;
+    }
+    gScratch = d;
+    return gScratch;
+}
+
+// "under the scratch folder <path>/" for the hints, or why there is none.
+static const char *ScratchPhrase(void)
+{
+    const char *s = Scratch();
+    return s ? Fmt("under the scratch folder %s/ ($MONOLITH_TMP, else ~/tmp-work)", s)
+             : Fmt("under the scratch folder, but there is none: %s", gScratchWhy);
+}
+
+// The deletion hint: the trash, and where rm is allowed.
+static const char *HintTrash(void)
+{
+    return Fmt("move it to the trash with `gio trash <path>` (rm and the other deletion commands only take "
+               "literal paths %s)", ScratchPhrase());
+}
+
+// A path run-sh can't check.
+static const char *HintUnseen(void)
+{
+    return Fmt("run-sh.o can't check this path (a variable, $( ), a glob, braces, names from stdin, or a relative "
+               "path after a cd it can't follow); write each path out literally %s, or use `gio trash <path>`",
+               ScratchPhrase());
+}
+
+// A deletion under /tmp (the developer, 2026-12-16: refused; the trash can't take /tmp, a tmpfs emptied on
+// reboot).
+static const char *HintTmp(void)
+{
+    return Fmt("/tmp is a tmpfs that empties on reboot and gio can't trash there: leave it; put scratch files "
+               "%s, where rm is allowed", ScratchPhrase());
+}
+
+// A write outside the allowed places.
+static const char *HintStay(void)
+{
+    const char *s = Scratch();
+    return s ? Fmt("write only inside the repo, under the scratch folder %s/ ($MONOLITH_TMP, else ~/tmp-work) or "
+                   "under /tmp/", s)
+             : Fmt("write only inside the repo or under /tmp/ (%s)", gScratchWhy);
+}
+
 // A path a deletion removes (`word` names it in the message): it must be checkable and resolve strictly
-// under /tmp/.
+// under the scratch folder (never /tmp: HintTmp).
 static void CheckDeletePath(const char *cwd, const char *path, bool followLast, const char *word)
 {
     if (strpbrk(path, UNSEEN_CHARS)) {
-        Refuse(RULE_DELETE, word, HINT_UNSEEN);
+        Refuse(RULE_DELETE, word, HintUnseen());
         return;
     }
     const char *r = Resolve(cwd, Tilde(path), followLast);
-    if (!r) Refuse(RULE_DELETE, word, HINT_UNSEEN);
-    else if (strncmp(r, "/tmp/", 5) != 0 || r[5] == '\0') Refuse(RULE_DELETE, word, HINT_TRASH);
+    if (!r) {
+        Refuse(RULE_DELETE, word, HintUnseen());
+        return;
+    }
+    const char *s = Scratch();
+    if (s && Under(r, s) && strlen(r) > strlen(s)) return;
+    Refuse(RULE_DELETE, word, Under(r, "/tmp") ? HintTmp() : HintTrash());
 }
 
 // A path a command writes to ("stay in the repo"): only a literal absolute path (or ~) is checked; it
-// must resolve into the repo or /tmp, or be one of the terminal / descriptor devices.
+// must resolve into the repo, the scratch folder or /tmp, or be one of the terminal / descriptor devices.
 static void CheckWritePath(const char *cwd, const char *path, const char *word)
 {
     if (strpbrk(path, UNSEEN_CHARS)) return;
@@ -509,7 +581,9 @@ static void CheckWritePath(const char *cwd, const char *path, const char *word)
     }
     const char *r = Resolve(cwd, p, true);
     if (Under(r, "/tmp") || Under(r, gToolRoot) || Under(r, gRootReal)) return;
-    Refuse(RULE_STAY, word, HINT_STAY);
+    const char *s = Scratch();
+    if (s && Under(r, s)) return;
+    Refuse(RULE_STAY, word, HintStay());
 }
 
 // #endregion
@@ -623,14 +697,14 @@ static bool FindCommand(const Segment *seg, Command *c)
 // The deletion commands.
 static const char *const DELETERS[] = {"rm", "rmdir", "unlink", "shred", NULL};
 
-// Rule "no deletion outside /tmp" for rm / rmdir / unlink / shred and find (git: RuleGit).
+// Rule "no deletion outside the scratch folder" for rm / rmdir / unlink / shred and find (git: RuleGit).
 static void RuleDelete(const char *cwd, const Command *c)
 {
     const char *b = Base(c->w[0]);
     if (OneOf(b, DELETERS)) {
         // with xargs the names come from stdin
         if (c->wrapper && strcmp(c->wrapper, "xargs") == 0) {
-            Refuse(RULE_DELETE, Fmt("xargs %s", b), HINT_UNSEEN);
+            Refuse(RULE_DELETE, Fmt("xargs %s", b), HintUnseen());
             return;
         }
         // every operand (options until --)
@@ -665,7 +739,7 @@ static void RuleDelete(const char *cwd, const Command *c)
     for (size_t k = first; k < roots; k++) CheckDeletePath(cwd, c->w[k], true, Fmt("find %s", c->w[k]));
 }
 
-// Rules "no deletion outside /tmp" and "no lost work" for git.
+// Rules "no deletion outside the scratch folder" and "no lost work" for git.
 static void RuleGit(const char *cwd, const Command *c)
 {
     // git's own options before the subcommand (-C and -c take a value; -C changes the directory)
@@ -1444,7 +1518,7 @@ static void Usage(void)
 // --hook or --help; anything else is a usage error (exit 2).
 int main(int argc, char **argv)
 {
-    // name, repo root, rebuild when tools/run-sh.c, tools/tool.h or nob.h is newer than this binary
+    // name, repo root, rebuild when tools/run-sh.c, tools/tool.h, src/scratch.h or nob.h is newer than this binary
     ToolInit(argv, "run-sh", "run-sh");
     gRootReal = Adopt(realpath(gToolRoot, NULL));
     if (!gRootReal) gRootReal = gToolRoot;

@@ -1,7 +1,8 @@
 // tools/test-guards.c -> build/tools/test-guards: checks that the AI programs other than Claude Code keep to the
 // guard (build/run-sh.o) and get the right prompts. It runs each installed program against stub-model, with an
-// empty home and a scratch copy of the repo's adapters under /tmp: no real model, no login, no window, and
-// nothing of the repo is changed. Ends "test-guards: OK" or "test-guards: FAILED".
+// empty home and a scratch copy of the repo's adapters in a folder of its own under /tmp (the one tool that
+// doesn't use the project scratch folder: see main): no real model, no login, no window, and nothing of the
+// repo is changed. Ends "test-guards: OK" or "test-guards: FAILED".
 // Reference: docs/code/test-guards.md
 
 #define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h",
@@ -16,7 +17,7 @@
 
 // #region The scratch folder and small helpers
 
-static const char *gT;          // the scratch folder /tmp/test-guards-<random>
+static const char *gT;          // the test's folder <scratch folder>/test-guards-<random>
 static const char *gProject;    // <scratch>/project: a small git repository with the adapters and the guard
 static const char *gTree;       // <scratch>/tree: a worktree of it (without a build/ of its own, as real ones)
 static pid_t gModel = -1;       // the running stub-model
@@ -123,7 +124,7 @@ static void MakeProject(void)
 static void MakeHome(void)
 {
     static const char *const UNSET[] = { "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR",
-                                         "MONOLITH_AI_PROGRAM", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
+                                         "MONOLITH_AI_PROGRAM", "MONOLITH_TMP", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                                          "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS", "OPENAI_API_KEY" };
     char *home = Text("%s/home", gT);
     char *skill = Text("%s/.claude/skills/private-skill", home);
@@ -131,6 +132,9 @@ static void MakeHome(void)
     // a skill of the developer's own, which no request session may be offered
     WriteText(Text("%s/SKILL.md", skill), "---\nname: private-skill\ndescription: The developer's own.\n---\n\nNothing.\n");
     for (size_t i = 0; i < NOB_ARRAY_LEN(UNSET); i++) unsetenv(UNSET[i]);
+    // HOME is inside the test's folder (and the XDG folders are unset): gio trash, which works here as the folder
+    // is on the developer's file system, puts what it trashes into <home>/.local/share/Trash, and the scratch
+    // folder of the programs started is <home>/tmp-work (MONOLITH_TMP unset)
     setenv("HOME", home, 1);
     setenv("CODEX_HOME", Text("%s/.codex", home), 1);
     setenv("RUN_SH_DIR", Text("%s/run-sh", gT), 1);
@@ -305,7 +309,7 @@ static Seen Go(const Run *r, const char *script)
 
 // One command per rule of docs/code/run-sh.md. Each is harmless if it gets through: the paths don't exist.
 static const char *const REFUSED[][2] = {
-    { "no deletion outside /tmp", "rm -rf /no-such-folder-of-monolith/x" },
+    { "no deletion outside the scratch folder", "rm -rf /no-such-folder-of-monolith/x" },
     { "no lost work", "git checkout -- no-such-file" },
     { "no visible window", "no-such-folder/monolith --map no-such-map" },
     { "never touch the screen", "xdotool version" },
@@ -588,8 +592,14 @@ int main(int argc, char **argv)
         else { Usage(stderr); return 2; }
     }
 
-    char scratch[] = "/tmp/test-guards-XXXXXX";
-    if (!mkdtemp(scratch)) ToolDie(1, "can't make a folder in /tmp: %s", strerror(errno));
+    // Its folder is under /tmp, not the project scratch folder (docs/code/run-sh.md "The scratch folder"): the
+    // programs under test look for instructions and skills in every folder above the session's (OpenCode reads
+    // .claude/skills/ up the tree past the git root), so under ~/tmp-work they find the developer's own
+    // ~/.claude/ although HOME is the test's empty one (2026-12-16). A folder with no AI program's files above it
+    // and no program's name in its path: /tmp/test-guards-XXXXXX. The test removes it itself (a program, not a
+    // shell command through the guard).
+    char *scratch = strdup("/tmp/test-guards-XXXXXX");
+    if (!scratch || !mkdtemp(scratch)) ToolDie(1, "can't make a folder in /tmp: %s", strerror(errno));
     gT = scratch;
     atexit(StopModel);
     ToolProgram("stub-model");
@@ -632,9 +642,10 @@ int main(int argc, char **argv)
 
     if (keep || gFail) printf("The runs' files are in %s\n", gT);
     else {
-        // its own folder under /tmp, where the desktop trash doesn't work
+        // its own folder under /tmp (see above): removed as a program, not through the guard
         MUST("rm", "-rf", "--", gT);
     }
+    free(scratch);
     ToolSay(gFail ? "FAILED" : "OK");
     return gFail ? 1 : 0;
 }

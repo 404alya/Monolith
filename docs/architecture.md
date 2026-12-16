@@ -83,7 +83,8 @@ monolith/
 │                                #   parse_error_test.c: the parser's messages, long and cut (ASan + UBSan);
 │                                #   export_strip_test.c: the exported runtime has no text parser;
 │                                #   paintunwrap_test.c: the paint unwrap (xatlas) on synthetic meshes and every model (ASan + UBSan);
-│                                #   library_test.c: the model catalog tool with the stub embedder (ASan + UBSan)
+│                                #   library_test.c: the model catalog tool with the stub embedder (ASan + UBSan);
+│                                #   scratch_test.c: the scratch folder's setting, creation and temp folders (ASan + UBSan)
 ├── tests/library/               # catalog.jsonl: an invented catalog fixture, three rows per source (library_test, leakcheck)
 ├── tests/profile/               # perf.txt + bench.md: a cut-down real profile and bench report (leakcheck runs tools/profile.c on them)
 ├── export/, requests/, benchmark/   # gitignored: F9 exports, request bundles, --bench reports
@@ -110,6 +111,7 @@ monolith/
 │   ├── settings.c, settingspanel.c   # graphics settings + file; F2 panel
 │   ├── ui.c, font_*.h           # editor UI: embedded fonts, type scale, colour tokens, text / panel / key-hint helpers (look: ui-design.md)
 │   ├── png.c                    # PNG writer for --shot and request images (zlib level 1, ~4x faster than ExportImage)
+│   ├── scratch.h                # MonoScratchDir / MonoScratchTemp: the project's scratch folder ($MONOLITH_TMP, else ~/tmp-work), header-only; tools/tool.h and launcher.c include it
 │   ├── glibc_compat.c           # Linux only: old glibc symbol versions (build and run)
 │   └── vendor/                  # third-party code: xatlas/ (unmodified C++, MIT; the paint unwrap), nob/ (nob.h, only its `va_list` names changed; the build program's and the tools' library, and in monolith `classifier.c`'s process start; MIT / public domain);
 │                                #   sqlite/ (amalgamation, public domain), sqlite-vec/ (MIT / Apache 2.0), llama.cpp/ (libllama + ggml CPU backend, MIT): unmodified, only build/tools/library links them

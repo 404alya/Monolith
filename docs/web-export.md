@@ -94,7 +94,7 @@ Link with `em++` (assimp is C++). A game with its own `main` uses the same list.
 
 ## 7. The page's shot mode and `web-shot`
 
-`build/tools/web-shot <export>/build/web --view <n> --out <png>` serves the folder on 127.0.0.1, starts a browser headless with a fresh profile under `/tmp`, and exits 1 on a timeout, an error in the page or a rejected WebGL call. No other program or command starts a browser.
+`build/tools/web-shot <export>/build/web --view <n> --out <png>` serves the folder on 127.0.0.1, starts a browser headless with a fresh profile under the scratch folder (`~/tmp-work`), and exits 1 on a timeout, an error in the page or a rejected WebGL call. No other program or command starts a browser.
 
 | URL parameter | Meaning |
 |---|---|

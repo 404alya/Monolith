@@ -1278,10 +1278,18 @@ int main(int argc, char **argv)
                             "EOF\n"
                             "for f in a b; do case $f in a) echo \"$f\";; esac; done; __GL_SYNC_TO_VBLANK=0 "
                             "build/linux/monolith --bench --headless --note x";
-    // a find deletion whose root leaves /tmp after a cd
-    const char *rsRefused = "cd /tmp && find ../home -exec rm {} +";
-    // deletes under /tmp only: allowed (the developer's decision)
-    const char *rsTmp = "rm -rf /tmp/a/x.png '/tmp/b' && find /tmp/c -delete";
+    // run-sh.o's scratch folder for these runs: tmp/run-sh-scratch (MONOLITH_TMP, docs/code/run-sh.md "The
+    // scratch folder"), so the cases don't depend on the developer's ~/tmp-work
+    const char *oldScratch = getenv("MONOLITH_TMP");
+    char *savedScratch = oldScratch ? strdup(oldScratch) : NULL;
+    const char *rsDir = strdup(T("run-sh-scratch"));
+    setenv("MONOLITH_TMP", rsDir, 1);
+    // a find deletion whose root leaves the scratch folder after a cd
+    const char *rsRefused = strdup(nob_temp_sprintf("cd %s && find ../home -exec rm {} +", rsDir));
+    // deletes under the scratch folder only: allowed
+    const char *rsScratch = strdup(nob_temp_sprintf("rm -rf %s/a/x.png '%s/b' && find %s/c -delete", rsDir, rsDir, rsDir));
+    // deletes under /tmp: refused (the developer, 2026-12-16)
+    const char *rsTmp = "rm -rf /tmp/a/x.png";
     // the hook's JSON (each line ends with the newline bash's <<< adds): a Bash call, a Monitor call, bad JSON
     WriteText(T("run-sh-hook.json"),
               nob_temp_sprintf("{\"cwd\":\"%s\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo 'a b'\","
@@ -1292,7 +1300,8 @@ int main(int argc, char **argv)
     WriteText(T("run-sh-bad.json"), "{\"tool_name\":\n", false);
     RUN("run-sh-allowed", 0, RUNSH, "--check", rsAllowed);
     RUN("run-sh-refused", 126, RUNSH, "--check", rsRefused);
-    RUN("run-sh-tmp", 0, RUNSH, "--check", rsTmp);
+    RUN("run-sh-scratch", 0, RUNSH, "--check", rsScratch);
+    RUN("run-sh-tmp", 126, RUNSH, "--check", rsTmp);
     RUN("run-sh-unterminated", 0, RUNSH, "--check", "echo \"$(ls");
     RUN("run-sh-c", 7, RUNSH, "-c", "exit 7");
     RUN("run-sh-c-refused", 126, RUNSH, "-c", "git reset --hard");
@@ -1300,6 +1309,10 @@ int main(int argc, char **argv)
     RUN_STDIN("run-sh-hook-monitor", 0, T("run-sh-monitor.json"), RUNSH, "--hook");
     RUN_STDIN("run-sh-hook-bad", 2, T("run-sh-bad.json"), RUNSH, "--hook");
     unsetenv("RUN_SH_DIR");
+    if (savedScratch) setenv("MONOLITH_TMP", savedScratch, 1);
+    else unsetenv("MONOLITH_TMP");
+    free(savedScratch);
+    free((char *)rsRefused), free((char *)rsScratch), free((char *)rsDir);
     RUN("run-sh-test", 0, "./build.sh", "test", "run_sh");
 
     // The other programs of build/tools/ (their sanitizer copies in <build folder>/tools/), on harmless inputs

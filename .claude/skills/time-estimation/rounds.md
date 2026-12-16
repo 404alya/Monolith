@@ -205,3 +205,21 @@ One session, no streams; code reading by Haiku subagents (two read-only maps of 
 | **Total from the choice** | **~105 min (2–3 h with debugging)** | **~30 min (21:27–21:57)** | |
 
 Why it was off: no seam or bias round was needed (the far map's biases follow the cascades' formula, and its first shots showed no acne), and the design was settled before the clock started; the estimate counted two rounds of look fixes that never came.
+
+## 2026-12-16: scratch files go to `~/tmp-work` instead of `/tmp`
+
+Plan: the lead (phase 1 `MonoScratchDir` + design note, phase 2 run-sh and its tests, merges, final checks), agent A (sonnet, tools / tests / launcher), agent B (sonnet, instructions and docs, text only).
+
+| Phase | Estimated | Measured (clock, from file times) | Tool waits in it |
+|---|---|---|---|
+| Reading, the developer's two answers | 4–6 min | ~5 min (~16:50–16:55) | |
+| Phase 1: `src/scratch.h`, Python twin, design note, unit test | 6–10 min | ~7 min (16:55–17:02) | `./build.sh` + `--win` ~30 s |
+| Phase 2: run-sh, `run_sh_test`, `test-guards` case, leak check cases | 12–18 min | ~20 min (17:02–17:22) | `test run_sh` ~20 s twice, `test-guards` ~1 min |
+| Agent A (beside phase 2) | 15–25 min | ~25 min (17:02–~17:27) | its `test-coordinator` |
+| Agent B (beside, after phase 2) | 10–15 min | ~2 min of agent time (17:23–17:25), 33 files | none |
+| Merges B, then A | 8–12 min | ~3 min (17:25–17:28) | |
+| Phase 5: builds, `test-guards`, leak check, grep list | 12–14 min | ~14 min (17:28–17:42) | leak check ~9 min |
+| Fixes after the merge | 5–10 min | ~18 min (17:42–18:00): `test-guards` under `~/tmp-work` read the developer's `~/.claude/skills` (OpenCode searches every folder above the session's), so its folder stayed under `/tmp`; deletes by a session's own file tools limited to the scratch folder; second leak check | `test-agent-run`, `test-coordinator` ~4 min, leak check ~9 min |
+| **Total** | **55–85 min** | **~70 min (16:50–18:00)** | |
+
+Why it was off: the phases fit their rows; agent B was much faster than the docs row (mechanical edits with a precise brief). The one surprise was environmental: moving a test folder under `$HOME` changed what the AI programs it starts can see. Agent A built `test-guards` but its brief said not to run it, so the failure showed up only in phase 5, and the second leak check doubled the final wait.

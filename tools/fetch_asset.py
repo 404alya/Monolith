@@ -282,23 +282,59 @@ def Mismatches(expected, rec):
     return [(k, v, rec.get(k)) for k, v in expected if rec.get(k) != v]
 
 
+def ScratchDir():
+    """The project's scratch folder, the twin of src/scratch.h's MonoScratchDir (keep the two in step):
+    $MONOLITH_TMP when set and not empty, else $HOME/tmp-work; a leading "~/" means $HOME. Made (with its
+    missing parents, mode 0700) when missing, and returned absolute (resolved). Raises Fail when it can't be
+    made: never a fallback to /tmp (a tmpfs on the developer's machine). docs/code/run-sh.md, "The scratch
+    folder"."""
+    env = os.environ.get("MONOLITH_TMP", "")
+    home = os.environ.get("HOME", "")
+    if env:
+        if env == "~" or env.startswith("~/"):
+            if not home:
+                raise Fail("MONOLITH_TMP starts with ~ but HOME is not set")
+            env = home + env[1:]
+        want = pathlib.Path(env)
+    elif home:
+        want = pathlib.Path(home) / "tmp-work"
+    else:
+        raise Fail("no scratch folder: neither MONOLITH_TMP nor HOME is set")
+    try:
+        old = os.umask(0o077)       # mkdir's mode for the parents too, as MonoScratchDir makes them
+        try:
+            want.mkdir(mode=0o700, parents=True, exist_ok=True)
+        finally:
+            os.umask(old)
+    except OSError as e:
+        raise Fail("can't make the scratch folder %s: %s" % (want, e.strerror or e))
+    real = want.resolve()
+    if not real.is_dir():
+        raise Fail("the scratch folder %s is not a folder" % want)
+    return real
+
+
 def Discard(paths):
-    """Move refused files out of the way: to the trash, or, where gio can't trash (it refuses /tmp, a system
-    internal mount), delete them, which AGENTS.md allows only for scratch files under /tmp. Returns how."""
+    """Move refused files out of the way: to the trash, or, where gio can't trash (the scratch folder on a
+    mount it refuses), delete them, which AGENTS.md allows only for scratch files under the scratch folder
+    (ScratchDir). Returns how."""
     paths = [pathlib.Path(x) for x in paths]
     try:
         Trash(paths)
         return "moved to the trash (gio trash)"
     except Fail:
-        tmp = pathlib.Path("/tmp").resolve()
-        if not paths or not all(tmp in p.resolve().parents for p in paths):
+        try:
+            scratch = ScratchDir()
+        except Fail:
+            raise Fail("gio trash failed, and there is no scratch folder to delete in")
+        if not paths or not all(scratch in p.resolve().parents for p in paths):
             raise
         for p in paths:
             if p.is_dir() and not p.is_symlink():
                 shutil.rmtree(p)
             else:
                 p.unlink()
-        return "deleted (scratch under /tmp, which gio can't trash)"
+        return "deleted (scratch under %s, which gio can't trash)" % scratch
 
 
 def Refuse(out, what, bad, files=None, note="REFUSED.txt"):
@@ -335,7 +371,7 @@ CC_BY_4_URL = "https://creativecommons.org/licenses/by/4.0/"
 def CatalogDir(arg):
     out = pathlib.Path(arg).expanduser().resolve()
     if out == REPO or REPO in out.parents:
-        raise Fail("catalog files are scratch: write them outside the repo (e.g. /tmp/monolith-library), not %s"
+        raise Fail("catalog files are scratch: write them outside the repo (e.g. ~/tmp-work/monolith-library), not %s"
                    % out)
     out.mkdir(parents=True, exist_ok=True)
     return out

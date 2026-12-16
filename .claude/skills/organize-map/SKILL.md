@@ -29,7 +29,7 @@ Read first: `AGENTS.md`, `.claude/skills/map-editing/SKILL.md` (§2 "Splitting a
 
 ## 2. Baseline, before any edit
 
-Into a scratch folder `S=/tmp/organize-<package name>-<time>` (yours; `rm` is allowed there when you are done), with the binary `build/linux/monolith` and the real map `M=<package>/<name>.map`:
+Into a scratch folder `S=~/tmp-work/organize-<package name>-<time>` (yours; `rm` is allowed there when you are done), with the binary `build/linux/monolith` and the real map `M=<package>/<name>.map`:
 
 ```sh
 cp -a <package> "$S/before"                                    # untouched copy, for the shots and diffs

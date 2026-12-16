@@ -1,6 +1,7 @@
 // tools/old-monolith.c -> build/tools/old-monolith <commit>: build monolith as it was at an older commit in
-// a worktree under /tmp and print the binary's path (one line on stdout). It never deletes anything; called
-// as rm / rmdir / unlink (the build's PATH shims) it only logs and exits 0. Used by the migrate-map skill.
+// a worktree in the scratch folder ($MONOLITH_TMP, else ~/tmp-work) and print the binary's path (one
+// line on stdout). It never deletes anything; called as rm / rmdir / unlink (the build's PATH shims) it
+// only logs and exits 0. Used by the migrate-map skill.
 // Reference: docs/code/old-monolith.md
 
 #include "tool.h"
@@ -249,7 +250,13 @@ int main(int argc, char **argv)
     if (Git(&full, NULL, &cmd) != 0) Fail(2, "commit not found: %s (in %s)", want, mainRepo);
     char h12[13] = {0};
     strncpy(h12, full, 12);
-    const char *base = nob_temp_sprintf("/tmp/monolith-old-%s", h12);
+    char *scratch = MonoScratchDir();
+    if (!scratch) {
+        char *want = MonoScratchWanted();
+        Fail(2, "can't make the scratch folder %s: %s", want ? want : "($MONOLITH_TMP, $HOME/tmp-work)", strerror(errno));
+    }
+    const char *base = nob_temp_sprintf("%s/monolith-old-%s", scratch, h12);
+    free(scratch);
 
     // Reuse a finished build: the lowest n whose marker holds the full hash and whose binary exists
     glob_t g;

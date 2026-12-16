@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../src/scratch.h"   // MonoScratchTemp: the project scratch folder
+
 // #region Small helpers
 
 // Prints "profile: <message>" to stderr and exits 1 (the temporary folder is removed by atexit)
@@ -605,7 +607,7 @@ static void Usage(void)
           "       profile [--bin PATH] --report DIR\n"
           "       profile --report-only <perf.txt> [--bench REPORT.md] [--finish-site SYM+0xOFF] [--all] [--top N]\n"
           "e.g.   profile spin -- --bench --headless --note \"profile: spinning\"\n"
-          "       profile load -- --shot /tmp/x.png --view 1 --reload-test maps/<name>\n"
+          "       profile load -- --shot ~/tmp-work/x.png --view 1 --reload-test maps/<name>\n"
           "Only --bench --headless and --shot runs (no visible window). See docs/code/profile.md.\n",
           stderr);
     exit(2);
@@ -733,10 +735,10 @@ static char *DefaultOutDir(const char *root, const char *name)
     return Format("%s/benchmark/profile/%s_%s", root, stamp, name);
 }
 
-// perf.data is large: it goes into a temporary folder of our own under /tmp (the only place where
-// the repo's rules allow a plain delete), never into the repo. Removed at the end, and on any
-// failure (atexit).
-static char g_tempDir[] = "/tmp/monolith-profile.XXXXXX";
+// perf.data is large: it goes into a temporary folder of our own in the project scratch folder
+// ($MONOLITH_TMP, else ~/tmp-work), never into the repo. Removed at the end, and on any failure
+// (atexit).
+static char *g_tempDir;
 static bool g_haveTempDir;
 
 static int RemoveEntry(const char *path, const struct stat *st, int type, struct FTW *ftw)
@@ -753,11 +755,18 @@ static void RemoveTempDir(void)
     if (nftw(g_tempDir, RemoveEntry, 16, FTW_DEPTH | FTW_PHYS) != 0) {
         fprintf(stderr, "profile: couldn't delete %s: %s\n", g_tempDir, strerror(errno));
     }
+    free(g_tempDir);
+    g_tempDir = NULL;
 }
 
 static void MakeTempDir(void)
 {
-    if (!mkdtemp(g_tempDir)) Fail("can't create %s: %s", g_tempDir, strerror(errno));
+    g_tempDir = MonoScratchTemp("monolith-profile");
+    if (!g_tempDir) {
+        char *want = MonoScratchWanted();
+        Fail("can't make a folder in the scratch folder %s: %s", want ? want : "($MONOLITH_TMP, $HOME/tmp-work)",
+             strerror(errno));
+    }
     g_haveTempDir = true;
     atexit(RemoveTempDir);
 }
@@ -985,7 +994,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "profile: WARNING: perf was throttled (see %s): use a larger --period\n", stats);
         }
         if (o.keepData) {
-            // (rename() can't move across file systems: /tmp is usually a tmpfs)
+            // (rename() can't move across file systems: $MONOLITH_TMP may be on another one than the repo, so mv
+            // copies then)
             char *mvArgv[] = { "mv", perfData, outDir, NULL };
             if (Run(mvArgv, (Child){ 0 }) != 0) Fail("couldn't move %s to %s", perfData, outDir);
         }

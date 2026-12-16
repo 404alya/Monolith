@@ -13,14 +13,14 @@ The `migrate-map` skill uses it to build a map format's last reader (the `last-r
 ## How it works
 
 - **The commit** is resolved in the main repository (the checkout that owns this repo's git objects, also when the program runs from a worktree). Folders are named after its first 12 hex digits.
-- **Reuse.** If `/tmp/monolith-old-<hash12>-<n>/` holds `.old-monolith-done` with the full hash and its `build/linux/monolith` exists, that binary is printed without building (the lowest such `n` wins).
+- **Reuse.** If `<scratch>/monolith-old-<hash12>-<n>/` holds `.old-monolith-done` with the full hash and its `build/linux/monolith` exists, that binary is printed without building (the lowest such `n` wins).
 - **Otherwise, a fresh build:**
-  1. A fresh worktree `/tmp/monolith-old-<hash12>-<n>/` (the first `n` with nothing of that name, nor a `<n>.log`), made with `git worktree add --detach`.
+  1. A fresh worktree `<scratch>/monolith-old-<hash12>-<n>/` (the first `n` with nothing of that name, nor a `<n>.log`), made with `git worktree add --detach`.
   2. `submodules/r3d` initialised at the commit's gitlink from the main checkout's objects, when the commit has it as a submodule (no network; commits that vendor R3D as a plain tree need nothing).
   3. The commit's own `./build.sh`, with `R3D_DIR` unset (the commit's own R3D) and `PATH` led by the folder `<worktree>/.old-monolith-shim`, whose `rm`, `rmdir` and `unlink` are symlinks to this program (see [The delete stand-in](#the-delete-stand-in)).
   4. On success it writes `.old-monolith-done`.
 
-  Log: `/tmp/monolith-old-<hash12>-<n>.log`.
+  Log: `<scratch>/monolith-old-<hash12>-<n>.log`.
 - **Output.** stdout gets exactly one line on success, the binary's absolute path. Progress and errors go to stderr (`old-monolith: ...`); on failure: `FAILED`, the log, its last 20 lines, and always `left behind:`.
 - **It never deletes anything** (no `rm`, no `git worktree remove` / `prune`); it lists what it leaves.
 

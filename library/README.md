@@ -61,7 +61,7 @@ normalise and record the model as for any asset (the `assets-and-licences` skill
 
 The catalog is rebuilt from text files, never edited by hand:
 
-1. `python3 -I tools/fetch_asset.py <source> catalog --out /tmp/monolith-library` writes one
+1. `python3 -I tools/fetch_asset.py <source> catalog --out ~/tmp-work/monolith-library` writes one
    JSON line per model with everything the source publishes (links, licence, hashes, sizes).
 2. Descriptions are added to each line (`category`, `style`, `shape_desc`, `style_desc`,
    `use_desc`; the rules are in `docs/model-library.md` §4).

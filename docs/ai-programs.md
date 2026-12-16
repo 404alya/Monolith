@@ -37,8 +37,8 @@ Every shell command goes through `build/run-sh.o` ([code/run-sh.md](code/run-sh.
 
 **What stays open.** The guard sees shell commands, not the programs' file tools:
 
-- Codex's `apply_patch` can delete or move a file and write anywhere the user can. The runner sees these changes in Codex's output and stops a session that deletes or moves a file or writes outside the repo and `/tmp`, after it happened.
-- OpenCode's `edit` and `write` can't delete. Request sessions may use them only in the repo and `/tmp`.
+- Codex's `apply_patch` can delete or move a file and write anywhere the user can. The runner sees these changes in Codex's output and stops a session that deletes or moves a file or writes outside the repo, `~/tmp-work` and `/tmp`, after it happened.
+- OpenCode's `edit` and `write` can't delete. Request sessions may use them only in the repo, `~/tmp-work` and `/tmp`.
 - Commands typed into a shell that is already open never reach a hook. Codex could do that with `write_stdin`; `.codex/config.toml` and the runner turn off terminals for commands, after which a shell has no input to type into.
 
 **What request sessions don't get:** subagents, web search, the account's connected apps and plugins, and the MCP servers of your own configuration. Sessions you start by hand keep your MCP servers.

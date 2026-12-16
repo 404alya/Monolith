@@ -405,12 +405,17 @@ static inline void AgentLine(AgentSession *s, const char *line)
     if (r->server) AgentFault(s, "the session called a tool of an MCP server, which the guard doesn't see", r->server);
     for (size_t i = 0; i < r->changeCount; i++) {
         const char *file = r->changes[i].path, *GONE = "the session deleted or moved a file with its own file tool";
-        bool tmp = AgentInside(s->dir, file, "/tmp");
+        // (the folders a session may change besides the repo: the project's scratch folder and /tmp; a plain
+        // delete only in the scratch folder, as run-sh allows: docs/code/run-sh.md "The scratch folder")
+        char *scratch = MonoScratchDir();
+        bool inScratch = scratch && AgentInside(s->dir, file, scratch);
+        bool tmp = inScratch || AgentInside(s->dir, file, "/tmp");
+        free(scratch);
         struct stat st;
         if (r->changes[i].deleted) {
-            if (!tmp) AgentFault(s, GONE, file);
+            if (!inScratch) AgentFault(s, GONE, file);
         } else if (!tmp && !AgentInside(s->dir, file, s->dir)) {
-            AgentFault(s, "the session changed a file outside the repo and /tmp", file);
+            AgentFault(s, "the session changed a file outside the repo, the scratch folder and /tmp", file);
         } else if (r->changes[i].done && lstat(file[0] == '/' ? file : nob_temp_sprintf("%s/%s", s->dir, file), &st) != 0) {
             // Codex reports a move as a change of the old path and doesn't say where the file went
             AgentFault(s, GONE, file);

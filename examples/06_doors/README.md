@@ -22,7 +22,7 @@ single-line door. It is built like an exported game: the runtime without its edi
 ```sh
 examples/build/linux/06_doors/doors                    # the doors swing back and forth
 examples/build/linux/06_doors/doors --angle 60         # both held open at 60 degrees (toward the viewer)
-examples/build/linux-test/06_doors/doors --shot /tmp/doors.png --angle 45 --check   # test build: a shot + the self-check
+examples/build/linux-test/06_doors/doors --shot ~/tmp-work/doors.png --angle 45 --check   # test build: a shot + the self-check
 ```
 
 `--check` prints and checks (exit status 1 when one fails): the lookups; a group holding a

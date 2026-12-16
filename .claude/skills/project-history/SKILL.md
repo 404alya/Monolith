@@ -464,6 +464,14 @@ Everything AI did here ran only on Claude Code. The developer wanted almost ever
 - **Round 2 (2026-12-15): helper agents through one tool.** The programs start, continue and isolate subagents in different ways, so `build/tools/agent-run` does it the same way for all but Claude Code, which keeps its Agent tool. Workers outlive the shell command that starts them but not the session: one supervisor per session watches the session's process. The skills say *what* ("start a subagent in its own worktree"), each program's prompt *how*. Commands and agents keep one copy in `.claude/`.
 - **Left out:** Gemini CLI (replaced by `agy`, whose hook lets a command through when the hook fails; Gemini models work through OpenCode), several programs at once, the model library's embedding model.
 
+## One scratch folder, not `/tmp` (2026-12-16)
+
+Tools, tests, sessions and the classifier kept their scratch files (worktrees, baseline shots, profile data, test folders, task-prompt drafts) under `/tmp`. On the developer's machine `/tmp` is a tmpfs: it lives in RAM, next to the GPU, the build and the editor (12 GB, about 4.9 GB used when it was noticed), and it is emptied on reboot, so work was lost (the task-prompt drafts, for one). `gio trash` can't trash there either, so cleanup meant `rm`, which was allowed only under `/tmp`.
+- **What replaced it:** one scratch folder, `$MONOLITH_TMP` when set, else `$HOME/tmp-work` (written `~/tmp-work` in the docs, never a user name). `MonoScratchDir()` in `src/scratch.h` (header-only; `tools/tool.h` and `src/launcher.c` include it, `tools/fetch_asset.py` has a twin) creates it with mode 0700; when it can't be made that is an error, never a fallback to `/tmp`. A tool's scratch is `<scratch>/<tool>-XXXXXX` (`MonoScratchTemp`). `TMPDIR` isn't used, as it is often `/tmp`.
+- **The guard:** the rule `no deletion outside /tmp` became `no deletion outside the scratch folder`: `rm` and its kin only strictly under the scratch folder. Writes (`stay in the repo`) still allow the repo, the scratch folder and `/tmp`.
+- **The developer's call:** deletion under `/tmp` is refused from now on (leftovers there are left alone: they can't be trashed and the reboot empties them), but writes there stay allowed, because the Claude Code harness keeps its own scratchpad in `/tmp/claude-<uid>/` and programs outside our control use `TMPDIR`. The `finish-task` command lists scratch folders older than 7 days and offers to delete the session's own.
+- **Records stay as they were:** dated `/tmp` paths in older entries here and in `time-estimation/rounds.md` name what was true then. A worktree under the scratch folder can't pass the run-sh test (as one under `/tmp` couldn't before): run it in the main checkout.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

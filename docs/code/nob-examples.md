@@ -31,7 +31,7 @@ Each output folder holds the program(s) and the data they load (`scene/` or `ass
 The examples are plain integration code. The test builds compile each example's main file with `-include tests/examples/harness.h`: the same program then needs `--shot <file>`, renders 30 frames in a hidden window, saves the image and exits (it never opens a visible window), e.g.
 
 ```sh
-examples/build/linux-test/01_minimal/minimal --shot /tmp/x.png --view 2
+examples/build/linux-test/01_minimal/minimal --shot ~/tmp-work/x.png --view 2
 ```
 
 or, as a benchmark of the runtime as a game builds it (the harness's bench mode; one at a time, `__GL_SYNC_TO_VBLANK=0`):

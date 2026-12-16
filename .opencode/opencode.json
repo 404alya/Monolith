@@ -19,6 +19,7 @@
         { "action": "grep", "resource": "*", "effect": "allow" },
         { "action": "skill", "resource": "*", "effect": "allow" },
         { "action": "external_directory", "resource": "/tmp/*", "effect": "allow" },
+        { "action": "external_directory", "resource": "~/tmp-work/*", "effect": "allow" },
         { "action": "external_directory", "resource": "~/.cache/monolith/*", "effect": "allow" },
         { "action": "edit", "resource": "~/.cache/monolith/*", "effect": "deny" },
         { "action": "shell", "resource": "*", "effect": "deny" },

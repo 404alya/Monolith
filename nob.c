@@ -1322,6 +1322,14 @@ static const UnitTest UNIT_TESTS[] = {
         .includes = (const char *[]){"src", NULL},
     },
     {
+        // the project's scratch folder (src/scratch.h, tests/unit/scratch_test.c; docs/code/run-sh.md "The
+        // scratch folder"): MONOLITH_TMP unset, set, "~/" and a folder that can't be made. Plain C on libc.
+        .name = "scratch",
+        .sources = (const char *[]){"tests/unit/scratch_test.c", NULL},
+        .includes = (const char *[]){"src", NULL},
+        .args = (const char *[]){"{out}", NULL},
+    },
+    {
         // the table of AI programs (src/aiprogram.c, tests/unit/aiprogram_test.c; docs/code/aiprogram.md): every
         // argument list, recorded output of the programs, prompt files, the JSON reader. No AI program runs.
         // Plain C on libc: needs no ./build.sh first.
@@ -1397,7 +1405,7 @@ static const UnitTest UNIT_TESTS[] = {
     {
         // the edit-script command move-to-file (tests/unit/move_to_file_test.c; docs/code/mapedit.md
         // "move-to-file"): each tests/move-to-file-cases/<name>.edits with --apply-edits on a fresh copy of
-        // tests/move-to-file (in a new folder under /tmp), the map-text files against the whole files of
+        // tests/move-to-file (in a new folder in the scratch folder), the map-text files against the whole files of
         // tests/move-to-file-cases/<name>/. Plain C + libc; needs build/linux/monolith
         .name = "move_to_file",
         .sources = (const char *[]){"tests/unit/move_to_file_test.c", NULL},
@@ -2383,6 +2391,7 @@ static bool BuildLibraryTool(const char *source, const char *binary, const char 
 {
     const char *archive = LibraryVendor();
     if (IsRegularFile(binary) && !NewerThan(source, binary) && !NewerThan(header, binary) &&
+        !NewerThan(nob_temp_sprintf("%s/src/scratch.h", gRoot), binary) &&
         !NewerThan(nobH, binary) && !NewerThan(archive, binary) &&
         !NewerThan(nob_temp_sprintf("%s/nob.c", gRoot), binary)) {
         return false;
@@ -2461,6 +2470,7 @@ static int BuildTools(int argc, char **argv)
     // mkdir -p build/tools: the binaries' folder (build/ is gitignored)
     if (!MkdirP(nob_temp_sprintf("%s/build/tools", gRoot))) return 1;
     const char *header = nob_temp_sprintf("%s/tools/tool.h", gRoot);
+    const char *scratchH = nob_temp_sprintf("%s/src/scratch.h", gRoot);     // (tool.h includes it)
     const char *nobH = nob_temp_sprintf("%s/src/vendor/nob/nob.h", gRoot);
     size_t built = 0;
     for (size_t i = 0; i < names.count; i++) {
@@ -2480,7 +2490,7 @@ static int BuildTools(int argc, char **argv)
         }
         // up to date: the binary exists and nothing it is built from is newer
         if (IsRegularFile(binary) && !NewerThan(source, binary) && !NewerThan(header, binary) &&
-            !NewerThan(nobH, binary) && !SharedNewer(source, binary)) {
+            !NewerThan(scratchH, binary) && !NewerThan(nobH, binary) && !SharedNewer(source, binary)) {
             continue;
         }
         // the compile, into <binary>.tmp.<pid>, then renamed into place

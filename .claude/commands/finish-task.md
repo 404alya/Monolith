@@ -33,11 +33,12 @@ Offer "remove the done ones and the GitHub ones", "also remove the ones with wor
 ## 4. Remove what the developer approved
 
 - **A worktree inside the repo** (`.claude/worktrees/…`): `gio trash <worktree folder>`, then `git worktree prune`. Never `rm`, and never `git worktree remove` (it deletes instead of trashing).
-- **A worktree under `/tmp`**: `git worktree remove --force <path>` (`gio trash` can't trash there). Remove only one whose work is approved for removal.
+- **A worktree under the scratch folder** (`~/tmp-work`, or `$MONOLITH_TMP`): `gio trash <path>` and `git worktree prune`, or `git worktree remove --force <path>` (both work there). Remove only one whose work is approved for removal. A worktree under `/tmp` (an older one) is left alone: the guard refuses deletion there; list it in the report.
 - **A worktree folder that no longer exists:** `git worktree prune`.
 - **A local branch:** `git branch -d <branch>`. Use `-D` only for a branch the developer approved under "has work", or a squash-merged one from step 2.
 - **A remote branch:** `git push origin --delete <branch>…`.
 - **A stash:** never drop one. List it in the report.
+- **Old scratch folders:** list what in `~/tmp-work` (or `$MONOLITH_TMP`) is older than 7 days: `find ~/tmp-work -mindepth 1 -maxdepth 1 -mtime +7`. Show the list in the question of step 3 and offer `rm -rf` (allowed there) for this session's own folders. Never delete another session's without the developer's yes.
 
 Leave the empty `.claude/worktrees/` folder, untracked files in the main checkout and everything else alone. Commit nothing.
 
