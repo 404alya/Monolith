@@ -462,11 +462,15 @@ colour can be picked too: the view is rendered once more into a texture of the w
 `R3D_OUTPUT_ALBEDO` mode (the scene's own lights and geometry, `MS_PushLights` + `MS_DrawGeometry`), the
 pixel read back and turned from linear to sRGB bytes. One extra scene render per click.
 
-## 8. The runtime API (editor builds only)
+## 8. The runtime API (draw mode's; mostly editor builds only)
 
 Declared in `runtime/monolith_scene.h`, in the `MONOLITH_EDITOR` block "Painting". The game build and
 `--export` don't have them (`./build.sh test export_strip`). The game build reads and draws paint
-(§4) without any of these functions.
+(§4) without any of these functions. Since the runtime-paint round (§19) some are in game builds, in the
+header's section "Runtime paint": `MS_RaycastSurface` and `MS_SurfaceHit` (§8.1), `MS_PaintGridOf`,
+`MS_BoxFaceCells` and `MS_PaintSlotTexels`, the sizing and packing functions draw mode shares with runtime
+paint (`MS_PaintBoxRectSize`, `MS_ShapePartSize`, `MS_PaintShapeRectSize`, `MS_PaintSlotAreas`,
+`MS_PaintPack`, `MS_ShapePartPoint`), and the runtime paint calls themselves.
 
 ### 8.1 Surface picking
 
@@ -1327,6 +1331,233 @@ middle`, `down mmb` / `up mmb`. New flag: `--draw-state <file>` (§18.6).
 | 3b | C (after B merged) | the tools' hook into `src/drawmode.c` (strokes, preview, selection, replay, `--paint-script` commands) | §18.2, §18.4, §18.5, §18.10 |
 | 5 | D | the screen read in `src/main.c`, `pick screen` | §18.8 |
 | 6 | lead | the docs, the final check | |
+
+## 19. Runtime paint
+
+The runtime-paint round (2026-12-17). A game built on the scene runtime paints marks, blood, scorches,
+footprints and pixel art onto walls, floors, shapes and models while it runs, and they stay for the
+session. Before it a game faked such marks with geometry floating over the surface (z-fighting, marks
+hanging over edges, wrong light, one instance per mark). Runtime paint writes into the paint layer
+(§4): the same atlases, the same paint stage, the same keys, so a mark is exactly on its surface, cut at
+its edges, lit and shadowed with it, in its draws. The API is in `runtime/monolith_scene.h`, section
+"Runtime paint", in game builds.
+
+### 19.1 Decisions (the round's defaults)
+
+1. **Opt-in per load**: `MS_LoadOptions.runtimePaint`, with a per-material opt-out added in the round
+   (item 10: the opted-in bench showed +1.4–1.7 % on two maps before "bind on first paint", and the
+   developer asked for both the key and a cheaper stage).
+2. **The same atlases** as the map's paint: no third sampler, the paint stage keeps its 2. A CPU copy of
+   each atlas as loaded makes erase and clear exact.
+3. **Large faces are refused** (`MS_PAINT_TOO_LARGE`, more than 2048 texels along a side at the face's
+   grid or density); paging is for a later round.
+4. **Blends**: over, replace, erase (back to the map's own paint), multiply, all on the CPU (nothing on
+   the GPU).
+5. **No persistence** in the engine; `MS_PaintRead` is the only read-back.
+6. **Each paint gets its face's own region** (no face groups at run time; a face already in a map entry
+   is painted in that entry's rectangle, in place).
+7. **Variations, live edits, reloads clear runtime paint** (as `MS_PaintClearRuntime`): the keys belong
+   to the built set, and a switch rebuilds what changed. Documented in the header.
+8. **Draw mode is refused** while a scene is loaded with runtime paint (`--runtime-paint`), so runtime
+   paint never reaches a saved atlas or the map text.
+9. **Movable units**: a unit's boxes are drawn as plain cubes while they can move (no paint keys reach
+   them), so they are refused (`MS_PAINT_NOT_PAINTABLE`; accepted for this round). A unit's shapes and
+   model instances keep their keys in the units' buffers: they take paint, and it moves with them.
+10. **Per-material opt-out** (the developer, after the phase-1 bench: the opted-in, unpainted cost was
+   +1.4 % on monolith, +1.7 % on hysteria): `paint_runtime off` on a material, `env paint.runtime 0` for
+   every material without the key and for model slots drawn with their own material (a material's key
+   wins, as `paint_grid` / `env paint.grid`). Both are paint keys (§9.2: not part of a material's look; a
+   change rebuilds the paint table only), new keys of the current format (no format bump),
+   `CmMaterial.paintRuntime` (`CM_VERSION` 19).
+
+### 19.2 The load (`runtimePaint`)
+
+Without the option nothing in the load path changes: no new shader, key, buffer attribute, texture, CPU
+copy or per-vertex model UV (a map loads, draws and costs exactly as before, editor and game build).
+
+With it:
+
+- **A material with `paint_runtime off`** (§19.1 item 10) is left as it is: no paint stage for runtime paint
+  (its own `paint` entries still draw, as without the option), no keys for its boxes and shapes, no own
+  atlas for an own slot when `env paint.runtime` is 0; its surfaces return `MS_PAINT_NOT_PAINTABLE`.
+- **Every eligible material compiles with the paint stage** (§4.3), as a painted one does today: its own
+  shader's paint version, or the empty shader's. A material the stage refuses (§3.4: 3+ samplers, the
+  16 KB limit) is logged once (`runtime paint: material "x" can't take paint: …`) and stays as it is; its
+  surfaces return `MS_PAINT_NOT_PAINTABLE`. Model slots drawn with their own material get the empty
+  shader's paint alias, one per (file, slot) as an `own` entry's atlas does.
+- **Every surface gets a key** holding a zero rectangle (no paint): 6 per box (`boxPaintKey`), one per
+  part per shape, one per slot per model instance, as §4.4 lays them out. Merged meshes carry keys in
+  their bone channels for every box of a paintable material; instanced box, shape and model buffers get
+  `R3D_INSTANCE_CUSTOM`; model files with a paintable slot are rebuilt in memory with slot and paint UV
+  (own UVs that pass §4.5 / §17.4, or a `.paintuv` sidecar). A slot that needs an unwrap and has no
+  sidecar stays unpaintable: xatlas is not in the game build.
+- **The paint table** holds every key (most rows zero). The map's own entries fill their keys as before.
+- **Atlases**: a material with a map atlas keeps it, plus a CPU copy as loaded (straight alpha) and a
+  live CPU copy. A material without one gets no atlas yet: its paint alias samples a shared 1 × 1
+  transparent texture (never read: its keys are zero), so the GL state is valid.
+- **Picking data**: `ModelPick`'s per-vertex UVs (and paint UVs), which `MS_RaycastSurface` needs on
+  models, are kept in game builds only under the option.
+
+**Pixel identity**: an opted-in scene with nothing painted must be pixel-identical (the paint layer's
+phase 1 proved alpha-0 entries identical on every kind of surface: the same template, sort keys kept by
+`ShaderSortKey`, the depth pre-pass kept). Cost: one vertex `texelFetch` and one flat test per pixel on
+every paintable material that draws with its paint alias; measured per map (§19.8).
+
+**Bound on first paint**: a paintable material (or own atlas) without an active map entry gets its paint
+alias at load, but draws with what it draws with without the option (its own shader's alias, or none;
+the file's own material for a model slot) until runtime paint gives one of its surfaces a region. The
+first region binds the paint alias (a pointer change: the material's draws, the model groups' copies of
+its slot materials); a clear unbinds it again. The keys sit in bone channels and `R3D_INSTANCE_CUSTOM`,
+which the plain shader ignores, and both aliases carry the material's sort key, so the draw order and
+the pixels stay those of the scene without the option: an opted-in scene with nothing painted costs
+what it costs without it, and a painted one pays only on the materials it painted. A material with map
+paint keeps its paint alias from the load. R3D compiles a shader's variants at their first draw, so the
+load draws one hidden frame with every such material bound (`RtWarmUp`, as the variation warm-up does:
+a 1 × 1 target, from above the map) and then unbinds them: a game's first mark compiles nothing. A new
+atlas texture is cleared on the GPU instead of uploaded from a zeroed image (§19.4).
+
+### 19.3 A paint
+
+`MS_PaintAt(scene, point, normal, brush)` casts `MS_RaycastSurface` from `point + 5 cm · normal` along
+`−normal` (10 cm), then does what `MS_PaintHit` does with the hit:
+
+1. **The surface**: the box face, shape part or model slot, its material (or own atlas), refusals
+   (`_OFF`, `_NOT_PAINTABLE`, a stale or empty hit: `_MISS`).
+2. **Its region**: an active map entry holding that face / part / slot → its rectangle (painted in place).
+   Else the region runtime paint gave it earlier. Else a new one (§19.4).
+3. **The stamp** in the region's texel space (§19.5), clipped to the face's texels (boxes on a grid:
+   the cells the face covers; shapes and faces without a grid: the whole rectangle) or to the hit
+   triangle's UV island (models).
+4. **The blend** on the live CPU copy (§19.6), and the changed rectangle added to the atlas's dirty list.
+
+Nothing touches the GPU in the call. Calls are for the thread that draws (they share the scene with
+`MS_DrawGeometry`).
+
+### 19.4 Regions, packing and growth
+
+- **Size**: the draw mode's rules, moved into the runtime and shared with `src/drawmode.c` (same
+  results): a box face on a grid gets its cells (`MS_BoxFaceCells`, §17.2), without a grid
+  `ceil(ρ · side)` with ρ = `runtimePaintDensity` (default 64 texels/m); a shape part §5.2; a model slot
+  with even own texels its albedo texture's size halved to ≤ 2048 (§17.4), else the square
+  `ceil(ρ · sqrt(A / a))` (§5.2). A side beyond 2048 is `_TOO_LARGE` (no clamp: the clamp would stretch
+  texels off the grid). A side below 4 is raised to 4 (§5.2) except on a grid (the face's cells).
+- **Packing**: the draw mode's packer (4-texel cells, 2-texel borders, bottom-left), seeded with every
+  rectangle the map holds in that atlas, active or not. Runtime regions never move.
+- **A new atlas** (a material without one) starts at `runtimePaintAtlasSize` (default 1024), or larger
+  when the first region needs it; its filter follows §17.7: `nearest` on a paint grid, else trilinear.
+  Its texture is allocated with its whole mip chain and no texels, each level cleared to transparent through
+  a framebuffer (`RtClearedTexture`: ~0.1 ms, where uploading a zeroed 1024² image with its mips took 4-13
+  ms). Runtime-created atlases have no package path (never saved).
+- **Growth** as §5.1 (double the shorter side, up to 4096 × 4096) without moving a texel: the CPU copies
+  are extended, a new texture of the new size uploaded whole, every key of that atlas renormalised in the
+  table, the material's paint alias (and every set's alias of it) rebound. One frame's hitch, measured in
+  phase 4; `runtimePaintAtlasSize` pre-sizes to avoid it. Full at 4096²: `_FULL`.
+- **The budget** (`runtimePaintBudgetMiB`, default 64): created atlases and growths count their GPU size
+  with mips (× 4/3) plus their live CPU copy. A paint that would pass it is `_FULL`, logged once per
+  scene. The loaded copies of the map's atlases are the option's load cost, not the budget's.
+- **The table** is uploaded only when a region was added or an atlas grew (a small `rlUpdateTexture`
+  of the rows that changed), never for a paint into an existing region.
+
+### 19.5 Stamps
+
+- **Centre**: the hit's texel position in the region (boxes: `paintTexel` on a grid, else
+  `paintUv × w h`; models: the interpolated paint UV × the rectangle).
+- **Size**: metres along the surface, or texels (`sizeInTexels`: times the surface's mean texel size).
+- **Orientation** (phase 4): a stamp is laid out on the surface, not in its texels. Its up is world up laid
+  into the surface; on a floor or a ceiling (the normal within ~18° of vertical) world −z; its right is
+  up × the outward normal, so it reads the right way round from outside. `rotation` turns it
+  counter-clockwise about the normal, seen from outside. The map from texels to the surface comes from
+  the surface's texel axes in the world: a box face's axes (side faces: u right, v up, as before; the top
+  face's v runs along −z, so it is unchanged; the bottom face turns 180° against its texels), a shape
+  part's from its analytic surface at the hit, a model slot's from the hit triangle (its corners against
+  their paint UVs: glTF's v runs down, and a mirrored UV island isn't mirrored on the surface). A
+  stretched face (a region's texels not square in metres) stamps undistorted shapes.
+- **Shapes**: a disc and a square, rotated by `rotation` about the normal; an image stamp `size` wide,
+  its aspect kept, sampled nearest on a grid and bilinear otherwise, tinted by `color`.
+- **On a paint grid** the stamp is texel-exact: the centre snaps to the hit's cell, a texel is covered
+  when its centre lies inside the shape (no anti-aliasing), so a 1-texel brush paints exactly one grid
+  cell and pixel art stays pixel-exact beside the map's own paint. Without a grid, coverage is
+  anti-aliased (the share of the texel inside the shape, 4 × 4 samples).
+
+### 19.6 Blends (straight-alpha sRGB bytes, as §7.1 composites)
+
+With coverage `c` = the stamp's alpha at the texel × the colour's alpha / 255:
+
+| Blend | Result |
+|---|---|
+| `MS_PAINT_OVER` | source-over of the colour at alpha `c` |
+| `MS_PAINT_REPLACE` | where `c` > 0: the colour, its alpha the colour's alpha (a 0-alpha colour clears) |
+| `MS_PAINT_ERASE` | toward the loaded texel by `c` (the map's own paint; transparent where it had none) |
+| `MS_PAINT_MULTIPLY` | colour = texel × brush where the texel has alpha, else the brush colour; alpha as over |
+
+### 19.7 Upload, mipmaps, clear
+
+- **Commit** (`MS_PaintCommit`, called first by `MS_DrawGeometry`): returns at once when nothing is dirty.
+  Else per atlas its dirty rectangles (merged when they overlap or touch, at most 16 per atlas: past that,
+  their bounding box) are premultiplied into a scratch buffer (grown to the largest size seen, no
+  per-frame allocation after that) and uploaded with one `rlUpdateTexture` each; then the table if it
+  changed; `MS_TextureGeneration` + 1 (frame reuse redraws). No shadow is redrawn, not even for cutout
+  or `transparency alpha` materials: the paint stage is left out of the depth and shadow variants
+  (§4.3), so paint never changes a shadow (phase 2's finding).
+- **Mipmaps**: phase 2 regenerated the whole chain of each changed atlas (`rlGenTextureMipmaps`, as the
+  editor does); phase 4 regenerates only the dirty region's levels on the CPU (a 2 × 2 box filter over
+  the region plus its border, one `rlUpdateTexture` per level), on the runtime path only. `nearest`
+  atlases keep their mip chain (their minification is nearest-mipmap-linear). If the CPU levels differ
+  from the driver's by more than a few texels the developer sees before/after images first.
+- **Clear** (`MS_PaintClearRuntime`): every runtime region freed, created atlases unloaded (their
+  aliases back on the 1 × 1 texture), grown map atlases back to their loaded size, every map atlas's live
+  copy back to its loaded copy and re-uploaded, the table back to the load's, every material bound on
+  first paint back on its plain shader (§19.2). The next commit uploads it; the image then equals the
+  unpainted scene's (ALL-IDENTICAL).
+
+### 19.8 Verification and limits
+
+- `monolith --runtime-paint` (the load option, windowless runs only) and `--runtime-paint-script
+  <file>` (§19.9); the test package `tests/runtime-paint/` (every draw kind, a grid and a free material,
+  editor paint, `transparency alpha`, a cutout, emissive, a movable unit, a variation, a 500 m ground
+  face); `examples/08_runtime_paint/` (paints where the camera looks) with a stress bench in the test
+  harness (`--bench` with N paints in frame 1, then none).
+- Every map in `maps/`: pixel-identical shots and identical box dumps without the option, and with it
+  while nothing is painted; bench pairs per map, base against opted in.
+- Refusals are status codes, never crashes; each refused material and the budget log one line.
+
+### 19.9 The script (`--runtime-paint-script <file>`)
+
+One command per line, `#` comments; coordinates in metres, colours 0–255, sizes in metres or with a
+`t` suffix in texels (`4t`):
+
+```
+paint <x y z> <nx ny nz> <size> <rot> <r g b a> <over|replace|erase|multiply> [disc|square]
+stamp <png> <x y z> <nx ny nz> <size> <rot> <r g b a> <blend>
+ray <ox oy oz> <dx dy dz> <size> <rot> <r g b a> <blend> [disc|square]   # MS_RaycastSurface + MS_PaintHit
+read <x y z> <nx ny nz>                                                  # MS_PaintRead
+clear
+frame                                                                    # commit now (MS_PaintCommit)
+print                                                                    # stats, atlases with pixel hashes
+```
+
+Each `paint`, `stamp`, `ray` and `read` prints `runtime-paint: <line>: <status>` (`ok`, `miss`, `off`, `not-paintable`,
+`too-large`, `full`; and the colour for `read`); `frame` uploads what is dirty at that point (the following `print` shows
+its `lastCommit`), else the next drawn frame does; `print` prints the stats and per atlas its material, size, created flag, regions and the FNV-1a
+64 of its pixels. With `--shot` the script runs after 10 frames (every static cache drawn once, as
+`--edit-script`), so the shot shows the committed paint; with `--bench --headless` at the first measured
+frame. A line that can't be read exits 1 with `file:line: message`. A `stamp` file is looked up as given, then beside
+the script. `--runtime-paint` alone (the load option) and with `--dump-scene` (which then loads on the GPU and prints the
+stats line after the dump) are the other windowless uses; it is refused with `--draw-mode`, `--draw-panel`,
+`--paint-script` and `--apply-edits`, and key B says draw mode is off while it is on. The runner is
+`src/runtimepaint.c` (`docs/code/runtimepaint.md`); the cases are `tests/runtime-paint/scripts/*.txt`. `--runtime-paint-budget <MiB>` and `--runtime-paint-atlas <side>` (each implies
+`--runtime-paint`) set `runtimePaintBudgetMiB` / `runtimePaintAtlasSize`, for the `full` and `growth` cases.
+
+### 19.10 Phases and ownership
+
+| Phase | Who | Files | Done when |
+|---|---|---|---|
+| 0 | lead | this section, the header's "Runtime paint" section and `MS_LoadOptions` fields, stubs | 3 builds, `export_strip`, the baseline |
+| 1 | A | `runtime/monolith_scene.c/.h`, `src/drawmode.c` (calls the moved sizing / packing) | every map ALL-IDENTICAL with and without the option; `--paint-script` shots unchanged |
+| 2 | A | the same | §19.3–19.7 on every surface kind; clear ALL-IDENTICAL |
+| 3 | B (beside 1–2) | `src/main.c`, `tests/examples/harness.h`, `examples/08_runtime_paint/`, `tests/runtime-paint/`, build wiring | the flags, the package, the example and its stress bench |
+| 4 | A | the same as 1 | partial mips, growth measured, budget |
+| 5 | verifier, lead | docs, final checks | the task prompt's *Done* table |
 
 ## Implementation notes
 
@@ -2368,6 +2599,280 @@ cell's bounds equal the outline's within 2 px, the 3..6 px ring around it is the
 the saved map has `paint_filter nearest`; the control (`pixel off` first) has no key and a ring
 darkened by the filter (248 of 296 pixels); the grouped face's target line. The old binary fails B on
 every case (a blob of ~10 px in an 83 px outline, the ring darkened, no key, the old target line).
+
+### Implementation notes: runtime paint phase 1 (the load)
+
+What phase 1 of the runtime-paint round built in `runtime/monolith_scene.c/.h` and `src/drawmode.c`
+(§19.2), and the choices it made.
+
+- **The option**: `SceneData.rtPaint`, set from `MS_LoadOptions.runtimePaint` in `FinishLoad` (loads and
+  every variation's set) and in `MS_EditSetText`. Nothing else in the load path looks at the option, so a
+  load without it runs the code it ran before.
+- **What is painted**: `PaintFlags` calls `RtPaintFlags` under the option: every material not refused
+  (`MatDef.paintRefused`), every own atlas whose slot's paint UVs are own or a sidecar's (`OwnAtlas.refused`
+  when the empty shader's paint version fails), and every model file with such a slot (`RtFilePaintable`:
+  loaded, mesh data kept, unskinned) are painted; `anyPaint` is always true. The existing paths then do the
+  rest unchanged: paint aliases (`BuildPaintedShader`), keys in merged meshes (`BuildBoxMesh`),
+  `R3D_INSTANCE_CUSTOM` on instanced box, shape, model and unit buffers, paint meshes (`BuildPaintMeshes`).
+  `RtOwnAtlases` adds an own atlas (`OwnAtlasOf`, its usual path) for every model slot drawn with the file's
+  own material that can take paint, before `PaintResolve` (`PaintAfterEntities`, which also runs it for a
+  map without `paint` lines).
+- **Keys**: `PaintKeys` keys every box and shape of a painted material and every instance of a painted file,
+  in the same order as before (6 per box, one per part, one per slot). monolith: 52 532 boxes;
+  `tests/runtime-paint`: 163 keys.
+- **No atlas**: a material (or own atlas) without an atlas image draws with `PaintBlank` (1 × 1 transparent,
+  `rlLoadTexture`, per scene data, freed in `FreeGpu`): its keys hold zero rectangles, so it is never read.
+- **CPU copies**: `GetTextureEx` keeps the straight-alpha texels of a paint atlas it loads in
+  `TexEntry.straight` under the option (freed with the cache entry; a variation's set borrows the entry, not
+  the copy). The live copy is made on the first paint (phase 2).
+- **Refusals**: `PaintDemote` marks a refused material and logs `runtime paint: material "x" can't take
+  paint: its shader "s" can't take the paint stage` once per load (a variation's set logs only what the set it
+  borrows from didn't). Refused in `maps/`: `terrace overgrown` (monolith, `terrace.glsl`, 3 samplers), `tv
+  room threshold` (hysteria-whitespace, `tvroom_threshold.glsl`, 3 samplers).
+- **Paint stage fix**: `PAINT_STAGE` now hoists `#pragma` lines (as the clip stage did). A source with only
+  `fragment()` goes under one `#ifdef STAGE_FRAG`, and R3D joins a following `#pragma usage` line to it
+  ("Syntax error in #ifdef" in the geometry variant): monolith's `noise_bake.glsl` hit it once every material
+  was painted. Generated sources change only in where the pragma line sits.
+- **Picking in game builds**: `ModelPick.uv`, `triSrc`, `triAt`, `meshTri` are no longer editor-only;
+  `BuildModelPick(…, surface)` builds them in editor builds and, in game builds, only with the option. The
+  region "Surface picking" (outside the editor block) holds `MS_RaycastSurface` and its helpers
+  (`SurfaceOfBox`, `SurfaceOfModel`, `SurfaceOfShape`, `PaintEntryOf`, `MeshOfTriangle`, `FaceCellUv`); the
+  phase-0 stub is gone. Without the option a game build's model hit has slot -1 and no paint coordinate.
+- **Sizing and packing moved** (region "Public API: runtime paint", game build): `MS_PaintBoxRectSize`,
+  `MS_ShapePartSize`, `MS_PaintShapeRectSize`, `MS_PaintSlotAreas`, `MS_PaintPack` and the constants
+  `MS_PAINT_RECT_MIN/MAX`, `MS_PAINT_ATLAS_MIN/MAX` are new; `MS_PaintGridOf`, `MS_BoxFaceCells`,
+  `MS_PaintSlotTexels` left the editor block. `src/drawmode.c`'s `BoxRectSize`, `ShapePartDims`,
+  `ShapeRectSize`, `SlotAreas` and `AllocRect`'s packing call them (`DRAW_RECT_*` / `DRAW_ATLAS_*` alias the
+  runtime's constants); its own `PackFind`, `EllipsePerimeter` and `Pow2Ceil` are gone.
+- **Variation sets and live edits**: phase 1 built every set in full under the option (as a map with paint)
+  without borrowing shader files; the bench showed its cost and phase 2 builds them from their base again
+  (below). A live edit under the option is a full upload.
+- **Movable boxes**: the warning that paint on a unit's box isn't drawn now needs a map entry on the box
+  (`BoxHasPaintEntry`), so keys alone don't trigger it.
+- **Verification**: every map in `maps/`, `check.sh` without the option: ALL-IDENTICAL (113 files); with
+  `--runtime-paint`: ALL-IDENTICAL (hysteria/reload differed in the parallel run, identical alone);
+  `tests/runtime-paint` views 1–14 and view 11 in `--variation 1`, with against without: 0 pixels. The
+  leakcheck `--paint-script` cases against the build before: every `print` line equal, 5 shots 0 pixels (the
+  three draw-cursor HUD shots differ by 30–840 pixels between two runs of the base build too). `./build.sh`,
+  `--win`, `examples`: 0 warnings; `test export_strip` passes.
+- **Load cost** (solo, second run): monolith 938 → 922 ms (surface shaders 39.5 → 46.9 ms, 18 → 20 compiled),
+  hysteria 1014 → 1100–1230 ms (8 more textures: atlases of materials with a `paint` key but no entry),
+  pine_forest 108 → 116 ms. The first frames after the load: see phase 2.
+
+### Implementation notes: runtime paint phase 2 (painting)
+
+What phase 2 built (region "Public API: runtime paint" of `runtime/monolith_scene.c`), §19.3–§19.7, and
+the fix the phase-1 bench asked for first.
+
+- **Variation sets from their base** (the bench: monolith opted in, nothing painted, +10–12 % frame time,
+  +540 MiB GPU, +1.4 s first frame on every run, because phase 1 built every set in full): a set of a map
+  without paint entries is built from its base under the option too (`ref->rtPaint` in the base rule).
+  `SetUpload` then makes the own atlases' aliases, the keys with the base as `old` (`PaintKeys(d, b,
+  boxFrom, …)`: matched objects keep the base's keys, so merged meshes and buffers are taken), a table of its
+  own (never the base's texture), and takes the base's paint meshes (`PaintMeshesShare`,
+  `FilePaint.meshesShared`; also between a fully built set and the set it borrows from). Model and shape
+  buffers with keys are taken when every instance's key is the base's (`ModelGroupFromBase`,
+  `ShapeGroupFromBase`). Shader files are borrowed again (`UseBorrowed`); `FreeGpu` frees a version a set
+  compiled into a borrowed entry. `VarPublishSet` rebinds the shown set's table (shared aliases).
+  `MatShadowSame` / `MatSwapKey` decide by the material's map shader (`materials[i].shader`), not its alias:
+  with the option every material has the paint alias, which made every changed shaderless material
+  "shadow-different" (48 own meshes, 10 own shadow maps). Result (monolith, `--shot`, peak GPU memory
+  over idle): off +1171 MiB, on +1183 MiB (was +1733); "night" built from "base" with 0 own meshes (361
+  shared), 2 of 10 shadow maps, 151.1 MiB GPU, as without the option; first frames 862 ms against 867 ms
+  without (was 2337). pine_forest +14 MiB, hysteria +35 MiB (its atlases), voxel-test +1 MiB. The first-frame
+  cost was the duplicate set's paint shader variants, not a source that differs between runs. Lead's re-bench:
+  monolith +1.5 / +1.3 %, hysteria +0.6 / +2.8 % (the paint stage on its 128 materials), the rest within 1 %.
+- **State**: `MS_Private.rt` (`struct RtPaint`, made on the first paint call, bound to the scene data it was
+  made for): per atlas written into (`RtAtlas`: material or own atlas, size, the texels as loaded (not
+  owned: `TexEntry.straight`), the live texels, the texture drawn and the one the load bound, the packer's
+  rectangles (the map's entries, then the regions), up to 16 dirty rectangles (merged when they overlap or
+  touch, past 16 their bounds), the bounds of everything painted); per region (`RtRegion`: key, atlas,
+  rectangle) and a key → region array (`keyRegion`, made with the first region); per model slot painted its
+  paint-UV triangles and islands (`RtSlot`); the table as loaded (copied before its first change) and the
+  rows to upload. `MS_Private.textureGeneration` left the editor block (commits and clears bump it).
+- **A paint** (`MS_PaintHit`; `MS_PaintAt` casts `MS_RaycastSurface` from 5 cm out along the normal, 10 cm):
+  `RtSurfaceOf` checks the hit against the scene (indices, face / part / slot, the material it is drawn
+  with: `_MISS` when stale), refuses (`_NOT_PAINTABLE`: a refused material, a unit's box (`boxOut`), an own
+  slot without an atlas, a file not painted, a slot that needs an unwrap) and finds the region: the map's
+  active entry (`PaintEntryOf`), else the region made earlier, else the size a new one needs (§19.4: a box
+  face on a grid its cells, `BoxFaceSpan`; without a grid `ceil(ρ · side)`, at least 4; a shape part §5.2;
+  a model slot its albedo texture's size halved to ≤ 2048, `PaintSlotTexels`, else `ceil(ρ · sqrt(A / a))`,
+  `PaintSlotAreas`; ρ = the grid, else `runtimePaintDensity`, 64). A side past 2048 is `_TOO_LARGE`, never
+  clamped.
+- **Regions** (`RtAllocRegion`): `MS_PaintPack` beside every rectangle of the atlas; a new atlas starts at
+  `runtimePaintAtlasSize` (default 1024, rounded up to a power of two from 256), filtered `nearest` on a
+  grid; growth (`RtGrowTo`) doubles as `MS_PaintPack` decides, makes a texture of the new size from the live
+  copy (premultiplied, `R3D_LoadTextureFromImageEx`, clamp, trilinear or nearest as the cache's atlases),
+  binds it to the material's paint alias and scales every key of the atlas in the table (map entries and
+  regions: × old / new size, exact for a doubling). In a map atlas the region and its 2-texel border are
+  cleared (5.1). The table entry: a box face on a grid its cells' mapping (as `PaintKeys`), else the region.
+- **The budget**: a created atlas or a grown map atlas counts `w · h · 4 · (4/3 + 1)` (texture with mips
+  and its live copy); the texels as loaded don't count. Past the budget: `_FULL`, logged once per scene.
+  A new atlas that got no region is dropped again.
+- **Stamps** (`RtStamp`): the centre at the hit's texel (a box on a grid: `paintTexel`; else `paintUv` × the
+  region); the width in texels (`sizeInTexels`, else metres × the region's texels per metre along u and v);
+  footprints in brush widths, turned by `rotation` (counter-clockwise in the face's u, v); a disc, a square,
+  or an image `size` wide with its aspect, row 0 at its top, tinted by `color`. On a paint grid (any kind) a
+  texel is covered when its centre is inside, the centre snapped to the hit's cell (odd widths) or the
+  nearest cell corner (even ones), an image sampled nearest; without one 4 × 4 samples and bilinear. Clipped
+  to the face's cells (boxes on a grid: the cells it covers, at most the region), the region, or the hit
+  triangle's paint-UV island (models: islands of triangles joined over equal paint-UV edges, rasterised
+  conservatively with `TriOverlapsSquare` into a mask over the stamp's bounds). An image in another format
+  is converted per call into a kept scratch.
+- **Blends** (`RtBlend`, straight-alpha bytes): over as draw mode's `Over`; replace lerps every channel to
+  the colour by the shape's coverage; erase lerps to the texel as loaded (transparent where none or a created
+  atlas) by coverage × alpha; multiply composites `texel × colour` (the colour itself over a transparent
+  texel) as over. Only texels that change mark the dirty rectangle.
+- **Commit** (`MS_PaintCommit`, first thing in `MS_DrawGeometry` when `rt` exists): nothing dirty: returns
+  (no GL call, no allocation). Else each dirty rectangle is premultiplied into a scratch (grown to the
+  largest) and uploaded (`rlUpdateTexture`), the atlas's whole mip chain regenerated
+  (`rlGenTextureMipmaps`: phase 4 makes it partial), the changed table rows uploaded, the texture
+  generation bumped. **Shadows are not redrawn** (a deviation from §19.7): the paint stage is left out of
+  the depth and shadow variants, so paint never changes a shadow, also on cutout and blended materials.
+- **Clear** (`RtClear`, `MS_PaintClearRuntime`; also before a load swaps, at the start of `MS_EditSetText`
+  and in `VarPublishSet` before a switch): created and grown textures unloaded and the aliases back on the
+  textures the load bound (the cache's atlas or `PaintBlank`), the painted bounds of each map atlas uploaded
+  again from the texels as loaded (and its mips), the table copied back and uploaded, the state freed. It
+  works on the GPU at once (the data may be freed right after), not in the next commit. `MS_Unload` frees
+  the state.
+- **Read** (`MS_PaintRead`): the live texel where runtime paint touched the atlas, else the map's as loaded;
+  0 0 0 0 (and `_OK`) where the surface has no region.
+- **Stats and atlases**: `MS_GetPaintRuntimeStats` (keys and materials from the scene, the rest from the
+  state), `MS_GetPaintRuntimeAtlas` (the live texels).
+- **Verification** (`tests/runtime-paint`, every script of its MAP.md table): merged, instanced, turned,
+  `stairs`, `repeat` copies, every shape kind, the rock (sidecar) slot, the glass and cutout, the emissive
+  box, box 71 in both variations: paint lands where cast, cut at the face's edges, lit with the surface (the
+  case shots). Grid: the 1-texel diagonal runs on across box 40's editor checker and box 41 on the same
+  cells. Clear → 0 pixels against the unpainted view 2 (`print` back to zero). Erase with a brush covering
+  the paint → 0 pixels against the unpainted view 8 (the map's own paint back). Refusals: the 500 m slab
+  `too-large`, the pine and the three-sampler box `not-paintable`, air `miss`. Growth with
+  `--runtime-paint-atlas 256`: 2 doublings, 256 → 512 × 256. `--runtime-paint-budget 1`: refused from the
+  first paint at the default 1024 atlas (1024² with mips and copy is 9.3 MiB); with `--runtime-paint-atlas
+  256` the first atlas fits and paints needing its doubling say `full`, as the script's comment expects.
+  `many`: 400 paints into one region, one rectangle uploaded. Distance: the same two discs seen from 25,
+  50, 100, 200 m change 217, 52, 12, 3 pixels (∝ 1/d², nothing lost to the mips; no geometry, so no
+  z-fighting). The sedan is `not-paintable`: its own UVs are a palette (phase 1 of the paint grid round);
+  `models.txt` expected `ok`. Every map in `maps/`, `check.sh` both ways: see the round's summary.
+
+### Implementation notes: runtime paint phase 2b (the per-material opt-out)
+
+- **Keys** (§19.1 item 10): `paint_runtime on|off` in `ParseMaterial` (`MatDef.paintRuntime`: 1, 0, −1 not
+  set); `env paint.runtime` a `DEF_KEYS` entry (`EnvDef.paintRuntime`, `T_I`, built-in 1, `CheckEnvValue`: 0
+  or 1; `MS_WriteEnvironment` writes it under `# Paint`, so `--new-map`'s template gains `env paint.runtime
+  1`). `PaintRuntimeOf(d, m)` resolves them (m −1: the env). Both are paint keys: out of the shape and
+  paintless hashes, `env paint.runtime` into `paintHash` (`HashLook`), refused in `in … material` like the
+  other paint keys. Compiled: `CmMaterial` gains `i8 paintRuntime, u8 pad3[3]` (216 → 220 bytes, a variation
+  material 232 → 236), checked −1..1 with zero padding, `CM_VERSION` 19; `tests/unit/compiled_test.c` (three
+  bad values, one load with `off`), `parse_error_test.c` (a bad word, `env paint.runtime 2`, `in … material`).
+- **Effect** (only under the option): `RtPaintFlags` paints a material only when `PaintRuntimeOf` says so (an
+  off material with active map entries is still painted by them, as without the option); `RtOwnAtlases`
+  adds no own atlas when the env is 0, and `RtPaintFlags` leaves existing ones unpainted then;
+  `RtFilePaintable` needs a slot that can carry paint drawn by some instance with a material that takes
+  runtime paint; `PaintKeys` keys boxes and shapes only of such materials (a model instance's slots are one
+  block of keys, so an off slot of a keyed instance has a key that never gets a region); `RtSurfaceOf`
+  returns `_NOT_PAINTABLE` for an off material.
+- **tests/runtime-paint**: material `noruntime` (`paint_runtime off`), box 91 (x 13..15, row D), viewpoint 16
+  "Runtime paint off", and a `paint` line in `refusals.txt` that says `not-paintable`.
+- **Verification**: see the report of the phase (maps both ways, the compiled round trip, unit tests).
+
+### Implementation notes: runtime paint, bound on first paint (§19.2)
+
+- **Why**: opted in with nothing painted, every eligible material drew with its paint alias (a vertex
+  `texelFetch` of the table, three more varyings, a flat test per pixel): +1.4 % frame time on monolith,
+  +1.7 % on hysteria (geometry pass 2.00 → 2.27 GPU ms; RTX 4050 laptop, full bench pairs).
+- **What**: `BuildMaterialShader` still makes the paint alias at load (`material.shader`, every existing
+  user unchanged), and for a painted material without an active entry (`RtLazyMaterial`) also its plain
+  alias (`MatDef.rtPlain`, made by `ShaderAliasOf` as without the option; NULL without a shader) with
+  `rtLazy` / `rtWait`. The draws read `MatDrawShader` (boxes, shapes, the units' boxes and shapes); the
+  model groups copy it into their slot materials (an own atlas: the file's own material while waiting).
+  `RtAllocRegion` binds (`RtBind`: the flag and the groups' copies), `RtClear` unbinds. A variation set
+  that shares the base's GPU material shares its plain alias (`matShared`: not freed); a live edit that
+  keeps old's aliases takes old's plain one (`LiveTakePlain`, released in `LiveRelease`, freed with old's
+  replaced aliases or in `LiveMaterialsBack`). The editor's 3D snip clips a lazy own atlas with its paint
+  version (a later bind can't leave the clip stale).
+- **Rejected**: a per-material uniform gate (cheaper but not zero: the varyings stay); compiling the paint
+  alias lazily at first paint (no gain: the program is compiled per shader file at load anyway, the alias
+  is a clone); a `#pragma usage opaque shadow [blend]` line on the paint version to compile its variants
+  at load (prototype: the depth pre-pass variant has no usage hint, so a no-shader material's first
+  painted frame still cost the same; the glass's fell from ~300 to ~130 ms cold; load +~280 ms cold).
+- **The first painted frame** (the test package, view 1, one paint per material, frame time minus the
+  script's CPU time, median of 3-5 runs; RTX 4050 laptop): with the driver's shader cache warm, base and
+  this change are the same (~6-9 ms both). With it off (`__GL_SHADER_DISK_CACHE=0`): base ~4-9 ms, this
+  change +~20 ms on a no-shader material (`free`, `inst`, a shape: the empty paint version's pre-pass and
+  depth variants), +~300 ms on the blended glass (its forward variant), ~0 on a material whose program
+  another material already drew. The base build paid the same compiles in its first frames instead.
+- **Verification**: see the round's summary (agent C).
+- **The cold burst** (after phase 4; example 08's stress bench, view 7: the first paints into 5 atlases cost a
+  ~160 ms frame every run, driver cache warm; the measurement above, one paint in the editor binary, missed
+  it). A `--shot` run of the test build with the burst at frame 10 (a scratch hook): the paint calls 17-25 ms,
+  the draw after them ~140 ms in `R3D_End`; with every material bound from the load (a scratch switch) the
+  draw is ~5 ms, so it was the paint aliases' first draws compiling their variants. Of the calls' time, ~4-13
+  ms per 1024 × 1024 atlas was `R3D_LoadTextureFromImageEx` uploading a zeroed image and generating its mips
+  (allocating without texels: 0.04 ms). Fixed: `RtWarmUp` at the load (after `LogLoadTimes`, before the
+  variation prebuild; only with lazy materials) binds them all (`RtBindAll`), draws `VarWarmFrame` into a 1 ×
+  1 target with every draw distance off, unbinds them, forgets the sun tiles it drew and restores the frame
+  state (`WarmKeep` / `WarmRestore`, shared with `VarWarmUp`); `RtClearedTexture` makes a new atlas with its
+  whole mip chain without texels and clears each level through one framebuffer kept in the state
+  (`clearFbo`, saving and restoring the framebuffer bindings, clear colour, colour mask and scissor test);
+  a grown atlas still uploads its texels. The warm-up doesn't call `MS_ApplyEnvironment` (the variants don't
+  depend on it): with it, voxel-test's opted-in shots changed by up to 9 levels on ~30 pixels (its fog, SSIL
+  and SSR buffers were identical, the composed image wasn't); without it every map is ALL-IDENTICAL. The
+  fog cache baked in the warm frame is baked again by the first frame (its tile slot may be redrawn).
+  Measured (the same run, N = 100, RTX 4050 laptop, 3 runs each): the burst frame 31-34 ms with the driver's
+  cache fully warm (60-315 ms in a build's first runs, ~170 ms in the scratch builds above) → 9.9-12.9 ms
+  (paint calls 23-25 → 4.7-6.4 ms); the warm burst unchanged (~5-6 ms); the load's warm-up frame 21 ms
+  (1.5 s in a build's first run, when the driver compiles the variants; the base build paid that at the
+  first mark).
+
+### Implementation notes: runtime paint phase 4 (scale)
+
+- **Mip levels on the CPU** (§19.7): each atlas runtime paint writes into keeps its levels 1.. on the CPU
+  (`RtAtlas.mips`: premultiplied, sRGB-encoded RGBA8, as the texture holds them; built from the texels as
+  loaded at a map atlas's first paint, transparent for a new atlas, carried over on a growth by
+  `RtMipsGrow`). A commit uploads each dirty rectangle's level 0 as before, then per level recomputes only
+  the texels under it (`RtMipRect`: the mean of the up to four texels of the level below, premultiplied and
+  in linear light, encoded again; `LinearSrgbByte` rounds to the nearest byte by a search of the 255
+  halfway values, no power per texel) and uploads them (`RtMipsUpdate`: `glTexSubImage2D` per level, the
+  GL 1.1 entry point, declared by hand like the runtime's other GL calls). The editor's strokes
+  (`MS_TextureUpdate`) and a clear keep `rlGenTextureMipmaps` (a clear restores the load's chain exactly).
+  `nearest` atlases keep their chain. The budget counts the CPU levels (an atlas counts `w · h · 4 · 8/3`).
+  **Against the driver** (`glGenerateMipmap`, read back with `glGetTexImage` in a scratch build, one 1024²
+  atlas with 40 marks): level 1 309 of 1705 painted texels differ, level 2 170 / 473, level 3 89 / 135,
+  level 4 32 / 39, the rest 1–9 texels; at most 3 / 255 per channel (36, 14, 9, 2 texels by more than 1).
+  Rendered from 4, 12, 28 and 56 m (`~/tmp-work/runtime-paint/a/mips/`): below one pixel of difference.
+- **Growth**: `RtGrowTo` premultiplies only the old texels into the new texture and carries the CPU levels
+  over (`RtMipsGrow`: each old level copied in place, then the old content's last column and row of each
+  level recomputed). It logs `runtime paint: the atlas of x grew from WxH to WxH in N ms`. Measured on
+  monolith (concrete, 256² start): 1024 × 512 → 2048 × 1024 in 46 ms, 2048 × 1024 → 2048² in 35 ms (231 ms
+  before the carry-over and the search). `runtimePaintAtlasSize` pre-sizes an atlas to avoid it.
+- **Budget**: the refusal's log line is once per scene (`MS_Private.rtWarnedFull`, kept across clears).
+- **Model slots**: the slot's areas are summed only when a new region is sized (once per region); a
+  stamp's scale and frame come from the hit triangle.
+- **Stamp orientation** (§19.5, the header's `MS_PaintBrush.rotation`): `RtFrame` builds a 2 × 2 map from a
+  texel offset to metres right and up on the surface from the surface's texel axes in the world (`RtSurfacePlace`:
+  a box face's signed axes over its texels per metre, a shape part's derivatives of its analytic surface,
+  `PaintShapePoint` (moved from `src/drawmode.c`, public as `MS_ShapePartPoint`), a model slot's hit
+  triangle's corners against their paint UVs), up = world up laid into the surface (world −z when the
+  normal is within ~18° of vertical), right = up × n. `RtStamp` lays the footprint and the image through it,
+  so B's paintcube stamp (glTF v down) reads upright, a mirrored UV island isn't mirrored, and a stretched
+  face stamps undistorted shapes. Boxes keep their side and top faces as before; a bottom face turns 180°.
+  Checked with an asymmetric "F" stamp on box sides and tops, the paintcube's faces, a sphere, a cylinder
+  and a capsule (`~/tmp-work/runtime-paint/a/orient/`).
+
+### Implementation notes: runtime paint, the paint call's cost
+
+- **Where the time went** (`perf` on a `--shot` run of 50 000 8 cm discs on warm regions of
+  `tests/runtime-paint`): `RtStamp`'s anti-aliasing, 16 samples (each a turn of the brush frame) on every texel
+  of the footprint's bounds.
+- **Changes** (results bit for bit the same: the package's case shots 0 pixels and every `print` hash equal
+  against the build before, and a 5000-paint script's atlas hashes and shot equal): `RtShapeWhole` classifies
+  a texel from its centre alone when the footprint holds or misses all its samples by more than their reach
+  (3/8 texel along each axis through the brush frame, a 10⁻³ margin), so only the edge texels are sampled;
+  `RtShapeSamples` computes the samples' products once per sample row and column (the same float operations
+  in the same order).
+- **Measured** (a scratch timer around `MS_PaintHit` in the script runner, this laptop): 7.2–8.7 µs per paint
+  before, 2.2–2.35 µs after (5000 paints: 36–44 ms → 11–12 ms); the commit of those 5000 (2 rectangles,
+  79 360 texels, with their mip levels) stays 3.4–3.6 ms.
 
 ## Implementation notes of the first round (canvases and the shader bake, replaced)
 

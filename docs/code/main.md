@@ -26,7 +26,7 @@ The editor edits and reaches the AI only on Linux (+ i3 / sway). Built for any o
 **Refused:**
 
 - keys: M (the edit mode and everything in it: the transform modal, the rotate gizmo, I, CTRL+D, DELETE, CTRL+I), B, ENTER, C, V / SHIFT+V, CTRL+S, CTRL+Z / CTRL+Y, F9, K / SHIFT+K / CTRL+K / CTRL+SHIFT+K, R, and DELETE / SHIFT+DELETE / CTRL+I in the id panel. The HUD says "view-only build: editing and requests need the Linux editor" (`MSG_VIEW_ONLY`, `src/msg.h`).
-- flags: `--apply-edits`, `--edit-script`, `--paint-script`, `--new-map`, `--submit`, `--submit-wait`, `--close-submitted`, `--type`, `--classify`, `--edit-mode`, `--edit-id`, `--edit-modal`, `--edit-save`, `--model-picker`, `--model-picker-key`, `--draw-mode`, `--draw-panel`, `--draw-state`, `--cursor`, `--region`, `--volume`, `--sketch`, `--work-plane`, `--bake-surface` (and its `--bake-*` options), `--export` (and `--export-only`, `--export-overwrite`) and `--compile` print that message and exit 1 before anything is written.
+- flags: `--apply-edits`, `--edit-script`, `--paint-script`, `--runtime-paint`, `--runtime-paint-script`, `--runtime-paint-budget`, `--runtime-paint-atlas`, `--new-map`, `--submit`, `--submit-wait`, `--close-submitted`, `--type`, `--classify`, `--edit-mode`, `--edit-id`, `--edit-modal`, `--edit-save`, `--model-picker`, `--model-picker-key`, `--draw-mode`, `--draw-panel`, `--draw-state`, `--cursor`, `--region`, `--volume`, `--sketch`, `--work-plane`, `--bake-surface` (and its `--bake-*` options), `--export` (and `--export-only`, `--export-overwrite`) and `--compile` print that message and exit 1 before anything is written.
 
 The launcher (`launcher.c`) is not in that build.
 
@@ -372,6 +372,9 @@ The material's shader gets `#define MS_BAKE 1`, `MS_BAKE_FACE`, `MS_BAKE_LEVEL`,
 | `--edit-script <script>` | the same language applied live, as the edit mode does (see below) |
 | `--edit-save <manual\|auto>` | the edit save mode for this run (settings: `edit_save`) |
 | `--paint-script <script>` | strokes of the draw mode (see below) |
+| `--runtime-paint` | load the scene with `MS_LoadOptions.runtimePaint` (windowless runs: `--shot`, `--bench --headless`, `--dump-boxes`, `--dump-scene`, `--dump-entities`); draw mode is refused while it is on |
+| `--runtime-paint-budget <MiB>`, `--runtime-paint-atlas <side>` | `--runtime-paint` with `MS_LoadOptions.runtimePaintBudgetMiB` (1..4096) / `runtimePaintAtlasSize` (a power of two, 256..4096) set, to script a full budget and an atlas growth |
+| `--runtime-paint-script <script>` | `--runtime-paint` plus the runtime paint script of [painting.md](../painting.md) 19.9 (see below) |
 | `--draw-mode` | with `--shot`: open the draw mode (B); with `--shot-hud` its HUD line and the brush cursor at `--cursor` (default: the middle of the shot) |
 | `--draw-panel [all\|target\|tools\|color\|density\|faces]` | with `--shot --shot-hud`: the draw mode with the draw panel (or one section of it; `pen` is an alias of `tools`), for HUD images; with `--input-script` the clicks go to the panel |
 | `--draw-state <file>` | the draw mode's kept state from and to this file (docs/painting.md 18.6) instead of `<package>/draw.ini`; with `--shot` (which otherwise reads and writes none) or the editor |
@@ -386,6 +389,8 @@ The material's shader gets `#define MS_BAKE 1`, `MS_BAKE_FACE`, `MS_BAKE_LEVEL`,
 It needs `--map` and `--shot` or a `--dump-boxes` / `--dump-scene(-diff)` / `--dump-entities` flag. With `--shot` it runs after 10 frames (every cache drawn once), so the shot shows what the caches make of the edits; with a dump it runs right after the load (hidden window), then the dump. The result must equal `--apply-edits` on a copy of the map. Exit 1 if a command failed.
 
 **`--paint-script <script>`.** Strokes of the draw mode ([painting.md](../painting.md) 14; the commands: the header comment of `DrawModeRunScript` in `src/drawmode.c`). With `--shot` it runs after 10 frames, after `--edit-script`, live (nothing written unless it says `save`); with `--apply-edits` after that script, in a hidden window (its `save` writes the PNGs and the map). Exit 1 if a command failed.
+
+**`--runtime-paint`, `--runtime-paint-script <script>`.** Runtime paint ([painting.md](../painting.md) 19; the script runner is `src/runtimepaint.c`, [runtimepaint.md](runtimepaint.md)). `--runtime-paint` sets `MS_LoadOptions.runtimePaint` in the load options `main()` keeps, so every load of the run has it: the first load, `--reload-test`, the renderer restart of a setting that needs one. With it `--dump-scene` loads on the GPU (no peek-only shortcut) and prints, after the dump file's line, the `runtime-paint: stats keys N ...` line (every surface that can take paint has a key). `--runtime-paint-script` implies it and is parsed before the window opens (a bad line exits 1 with `file:line: message`); it runs after 10 frames with `--shot` (every static cache drawn once), at the first measured frame with `--bench --headless`. Refused (exit 1, a message): without `--shot`, `--bench --headless` or a `--dump-*` flag; the script without `--shot` or `--bench --headless`; together with `--draw-mode`, `--draw-panel`, `--paint-script` or `--apply-edits` (runtime paint never reaches a saved atlas or the map); key B while it is on (the HUD says so). Without the flags nothing changes. The view-only build refuses all four runtime-paint flags.
 
 ## Designer debug flags
 

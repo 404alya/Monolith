@@ -520,8 +520,18 @@ typedef struct {
                             // the map doesn't have fails the load
     MS_VariationBuild variationBuild;   // default MS_VARIATIONS_PREBUILD
     MS_VariationCaches variationCaches; // default MS_VARIATION_CACHES_KEPT
+    // Runtime paint (the "Runtime paint" section below; monolith's docs/painting.md 19): every
+    // surface that can take paint gets a paint key at load, so MS_PaintAt and friends can paint it
+    // later without rebuilding a mesh. Off: the load is exactly as without these fields.
+    bool runtimePaint;
+    int runtimePaintAtlasSize;  // side of an atlas runtime paint creates (a material without one), a
+                                // power of two 256..4096; 0 = 1024. It doubles when full, up to 4096
+    int runtimePaintBudgetMiB;  // atlas memory runtime paint may add (new and grown atlases, CPU copies
+                                // included), MiB; 0 = 64. Beyond it a paint returns MS_PAINT_FULL
+    float runtimePaintDensity;  // texels per metre of a new region on a material without a paint grid;
+                                // 0 = 64 (a material or map grid always wins)
 #ifdef MONOLITH_EDITOR
-    const char *shaderDefines;  // editor: put before the source of a surface shader (e.g. the
+    const char *shaderDefines; // editor: put before the source of a surface shader (e.g. the
                                 // "#define MS_BAKE ..." lines of --bake-surface); NULL = none
     const char *shaderDefinesFile;  // only this shader file (package-relative, as the map names
                                 // it); NULL = every surface shader
@@ -1137,15 +1147,43 @@ bool MS_EntityVariantText(const MS_Scene *scene, int entity, int v, char **buf, 
 bool MS_GroupVariantText(const MS_Scene *scene, const char *name, int v, char **buf, int *len, int *cap);
 #endif
 
-#ifdef MONOLITH_EDITOR
 // ======================================================================================
-// Painting (editor: draw mode; docs/painting.md)
+// Runtime paint (monolith's docs/painting.md 19): marks, stains, footprints and pixel art painted
+// onto the map's surfaces while the game runs, for the session
 // ======================================================================================
-// Where on a surface a ray hits (the texture coordinate the albedo map is sampled at, and the
-// paint layer's coordinate), the triangles of a model's material slot, textures updated in place
-// without a new scene version, and the paint layer: entries, atlases (provided from memory for
-// paths that have no file yet) and model paint UVs.
+// Paint is a layer over a surface's material (docs/painting.md 4): the material, its shader and its
+// textures stay as they are, and a last stage of its fragment shader composites an atlas texture over
+// what it computed. Runtime paint writes into those atlases. Load with MS_LoadOptions.runtimePaint:
+// every box face, shape part and model slot that can take paint then has a paint key, and a surface's
+// first paint gives it a region of its material's atlas (only the paint table and the atlas's texels
+// change: no mesh, instance buffer or draw). Calls change memory only; what they changed is uploaded
+// once, at the start of the next MS_DrawGeometry (or MS_PaintCommit). A frame that paints nothing does
+// nothing extra. Nothing is ever written to disk: a game that wants paint to persist records its calls.
+//
+// Where paint lands: exactly on the surface hit (cut at its edges, lit and shadowed with it, never on a
+// neighbour), on the paint grid of its material or map where it has one (`paint_grid`, `env
+// paint.grid`), else at MS_LoadOptions.runtimePaintDensity. A surface that already has paint in the map
+// is painted in place; MS_PAINT_ERASE and MS_PaintClearRuntime go back to the map's own paint.
+//
+// A map can keep runtime paint off a material (`paint_runtime off`, or `env paint.runtime 0` for every
+// material without the key and for model slots drawn with their own material): its surfaces then draw as
+// in a load without runtimePaint and return MS_PAINT_NOT_PAINTABLE.
+//
+// What can't take paint (MS_PAINT_NOT_PAINTABLE): a material whose shader already declares 3 or more
+// samplers or would grow past R3D's shader size with the paint stage (logged once at load); a skinned
+// model file; a model slot whose own UVs overlap, repeat, are a palette or are missing and that has no
+// .paintuv unwrap sidecar; lights, the sky. A face that needs more than 2048 texels along a side at its
+// grid or density is MS_PAINT_TOO_LARGE (a ground plane: paint smaller surfaces instead).
+//
+// Variations: a switch of the map's, a group's or an entity's variation (MS_SetVariation, ...) clears
+// all runtime paint, as MS_PaintClearRuntime. Movable units (`movable`, MS_MakeGroupMovable): a unit's
+// boxes are drawn as plain cubes while they can move, so they can't take paint (MS_PAINT_NOT_PAINTABLE);
+// a unit's shapes and model instances can, and their paint moves with them (it lives in the object's
+// own texture space; MS_PaintAt finds them at their current pose).
 
+// Where on a surface a ray hits: the texture coordinate the albedo map is sampled at, and the paint
+// layer's coordinate. In a scene loaded without runtimePaint a model hit has no texture coordinates
+// in a game build (uv, bary 0, paintUv -1 -1).
 typedef struct {
     MS_Hit hit;             // as MS_Raycast (the same object, point, normal and distance)
     int material;           // materials[] index the surface is drawn with; -1: a model slot's own material
@@ -1160,10 +1198,10 @@ typedef struct {
     Vector2 paintUv;        // the paint layer's coordinate (docs/painting.md 4.4, 6): 0..1 in the face
                             // (boxes, oriented as R3D's unit cube) or in the slot's paint domain
                             // (models: own UVs or the unwrap); -1 -1: a slot that needs an unwrap
-    int paintEntry;         // MS_PaintEntryAt index of the active entry of this face / slot in
-                            // `material`'s atlas; -1: none yet
-    float paintGrid;        // the paint grid `material` follows (MS_PaintGridOf), texels per metre;
-                            // 0: none (free density, docs/painting.md 17.1)
+    int paintEntry;         // the map's paint entry (`paint` statement) of this face / slot in
+                            // `material`'s atlas, as the map lists them; -1: none
+    float paintGrid;        // the paint grid `material` follows, texels per metre; 0: none (free
+                            // density, docs/painting.md 17.1)
     Vector2 paintTexel;     // boxes on a grid: the hit in texels from the face's first grid cell (the
                             // texel is the rectangle's x + floor(.x), y + floor(.y); 17.6); else
                             // paintUv x the entry's w h (0 0 without an entry)
@@ -1174,6 +1212,155 @@ typedef struct {
 // MS_Raycast, plus where on the surface it hit. False when nothing is hit (out->hit.obj.kind
 // MS_OBJ_NONE). A model without texture coordinates is still hit, with uv 0 0 and slot set.
 bool MS_RaycastSurface(const MS_Scene *scene, Vector3 origin, Vector3 dir, float maxDist, MS_SurfaceHit *out);
+
+// How a brush combines with what the atlas holds (on the CPU, in straight-alpha sRGB bytes, as the
+// map's paint is stored; coverage = the brush's alpha at the texel x the colour's alpha)
+typedef enum {
+    MS_PAINT_OVER = 0,      // source-over: the colour over what is there
+    MS_PAINT_REPLACE,       // the colour replaces what is there where coverage > 0 (alpha included:
+                            // a colour of alpha 0 makes the texels transparent)
+    MS_PAINT_ERASE,         // back toward the map's own paint as loaded (transparent where it had none),
+                            // in proportion to coverage
+    MS_PAINT_MULTIPLY,      // the texel's colour x the brush colour (dirt, scorches): over transparent
+                            // texels it paints the colour itself; alpha as MS_PAINT_OVER
+} MS_PaintBlend;
+
+// The footprint of a brush without a stamp image
+typedef enum {
+    MS_PAINT_DISC = 0,      // a disc, anti-aliased at its edge (none at a size of 1 to 2 texels)
+    MS_PAINT_SQUARE,        // a square, rotated by MS_PaintBrush.rotation, texel-sharp on a paint grid
+} MS_PaintShape;
+
+// One paint: where it lands comes from the call, what it looks like from here. Zero-initialised it
+// is a 0-size brush (paints nothing): set size and colour at least.
+typedef struct {
+    float size;             // the brush's width: metres along the surface, or texels when sizeInTexels
+                            // (1 texel on a paint grid = exactly one grid cell)
+    bool sizeInTexels;
+    float rotation;         // degrees about the surface normal, counter-clockwise seen from outside. A
+                            // stamp's up is world up laid into the surface (on a floor or a ceiling: world
+                            // -z), its right up x the outward normal, whatever the surface's texel axes
+                            // (squares and stamps)
+    Color color;            // straight alpha; tints a stamp image (white = the image as it is)
+    MS_PaintBlend blend;
+    MS_PaintShape shape;    // without a stamp
+    const Image *stamp;     // optional: an image stamped `size` wide, its aspect kept, centred on the
+                            // point (any format; converted per call: keep it RGBA8 for speed). Not kept
+                            // after the call. NULL: shape
+} MS_PaintBrush;
+
+// What a paint call did. The calls never fail silently: anything but MS_PAINT_OK changed nothing.
+typedef enum {
+    MS_PAINT_OK = 0,        // painted (or read)
+    MS_PAINT_MISS,          // no surface at the point (MS_PaintAt), or the hit is out of date or empty
+    MS_PAINT_OFF,           // the scene was loaded without MS_LoadOptions.runtimePaint
+    MS_PAINT_NOT_PAINTABLE, // the surface can't take paint (the list at the top of this section)
+    MS_PAINT_TOO_LARGE,     // the face needs more than 2048 texels along a side at its grid or density
+    MS_PAINT_FULL,          // its atlas would pass 4096 x 4096, or runtimePaintBudgetMiB (logged once)
+} MS_PaintStatus;
+
+// Paints at a world point on a surface: finds the surface within 5 cm of `point` along `normal` (the
+// surface's outward normal, as a hit gives it) and paints it there. Painting stays on that surface (a
+// brush larger than the face is cut at its edges): to continue onto a neighbour, paint it too.
+MS_PaintStatus MS_PaintAt(MS_Scene *scene, Vector3 point, Vector3 normal, const MS_PaintBrush *brush);
+// The same at a hit the game already has from MS_RaycastSurface on this scene (no second raycast)
+MS_PaintStatus MS_PaintHit(MS_Scene *scene, const MS_SurfaceHit *hit, const MS_PaintBrush *brush);
+// The paint at a hit, straight alpha (the map's paint with the runtime paint over it; 0 0 0 0 where
+// the surface has none). MS_PAINT_OK, or why there is nothing to read (*out is then 0 0 0 0)
+MS_PaintStatus MS_PaintRead(const MS_Scene *scene, const MS_SurfaceHit *hit, Color *out);
+// Takes every runtime paint away: the atlases' texels and the paint table back to what the scene
+// loaded, the regions and atlases runtime paint added freed. The textures and the table are put back at
+// once (call it from the thread that draws).
+void MS_PaintClearRuntime(MS_Scene *scene);
+// Uploads what the paint calls changed since the last commit (each atlas's changed rectangles, and
+// the paint table when a region was added). MS_DrawGeometry calls it first; call it yourself to upload
+// at a moment of your choice (a loading screen). Nothing to do: returns at once.
+void MS_PaintCommit(MS_Scene *scene);
+
+// What runtime paint holds and did. Zero in a scene loaded without runtimePaint.
+typedef struct {
+    int keys;                   // paint keys the load gave (every paintable face, part and slot)
+    int paintableMaterials, refusedMaterials;   // materials compiled with the paint stage / refused
+    int regions;                // regions runtime paint allocated (surfaces it gave a region to)
+    int atlases, atlasesCreated;    // atlases it wrote into / created (materials without a map atlas)
+    int growths;                // atlas growths (doublings) since the load or the last clear
+    long long bytesAdded;       // memory it added against runtimePaintBudgetMiB (GPU + CPU copies)
+    int paints;                 // paint calls that returned MS_PAINT_OK since the load or the last clear
+    int lastCommitRects;        // rectangles the last commit uploaded (0: it had nothing to do)
+    long long lastCommitTexels;
+    double lastCommitMs;        // its CPU time (blend work happens in the paint calls, not here)
+} MS_PaintRuntimeStats;
+bool MS_GetPaintRuntimeStats(const MS_Scene *scene, MS_PaintRuntimeStats *out);
+
+// The atlases runtime paint wrote into, for tests and debugging: i in 0..atlases-1 of the stats
+typedef struct {
+    int material;               // materials[] index; -1: a model slot's own material (file, slot)
+    int file, slot;
+    int width, height;          // its size now
+    bool created;               // created by runtime paint (the material had no atlas)
+    int regions;                // runtime regions in it
+    const unsigned char *pixels;    // its texels now, straight-alpha RGBA8, width x height, row 0 at
+                                // v = 0; valid until the next paint call, clear or unload
+} MS_PaintRuntimeAtlas;
+bool MS_GetPaintRuntimeAtlas(const MS_Scene *scene, int i, MS_PaintRuntimeAtlas *out);
+
+// --- How large a surface's paint region is and where it goes in its atlas (monolith's
+// docs/painting.md 5.1, 5.2, 17): the rules runtime paint sizes and packs its regions by
+#define MS_PAINT_RECT_MIN   4       // a side of a region without a paint grid: 4 .. 2048 texels
+#define MS_PAINT_RECT_MAX   2048    //   (on a grid: the cells a face covers, at most 2048)
+#define MS_PAINT_ATLAS_MIN  256     // an atlas: a power-of-two square from 256, growing to 4096 x 4096
+#define MS_PAINT_ATLAS_MAX  4096
+
+// The paint grid (docs/painting.md 17): the grid material `material`'s paint texels lie on, texels per
+// metre through the world origin: its `paint_grid`, else the map's `env paint.grid`; material -1 (a
+// model slot's own material) the map's. 0: none (a free density applies: runtimePaintDensity for
+// runtime paint).
+float MS_PaintGridOf(const MS_Scene *scene, int material);
+// Face `face` (0..5 = +x -x +y -y +z -z; a turned box: its own axes) of box `box` on a grid of `rho`
+// texels per metre (17.2): the cells it covers along its u and v, and where its u = v = 0 corner lies
+// in the first cell (0..1 texels). False when out of range or rho <= 0.
+bool MS_BoxFaceCells(const MS_Scene *scene, int box, int face, float rho, int *w, int *h, Vector2 *offset);
+// The albedo texture a model slot drawn with `material` (-1: its own) shows through its own UVs, when
+// those UVs carry paint texel for texel (17.4: they pass the paint test, their texels are even, the
+// texture is the material's albedo map at uv_scale 1 1, uv_offset 0 0): its size. False otherwise.
+bool MS_PaintSlotTexels(const MS_Scene *scene, int material, int file, int slot, int *w, int *h);
+// A region for faces `faces` (bit f: face f) of box `box` at `rho` texels per metre without a grid:
+// the largest of the faces, each side ceil(rho x its edge), MS_PAINT_RECT_MIN .. MS_PAINT_RECT_MAX
+void MS_PaintBoxRectSize(const MS_Scene *scene, int box, unsigned char faces, float rho, int *w, int *h);
+// Part `part` of shape `shape`: its length along its part UV's u and v, metres (around a round side,
+// up it or from a rim to a pole; a flat part: its sides)
+void MS_ShapePartSize(const MS_Scene *scene, int shape, int part, float *su, float *sv);
+// A region for parts `parts` (bit p: part p) of shape `shape` at `rho` texels per metre: per axis the
+// longest of the parts times rho; without a grid each side MS_PAINT_RECT_MIN .. MS_PAINT_RECT_MAX, on a
+// grid (`grid`) at least 1 and not clamped (a side past MS_PAINT_RECT_MAX can't be painted)
+void MS_PaintShapeRectSize(const MS_Scene *scene, int shape, unsigned char parts, float rho, bool grid, int *w, int *h);
+// Part `part` of shape `shape` at part UV `uv` (0..1, docs/painting.md 3.2): the point on the kind's true
+// surface in the world, turned with the shape (0 0 0 when out of range)
+Vector3 MS_ShapePartPoint(const MS_Scene *scene, int shape, int part, Vector2 uv);
+// Slot `slot` of model instance `model`: its world area *A (m^2) and the share *a of its 0..1 paint
+// domain its triangles cover (0 while the slot has no paint UVs). False when out of range.
+bool MS_PaintSlotAreas(const MS_Scene *scene, int model, int slot, double *A, double *a);
+// A free place for a w x h region in an atlas of *W x *H texels that holds the `n` rectangles rects[]
+// (x y w h each): bottom-left on 4-texel cells, each rectangle keeping a 2-texel transparent border
+// (the atlas's edges need none). *W, *H 0: a new atlas, the smallest power-of-two square from
+// MS_PAINT_ATLAS_MIN that holds the region. Where it doesn't fit the atlas grows (its width doubles
+// when it isn't wider than tall, else its height) up to MS_PAINT_ATLAS_MAX: *W *H are the size after,
+// *x *y the place. False: no room even at MS_PAINT_ATLAS_MAX (or out of memory).
+bool MS_PaintPack(const int *rects, int n, int *W, int *H, int w, int h, int *x, int *y);
+
+#ifdef MONOLITH_EDITOR
+// Editor: a live edit (MS_EditSetText) and a reload clear all runtime paint, as MS_PaintClearRuntime.
+// Runtime paint never reaches MS_PaintAtlasProvide's images or a saved atlas: draw mode is refused in
+// a scene loaded with runtimePaint (monolith's --runtime-paint).
+#endif
+
+#ifdef MONOLITH_EDITOR
+// ======================================================================================
+// Painting (editor: draw mode; docs/painting.md)
+// ======================================================================================
+// The triangles of a model's material slot, textures updated in place without a new scene version,
+// and the paint layer: entries, atlases (provided from memory for paths that have no file yet) and
+// model paint UVs. Where on a surface a ray hits: MS_RaycastSurface ("Runtime paint" above).
 
 // The triangles of model file `file` drawn with its material slot `slot`: how many, then each
 // one's three texture coordinates and model-space positions. False when out of range or the
@@ -1227,18 +1414,6 @@ typedef struct {
 } MS_PaintAtlas;
 bool MS_PaintAtlasOf(const MS_Scene *scene, int material, int file, int slot, MS_PaintAtlas *out);
 
-// The paint grid (docs/painting.md 17): the grid material `material`'s paint texels lie on, texels per
-// metre through the world origin: its `paint_grid`, else the map's `env paint.grid`; material -1 (a
-// model slot's own material) the map's. 0: none (the draw mode's free density applies).
-float MS_PaintGridOf(const MS_Scene *scene, int material);
-// Face `face` (0..5 = +x -x +y -y +z -z; a turned box: its own axes) of box `box` on a grid of `rho`
-// texels per metre (17.2): the cells it covers along its u and v, and where its u = v = 0 corner lies
-// in the first cell (0..1 texels). False when out of range or rho <= 0.
-bool MS_BoxFaceCells(const MS_Scene *scene, int box, int face, float rho, int *w, int *h, Vector2 *offset);
-// The albedo texture a model slot drawn with `material` (-1: its own) shows through its own UVs, when
-// those UVs carry paint texel for texel (17.4: they pass the paint test, their texels are even, the
-// texture is the material's albedo map at uv_scale 1 1, uv_offset 0 0): its size. False otherwise.
-bool MS_PaintSlotTexels(const MS_Scene *scene, int material, int file, int slot, int *w, int *h);
 
 // Straight-alpha pixels for an atlas path that the next MS_EditSetText (and any upload from
 // memory) uses instead of the file, also while the file doesn't exist (a new or grown atlas).

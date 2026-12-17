@@ -1,0 +1,10 @@
+# View 2: the four blends on the merged box's top (x -30): over, then replace (a clear hole), multiply, erase
+paint -30.5 2 -8.5 0 1 0 0.6 0 220 30 30 255 over disc
+paint -29.5 2 -8.5 0 1 0 0.6 0 220 30 30 128 over disc
+paint -30.5 2 -7.5 0 1 0 0.6 0 30 200 60 255 over disc
+paint -30.5 2 -7.5 0 1 0 0.3 0 0 0 0 0 replace disc
+paint -29.5 2 -7.5 0 1 0 0.6 0 250 220 30 255 over disc
+paint -29.5 2 -7.5 0 1 0 0.8 0 120 120 255 255 multiply square
+paint -30.5 2 -8.5 0 1 0 0.3 0 0 0 0 255 erase disc
+frame
+print

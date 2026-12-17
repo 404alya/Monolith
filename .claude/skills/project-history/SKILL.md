@@ -472,6 +472,16 @@ Tools, tests, sessions and the classifier kept their scratch files (worktrees, b
 - **The developer's call:** deletion under `/tmp` is refused from now on (leftovers there are left alone: they can't be trashed and the reboot empties them), but writes there stay allowed, because the Claude Code harness keeps its own scratchpad in `/tmp/claude-<uid>/` and programs outside our control use `TMPDIR`. The `finish-task` command lists scratch folders older than 7 days and offers to delete the session's own.
 - **Records stay as they were:** dated `/tmp` paths in older entries here and in `time-estimation/rounds.md` name what was true then. A worktree under the scratch folder can't pass the run-sh test (as one under `/tmp` couldn't before): run it in the main checkout.
 
+## Runtime paint: games paint the map's surfaces while they run (2026-12-17)
+
+A game on the runtime (`hysteria-fight`) faked blood on walls with geometry floating over the surface: z-fighting, marks hanging over edges, wrong light, one instance per mark. Runtime paint lets a game paint any surface for the session. Design note: `docs/painting.md` §19.
+- **The paint layer, not decals:** runtime paint writes into the editor's paint atlases and draws through the same paint stage and keys (§4), so a mark is exactly on its surface, cut at its edges, lit and shadowed with it, in its draws, with no new draw or geometry. The same atlases (no third sampler; a CPU copy as loaded makes erase and clear exact), on the map's paint grid where it has one.
+- **Every surface keyed at load, opt-in per load** (`MS_LoadOptions.runtimePaint`): a surface becomes painted later without rebuilding a mesh or instance buffer, only the table and atlas texels change. Without the option nothing in the load changes (every map pixel-identical, same speed).
+- **Bound on first paint** (the developer asked for a cheaper stage, 2026-12-17): drawing every material with its paint alias cost +1.4–1.7 % frame time on the heavy maps with nothing painted. Each material now draws with its own shader until its first paint, then switches to the paint alias (a pointer change, the same sort key), so an opted-in scene costs nothing until it paints; the price is a one-off shader-variant compile at a material's first paint when the driver's cache is cold.
+- **A per-material opt-out** (`paint_runtime off`, `env paint.runtime 0`; the developer, 2026-12-17) for materials a game should never paint: a new key of format 3, compiled maps to version 19.
+- **Variation sets share from the base under the option:** the first version built every set in full (+300 MiB, duplicate shadow maps, +1.4 s first frames on monolith); found by the opted-in bench before it shipped.
+- **Defaults chosen:** large faces refused (`MS_PAINT_TOO_LARGE`, paging later), each paint its face's own region, a variation switch, live edit or reload clears runtime paint, nothing persists (a game records its calls), draw mode refused while a scene has the option (runtime paint never reaches a saved atlas), a movable unit's boxes refused (drawn as a plain cube), blends on the CPU in straight-alpha bytes as draw mode composites.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

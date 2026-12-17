@@ -26,6 +26,7 @@
 #define HARNESS_BENCH_WARMUP 60
 #define HARNESS_BENCH_FRAMES 600
 #define HARNESS_BENCH_LIMIT 1000000
+#define HARNESS_STRESS_WARM_FRAME 120  // the warm paint burst: this many timed frames after the first (the cold one)
 #define HARNESS_BENCH_NO_DRAW 600       // frames without an MS_Draw before the bench gives up
 
 static struct {
@@ -49,6 +50,20 @@ static struct {
     int view, frame;        // frame < 0: warmup
     double last;            // GetTime() at the end of the previous frame
     bool failed;
+    // --paint-stress <N> [--paint-stress-view <n>] (runtime paint, docs/painting.md 19): two bursts of N paints, a cold
+    // one in the first timed frame of the view and a warm one HARNESS_STRESS_WARM_FRAME frames later
+    int stressN;            // 0: off, -1: a bad value
+    int stressView;         // the viewpoint (0-based) whose frames carry the bursts
+    struct HarnessBurst {
+        bool done;
+        int frame;                  // the timed frame the burst ran in
+        int cast, accepted;         // rays cast, hits kept
+        int status[6];              // the N paint calls by MS_PaintStatus (ok, miss, off, not paintable, too large, full)
+        double rayMs, paintMs, commitMs;    // CPU time: the raycasts, the N MS_PaintHit calls, the MS_PaintCommit after them
+        int rects;                  // MS_PaintRuntimeStats.lastCommitRects / lastCommitTexels after that commit
+        long long texels;
+        int regions, atlases, growths;
+    } burst[2];
 } harnessBench = { .frames = HARNESS_BENCH_FRAMES };
 
 // The calls below use the real functions: the
@@ -173,6 +188,99 @@ static inline HarnessBenchStats HarnessComputeStats(const double *times, int n)
     return st;
 }
 
+// --paint-stress <N>: N paints in one frame, deterministic. The points: a grid of about 4N rays through the screen of
+// the view's first timed frame's camera (walked in a stride order so the first hits spread over the screen); a hit is
+// kept when it is nearer than 100 m and its object is no wall-sized face (the second largest extent of its bounds is
+// under 30 m: a 500 m ground plane is `too large` by design), until N are kept (fewer: they are cycled). Each paint is
+// MS_PaintHit of a kept hit with a small disc (8 cm, colour by index). `shift` (0 or 1) moves the grid by a quarter
+// cell: the warm burst paints near the cold one's points, in regions that exist by then. The burst is timed in parts:
+// raycasts, paint calls, then an explicit MS_PaintCommit (the next draw has nothing to upload).
+static inline void HarnessPaintBurst(MS_Scene *scene, Camera3D camera, int which)
+{
+    struct HarnessBurst *bu = &harnessBench.burst[which];
+    int n = harnessBench.stressN, w = GetScreenWidth(), h = GetScreenHeight();
+    int total = 4 * n;
+    int cols = (int)ceilf(sqrtf((float)total * (float)w / (float)h));
+    if (cols < 1) cols = 1;
+    int rows = (total + cols - 1) / cols;
+    int cells = cols * rows;
+    MS_SurfaceHit *kept = malloc(sizeof(MS_SurfaceHit) * (size_t)n);
+    if (!kept) { fprintf(stderr, "bench: out of memory (paint stress)\n"); harnessBench.failed = harness.done = true; return; }
+    int stride = 7919;          // (a prime: the walk visits every cell once when cells isn't a multiple of it)
+    while (stride < cells && cells % stride == 0) stride += 2;
+    int keptN = 0;
+    double t0 = GetTime();
+    for (int k = 0; k < cells && keptN < n; k++) {
+        int cell = (int)(((long long)k * stride) % cells);
+        Vector2 at = { ((float)(cell % cols) + 0.5f + 0.25f * (float)which) * (float)w / (float)cols,
+                       ((float)(cell / cols) + 0.5f + 0.25f * (float)which) * (float)h / (float)rows };
+        Ray ray = GetScreenToWorldRay(at, camera);
+        MS_SurfaceHit hit;
+        bu->cast++;
+        if (!MS_RaycastSurface(scene, ray.position, ray.direction, 100.0f, &hit)) continue;
+        BoundingBox bb = MS_ObjectBounds(scene, hit.hit.obj);
+        float e[3] = { bb.max.x - bb.min.x, bb.max.y - bb.min.y, bb.max.z - bb.min.z };
+        float big = fmaxf(e[0], fmaxf(e[1], e[2])), small = fminf(e[0], fminf(e[1], e[2]));
+        float mid = e[0] + e[1] + e[2] - big - small;
+        if (mid > 30.0f) continue;
+        kept[keptN++] = hit;
+    }
+    bu->rayMs = (GetTime() - t0) * 1000.0;
+    bu->accepted = keptN;
+    t0 = GetTime();
+    for (int i = 0; i < n && keptN > 0; i++) {
+        MS_PaintBrush brush = { .size = 0.08f, .rotation = 0.0f, .blend = MS_PAINT_OVER, .shape = MS_PAINT_DISC,
+                                .color = { (unsigned char)(i * 37 + which * 90), (unsigned char)(i * 91), (unsigned char)(i * 13 + 60), 255 } };
+        MS_PaintStatus st = MS_PaintHit(scene, &kept[i % keptN], &brush);
+        bu->status[st <= MS_PAINT_FULL ? st : MS_PAINT_MISS]++;
+    }
+    bu->paintMs = (GetTime() - t0) * 1000.0;
+    t0 = GetTime();
+    MS_PaintCommit(scene);
+    bu->commitMs = (GetTime() - t0) * 1000.0;
+    MS_PaintRuntimeStats st;
+    if (MS_GetPaintRuntimeStats(scene, &st)) {
+        bu->rects = st.lastCommitRects;
+        bu->texels = st.lastCommitTexels;
+        bu->regions = st.regions;
+        bu->atlases = st.atlases;
+        bu->growths = st.growths;
+    }
+    free(kept);
+}
+
+// The stress run's lines (stdout, and with f the report): per burst the statuses and CPU parts, the burst frame's
+// whole time, the next 10 frames, and what the commit uploaded; `times` are the stress view's frame times
+static inline void HarnessStressReport(FILE *f, const double *times, int frames)
+{
+    if (f) fprintf(f, "\n## Paint stress (view %d, N = %d)\n\n", harnessBench.stressView + 1, harnessBench.stressN);
+    for (int w = 0; w < 2; w++) {
+        const struct HarnessBurst *bu = &harnessBench.burst[w];
+        char line[900];
+        if (!bu->done) {
+            snprintf(line, sizeof(line), "paint stress %s burst: not run (needs %d timed frames)", w ? "warm" : "cold",
+                     HARNESS_STRESS_WARM_FRAME + 12);
+        } else {
+            double burstMs = times[bu->frame] * 1000.0, next = 0.0, nextMax = 0.0;
+            int nNext = frames - 1 - bu->frame < 10 ? frames - 1 - bu->frame : 10;
+            for (int i = 1; i <= nNext; i++) {
+                double t = times[bu->frame + i] * 1000.0;
+                next += t;
+                if (t > nextMax) nextMax = t;
+            }
+            snprintf(line, sizeof(line),
+                     "paint stress %s burst (frame %d): %d paints (ok %d, miss %d, off %d, not paintable %d, too large %d, full %d) on %d kept hits of %d rays; "
+                     "raycasts %.2f ms, paint calls %.2f ms, MS_PaintCommit %.2f ms (uploaded %d rects, %lld texels); the burst frame %.2f ms; "
+                     "the next %d frames avg %.2f ms max %.2f ms; regions %d, atlases %d, growths %d",
+                     w ? "warm" : "cold", bu->frame, harnessBench.stressN, bu->status[0], bu->status[1], bu->status[2], bu->status[3],
+                     bu->status[4], bu->status[5], bu->accepted, bu->cast, bu->rayMs, bu->paintMs, bu->commitMs, bu->rects, bu->texels,
+                     burstMs, nNext, nNext > 0 ? next / nNext : 0.0, nextMax, bu->regions, bu->atlases, bu->growths);
+        }
+        if (f) fprintf(f, "%s\n\n", line);
+        else printf("%s\n", line);
+    }
+}
+
 // Prints the results and writes the Markdown report (the layout of src/bench.c's WriteBenchReport,
 // without the GPU pass table); false when it can't be written
 static inline bool HarnessWriteBenchReport(void)
@@ -198,6 +306,7 @@ static inline bool HarnessWriteBenchReport(void)
                harnessBench.shadowUpdates[v]);
     printf("%-16s %9.3f %9.1f %9.1f %9.3f %9.3f %9.3f\n", "ALL", stats[views].avgMs, stats[views].avgFps,
            stats[views].lowFps, stats[views].medianMs, stats[views].p95Ms, stats[views].p99Ms);
+    if (harnessBench.stressN > 0) HarnessStressReport(NULL, harnessBench.times + (size_t)harnessBench.stressView * n, n);
 
     FILE *f = fopen(harnessBench.report, "w");
     if (!f) { perror(harnessBench.report); free(stats); return false; }
@@ -256,6 +365,7 @@ static inline bool HarnessWriteBenchReport(void)
     fprintf(f, "| **All** | **%.3f** | **%.1f** | %.1f | %.2f | %.3f | %.3f | %.3f | %d / %d |\n", stats[views].avgMs,
             stats[views].avgFps, stats[views].lowFps, stats[views].worstMs, stats[views].medianMs, stats[views].p95Ms,
             stats[views].p99Ms, allUpdates, views * n);
+    if (harnessBench.stressN > 0) HarnessStressReport(f, harnessBench.times + (size_t)harnessBench.stressView * n, n);
     bool ok = fclose(f) == 0;
     free(stats);
     printf("report: %s\n", harnessBench.report);
@@ -340,6 +450,11 @@ static inline bool HarnessDraw(MS_Scene *scene, Camera3D camera, RenderTexture t
             harnessBench.failed = harness.done = true;
             return MS_Draw(scene, camera, target.id ? target : harness.target);
         }
+        if (harnessBench.stressN > 0 && harnessBench.stressView >= views) {
+            fprintf(stderr, "bench: --paint-stress-view %d: the scene has %d viewpoints\n", harnessBench.stressView + 1, views);
+            harnessBench.failed = harness.done = true;
+            return MS_Draw(scene, camera, target.id ? target : harness.target);
+        }
         harnessBench.scene = scene;
         harnessBench.views = views;
         harnessBench.view = 0;
@@ -347,6 +462,16 @@ static inline bool HarnessDraw(MS_Scene *scene, Camera3D camera, RenderTexture t
     }
     if (scene == harnessBench.scene)
         camera = HarnessBenchCamera(scene, harnessBench.view, harnessBench.frame, harnessBench.frames);
+    if (harnessBench.stressN > 0 && scene == harnessBench.scene && harnessBench.view == harnessBench.stressView &&
+        (harnessBench.frame == 0 || harnessBench.frame == HARNESS_STRESS_WARM_FRAME)) {
+        int which = harnessBench.frame == 0 ? 0 : 1;
+        if (!harnessBench.burst[which].done && (which == 0 || harnessBench.frames >= HARNESS_STRESS_WARM_FRAME + 12)) {
+            harnessBench.burst[which].done = true;
+            harnessBench.burst[which].frame = harnessBench.frame;
+            // (the first timed frame's camera for both: the warm burst paints the same surfaces, wherever the camera has turned)
+            HarnessPaintBurst(scene, HarnessBenchCamera(scene, harnessBench.view, 0, harnessBench.frames), which);
+        }
+    }
     bool shadow = MS_Draw(scene, camera, target.id ? target : harness.target);
     if (scene == harnessBench.scene && shadow && harnessBench.frame >= 0) harnessBench.shadowUpdates[harnessBench.view]++;
     return shadow;
@@ -368,7 +493,7 @@ int HarnessExampleMain(int argc, char **argv);
 #define HARNESS_CALL_MAIN(argc, argv) HarnessExampleMain((argc), (argv))
 #endif
 
-// --shot <file>, --bench <report.md>, --bench-frames <n> and --note <text> are the harness's;
+// --shot <file>, --bench <report.md>, --bench-frames <n>, --note <text>, --paint-stress <n> and --paint-stress-view <n> are the harness's;
 // every other argument goes to the example
 int main(int argc, char **argv)
 {
@@ -385,6 +510,14 @@ int main(int argc, char **argv)
             framesSet = true;
         }
         else if (i > 0 && strcmp(argv[i], "--note") == 0 && i + 1 < argc) harnessBench.note = argv[++i];
+        else if (i > 0 && strcmp(argv[i], "--paint-stress-view") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            harnessBench.stressView = v < 1 ? -1 : v > 100000 ? 100000 : (int)v - 1;
+        }
+        else if (i > 0 && strcmp(argv[i], "--paint-stress") == 0 && i + 1 < argc) {
+            long v = strtol(argv[++i], NULL, 10);
+            harnessBench.stressN = v < 1 ? -1 : v > 100000 ? 100000 : (int)v;
+        }
         else args[n++] = argv[i];
     }
     args[n] = NULL;
@@ -394,6 +527,10 @@ int main(int argc, char **argv)
         refuse = "test build: needs --shot <file> or --bench <report.md> (it never opens a visible window; the plain "
                  "example is examples/build/<platform>/)";
     else if (!harnessBench.report && (framesSet || harnessBench.note)) refuse = "--bench-frames and --note need --bench";
+    else if (harnessBench.stressView != 0 && harnessBench.stressN == 0) refuse = "--paint-stress-view goes with --paint-stress <N>";
+    else if (harnessBench.stressView < 0) refuse = "--paint-stress-view <n> takes a viewpoint number (1-based)";
+    else if (harnessBench.stressN != 0 && (!harnessBench.report || harnessBench.stressN < 0))
+        refuse = "--paint-stress <N> (1..100000) needs --bench; the example must load its scene with runtimePaint";
     if (refuse) {
         fprintf(stderr, "%s: %s\n", argv[0], refuse);
         free(args);

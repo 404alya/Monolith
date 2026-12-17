@@ -1104,6 +1104,8 @@ int main(int argc, char **argv)
     const char *doors = Example("06_doors", "doors", nob_temp_sprintf("%s/06_doors/main.c", gHere), none, true);
     const char *variations = Example("07_variations", "variations", nob_temp_sprintf("%s/07_variations/main.c", gHere),
                                      none, true);
+    const char *runtimePaint = Example("08_runtime_paint", "runtime_paint", nob_temp_sprintf("%s/08_runtime_paint/main.c", gHere),
+                                       none, true);
     Build();
 
     Say("built: %s", RelativeToRoot(minimal));
@@ -1132,6 +1134,11 @@ int main(int argc, char **argv)
     Say("built: %s", RelativeToRoot(variations));
     Data("07_variations", "../tests/variations", "scene");
     Compiled("07_variations", "scene");
+
+    // (monolith's test package of runtime paint, tests/runtime-paint, as the scene: one copy in the repo)
+    Say("built: %s", RelativeToRoot(runtimePaint));
+    Data("08_runtime_paint", "../tests/runtime-paint", "scene");
+    Compiled("08_runtime_paint", "scene");
 
     PrintSummary();
     return 0;

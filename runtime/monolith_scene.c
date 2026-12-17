@@ -110,6 +110,15 @@ typedef struct {
     float paintGrid;
     int paintW, paintH;
     Texture2D paintTex;
+    bool paintRefused;                  // runtime paint: its shader can't take the paint stage (PaintDemote)
+    signed char paintRuntime;           // `paint_runtime`: 1 on, 0 off (runtime paint leaves it alone), -1 not
+                                        //   set: the map's `env paint.runtime` applies (PaintRuntimeOf)
+    // Runtime paint, bound on first paint (RtBind): a painted material without an active entry (rtLazy)
+    // draws with rtPlain (its own shader's alias, NULL: none; as without runtime paint) while rtWait,
+    // until runtime paint gives one of its surfaces a region; its paint alias (material.shader) is
+    // made at load all the same, so binding is a pointer change
+    R3D_SurfaceShader *rtPlain;
+    bool rtLazy, rtWait;
 } MatDef;
 
 enum { TEX_TRILINEAR, TEX_NEAREST };
@@ -147,10 +156,12 @@ typedef struct {
     int file, slot;
     char *rel;
     bool nearest;                       // an entry asked for paint_filter nearest
-    bool painted;                       // it has an active entry
+    bool painted;                       // it has an active entry (runtime paint: or the slot can take paint)
+    bool refused;                       // runtime paint: the empty shader can't take the paint stage
     int w, h;                           // the image's size (0: none)
     Texture2D tex;
     R3D_SurfaceShader *shader;          // the own material's paint shader alias (GPU)
+    bool rtLazy, rtWait;                // runtime paint: as MatDef's (drawn with the file's own material while rtWait)
 } OwnAtlas;
 
 // A model file's paint UVs from an unwrap (its .paintuv sidecar, or one provided in memory): per
@@ -179,6 +190,7 @@ typedef struct {
     unsigned int unwrapGen;             // 0: from the sidecar; else the provided unwrap's generation
     R3D_Mesh *meshes;                   // GPU: the paint meshes, NULL = none
     int meshCount;
+    bool meshesShared;                  //   another set's (PaintMeshesShare: never freed here)
     unsigned int meshesGen;             //   built from the unwrap of this generation (or own UVs: ~0u)
     signed char *uvKind;
     int uvKindCount;
@@ -211,6 +223,8 @@ typedef struct {
     float bloomOffExposure;             // exposure factor when a quality setting turns bloom off
     float vfogFadeStart, vfogFadeEnd;   // volumetric fog density fade (R3D patch 13); end <= 0: none
     float vfogFadeNear;                 // and fade-in from the eye (R3D patch 15); <= 0: none
+    int paintRuntime;                   // `paint.runtime`: 1 / 0, whether materials without `paint_runtime`
+                                        // and model slots' own materials take runtime paint (default 1)
     float paintGrid;                    // `paint.grid`: the paint grid of materials without `paint_grid`
                                         // and of model slots' own materials (texels per metre; 0 none)
     bool homeSet, fogRegionSet;
@@ -219,8 +233,9 @@ typedef struct {
 } EnvDef;
 
 // A loaded texture. premul: a paint atlas, uploaded with its colour premultiplied by its alpha (in
-// linear light, stored sRGB-encoded) so filtering transparent texels adds no dark fringe
-typedef struct { char *path; bool isColor, data, premul; int wrap, filter; Texture2D tex; } TexEntry;
+// linear light, stored sRGB-encoded) so filtering transparent texels adds no dark fringe; straight:
+// with runtime paint, the atlas's texels as loaded (straight-alpha RGBA8, tex's size; NULL: none)
+typedef struct { char *path; bool isColor, data, premul; int wrap, filter; Texture2D tex; unsigned char *straight; } TexEntry;
 
 // The unit cube of one face layout (`uv_faces`): R3D's cube with each face's UVs moved into its
 // cell (FaceLayoutData), as mesh data for the merged meshes and as a mesh for instanced draws
@@ -258,13 +273,12 @@ typedef struct {
     int triCount;
     BvhNode *nodes;
     int nodeCount;
-#ifdef MONOLITH_EDITOR
+    // Surface picking (MS_RaycastSurface; game builds: only with runtime paint, else all NULL)
     Vector2 *uv;                // per vertex: its texture coordinate (NULL: the file has none)
     unsigned int *triSrc;       // per triangle (BVH order): its index in file order (the meshes' triangles in turn)
     unsigned int *triAt;        //   and back: per triangle in file order, its place in tri[]
     int *meshTri;               // per mesh + 1: the first triangle of each mesh in file order (meshCount + 1)
     int meshCount;
-#endif
 } ModelPick;
 
 // One draw: instances [first, first + count) of a buffer (group = the material for boxes, the
@@ -564,6 +578,11 @@ typedef struct SceneData {
     Texture2D paintTableTex;
     bool anyPaint;
     int *shapePaintKey;                 // per shape: the first of its parts' paint keys (0 = none)
+    // Runtime paint (MS_LoadOptions.runtimePaint; docs/painting.md 19.2): every surface that can take
+    // paint is keyed (anyPaint then always), and a paint alias without an atlas samples paintBlank
+    // (1 x 1 transparent, GPU; 0: not made yet)
+    bool rtPaint;
+    Texture2D paintBlank;
     BoundingBox *colliders;             // boxes, then model colliders, then shapes, then barriers (only
                                         // with models, shapes or barriers: OwnColliders)
     int colliderCount;
@@ -892,7 +911,6 @@ struct MS_Private {
     // packs its rows into (grown to the largest rectangle seen)
     struct ProvidedTex *provided;
     int providedCount, providedCap;
-    unsigned int textureGeneration;
     unsigned char *texScratch;
     int texScratchCap;
     // Unwraps provided for model files (MS_PaintUnwrapProvide), by the file's package path; each
@@ -919,6 +937,13 @@ struct MS_Private {
     struct SnipClip *clip;
     bool clipOn;
 #endif
+
+    // Runtime paint (region "Public API: runtime paint"): its state (NULL: nothing painted since the load
+    // or the last clear) and the texture generation (+1 whenever painted texels change on the GPU, also
+    // MS_TextureUpdate's; frame reuse keys on it)
+    struct RtPaint *rt;
+    unsigned int textureGeneration;
+    bool rtWarnedFull;                  // the budget's refusal was logged (once per scene)
 
     // GPU state that lives as long as the scene (not per load)
     bool gpu;
@@ -964,6 +989,14 @@ struct MS_Private {
     MS_CacheStats stats;                        // MS_GetCacheStats (since the last load)
 };
 
+// Runtime paint (region "Public API: runtime paint"): cleared before the scene data is replaced
+static void RtClear(struct MS_Private *p);
+static void RtFree(struct MS_Private *p);
+// (region "Runtime paint: bound on first paint")
+static bool RtHasEntry(const SceneData *d, int material, int own);
+static bool ShaderAliasOf(SceneData *d, int i, R3D_SurfaceShader **out);
+static inline R3D_SurfaceShader *MatDrawShader(const SceneData *d, int m);
+
 // The movable units (region "Movable units"), used by the load and the caches before it
 #ifdef MS_PATCHED_R3D
 static void UnitsRestContent(const SceneData *d, BoundingBox *r);
@@ -981,6 +1014,7 @@ static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *
 static bool VarSetsStart(MS_Scene *s, VarAssign *a);
 static void VarPrebuild(MS_Scene *s);
 static void VarWarmUp(MS_Scene *s);
+static void RtWarmUp(MS_Scene *s);
 static bool VarMaterialOrder(const SceneData *d);
 static int VarRunEnd(const SceneData *d, int kind, int i);
 static bool VarMapState(SceneData *d);
@@ -1488,6 +1522,7 @@ static const KeyDef DEF_KEYS[] = {
     KD("shadow.home", T_V3, home),
     KD("fogCache.region", T_BOX, fogRegion),
     KD("paint.grid", T_F, paintGrid),
+    KD("paint.runtime", T_I, paintRuntime),
 };
 
 // R3D_ProceduralSky fields, as sky.<name> and ambientSky.<name>
@@ -1640,6 +1675,7 @@ static void BuiltinEnvironment(EnvDef *e)
     // Bloom here is mostly a uniform ~20% lift (threshold 0, MIX 0.04): without it, exposure
     // x1.19 keeps the mean brightness (matched over the default map's 26 verification shots)
     e->bloomOffExposure = 1.19f;
+    e->paintRuntime = 1;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -1787,6 +1823,10 @@ static bool CheckEnvValue(const char *key, int type, const void *p, const char *
     // The paint grid (docs/painting.md 17.1): none, or 1..1024 texels per metre (ENV_RANGES: <= 1024)
     if (strcmp(key, "paint.grid") == 0 && *(const float *)p > 0.0f && *(const float *)p < 1.0f) {
         ErrAt(path, line, "paint.grid must be 0 (none) or 1..1024 texels per metre");
+        return false;
+    }
+    if (strcmp(key, "paint.runtime") == 0 && i != 0 && i != 1) {
+        ErrAt(path, line, "paint.runtime must be 1 (materials take runtime paint) or 0");
         return false;
     }
     if (strcmp(key, "sun.range") == 0 && !(*(const float *)p > 0.0f)) {
@@ -2485,8 +2525,10 @@ typedef struct {
                             // break before a #pragma, which would join it to an #ifdef line)
 } StageSpec;
 
+// (pragmas hoisted: a source with only fragment() goes under one #ifdef STAGE_FRAG, which a #pragma
+// usage line right after it would be joined to)
 static const StageSpec PAINT_STAGE = {
-    "#define MS_INTERP(q) q\n", "ms_userVertex", "ms_userFragment", PAINT_STAGE_HEAD, PAINT_STAGE_VERT, PAINT_STAGE_FRAG, 2,
+    "#define MS_INTERP(q) q\n", "ms_userVertex", "ms_userFragment", PAINT_STAGE_HEAD, PAINT_STAGE_VERT, PAINT_STAGE_FRAG, 2, true,
 };
 
 static char *StageSource(const char *src, const StageSpec *spec);
@@ -2840,6 +2882,14 @@ static int PaintConflict(const SceneData *d, int *ea, int *eb)
     return result;
 }
 
+// Whether box b has an active paint entry of the map (a linear search: entries are few)
+static bool BoxHasPaintEntry(const SceneData *d, int b)
+{
+    for (int i = 0; i < d->paintCount; i++)
+        if (d->paints[i].active && d->paints[i].kind == PAINT_BOX && d->paints[i].object == b) return true;
+    return false;
+}
+
 // The own atlas of model file `file`'s slot `slot` in d->ownAtlases, -1 when there is none
 static int OwnAtlasFind(const SceneData *d, int file, int slot)
 {
@@ -2879,6 +2929,14 @@ static float PaintGridOf(const SceneData *d, int m)
 {
     if (m >= 0 && m < d->materialCount && d->matDefs[m].paintGrid >= 0.0f) return d->matDefs[m].paintGrid;
     return d->env.paintGrid;
+}
+
+// Whether runtime paint may paint material m (docs/painting.md 19.1): its `paint_runtime`, else the map's
+// `env paint.runtime`; m -1 (a model slot's own material) the map's
+static bool PaintRuntimeOf(const SceneData *d, int m)
+{
+    if (m >= 0 && m < d->materialCount && d->matDefs[m].paintRuntime >= 0) return d->matDefs[m].paintRuntime == 1;
+    return d->env.paintRuntime != 0;
 }
 
 // Along which of the box's axes (0 x, 1 y, 2 z) and in which direction face f's u and v run, as
@@ -4482,7 +4540,7 @@ static int AddMaterial(SceneData *d, const char *name)
     }
     int mi = d->materialCount++;
     d->materials[mi] = (MS_Material){ .name = copy, .material = R3D_MATERIAL_BASE };
-    d->matDefs[mi] = (MatDef){ .paintGrid = -1.0f };
+    d->matDefs[mi] = (MatDef){ .paintGrid = -1.0f, .paintRuntime = -1 };
     d->matLookHash[mi] = d->matShapeHash[mi] = d->matPaintlessHash[mi] = FNV_OFFSET;
     if (!MatHashInsert(d, mi)) return -1;   // (the entry stays; FreeData frees its name)
     return mi;
@@ -4680,6 +4738,12 @@ static bool ParseMaterial(Parser *P, Token *tok, int n)
             if (!(f == 0.0f || (f >= 1.0f && f <= 1024.0f)))
                 return Fail(P, "paint_grid must be 0 (none) or 1..1024 texels per metre", NULL);
             D->paintGrid = f;
+        } else if (strcmp(k, "paint_runtime") == 0) {
+            // Whether a game's runtime paint may paint it (docs/painting.md 19.1): on (default), off
+            bool on;
+            ONE_WORD();
+            if (!OnOff(P, v[0], &on)) return false;
+            D->paintRuntime = on ? 1 : 0;
         } else if (strcmp(k, "priority") == 0) {
             NEED(1);
             if (!NumI(P, v[0], -1000000, 1000000, &m->priority)) return false;
@@ -4721,7 +4785,8 @@ static bool ParseMaterial(Parser *P, Token *tok, int n)
         // without a full upload: the face layout, the filter, the albedo map, the draw distance and
         // the paint keys; the paintless hash leaves out only the paint keys, whose change rebuilds no mesh:
         // paint, paint_filter and paint_grid, docs/painting.md 9.2, 17.1)
-        bool paintKey = strcmp(k, "paint") == 0 || strcmp(k, "paint_filter") == 0 || strcmp(k, "paint_grid") == 0;
+        bool paintKey = strcmp(k, "paint") == 0 || strcmp(k, "paint_filter") == 0 || strcmp(k, "paint_grid") == 0 ||
+                        strcmp(k, "paint_runtime") == 0;
         d->matLookHash[mi] = HashTokens(d->matLookHash[mi], &tok[t], 1 + used);
         if (strcmp(k, "uv_faces") != 0 && strcmp(k, "filter") != 0 && strcmp(k, "albedo_map") != 0 &&
             strcmp(k, "draw_distance") != 0 && !paintKey)
@@ -5717,7 +5782,8 @@ static bool OlderFormat(Parser *P, int v)
 // and a live edit of it keeps everything else (as a `paint` line does).
 static void HashLook(SceneData *d, const Token *tok, int n)
 {
-    if (n >= 2 && strcmp(tok[0].s, "env") == 0 && !tok[1].quoted && strcmp(tok[1].s, "paint.grid") == 0) {
+    if (n >= 2 && strcmp(tok[0].s, "env") == 0 && !tok[1].quoted &&
+        (strcmp(tok[1].s, "paint.grid") == 0 || strcmp(tok[1].s, "paint.runtime") == 0)) {
         d->paintHash = HashTokens(d->paintHash, tok, n);
         return;
     }
@@ -6168,9 +6234,9 @@ static bool ParseInMaterial(Parser *P, int v, Token *tok, int n)
     if (m < 0) return Fail(P, "unknown material \"%s\" (define it with 'material' before the line)", tok[3].s);
     for (int i = 4; i < n; i++)
         if (!tok[i].quoted && (strcmp(tok[i].s, "paint") == 0 || strcmp(tok[i].s, "paint_filter") == 0 ||
-                               strcmp(tok[i].s, "paint_grid") == 0))
-            return Fail(P, "paint atlases don't vary: in ... material takes every material key but paint, paint_filter "
-                           "and paint_grid (got %s)", tok[i].s);
+                               strcmp(tok[i].s, "paint_grid") == 0 || strcmp(tok[i].s, "paint_runtime") == 0))
+            return Fail(P, "paint atlases don't vary: in ... material takes every material key but paint, paint_filter, "
+                           "paint_grid and paint_runtime (got %s)", tok[i].s);
 
     // The check: the keys applied to the material as it is, then the material put back
     MS_Material saveM;
@@ -6983,7 +7049,7 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          18         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          19         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
 #define CM_MAX_ENV          4096        // env records (the key tables have ~120 keys)
@@ -7032,7 +7098,8 @@ typedef struct {
 // paintFilter: TEX_* (`paint_filter`); pad2: 0. noPrepass: 0 or 1 (`prepass off`).
 // drawDistance: MS_Material.drawDistance (`draw_distance`: m, 0 auto, -1 off). paintGrid:
 // `paint_grid` (texels per metre; 0 none, -1 not set: the map's `env paint.grid` applies).
-// noCollide: 0 or 1 (`collide off`: MS_Material.noCollide). file, shaderFile, mapFile: the map-text
+// noCollide: 0 or 1 (`collide off`: MS_Material.noCollide). paintRuntime: `paint_runtime` (1 on, 0 off,
+// -1 not set: the map's `env paint.runtime` applies); pad3: 0. file, shaderFile, mapFile: the map-text
 // files of line, shaderLine and mapLine (a material can get keys in several files); paintLine /
 // paintFile: the `paint` key's line and file (0 0 without one). noShadow: 0 or 1 (`shadow off`:
 // MS_Material.noShadow).
@@ -7055,6 +7122,8 @@ typedef struct {
     uint32_t noCollide;
     int32_t paintLine, paintFile;
     uint32_t noShadow;
+    int8_t paintRuntime;
+    uint8_t pad3[3];
 } CmMaterial;
 
 // A `paint` statement, its entity resolved to the object: material (CM_NONE: the model
@@ -7739,7 +7808,9 @@ static bool CmMaterialInRange(const CmMaterial *c, int files)
            c->pad == 0 &&
            c->paintFilter <= TEX_NEAREST &&
            c->pad2[0] == 0 && c->pad2[1] == 0 && c->pad2[2] == 0 &&
-           (c->paintGrid == -1.0f || c->paintGrid == 0.0f || (c->paintGrid >= 1.0f && c->paintGrid <= 1024.0f));
+           (c->paintGrid == -1.0f || c->paintGrid == 0.0f || (c->paintGrid >= 1.0f && c->paintGrid <= 1024.0f)) &&
+           c->paintRuntime >= -1 && c->paintRuntime <= 1 &&
+           c->pad3[0] == 0 && c->pad3[1] == 0 && c->pad3[2] == 0;
 }
 
 // A material's face layout: none (all 255), or a layout the parser accepts (FaceCellsValid) on a
@@ -7798,6 +7869,7 @@ static void CmFillMaterial(const CmMaterial *c, MS_Material *M, MatDef *D)
     D->filter = c->filter;
     D->paintFilter = c->paintFilter;
     D->paintGrid = c->paintGrid;
+    D->paintRuntime = c->paintRuntime;
 }
 
 // A material's uniforms and samplers. Each material's ranges start where the previous material's
@@ -9098,6 +9170,7 @@ static CmMaterial CmMaterialOf(CmWriter *W, const MS_Material *M, const MatDef *
             .paintFilter = D->paintFilter, .noPrepass = D->noPrepass, .drawDistance = M->drawDistance,
             .paintGrid = D->paintGrid, .noCollide = M->noCollide,
             .paintLine = D->paintLine, .paintFile = D->paintFile, .noShadow = M->noShadow,
+            .paintRuntime = D->paintRuntime,
         };
         if (D->hasFaces) memcpy(c.uvFaces, D->uvFaces, sizeof(c.uvFaces));
         for (int k = 0; k < MAP_COUNT; k++) {
@@ -10793,6 +10866,7 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     double t0 = GetTime();
     TextureFilter tf = data ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_TRILINEAR;
     Texture2D tex = { 0 };
+    unsigned char *straight = NULL;
     if (premul) {
         // A paint atlas: RGBA8, premultiplied in linear light (PremulLut), from the provided pixels
         // or the file; the image keeps straight alpha
@@ -10804,6 +10878,9 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
         img = LoadImage(full);
         if (img.data && img.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
         if (img.data && img.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) {
+            // (runtime paint keeps the texels as loaded: erase and clear go back to them)
+            size_t bytes = (size_t)img.width * (size_t)img.height * 4;
+            if (d->rtPaint && (straight = malloc(bytes))) memcpy(straight, img.data, bytes);
             PremultiplyRgba8(img.data, (size_t)img.width * (size_t)img.height);
             tex = R3D_LoadTextureFromImageEx(img, WRAPS[wrap % 3], tf, true);
         }
@@ -10825,10 +10902,12 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     d->times.textures += (GetTime() - t0) * 1000.0;
     if (tex.id == 0) {
         free(path);
+        free(straight);
         ErrSet("%s:%d: cannot load the texture \"%s\"", SrcName(d, file), line, rel);
         return tex;
     }
     TexEntry *e = &d->textures[d->textureCount++];
+    e->straight = straight;
     e->path = path;
     e->isColor = isColor;
     e->data = data;
@@ -10888,13 +10967,11 @@ static void BvhBuild(ModelPick *mp, int ni, int first, int count, int depth)
                 mp->tri[3 * i + k] = mp->tri[3 * j + k];
                 mp->tri[3 * j + k] = s;
             }
-#ifdef MONOLITH_EDITOR
             if (mp->triSrc) {
                 unsigned int s = mp->triSrc[i];
                 mp->triSrc[i] = mp->triSrc[j];
                 mp->triSrc[j] = s;
             }
-#endif
             j--;
         }
     }
@@ -10913,16 +10990,13 @@ static void FreeModelPick(ModelPick *mp)
     free(mp->pos);
     free(mp->tri);
     free(mp->nodes);
-#ifdef MONOLITH_EDITOR
     free(mp->uv);
     free(mp->triSrc);
     free(mp->triAt);
     free(mp->meshTri);
-#endif
     memset(mp, 0, sizeof(*mp));
 }
 
-#ifdef MONOLITH_EDITOR
 // What surface picking needs besides (MS_RaycastSurface): each vertex's texture coordinate (none
 // when no triangle mesh of the file has any: R3D's importer leaves them 0 then), each triangle's
 // index in file order, and where each mesh's triangles start. Out of memory: none of it (the
@@ -10959,11 +11033,11 @@ static void BuildModelPickUv(const R3D_Model *m, ModelPick *mp)
         mp->uv = NULL;
     }
 }
-#endif
 
 // Copies the triangles of a loaded model (R3D_IMPORT_RETAIN_MESH_DATA) into a ModelPick
-// with a BVH, then frees R3D's CPU mesh data unless `keepData` (paint rebuilds the meshes from it)
-static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool keepData)
+// with a BVH (and with `surface` what MS_RaycastSurface needs: BuildModelPickUv), then frees R3D's
+// CPU mesh data unless `keepData` (paint rebuilds the meshes from it)
+static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool keepData, bool surface)
 {
     R3D_Model *m = &F->model;
     int verts = 0, tris = 0;
@@ -10989,13 +11063,9 @@ static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool keepData)
         mp->triCount = tris;
         mp->vertCount = verts;
         mp->nodeCount = 1;
-#ifdef MONOLITH_EDITOR
-        BuildModelPickUv(m, mp);        // (before the BVH, which reorders triSrc with tri)
-#endif
+        if (surface) BuildModelPickUv(m, mp);   // (before the BVH, which reorders triSrc with tri)
         BvhBuild(mp, 0, 0, tris, 0);
-#ifdef MONOLITH_EDITOR
         for (int k = 0; mp->triSrc && k < tris; k++) mp->triAt[mp->triSrc[k]] = (unsigned int)k;
-#endif
     } else if (tris > 0) FreeModelPick(mp);
     if (m->meshData && !keepData) {
         for (int i = 0; i < m->meshCount; i++) {
@@ -11028,7 +11098,12 @@ static bool LoadModelFile(SceneData *d, int i)
     }
     F->loaded = true;
     F->bounds = F->model.aabb;
-    BuildModelPick(F, &d->modelPick[i], d->filePaint && d->filePaint[i].keepData);
+#ifdef MONOLITH_EDITOR
+    bool surface = true;
+#else
+    bool surface = d->rtPaint;          // (surface picking on models: only with runtime paint)
+#endif
+    BuildModelPick(F, &d->modelPick[i], d->filePaint && d->filePaint[i].keepData, surface);
     if (d->filePaint) PaintLoadUnwrap(d, i);
     TraceLog(LOG_INFO, "monolith_scene: model %s: %d meshes, %d triangles, %d materials, size %.3f x %.3f x %.3f",
              F->path, F->model.meshCount, F->triangleCount, F->model.materialCount, F->bounds.max.x - F->bounds.min.x,
@@ -11462,12 +11537,13 @@ static bool BuildModelGroups(SceneData *d)
                 G->model.materials[s] = *own;
                 int a = OwnAtlasFind(d, G->file, s);
                 if (a >= 0 && d->ownAtlases[a].painted && d->ownAtlases[a].shader) {
-                    G->model.materials[s].shader = d->ownAtlases[a].shader;
+                    if (!d->ownAtlases[a].rtWait) G->model.materials[s].shader = d->ownAtlases[a].shader;
                     painted = true;
                 }
                 continue;
             }
             R3D_Material m = d->materials[mi].material;
+            m.shader = MatDrawShader(d, mi);
             unsigned inh = d->matDefs[mi].inherit;
             if (inh & INHERIT_ALBEDO) m.albedo.texture = own->albedo.texture;
             if (inh & INHERIT_NORMAL) m.normal = own->normal;
@@ -11690,6 +11766,8 @@ static void FreeGpu(SceneData *d)
     }
     if (d->paintTableTex.id) rlUnloadTexture(d->paintTableTex.id);
     d->paintTableTex = (Texture2D){ 0 };
+    if (d->paintBlank.id) rlUnloadTexture(d->paintBlank.id);
+    d->paintBlank = (Texture2D){ 0 };
     for (int i = 0; i < d->modelFileCount; i++)
         if (d->modelFiles[i].model.meshes) {
             if (!d->filesBorrowed) R3D_UnloadModel(d->modelFiles[i].model, true);    // (another set's: not freed here)
@@ -11701,8 +11779,17 @@ static void FreeGpu(SceneData *d)
         if (d->materials[i].material.shader && !(d->matShared && d->matShared[i]))
             R3D_UnloadSurfaceShader(d->materials[i].material.shader);
         d->materials[i].material.shader = NULL;
+        if (d->matDefs[i].rtPlain && !(d->matShared && d->matShared[i])) R3D_UnloadSurfaceShader(d->matDefs[i].rtPlain);
+        d->matDefs[i].rtPlain = NULL;
+        d->matDefs[i].rtLazy = d->matDefs[i].rtWait = false;
     }
-    // (after their aliases, which share their programs)
+    // (after their aliases, which share their programs; a borrowed entry's version this set compiled
+    // itself, which the set it borrows from didn't have, is this set's)
+    for (int i = 0; i < d->shaderBorrowed && d->borrow; i++) {
+        const ShaderFile *o = &d->borrow->shaderFiles[i];
+        if (d->shaderFiles[i].shader && d->shaderFiles[i].shader != o->shader) R3D_UnloadSurfaceShader(d->shaderFiles[i].shader);
+        if (d->shaderFiles[i].paint && d->shaderFiles[i].paint != o->paint) R3D_UnloadSurfaceShader(d->shaderFiles[i].paint);
+    }
     for (int i = d->shaderBorrowed; i < d->shaderFileCount; i++) {
         if (d->shaderFiles[i].shader) R3D_UnloadSurfaceShader(d->shaderFiles[i].shader);
         if (d->shaderFiles[i].paint) R3D_UnloadSurfaceShader(d->shaderFiles[i].paint);
@@ -11722,7 +11809,10 @@ static void FreeGpu(SceneData *d)
     d->boxRanges = NULL;
     d->boxRangeCount = d->boxRangeCap = 0;
     for (int i = 0; i < d->textureCount; i++) {
-        if (i >= d->texBorrowed) R3D_UnloadTexture(d->textures[i].tex);
+        if (i >= d->texBorrowed) {
+            R3D_UnloadTexture(d->textures[i].tex);
+            free(d->textures[i].straight);
+        }
         free(d->textures[i].path);
     }
     free(d->textures);
@@ -12417,7 +12507,7 @@ static R3D_SurfaceShader *PaintShaderOf(SceneData *d, ShaderFile *f)
     char *src = f->rel ? ShaderSourceText(d, f->rel) : NULL;
     char *code = (!f->rel || src) ? PaintShaderSource(src) : NULL;
     if (code && strlen(code) <= PAINT_SHADER_MAX) f->paint = R3D_LoadSurfaceShaderFromMemory(code);
-    if (!f->paint)
+    if (!f->paint && !(d->rtPaint && d->borrow))     // (runtime paint: once per load, not per variation's set)
         TraceLog(LOG_WARNING, "monolith_scene: %s: the surface shader \"%s\" can't take the paint stage (%s); its paint is "
                  "not drawn", d->srcPath, f->rel ? f->rel : "(none)", !code ? "more than 2 samplers, or unreadable"
                  : strlen(code) > PAINT_SHADER_MAX ? "longer than R3D's limit with it" : "see the log");
@@ -12449,7 +12539,8 @@ static void PaintAtlasSize(const SceneData *d, const char *rel, int *w, int *h)
 }
 
 // Before the model files load: their paint state, and which keep their CPU mesh data (builds with
-// the text parser: every file, for unwraps and picking; others: the files a paint entry names)
+// the text parser: every file, for unwraps and picking; others: the files a paint entry names, and
+// every file with runtime paint)
 static void PaintPrepare(SceneData *d)
 {
     if (d->modelFileCount == 0 || !(d->filePaint = calloc((size_t)d->modelFileCount, sizeof(FilePaint)))) return;
@@ -12457,6 +12548,7 @@ static void PaintPrepare(SceneData *d)
 #ifdef MONOLITH_EDITOR
         d->filePaint[f].keepData = true;
 #endif
+        if (d->rtPaint) d->filePaint[f].keepData = true;    // (runtime paint: any file may get paint)
     }
     for (int i = 0; i < d->paintCount; i++)
         if (d->paints[i].kind == PAINT_MODEL) d->filePaint[d->models[d->paints[i].object].file].keepData = true;
@@ -12569,8 +12661,40 @@ static void PaintTargetText(const SceneData *d, const PaintDef *e, char *out, in
                           e->kind == PAINT_SHAPE ? SHAPE_PARTS[d->shapes[e->object].kind][f] : PAINT_FACES[f]);
 }
 
+// Runtime paint (docs/painting.md 19.2): every material and own atlas whose shader takes the paint
+// stage draws with it, and every model file with a slot whose paint UVs can carry paint (its own, or
+// its sidecar's) is drawn from its paint meshes; anything is painted (the keys and table exist)
+
+static bool RtFilePaintable(SceneData *d, int f)
+{
+    const MS_ModelFile *F = &d->modelFiles[f];
+    if (!F->loaded || !F->model.meshData || F->model.skeleton.boneCount > 0) return false;
+    // (a slot that can carry paint, drawn by some instance with a material runtime paint may paint)
+    for (int s = 0; s < F->model.materialCount && s <= 255; s++) {
+        int k = FileUvKind(d, f, s);
+        if (k != PUV_OWN && k != PUV_UNWRAP) continue;
+        for (int i = 0; i < d->modelCount; i++)
+            if (d->models[i].file == f && PaintRuntimeOf(d, SlotMaterial(d, &d->models[i], s))) return true;
+    }
+    return false;
+}
+
+static void RtPaintFlags(SceneData *d)
+{
+    d->anyPaint = true;
+    for (int m = 0; m < d->materialCount; m++)
+        if (!d->matDefs[m].paintRefused && PaintRuntimeOf(d, m)) d->matDefs[m].painted = true;
+    for (int a = 0; a < d->ownAtlasCount; a++) {
+        OwnAtlas *A = &d->ownAtlases[a];
+        int k = A->refused || !PaintRuntimeOf(d, -1) ? PUV_NEEDS_UNWRAP : FileUvKind(d, A->file, A->slot);
+        if (k == PUV_OWN || k == PUV_UNWRAP) A->painted = true;
+    }
+    for (int f = 0; d->filePaint && f < d->modelFileCount; f++)
+        if (RtFilePaintable(d, f)) d->filePaint[f].painted = true;
+}
+
 // What is painted, from the entries that are active: the materials, own atlases and model files that
-// draw paint, and whether anything does
+// draw paint, and whether anything does (runtime paint: RtPaintFlags too)
 static void PaintFlags(SceneData *d)
 {
     d->anyPaint = false;
@@ -12585,6 +12709,7 @@ static void PaintFlags(SceneData *d)
         else d->ownAtlases[e->ownAtlas].painted = true;
         if (e->kind == PAINT_MODEL && d->filePaint) d->filePaint[d->models[e->object].file].painted = true;
     }
+    if (d->rtPaint) RtPaintFlags(d);
 }
 
 // An entry that doesn't draw: logged once per load, with the reason
@@ -12662,6 +12787,30 @@ static void PaintResolve(SceneData *d)
     PaintFlags(d);
 }
 
+// Runtime paint: the own atlas of every model slot drawn with the file's own material whose paint UVs
+// can carry paint (its alias of the empty shader's paint version samples it; no image: paintBlank)
+static void RtOwnAtlases(SceneData *d)
+{
+    for (int i = 0; i < d->modelCount; i++) {
+        const MS_ModelInstance *M = &d->models[i];
+        const MS_ModelFile *F = &d->modelFiles[M->file];
+        if (Gone(d->modelGone, i) || !F->loaded) continue;
+        for (int sl = 0; sl < F->model.materialCount && sl <= 255; sl++) {
+            if (SlotMaterial(d, M, sl) != -1 || OwnAtlasFind(d, M->file, sl) >= 0 || !PaintRuntimeOf(d, -1)) continue;
+            int k = FileUvKind(d, M->file, sl);
+            if (k == PUV_OWN || k == PUV_UNWRAP) OwnAtlasOf(d, M->file, sl);
+        }
+    }
+}
+
+// After the entities and model files of a load or edit: which paint draws (PaintResolve), with
+// runtime paint every surface that can take it
+static void PaintAfterEntities(SceneData *d)
+{
+    if (d->rtPaint) RtOwnAtlases(d);
+    if (d->paintCount > 0 || d->rtPaint) PaintResolve(d);
+}
+
 #ifdef MONOLITH_EDITOR
 // MS_PaintEntryAt's view of the entries, once the load or edit knows which draw. Out of memory: none
 // (MS_PaintEntryCount 0).
@@ -12684,8 +12833,22 @@ static void PaintPublish(SceneData *d)
 #endif
 
 // A material whose shader can't take the paint stage (PaintShaderOf failed): its entries don't draw
+// (runtime paint: it is refused, logged once, and draws with its own shader)
 static void PaintDemote(SceneData *d, int material, int ownAtlas)
 {
+    if (d->rtPaint && material >= 0 && !d->matDefs[material].paintRefused) {
+        d->matDefs[material].paintRefused = true;
+        // (once per load: a variation's set logs only what the set it takes its files from didn't)
+        const SceneData *b = d->borrow;
+        bool logged = false;
+        for (int k = 0; b && k < b->materialCount && !logged; k++)
+            logged = b->matDefs[k].paintRefused && strcmp(b->materials[k].name, d->materials[material].name) == 0;
+        if (!logged)
+        TraceLog(LOG_WARNING, "monolith_scene: %s: runtime paint: material \"%s\" can't take paint: its shader \"%s\" can't "
+                 "take the paint stage", d->srcPath, d->materials[material].name,
+                 d->materials[material].shader ? d->materials[material].shader : "(none)");
+    }
+    if (d->rtPaint && material < 0 && ownAtlas >= 0) d->ownAtlases[ownAtlas].refused = true;
     for (int i = 0; i < d->paintCount; i++) {
         PaintDef *e = &d->paints[i];
         if (!e->active || (material >= 0 ? e->material != material : e->ownAtlas != ownAtlas)) continue;
@@ -12708,6 +12871,18 @@ static void ShaderSortKey(R3D_SurfaceShader *shader, unsigned int key)
 #else
     (void)shader; (void)key;
 #endif
+}
+
+// The texture a runtime-paint alias without an atlas samples (docs/painting.md 19.2): 1 x 1
+// transparent, made once per scene data. Its keys hold zero rectangles, so it is never read; it keeps
+// the sampler valid. 0 when out of video memory.
+static Texture2D PaintBlank(SceneData *d)
+{
+    if (d->paintBlank.id) return d->paintBlank;
+    static const unsigned char ZERO[4] = { 0 };
+    unsigned int id = rlLoadTexture(ZERO, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    if (id) d->paintBlank = (Texture2D){ id, 1, 1, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    return d->paintBlank;
 }
 
 // The paint alias of painted material i: the paint version of its shader (or of the empty one),
@@ -12738,8 +12913,10 @@ static bool BuildPaintedShader(SceneData *d, int i)
         if (!tex.id) return false;
         R3D_SetSurfaceShaderSampler(m->shader, D->samplers[s].name, tex);
     }
-    D->paintTex = GetTextureEx(d, D->paint, true, false, true, 1, D->paintFilter, D->paintFile, D->paintLine);
-    if (!D->paintTex.id) return false;
+    // (runtime paint: a material without an atlas image samples the blank texture until it gets one)
+    bool blank = d->rtPaint && (!D->paint || D->paintW <= 0 || D->paintH <= 0);
+    D->paintTex = blank ? PaintBlank(d) : GetTextureEx(d, D->paint, true, false, true, 1, D->paintFilter, D->paintFile, D->paintLine);
+    if (!D->paintTex.id) return blank ? ErrSet("%s: out of video memory (paint)", d->path) : false;
     R3D_SetSurfaceShaderSampler(m->shader, "ms_paint", D->paintTex);
     return true;
 }
@@ -12758,18 +12935,87 @@ static bool BuildOwnAtlases(SceneData *d)
             PaintDemote(d, -1, a);
             continue;
         }
-        A->tex = GetTextureEx(d, A->rel, true, false, true, 1, A->nearest ? TEX_NEAREST : TEX_TRILINEAR,
-                              d->modelFiles[A->file].file, d->modelFiles[A->file].line);
-        if (!A->tex.id) return false;
+        bool blank = d->rtPaint && (A->w <= 0 || A->h <= 0);
+        A->tex = blank ? PaintBlank(d) : GetTextureEx(d, A->rel, true, false, true, 1, A->nearest ? TEX_NEAREST : TEX_TRILINEAR,
+                                                      d->modelFiles[A->file].file, d->modelFiles[A->file].line);
+        if (!A->tex.id) return blank ? ErrSet("%s: out of video memory (paint)", d->path) : false;
         if (!(A->shader = R3D_LoadSurfaceShaderAlias(ps))) {
             ErrSet("%s: out of memory", d->path);
             return false;
         }
         ShaderSortKey(A->shader, 0);        // (sorts as the model's own material: no shader)
         R3D_SetSurfaceShaderSampler(A->shader, "ms_paint", A->tex);
+        A->rtLazy = A->rtWait = d->rtPaint && !RtHasEntry(d, -1, a);
     }
     return true;
 }
+
+// #region Runtime paint: bound on first paint
+// With runtime paint every paintable material gets its paint alias at load, but one without an active
+// paint entry has nothing to show until runtime paint gives one of its surfaces a region: until then
+// it draws with what it would draw with without runtime paint (its own shader's alias, or none; the
+// file's own material for an own atlas), so an unpainted material costs nothing (the paint stage's
+// vertex fetch, varyings and per-pixel test). The keys sit in bone channels and INSTANCE_CUSTOM, which
+// that shader ignores, and both carry the material's sort key (ShaderSortKey): the draw order is the
+// same. The first region binds the paint alias (RtBind), a clear unbinds it (RtClear).
+
+// Whether an active paint entry of the map paints material `material` (-1: own atlas `own`)
+static bool RtHasEntry(const SceneData *d, int material, int own)
+{
+    for (int i = 0; i < d->paintCount; i++) {
+        const PaintDef *e = &d->paints[i];
+        if (e->active && (material >= 0 ? e->material == material : e->material < 0 && e->ownAtlas == own)) return true;
+    }
+    return false;
+}
+
+// Whether painted material i (its paint alias made) waits for runtime paint's first region
+static bool RtLazyMaterial(const SceneData *d, int i)
+{
+    return d->rtPaint && d->matDefs[i].painted && d->materials[i].material.shader && !RtHasEntry(d, i, -1);
+}
+
+// Lazy material i's alias of its own shader (none without a shader), drawn until its first region.
+// On failure the last error says why.
+static bool RtBuildPlain(SceneData *d, int i)
+{
+    MatDef *D = &d->matDefs[i];
+    D->rtLazy = D->rtWait = true;
+    return !d->materials[i].shader || ShaderAliasOf(d, i, &D->rtPlain);
+}
+
+// The shader material m's draws use now
+static inline R3D_SurfaceShader *MatDrawShader(const SceneData *d, int m)
+{
+    return d->matDefs[m].rtWait ? d->matDefs[m].rtPlain : d->materials[m].material.shader;
+}
+
+// Material `material` (-1: own atlas `own`) draws with its paint alias (on) or again as unpainted: its
+// flag, and the model groups' copies of its slot materials. Nothing for one that isn't lazy.
+static void RtBind(SceneData *d, int material, int own, bool on)
+{
+    bool *wait = material >= 0 ? (d->matDefs[material].rtLazy ? &d->matDefs[material].rtWait : NULL)
+               : own >= 0 && d->ownAtlases[own].rtLazy ? &d->ownAtlases[own].rtWait : NULL;
+    if (!wait || *wait == !on) return;
+    *wait = !on;
+    for (int g = 0; g < d->modelGroupCount; g++) {
+        ModelGroup *G = &d->modelGroups[g];
+        for (int s = 0; G->model.materials && G->slotMat && s < G->model.materialCount; s++) {
+            int mi = G->slotMat[s];
+            if (material >= 0 && mi == material) G->model.materials[s].shader = MatDrawShader(d, material);
+            else if (material < 0 && mi < 0 && OwnAtlasFind(d, G->file, s) == own)
+                G->model.materials[s].shader = on ? d->ownAtlases[own].shader : d->modelFiles[G->file].model.materials[s].shader;
+        }
+    }
+}
+
+// Every lazy material and own atlas of d bound (on) or waiting again (RtWarmUp)
+static void RtBindAll(SceneData *d, bool on)
+{
+    for (int m = 0; m < d->materialCount; m++) RtBind(d, m, -1, on);
+    for (int a = 0; a < d->ownAtlasCount; a++) RtBind(d, -1, a, on);
+}
+// #endregion
 
 // The paint keys (docs/painting.md 4.4): 6 per painted box (its faces +x -x +y -y +z -z), one per slot
 // of a painted model instance, key 0 for "no paint"; and the table of rectangles. A scene built
@@ -12796,6 +13042,13 @@ static bool PaintKeys(SceneData *d, const SceneData *old, const int *boxFrom, co
         const PaintDef *e = &d->paints[i];
         if (e->active) (e->kind == PAINT_BOX ? d->boxPaintKey : e->kind == PAINT_SHAPE ? d->shapePaintKey : d->modelPaintKey)[e->object] = -1;
     }
+    // (runtime paint: every box and shape of a paintable material, every instance of a paintable file)
+    for (int b = 0; d->rtPaint && b < d->boxCount; b++)
+        if (d->matDefs[d->boxRefs[b].material].painted && PaintRuntimeOf(d, d->boxRefs[b].material)) d->boxPaintKey[b] = -1;
+    for (int i = 0; d->rtPaint && i < d->shapeCount; i++)
+        if (d->matDefs[d->shapes[i].ref.material].painted && PaintRuntimeOf(d, d->shapes[i].ref.material)) d->shapePaintKey[i] = -1;
+    for (int i = 0; d->rtPaint && d->filePaint && i < d->modelCount; i++)
+        if (d->filePaint[d->models[i].file].painted) d->modelPaintKey[i] = -1;
     int next = old && old->paintKeyCount > 1 ? old->paintKeyCount : 1;
     for (int b = 0; b < d->boxCount; b++) {
         if (d->boxPaintKey[b] >= 0) continue;
@@ -12969,15 +13222,32 @@ static bool BuildPaintMeshes(SceneData *d, int file)
     return true;
 }
 
+// Another set's paint meshes taken for each painted model file of d that has them from the same unwrap
+// (the sets of a map share its model files)
+static void PaintMeshesShare(SceneData *d, const SceneData *o)
+{
+    for (int f = 0; d->filePaint && o->filePaint && f < d->modelFileCount && f < o->modelFileCount; f++) {
+        FilePaint *FP = &d->filePaint[f];
+        const FilePaint *OP = &o->filePaint[f];
+        if (!FP->painted || FP->meshes || !OP->meshes || OP->hasUnwrap != FP->hasUnwrap ||
+            OP->meshesGen != (FP->hasUnwrap ? FP->unwrapGen : ~0u)) continue;
+        FP->meshes = OP->meshes;
+        FP->meshCount = OP->meshCount;
+        FP->meshesGen = OP->meshesGen;
+        FP->meshesShared = true;
+    }
+}
+
 static void FreePaintMeshes(SceneData *d)
 {
     for (int f = 0; d->filePaint && f < d->modelFileCount; f++) {
         FilePaint *FP = &d->filePaint[f];
-        for (int i = 0; FP->meshes && i < FP->meshCount; i++)
+        for (int i = 0; FP->meshes && !FP->meshesShared && i < FP->meshCount; i++)
             if (FP->meshes[i].vertexCapacity > 0) R3D_UnloadMesh(FP->meshes[i]);
-        free(FP->meshes);
+        if (!FP->meshesShared) free(FP->meshes);
         FP->meshes = NULL;
         FP->meshCount = 0;
+        FP->meshesShared = false;
     }
 }
 
@@ -13005,27 +13275,36 @@ static bool BuildMaterialShader(SceneData *d, int i)
     MatDef *D = &d->matDefs[i];
     R3D_Material *m = &M->material;
     m->shader = NULL;
+    D->rtPlain = NULL;
+    D->rtLazy = D->rtWait = false;
     // A painted material draws with the paint version of its shader (or of the empty one)
     if (D->painted && !BuildPaintedShader(d, i)) return false;
-    if (D->painted) return true;
-    if (M->shader) {
-        // One compiled shader per file (a compile is ~2 ms, and the first frame compiles each
-        // shader's variants again); the materials' aliases are created in material order, so
-        // R3D's draw sort, which orders shaders by creation, sees the same order as with one
-        // compiled shader per material
-        ShaderFile *f = GetShaderFile(d, M, D);
-        if (f) m->shader = R3D_LoadSurfaceShaderAlias(f->shader);
-        if (f && !m->shader) ErrSet("%s:%d: out of memory", SrcName(d, D->shaderFile), D->shaderLine);
-        if (!m->shader) return false;
-        ShaderSortKey(m->shader, (unsigned int)i + 1);
-        for (int u = 0; u < D->uniformCount; u++)
-            R3D_SetSurfaceShaderUniform(m->shader, D->uniforms[u].name, D->uniforms[u].v);
-        for (int s = 0; s < D->samplerCount; s++) {
-            Texture2D tex = GetTexture(d, D->samplers[s].path, true, D->samplers[s].data, D->wrap, TEX_TRILINEAR,
-                                       D->samplers[s].file, D->samplers[s].line);
-            if (!tex.id) return false;
-            R3D_SetSurfaceShaderSampler(m->shader, D->samplers[s].name, tex);
-        }
+    if (D->painted) return !RtLazyMaterial(d, i) || RtBuildPlain(d, i);
+    return !M->shader || ShaderAliasOf(d, i, &m->shader);
+}
+
+// Material i's alias of its own shader (M->shader set), with its uniforms and samplers, into *out
+// (made: freed with the material even on failure). On failure the last error says why.
+static bool ShaderAliasOf(SceneData *d, int i, R3D_SurfaceShader **out)
+{
+    MS_Material *M = &d->materials[i];
+    MatDef *D = &d->matDefs[i];
+    // One compiled shader per file (a compile is ~2 ms, and the first frame compiles each
+    // shader's variants again); the materials' aliases are created in material order, so
+    // R3D's draw sort, which orders shaders by creation, sees the same order as with one
+    // compiled shader per material
+    ShaderFile *f = GetShaderFile(d, M, D);
+    if (f) *out = R3D_LoadSurfaceShaderAlias(f->shader);
+    if (f && !*out) ErrSet("%s:%d: out of memory", SrcName(d, D->shaderFile), D->shaderLine);
+    if (!*out) return false;
+    ShaderSortKey(*out, (unsigned int)i + 1);
+    for (int u = 0; u < D->uniformCount; u++)
+        R3D_SetSurfaceShaderUniform(*out, D->uniforms[u].name, D->uniforms[u].v);
+    for (int s = 0; s < D->samplerCount; s++) {
+        Texture2D tex = GetTexture(d, D->samplers[s].path, true, D->samplers[s].data, D->wrap, TEX_TRILINEAR,
+                                   D->samplers[s].file, D->samplers[s].line);
+        if (!tex.id) return false;
+        R3D_SetSurfaceShaderSampler(*out, D->samplers[s].name, tex);
     }
     return true;
 }
@@ -13306,8 +13585,9 @@ static bool UploadGpu(SceneData *d)
             d->lightShadow[i] = LoadLightShadow(&d->lights[i], shadowSizes ? shadowSizes[i] : 0);
     }
     free(shadowSizes);
+    if (d->borrow) PaintMeshesShare(d, d->borrow);      // (a variation's set: the first set's, where the same)
     for (int f = 0; d->filePaint && f < d->modelFileCount; f++)
-        if (d->filePaint[f].painted && !BuildPaintMeshes(d, f)) {
+        if (d->filePaint[f].painted && !d->filePaint[f].meshes && !BuildPaintMeshes(d, f)) {
             ErrSet("%s: out of memory (paint meshes)", d->path);
             FreeGpu(d);
             return false;
@@ -14210,6 +14490,7 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const 
     d->shaderDefinesFile = opt->shaderDefinesFile;
 #endif
     double t0 = GetTime();
+    d->rtPaint = opt->runtimePaint;
     PaintPrepare(d);
     if (gpu) {
         d->gpu = true;                  // (so FreeData unloads what LoadModelFiles loaded)
@@ -14227,7 +14508,7 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const 
         ErrSet("%s: out of memory", d->path);
         ok = false;
     }
-    if (ok && d->paintCount > 0) PaintResolve(d);
+    if (ok) PaintAfterEntities(d);
     if (ok && gpu && !d->base) ok = UploadGpu(d);      // (a set built from another: SetUpload)
 #ifdef MONOLITH_EDITOR
     if (ok) PaintPublish(d);
@@ -14343,6 +14624,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     if (p->pv) MS_EditPreviewEnd(s);    // (puts the old scene back together before it goes)
     FreeProvided(p);                    // (the files are the truth again; the editor provides anew)
 #endif
+    RtClear(p);                         // (runtime paint goes with the scene data it was made for)
     SceneData *old = p->d;
     VarSets prev = p->vs;               // (a map with variations: its sets go with it)
     p->vs = (VarSets){ 0 };
@@ -14366,6 +14648,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
         TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
     }
     if (p->gpu) LogLoadTimes(d, old != NULL, (GetTime() - tLoad) * 1000.0);
+    if (p->gpu && d->rtPaint) RtWarmUp(s);
     if (d->var.count > 0 && p->opt.variationBuild == MS_VARIATIONS_PREBUILD) {
         VarPrebuild(s);
         VarWarmUp(s);
@@ -14458,6 +14741,7 @@ void MS_Unload(MS_Scene *s)
     if (!s) return;
     MS_Private *p = s->priv;
     if (p) {
+        RtFree(p);                      // (its textures are runtime paint's; the scene's go with it)
 #ifdef MONOLITH_EDITOR
         if (p->pv) MS_EditPreviewEnd(s);
         ClipFree(p);
@@ -15816,7 +16100,8 @@ static bool UnitsGpu(SceneData *d, int first)
         if (o.kind == MS_OBJ_BOX) {
             bl[nb++] = o.index;
             int m = d->boxRefs[o.index].material;
-            if (!u->warnedPaint && m >= 0 && d->matDefs[m].painted && d->boxPaintKey && d->boxPaintKey[o.index]) {
+            if (!u->warnedPaint && m >= 0 && d->matDefs[m].painted && d->boxPaintKey && d->boxPaintKey[o.index] &&
+                BoxHasPaintEntry(d, o.index)) {
                 u->warnedPaint = true;
                 TraceLog(LOG_WARNING, "monolith_scene: %s:%d: paint on a box of a movable object is not drawn (its box is drawn "
                          "as a plain cube while it can move)", SrcName(d, d->boxRefs[o.index].file), d->boxRefs[o.index].line);
@@ -16283,11 +16568,14 @@ static bool MatShadowSame(const SceneData *a, int i, const SceneData *b, int j)
     const MatDef *x = &a->matDefs[i], *y = &b->matDefs[j];
     if (a->materials[i].noShadow != b->materials[j].noShadow || p->transparencyMode != q->transparencyMode ||
         p->cullMode != q->cullMode || p->billboardMode != q->billboardMode || p->alphaCutoff != q->alphaCutoff ||
-        p->albedo.color.a != q->albedo.color.a || !p->shader != !q->shader || x->instanced != y->instanced)
+        p->albedo.color.a != q->albedo.color.a || !a->materials[i].shader != !b->materials[j].shader ||
+        x->instanced != y->instanced)
         return false;
     if ((p->alphaCutoff > 0.0f || p->transparencyMode != R3D_TRANSPARENCY_OPAQUE) && p->albedo.texture.id != q->albedo.texture.id)
         return false;
-    if (!p->shader) return true;
+    // (the map's surface shader decides: a material without one may still draw with the paint stage's
+    // alias, which casts the same shadow: the stage is left out of the depth variants)
+    if (!a->materials[i].shader) return true;
     // (a shader may discard by any of its inputs)
     const char *sa = a->materials[i].shader, *sb = b->materials[j].shader;
     if (!sa || !sb || strcmp(sa, sb) != 0 || x->uniformCount != y->uniformCount || x->samplerCount != y->samplerCount ||
@@ -16320,7 +16608,7 @@ static unsigned long long MatSwapKey(const SceneData *d, int m)
     if (m < 0 || m >= d->materialCount) return ~0ull;
     const MatDef *D = &d->matDefs[m];
     const R3D_Material *M = &d->materials[m].material;
-    unsigned char k[8] = { D->merge, D->occluder, D->hasFaces, D->instanced, d->materials[m].noShadow, M->shader != NULL,
+    unsigned char k[8] = { D->merge, D->occluder, D->hasFaces, D->instanced, d->materials[m].noShadow, d->materials[m].shader != NULL,
                            (unsigned char)M->transparencyMode, (unsigned char)M->cullMode };
     unsigned long long h = Fnv1a64Update(FNV_OFFSET, k, sizeof(k));
     if (D->hasFaces) h = Fnv1a64Update(h, D->uvFaces, 6);
@@ -16469,7 +16757,7 @@ static void LiveRetire(MS_Private *p, SceneData *old)
         old->faceCubes[c].mesh = (R3D_Mesh){ 0 };
     }
     for (int f = 0; old->filePaint && f < old->modelFileCount; f++)
-        for (int i = 0; old->filePaint[f].meshes && i < old->filePaint[f].meshCount; i++) {
+        for (int i = 0; old->filePaint[f].meshes && !old->filePaint[f].meshesShared && i < old->filePaint[f].meshCount; i++) {
             R3D_Mesh *m = &old->filePaint[f].meshes[i];
             if (m->vertexCapacity <= 0) continue;
             R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
@@ -16945,6 +17233,204 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
 
 // #endregion
 
+// ======================================================================================
+// #region Surface picking (docs/painting.md 6): where on a surface a ray hits, and its paint coordinate
+// ======================================================================================
+
+static bool RaycastModelTri(const MS_Scene *s, int mi, Vector3 origin, Vector3 dir, float maxDist, MS_Hit *hit, int *tri,
+                            Vector3 *bary);
+
+// A face UV (0..1) in its cell of the layout, as the GPU interpolates it between the cube's corners:
+// their UVs as FaceLayoutData writes them (half floats, R3D's vertex format), then linear
+static Vector2 FaceCellUv(const unsigned char cells[6], int f, Vector2 fu)
+{
+    Rectangle r = FaceCellRect(cells, f, true);
+    uint16_t h0[2], h1[2];
+    R3D_PackTexCoord(h0, (Vector2){ r.x + 0.0f * r.width, r.y + 0.0f * r.height });
+    R3D_PackTexCoord(h1, (Vector2){ r.x + 1.0f * r.width, r.y + 1.0f * r.height });
+    Vector2 c0 = R3D_UnpackTexCoord(h0), c1 = R3D_UnpackTexCoord(h1);
+    return (Vector2){ c0.x + fu.x * (c1.x - c0.x), c0.y + fu.y * (c1.y - c0.y) };
+}
+
+// The mesh of the file whose triangles (in file order) hold triangle `src`
+static int MeshOfTriangle(const ModelPick *mp, int src)
+{
+    int lo = 0, hi = mp->meshCount - 1;
+    while (lo < hi) {               // the last mesh whose first triangle is <= src
+        int mid = (lo + hi + 1) / 2;
+        if (mp->meshTri[mid] <= src) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+// The active paint entry of a box face (face >= 0) or a model slot in `material`'s atlas (-1: the
+// slot's own material), -1 for none (a linear search: entries are few)
+static int PaintEntryOf(const SceneData *d, int kind, int object, int material, int face, int slot)
+{
+    for (int i = 0; i < d->paintCount; i++) {
+        const PaintDef *e = &d->paints[i];
+        if (e->active && e->kind == kind && e->object == object && e->material == material &&
+            (kind != PAINT_MODEL ? face >= 0 && (e->faces >> face & 1) : e->slot == slot)) return i;
+    }
+    return -1;
+}
+
+// A box hit: its face in its own frame, where on the face, the cell (uv_faces), the material's
+// uv_scale / uv_offset
+static void SurfaceOfBox(const SceneData *d, MS_SurfaceHit *out)
+{
+    int b = out->hit.obj.index;
+    const MS_TurnedBox *T = TurnedOf(d, b);
+    Vector3 local, nrm;
+    if (T) {
+        Vector3 rel = Vector3Subtract(out->hit.point, T->center);
+        float l[3], n[3];
+        for (int a = 0; a < 3; a++) {
+            float size = ((const float *)&T->size)[a];
+            l[a] = size > 0.0f ? Vector3DotProduct(rel, T->axis[a]) / size : 0.0f;
+            n[a] = Vector3DotProduct(out->hit.normal, T->axis[a]);
+        }
+        local = (Vector3){ l[0], l[1], l[2] };
+        nrm = (Vector3){ n[0], n[1], n[2] };
+    } else {
+        const BoundingBox *B = &d->boxes[b];
+        Vector3 c = Vector3Scale(Vector3Add(B->min, B->max), 0.5f), size = Vector3Subtract(B->max, B->min);
+        Vector3 rel = Vector3Subtract(out->hit.point, c);
+        local = (Vector3){ size.x > 0.0f ? rel.x / size.x : 0.0f, size.y > 0.0f ? rel.y / size.y : 0.0f,
+                           size.z > 0.0f ? rel.z / size.z : 0.0f };
+        nrm = out->hit.normal;
+    }
+    int m = d->boxRefs[b].material;
+    out->material = m;
+    out->face = FaceOfNormal(nrm);
+    Vector2 fu = CubeFaceUv(out->face, local);
+    fu.x = fu.x < 0.0f ? 0.0f : fu.x > 1.0f ? 1.0f : fu.x;
+    fu.y = fu.y < 0.0f ? 0.0f : fu.y > 1.0f ? 1.0f : fu.y;
+    out->faceUv = fu;
+    out->paintUv = fu;          // (the face corner UVs of the paint keys: CubeFaceUv's mapping)
+    out->paintEntry = PaintEntryOf(d, PAINT_BOX, b, m, out->face, -1);
+    // On a paint grid (docs/painting.md 17.6): the hit in texels from the face's first cell, as the
+    // paint table maps the face (PaintKeys), and the cells the face covers
+    out->paintGrid = PaintGridOf(d, m);
+    if (out->paintGrid > 0.0f) {
+        GridSpan su = BoxFaceSpan(d, b, out->face, false, out->paintGrid), sv = BoxFaceSpan(d, b, out->face, true, out->paintGrid);
+        out->paintTexel = (Vector2){ (float)(su.frac + fu.x * (su.end - su.frac)), (float)(sv.frac + fu.y * (sv.end - sv.frac)) };
+        out->paintCellsW = su.cells;
+        out->paintCellsH = sv.cells;
+    } else if (out->paintEntry >= 0) {
+        const PaintDef *e = &d->paints[out->paintEntry];
+        out->paintTexel = (Vector2){ fu.x * (float)e->w, fu.y * (float)e->h };
+    }
+    Vector2 uv = fu;
+    if (m >= 0 && m < d->materialCount) {
+        const MatDef *D = &d->matDefs[m];
+        const R3D_Material *M = &d->materials[m].material;
+        if (D->hasFaces) uv = FaceCellUv(D->uvFaces, out->face, fu);
+        uv = (Vector2){ M->uvOffset.x + uv.x * M->uvScale.x, M->uvOffset.y + uv.y * M->uvScale.y };
+    }
+    out->uv = uv;
+}
+
+// A model hit: the triangle the BVH hit, its mesh, slot and texture coordinates, the slot's material
+static void SurfaceOfModel(const MS_Scene *s, Vector3 origin, Vector3 dir, float maxDist, MS_SurfaceHit *out)
+{
+    const SceneData *d = s->priv->d;
+    int mi = out->hit.obj.index;
+    const MS_ModelInstance *M = &d->models[mi];
+    const ModelPick *mp = &d->modelPick[M->file];
+    const R3D_Model *model = &d->modelFiles[M->file].model;
+    MS_Hit h;
+    int tri = -1;
+    Vector3 bary = { 0 };
+    // (the same ray and the model's nearest triangle: MS_Raycast took this model's)
+    if (!RaycastModelTri(s, mi, origin, dir, maxDist, &h, &tri, &bary) || tri < 0 || !mp->triSrc) return;
+    int src = (int)mp->triSrc[tri];
+    out->mesh = MeshOfTriangle(mp, src);
+    out->triangle = src - mp->meshTri[out->mesh];
+    out->bary = bary;
+    out->slot = model->meshMaterials && out->mesh < model->meshCount ? model->meshMaterials[out->mesh] : 0;
+    Vector2 tc = { 0 };
+    if (mp->uv) {
+        const unsigned int *v = &mp->tri[3 * tri];
+        Vector2 a = mp->uv[v[0]], b = mp->uv[v[1]], c = mp->uv[v[2]];
+        tc = (Vector2){ bary.x * a.x + bary.y * b.x + bary.z * c.x, bary.x * a.y + bary.y * b.y + bary.z * c.y };
+    }
+    out->faceUv = tc;
+    int m = out->slot >= 0 ? SlotMaterial(d, M, out->slot) : -1;
+    out->material = m;
+    // The paint coordinate: the triangle's paint UVs (own, as the paint mesh stores them, or the
+    // unwrap's) at the hit; -1 -1 while the slot needs an unwrap
+    int kind = d->filePaint ? FileUvKind(s->priv->d, M->file, out->slot) : PUV_NEEDS_UNWRAP;
+    Vector2 q[3] = { { 0 } };
+    bool any = false;
+    if (kind == PUV_OWN && mp->uv) {
+        const unsigned int *v = &mp->tri[3 * tri];
+        for (int c = 0; c < 3; c++) q[c] = Unorm16Uv(mp->uv[v[c]]);
+        any = true;
+    } else if (kind == PUV_UNWRAP && out->mesh < d->filePaint[M->file].unwrap.meshCount) {
+        const UnwrapMesh *U = &d->filePaint[M->file].unwrap.meshes[out->mesh];
+        for (int c = 0; c < 3 && 3 * out->triangle + c < U->indexCount; c++) {
+            unsigned int u = U->indices[3 * out->triangle + c];
+            q[c] = (Vector2){ U->uv[2 * u] / 65535.0f, U->uv[2 * u + 1] / 65535.0f };
+        }
+        any = true;
+    }
+    if (any)
+        out->paintUv = (Vector2){ bary.x * q[0].x + bary.y * q[1].x + bary.z * q[2].x,
+                                  bary.x * q[0].y + bary.y * q[1].y + bary.z * q[2].y };
+    out->paintEntry = PaintEntryOf(d, PAINT_MODEL, mi, m, -1, out->slot);
+    out->paintGrid = PaintGridOf(d, m);
+    if (any && out->paintEntry >= 0) {
+        const PaintDef *e = &d->paints[out->paintEntry];
+        out->paintTexel = (Vector2){ out->paintUv.x * (float)e->w, out->paintUv.y * (float)e->h };
+    }
+    // The uv_scale / uv_offset the slot is drawn with: the override's, else the file's own material's
+    const R3D_Material *R = m >= 0 ? &d->materials[m].material
+                          : out->slot >= 0 && out->slot < model->materialCount && model->materials ? &model->materials[out->slot]
+                          : NULL;
+    out->uv = R ? (Vector2){ R->uvOffset.x + tc.x * R->uvScale.x, R->uvOffset.y + tc.y * R->uvScale.y } : tc;
+}
+
+// A shape hit: the part as the face, where in the part (its part UV), its paint entry, the material's
+// uv_scale / uv_offset over the part UV (the texture coordinate)
+static void SurfaceOfShape(const SceneData *d, Vector3 origin, Vector3 dir, MS_SurfaceHit *out)
+{
+    const MS_Shape *S = &d->shapes[out->hit.obj.index];
+    ShapeHit h;
+    if (!ShapeRaycast(S, origin, dir, out->hit.dist * 1.0001f + 1e-6f, &h)) return;
+    int m = S->ref.material;
+    out->material = m;
+    out->face = h.part;
+    out->faceUv = h.uv;
+    out->paintUv = h.paintUv;
+    out->bary = h.bary;
+    out->paintEntry = PaintEntryOf(d, PAINT_SHAPE, out->hit.obj.index, m, h.part, -1);
+    out->paintGrid = PaintGridOf(d, m);
+    if (out->paintEntry >= 0) {
+        const PaintDef *e = &d->paints[out->paintEntry];
+        out->paintTexel = (Vector2){ h.paintUv.x * (float)e->w, h.paintUv.y * (float)e->h };
+    }
+    const R3D_Material *M = &d->materials[m].material;
+    out->uv = (Vector2){ M->uvOffset.x + h.uv.x * M->uvScale.x, M->uvOffset.y + h.uv.y * M->uvScale.y };
+}
+
+bool MS_RaycastSurface(const MS_Scene *s, Vector3 origin, Vector3 dir, float maxDist, MS_SurfaceHit *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->hit = MS_Raycast(s, origin, dir, maxDist);
+    out->material = out->face = out->slot = out->mesh = out->triangle = -1;
+    out->paintUv = (Vector2){ -1.0f, -1.0f };     // (no paint coordinate: SurfaceOf* fill it)
+    out->paintEntry = -1;
+    const SceneData *d = s->priv->d;
+    if (out->hit.obj.kind == MS_OBJ_BOX) SurfaceOfBox(d, out);
+    else if (out->hit.obj.kind == MS_OBJ_MODEL) SurfaceOfModel(s, origin, dir, maxDist, out);
+    else if (out->hit.obj.kind == MS_OBJ_SHAPE) SurfaceOfShape(d, origin, dir, out);
+    return out->hit.obj.kind != MS_OBJ_NONE;
+}
+
+// #endregion
+
 #ifdef MONOLITH_EDITOR
 // ======================================================================================
 // #region Live edits (editor; docs/live-editing.md)
@@ -16976,7 +17462,7 @@ static void LiveRelease(SceneData *x, bool isNew, const SceneData *d, const Live
     for (int m = 0; B->instFrom && x->inst && m < x->materialCount; m++)
         if (B->instFrom[m]) x->inst[m] = (R3D_InstanceBuffer){ 0 };
     if (B->materials) {
-        for (int i = 0; i < x->materialCount; i++) x->materials[i].material.shader = NULL;
+        for (int i = 0; i < x->materialCount; i++) x->materials[i].material.shader = x->matDefs[i].rtPlain = NULL;
         // (the shader file list: d has its own copy of the array, the shaders are old's)
         free(x->shaderFiles);
         x->shaderFiles = NULL;
@@ -17066,6 +17552,16 @@ static bool LiveFaceCubes(SceneData *old, SceneData *d, LiveBorrow *B)
     return true;
 }
 
+// A live edit's material i that keeps old's shader aliases: its alias of its own shader too (runtime
+// paint: bound on first paint), lazy while d has no active entry for it either
+static void LiveTakePlain(const SceneData *old, SceneData *d, int i)
+{
+    const MatDef *O = &old->matDefs[i];
+    MatDef *D = &d->matDefs[i];
+    D->rtPlain = O->rtPlain;
+    D->rtLazy = D->rtWait = O->rtLazy && !RtHasEntry(d, i, -1);
+}
+
 // After a failed edit that took old's material GPU state: what d added to it is freed (the
 // shader aliases of its new materials, the shader files and textures it loaded), and the texture
 // list, which may have moved while it grew, goes back to old
@@ -17078,6 +17574,11 @@ static void LiveMaterialsBack(SceneData *old, SceneData *d, const LiveBorrow *B)
         if (fresh && sh) {
             R3D_UnloadSurfaceShader(sh);
             d->materials[i].material.shader = NULL;
+        }
+        R3D_SurfaceShader *plain = d->matDefs[i].rtPlain;      // (runtime paint: bound on first paint)
+        if (plain && (i >= old->materialCount || plain != old->matDefs[i].rtPlain)) {
+            R3D_UnloadSurfaceShader(plain);
+            d->matDefs[i].rtPlain = NULL;
         }
     }
     // Shaders d compiled: whole files it added, and versions of old's files old hadn't compiled
@@ -17157,6 +17658,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     const char *text = count > 0 && files ? files[0].text : NULL;
     int size = count > 0 && files ? files[0].size : -1;
     MS_Private *p = s->priv;
+    RtClear(p);                         // (a live edit clears runtime paint, before anything is built from old)
     SceneData *old = p->d;
     MS_EditStats st = { 0 };
     LiveStats ls = { 0 };
@@ -17183,6 +17685,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         d->mtime = old->mtime;
         d->shaderDefines = p->opt.shaderDefines;
         d->shaderDefinesFile = p->opt.shaderDefinesFile;
+        d->rtPaint = p->opt.runtimePaint;
         st.parseMs = d->times.parse = (GetTime() - t0) * 1000.0;
     }
     // A map with variations: the records of the scene's variation (0 when the text lost it)
@@ -17198,7 +17701,8 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     // are built again and everything else is kept (LiveMaterialPlan). A map with variations (before or
     // after the edit) is uploaded in full: the live path keeps no variation's pieces yet.
     unsigned char *matRebuild = NULL;
-    bool full = !old->gpu || old->compiled || old->var.count > 0 || (d && d->var.count > 0);
+    // (runtime paint: every surface is keyed and an edit clears the paint: uploaded in full too)
+    bool full = !old->gpu || old->compiled || old->var.count > 0 || (d && d->var.count > 0) || (d && d->rtPaint);
     if (ok && !full && (old->lookHash != d->lookHash || old->materialCount != d->materialCount))
         full = !LiveMaterialPlan(old, d, &matRebuild);
     st.full = full;
@@ -17241,7 +17745,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
             ErrSet("%s: out of memory", d->path);
             ok = false;
         }
-        if (ok && d->paintCount > 0) PaintResolve(d);
+        if (ok) PaintAfterEntities(d);
         st.entitiesMs = (GetTime() - te) * 1000.0;
     }
 
@@ -17351,6 +17855,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
             // order, so its shader alias comes after old's, as in a load)
             for (int i = 0; ok && i < d->materialCount; i++) {
                 int how = matRebuild ? matRebuild[i] : 0;
+                if (i < old->materialCount && !(how & (PLAN_NEW | PLAN_PAINT))) LiveTakePlain(old, d, i);
                 if (how == 0) {
                     d->materials[i].material = old->materials[i].material;
                     d->matDefs[i].merge = old->matDefs[i].merge;
@@ -17454,6 +17959,8 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         for (int i = 0; matRebuild && B.materials && i < old->materialCount; i++) {
             R3D_SurfaceShader *sh = old->materials[i].material.shader;
             if ((matRebuild[i] & PLAN_PAINT) && sh && sh != d->materials[i].material.shader) R3D_UnloadSurfaceShader(sh);
+            sh = old->matDefs[i].rtPlain;
+            if ((matRebuild[i] & PLAN_PAINT) && sh && sh != d->matDefs[i].rtPlain) R3D_UnloadSurfaceShader(sh);
         }
         LiveRelease(old, false, d, &B);
         LiveRetire(p, old);
@@ -17988,200 +18495,8 @@ void MS_SetDrawFilter(MS_Scene *s, const bool *hidden, int count)
 // #endregion
 
 // ======================================================================================
-// #region Painting (docs/painting.md): surface picking, face layouts, textures
+// #region Painting (docs/painting.md): slot triangles, textures, entries, atlases, unwraps
 // ======================================================================================
-
-static bool RaycastModelTri(const MS_Scene *s, int mi, Vector3 origin, Vector3 dir, float maxDist, MS_Hit *hit, int *tri,
-                            Vector3 *bary);
-
-// A face UV (0..1) in its cell of the layout, as the GPU interpolates it between the cube's corners:
-// their UVs as FaceLayoutData writes them (half floats, R3D's vertex format), then linear
-static Vector2 FaceCellUv(const unsigned char cells[6], int f, Vector2 fu)
-{
-    Rectangle r = FaceCellRect(cells, f, true);
-    uint16_t h0[2], h1[2];
-    R3D_PackTexCoord(h0, (Vector2){ r.x + 0.0f * r.width, r.y + 0.0f * r.height });
-    R3D_PackTexCoord(h1, (Vector2){ r.x + 1.0f * r.width, r.y + 1.0f * r.height });
-    Vector2 c0 = R3D_UnpackTexCoord(h0), c1 = R3D_UnpackTexCoord(h1);
-    return (Vector2){ c0.x + fu.x * (c1.x - c0.x), c0.y + fu.y * (c1.y - c0.y) };
-}
-
-// The mesh of the file whose triangles (in file order) hold triangle `src`
-static int MeshOfTriangle(const ModelPick *mp, int src)
-{
-    int lo = 0, hi = mp->meshCount - 1;
-    while (lo < hi) {               // the last mesh whose first triangle is <= src
-        int mid = (lo + hi + 1) / 2;
-        if (mp->meshTri[mid] <= src) lo = mid;
-        else hi = mid - 1;
-    }
-    return lo;
-}
-
-// The active paint entry of a box face (face >= 0) or a model slot in `material`'s atlas (-1: the
-// slot's own material), -1 for none (a linear search: entries are few)
-static int PaintEntryOf(const SceneData *d, int kind, int object, int material, int face, int slot)
-{
-    for (int i = 0; i < d->paintCount; i++) {
-        const PaintDef *e = &d->paints[i];
-        if (e->active && e->kind == kind && e->object == object && e->material == material &&
-            (kind != PAINT_MODEL ? face >= 0 && (e->faces >> face & 1) : e->slot == slot)) return i;
-    }
-    return -1;
-}
-
-// A box hit: its face in its own frame, where on the face, the cell (uv_faces), the material's
-// uv_scale / uv_offset
-static void SurfaceOfBox(const SceneData *d, MS_SurfaceHit *out)
-{
-    int b = out->hit.obj.index;
-    const MS_TurnedBox *T = TurnedOf(d, b);
-    Vector3 local, nrm;
-    if (T) {
-        Vector3 rel = Vector3Subtract(out->hit.point, T->center);
-        float l[3], n[3];
-        for (int a = 0; a < 3; a++) {
-            float size = ((const float *)&T->size)[a];
-            l[a] = size > 0.0f ? Vector3DotProduct(rel, T->axis[a]) / size : 0.0f;
-            n[a] = Vector3DotProduct(out->hit.normal, T->axis[a]);
-        }
-        local = (Vector3){ l[0], l[1], l[2] };
-        nrm = (Vector3){ n[0], n[1], n[2] };
-    } else {
-        const BoundingBox *B = &d->boxes[b];
-        Vector3 c = Vector3Scale(Vector3Add(B->min, B->max), 0.5f), size = Vector3Subtract(B->max, B->min);
-        Vector3 rel = Vector3Subtract(out->hit.point, c);
-        local = (Vector3){ size.x > 0.0f ? rel.x / size.x : 0.0f, size.y > 0.0f ? rel.y / size.y : 0.0f,
-                           size.z > 0.0f ? rel.z / size.z : 0.0f };
-        nrm = out->hit.normal;
-    }
-    int m = d->boxRefs[b].material;
-    out->material = m;
-    out->face = FaceOfNormal(nrm);
-    Vector2 fu = CubeFaceUv(out->face, local);
-    fu.x = fu.x < 0.0f ? 0.0f : fu.x > 1.0f ? 1.0f : fu.x;
-    fu.y = fu.y < 0.0f ? 0.0f : fu.y > 1.0f ? 1.0f : fu.y;
-    out->faceUv = fu;
-    out->paintUv = fu;          // (the face corner UVs of the paint keys: CubeFaceUv's mapping)
-    out->paintEntry = PaintEntryOf(d, PAINT_BOX, b, m, out->face, -1);
-    // On a paint grid (docs/painting.md 17.6): the hit in texels from the face's first cell, as the
-    // paint table maps the face (PaintKeys), and the cells the face covers
-    out->paintGrid = PaintGridOf(d, m);
-    if (out->paintGrid > 0.0f) {
-        GridSpan su = BoxFaceSpan(d, b, out->face, false, out->paintGrid), sv = BoxFaceSpan(d, b, out->face, true, out->paintGrid);
-        out->paintTexel = (Vector2){ (float)(su.frac + fu.x * (su.end - su.frac)), (float)(sv.frac + fu.y * (sv.end - sv.frac)) };
-        out->paintCellsW = su.cells;
-        out->paintCellsH = sv.cells;
-    } else if (out->paintEntry >= 0) {
-        const PaintDef *e = &d->paints[out->paintEntry];
-        out->paintTexel = (Vector2){ fu.x * (float)e->w, fu.y * (float)e->h };
-    }
-    Vector2 uv = fu;
-    if (m >= 0 && m < d->materialCount) {
-        const MatDef *D = &d->matDefs[m];
-        const R3D_Material *M = &d->materials[m].material;
-        if (D->hasFaces) uv = FaceCellUv(D->uvFaces, out->face, fu);
-        uv = (Vector2){ M->uvOffset.x + uv.x * M->uvScale.x, M->uvOffset.y + uv.y * M->uvScale.y };
-    }
-    out->uv = uv;
-}
-
-// A model hit: the triangle the BVH hit, its mesh, slot and texture coordinates, the slot's material
-static void SurfaceOfModel(const MS_Scene *s, Vector3 origin, Vector3 dir, float maxDist, MS_SurfaceHit *out)
-{
-    const SceneData *d = s->priv->d;
-    int mi = out->hit.obj.index;
-    const MS_ModelInstance *M = &d->models[mi];
-    const ModelPick *mp = &d->modelPick[M->file];
-    const R3D_Model *model = &d->modelFiles[M->file].model;
-    MS_Hit h;
-    int tri = -1;
-    Vector3 bary = { 0 };
-    // (the same ray and the model's nearest triangle: MS_Raycast took this model's)
-    if (!RaycastModelTri(s, mi, origin, dir, maxDist, &h, &tri, &bary) || tri < 0 || !mp->triSrc) return;
-    int src = (int)mp->triSrc[tri];
-    out->mesh = MeshOfTriangle(mp, src);
-    out->triangle = src - mp->meshTri[out->mesh];
-    out->bary = bary;
-    out->slot = model->meshMaterials && out->mesh < model->meshCount ? model->meshMaterials[out->mesh] : 0;
-    Vector2 tc = { 0 };
-    if (mp->uv) {
-        const unsigned int *v = &mp->tri[3 * tri];
-        Vector2 a = mp->uv[v[0]], b = mp->uv[v[1]], c = mp->uv[v[2]];
-        tc = (Vector2){ bary.x * a.x + bary.y * b.x + bary.z * c.x, bary.x * a.y + bary.y * b.y + bary.z * c.y };
-    }
-    out->faceUv = tc;
-    int m = out->slot >= 0 ? SlotMaterial(d, M, out->slot) : -1;
-    out->material = m;
-    // The paint coordinate: the triangle's paint UVs (own, as the paint mesh stores them, or the
-    // unwrap's) at the hit; -1 -1 while the slot needs an unwrap
-    int kind = d->filePaint ? FileUvKind(s->priv->d, M->file, out->slot) : PUV_NEEDS_UNWRAP;
-    Vector2 q[3] = { { 0 } };
-    bool any = false;
-    if (kind == PUV_OWN && mp->uv) {
-        const unsigned int *v = &mp->tri[3 * tri];
-        for (int c = 0; c < 3; c++) q[c] = Unorm16Uv(mp->uv[v[c]]);
-        any = true;
-    } else if (kind == PUV_UNWRAP && out->mesh < d->filePaint[M->file].unwrap.meshCount) {
-        const UnwrapMesh *U = &d->filePaint[M->file].unwrap.meshes[out->mesh];
-        for (int c = 0; c < 3 && 3 * out->triangle + c < U->indexCount; c++) {
-            unsigned int u = U->indices[3 * out->triangle + c];
-            q[c] = (Vector2){ U->uv[2 * u] / 65535.0f, U->uv[2 * u + 1] / 65535.0f };
-        }
-        any = true;
-    }
-    if (any)
-        out->paintUv = (Vector2){ bary.x * q[0].x + bary.y * q[1].x + bary.z * q[2].x,
-                                  bary.x * q[0].y + bary.y * q[1].y + bary.z * q[2].y };
-    out->paintEntry = PaintEntryOf(d, PAINT_MODEL, mi, m, -1, out->slot);
-    out->paintGrid = PaintGridOf(d, m);
-    if (any && out->paintEntry >= 0) {
-        const PaintDef *e = &d->paints[out->paintEntry];
-        out->paintTexel = (Vector2){ out->paintUv.x * (float)e->w, out->paintUv.y * (float)e->h };
-    }
-    // The uv_scale / uv_offset the slot is drawn with: the override's, else the file's own material's
-    const R3D_Material *R = m >= 0 ? &d->materials[m].material
-                          : out->slot >= 0 && out->slot < model->materialCount && model->materials ? &model->materials[out->slot]
-                          : NULL;
-    out->uv = R ? (Vector2){ R->uvOffset.x + tc.x * R->uvScale.x, R->uvOffset.y + tc.y * R->uvScale.y } : tc;
-}
-
-// A shape hit: the part as the face, where in the part (its part UV), its paint entry, the material's
-// uv_scale / uv_offset over the part UV (the texture coordinate)
-static void SurfaceOfShape(const SceneData *d, Vector3 origin, Vector3 dir, MS_SurfaceHit *out)
-{
-    const MS_Shape *S = &d->shapes[out->hit.obj.index];
-    ShapeHit h;
-    if (!ShapeRaycast(S, origin, dir, out->hit.dist * 1.0001f + 1e-6f, &h)) return;
-    int m = S->ref.material;
-    out->material = m;
-    out->face = h.part;
-    out->faceUv = h.uv;
-    out->paintUv = h.paintUv;
-    out->bary = h.bary;
-    out->paintEntry = PaintEntryOf(d, PAINT_SHAPE, out->hit.obj.index, m, h.part, -1);
-    out->paintGrid = PaintGridOf(d, m);
-    if (out->paintEntry >= 0) {
-        const PaintDef *e = &d->paints[out->paintEntry];
-        out->paintTexel = (Vector2){ h.paintUv.x * (float)e->w, h.paintUv.y * (float)e->h };
-    }
-    const R3D_Material *M = &d->materials[m].material;
-    out->uv = (Vector2){ M->uvOffset.x + h.uv.x * M->uvScale.x, M->uvOffset.y + h.uv.y * M->uvScale.y };
-}
-
-bool MS_RaycastSurface(const MS_Scene *s, Vector3 origin, Vector3 dir, float maxDist, MS_SurfaceHit *out)
-{
-    memset(out, 0, sizeof(*out));
-    out->hit = MS_Raycast(s, origin, dir, maxDist);
-    out->material = out->face = out->slot = out->mesh = out->triangle = -1;
-    out->paintUv = (Vector2){ -1.0f, -1.0f };     // (no paint coordinate: SurfaceOf* fill it)
-    out->paintEntry = -1;
-    const SceneData *d = s->priv->d;
-    if (out->hit.obj.kind == MS_OBJ_BOX) SurfaceOfBox(d, out);
-    else if (out->hit.obj.kind == MS_OBJ_MODEL) SurfaceOfModel(s, origin, dir, maxDist, out);
-    else if (out->hit.obj.kind == MS_OBJ_SHAPE) SurfaceOfShape(d, origin, dir, out);
-    return out->hit.obj.kind != MS_OBJ_NONE;
-}
 
 int MS_ModelSlotTriangleCount(const MS_Scene *s, int file, int slot)
 {
@@ -18454,60 +18769,6 @@ bool MS_PaintAtlasOf(const MS_Scene *s, int material, int file, int slot, MS_Pai
         snprintf(full, sizeof(full), "%s%s", d->root, rel);
         ImageFileSize(full, &out->width, &out->height);
     }
-    return true;
-}
-
-// The paint grid (docs/painting.md 17): the region "Small helpers: the paint layer" computes it
-float MS_PaintGridOf(const MS_Scene *s, int material)
-{
-    const SceneData *d = s && s->priv ? s->priv->d : NULL;
-    if (!d || material >= d->materialCount) return 0.0f;
-    return PaintGridOf(d, material < 0 ? -1 : material);
-}
-
-bool MS_BoxFaceCells(const MS_Scene *s, int box, int face, float rho, int *w, int *h, Vector2 *offset)
-{
-    *w = *h = 0;
-    *offset = (Vector2){ 0 };
-    const SceneData *d = s && s->priv ? s->priv->d : NULL;
-    if (!d || box < 0 || box >= d->boxCount || face < 0 || face > 5 || !(rho > 0.0f)) return false;
-    GridSpan su = BoxFaceSpan(d, box, face, false, rho), sv = BoxFaceSpan(d, box, face, true, rho);
-    *w = su.cells;
-    *h = sv.cells;
-    *offset = (Vector2){ (float)su.frac, (float)sv.frac };
-    return true;
-}
-
-// The albedo texture a model slot shows through its own UVs (17.4): the override's albedo_map (or
-// the model's own texture with `inherit albedo`), else the model's own material's; its size when it
-// is shown 1:1 (uv_scale 1 1, uv_offset 0 0), the slot's own UVs carry paint (PUV_OWN: they pass the
-// overlap and evenness tests, and the file has no unwrap) and the texture is more than one texel
-bool MS_PaintSlotTexels(const MS_Scene *s, int material, int file, int slot, int *w, int *h)
-{
-    *w = *h = 0;
-    SceneData *d = s && s->priv ? s->priv->d : NULL;
-    if (!d || !d->filePaint || file < 0 || file >= d->modelFileCount || !d->modelFiles[file].loaded ||
-        material >= d->materialCount) return false;
-    const R3D_Model *model = &d->modelFiles[file].model;
-    if (slot < 0 || slot >= model->materialCount || !model->materials || FileUvKind(d, file, slot) != PUV_OWN) return false;
-    const R3D_Material *own = &model->materials[slot];
-    const R3D_Material *shown = material >= 0 ? &d->materials[material].material : own;
-    if (shown->uvScale.x != 1.0f || shown->uvScale.y != 1.0f || shown->uvOffset.x != 0.0f || shown->uvOffset.y != 0.0f)
-        return false;
-    int tw = 0, th = 0;
-    if (material < 0 || (d->matDefs[material].inherit & INHERIT_ALBEDO)) {
-        if (own->albedo.texture.id) {
-            tw = own->albedo.texture.width;
-            th = own->albedo.texture.height;
-        }
-    } else if (d->matDefs[material].maps[MAP_ALBEDO]) {
-        char full[MS_PATH_MAX + MS_PATH_MAX];
-        snprintf(full, sizeof(full), "%s%s", d->root, d->matDefs[material].maps[MAP_ALBEDO]);
-        ImageFileSize(full, &tw, &th);
-    }
-    if (tw <= 0 || th <= 0 || (tw == 1 && th == 1)) return false;
-    *w = tw;
-    *h = th;
     return true;
 }
 
@@ -19628,7 +19889,8 @@ static bool ClipBuild(MS_Private *p, unsigned int version)
         if (d->paintTableTex.id) R3D_SetSurfaceShaderSampler(c->own[a], "ms_paintTable", d->paintTableTex);
     }
     c->empty = ClipAlias(ClipProgramOf(c, d, NULL, false), 0);
-    // Model groups: each slot as the group draws it, with the clip alias in place of its shader
+    // Model groups: each slot as the group draws it, with the clip alias in place of its shader (a lazy
+    // own atlas: its paint version, which a later first region binds)
     for (int g = 0; g < d->modelGroupCount; g++) {
         const ModelGroup *G = &d->modelGroups[g];
         int n = G->model.materialCount;
@@ -19639,7 +19901,8 @@ static bool ClipBuild(MS_Private *p, unsigned int version)
             mats[s] = G->model.materials[s];
             int mi = G->slotMat[s], a = mi < 0 ? OwnAtlasFind(d, G->file, s) : -1;
             R3D_SurfaceShader *cut = mi >= 0 ? c->mat[mi]
-                                   : a >= 0 && d->ownAtlases[a].shader && mats[s].shader == d->ownAtlases[a].shader ? c->own[a]
+                                   : a >= 0 && d->ownAtlases[a].shader && (mats[s].shader == d->ownAtlases[a].shader ||
+                                                                         d->ownAtlases[a].rtLazy) ? c->own[a]
                                    : !mats[s].shader ? c->empty : NULL;
             if (cut) mats[s].shader = cut;
             else c->uncut++;
@@ -19701,6 +19964,7 @@ static void BoxDrawDraw(const MS_Private *p, const SceneData *d, const struct Bo
         cube.layerMask = turn.layerMask = layer;
         if (d->materials[m].noShadow) cube.shadowCastMode = turn.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
         R3D_Material mat = d->materials[m].material;
+        mat.shader = MatDrawShader(d, m);
 #ifdef MONOLITH_EDITOR
         if (p->clipOn && p->clip->mat[m]) mat.shader = p->clip->mat[m];     // (a 3D snip: MS_SetClipBox)
 #endif
@@ -19747,6 +20011,7 @@ static void UnitsDraw(const MS_Private *p, SceneData *d)
         mesh.layerMask = UNIT_LAYER;
         if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
         R3D_Material mat = M->material;
+        mat.shader = MatDrawShader(d, G->material);
 #ifdef MONOLITH_EDITOR
         if (p->clipOn && p->clip->mat[G->material]) mat.shader = p->clip->mat[G->material];    // (a 3D snip)
 #endif
@@ -19771,6 +20036,7 @@ static bool RangeFar(const MS_Private *p, const SceneData *d, const DrawRange *R
 static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const DrawRange *R)
 {
     R3D_Material mat = d->materials[R->group].material;
+    mat.shader = MatDrawShader(d, R->group);
 #ifdef MONOLITH_EDITOR
     if (p->clipOn && p->clip->mat[R->group]) mat.shader = p->clip->mat[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
@@ -19831,6 +20097,7 @@ static inline void DrawShapeRange(const MS_Private *p, const SceneData *d, const
     R3D_Mesh mesh = p->shapeMesh[G->piece];
     if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
     R3D_Material mat = M->material;
+    mat.shader = MatDrawShader(d, G->material);
 #ifdef MONOLITH_EDITOR
     if (p->clipOn && p->clip->mat[G->material]) mat.shader = p->clip->mat[G->material];    // (a 3D snip: MS_SetClipBox)
 #endif
@@ -19857,6 +20124,7 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
 void MS_DrawGeometry(MS_Scene *s)
 {
     MS_Private *p = s->priv;
+    if (p->rt) MS_PaintCommit(s);       // (what runtime paint changed since the last frame)
     SceneData *d = p->d;
     // (the meshes replaced since the last frame: this frame draws their successors)
     for (int i = 0; i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
@@ -20248,16 +20516,19 @@ static bool InUnit(const SceneData *x, int obj)
 static bool ModelGroupFromBase(SceneData *d, ModelGroup *G, const CellItem *items, int count)
 {
     const SceneData *b = d->base;
-    if (!b || !d->modelFrom || !b->modelSlotOf || !b->modelRangeOf || G->painted || count <= 0) return false;
+    if (!b || !d->modelFrom || !b->modelSlotOf || !b->modelRangeOf || (G->painted && !d->rtPaint) || count <= 0) return false;
     int o0 = d->modelFrom[items[0].index];
     if (o0 < 0 || b->modelRangeOf[o0] < 0) return false;
     int gb = b->modelRanges[b->modelRangeOf[o0]].group;
     const ModelGroup *B = &b->modelGroups[gb];
-    if (B->count != count || B->painted || !B->instLoaded || B->inst.capacity < count) return false;
+    if (B->count != count || B->painted != G->painted || !B->instLoaded || B->inst.capacity < count) return false;
     for (int k = 0; k < count; k++) {
         int o = d->modelFrom[items[k].index];
         if (o < 0 || b->modelRangeOf[o] < 0 || b->modelRanges[b->modelRangeOf[o]].group != gb || b->modelSlotOf[o] != k ||
             InUnit(b, b->boxCount + o)) return false;
+        // (runtime paint: a painted buffer holds the instances' keys, which must be the same)
+        if (G->painted && (!d->modelPaintKey || !b->modelPaintKey || d->modelPaintKey[items[k].index] != b->modelPaintKey[o]))
+            return false;
     }
     G->inst = B->inst;
     G->instLoaded = G->instShared = true;
@@ -20268,19 +20539,21 @@ static bool ModelGroupFromBase(SceneData *d, ModelGroup *G, const CellItem *item
 static bool ShapeGroupFromBase(SceneData *d, ShapeGroup *G, const CellItem *items)
 {
     const SceneData *b = d->base;
-    if (!b || !d->shapeFrom || !b->shapeRangeOf || !b->shapeSlotOf || G->painted || G->count <= 0) return false;
+    if (!b || !d->shapeFrom || !b->shapeRangeOf || !b->shapeSlotOf || (G->painted && !d->rtPaint) || G->count <= 0) return false;
     int gb = -1;
     for (int k = 0; k < G->count; k++) {
         int it = items[k].index, o = d->shapeFrom[it / SHAPE_PIECES_MAX];
         int oi = o * SHAPE_PIECES_MAX + it % SHAPE_PIECES_MAX;
         if (o < 0 || b->shapeRangeOf[oi] < 0 || b->shapeSlotOf[oi] != k ||
             InUnit(b, b->boxCount + b->modelCount + b->lightCount + b->barrierCount + o)) return false;
+        if (G->painted && (!d->shapePaintKey || !b->shapePaintKey || d->shapePaintKey[it / SHAPE_PIECES_MAX] != b->shapePaintKey[o]))
+            return false;
         int g = b->shapeRanges[b->shapeRangeOf[oi]].group;
         if (k == 0) gb = g;
         else if (g != gb) return false;
     }
     const ShapeGroup *B = &b->shapeGroups[gb];
-    if (B->count != G->count || B->painted || !B->instLoaded || B->inst.capacity < G->count) return false;
+    if (B->count != G->count || B->painted != G->painted || !B->instLoaded || B->inst.capacity < G->count) return false;
     G->inst = B->inst;
     G->instLoaded = G->instShared = true;
     return true;
@@ -20540,6 +20813,8 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
             d->matDefs[i].merge = b->matDefs[om].merge;
             d->matDefs[i].occluder = b->matDefs[om].occluder;
             d->matDefs[i].paintTex = b->matDefs[om].paintTex;
+            d->matDefs[i].rtPlain = b->matDefs[om].rtPlain;     // (runtime paint: bound on first paint)
+            d->matDefs[i].rtLazy = d->matDefs[i].rtWait = b->matDefs[om].rtLazy && !RtHasEntry(d, i, -1);
             d->matShared[i] = 1;
         } else if ((ok = BuildMaterial(d, i))) MaterialDrawMode(d, i);
     }
@@ -20585,6 +20860,18 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
             DirtyAdd(p, d->shapes[j].box);
     }
     if (DirtyAll(p)) dirtyBoxes = 0;
+
+    // Runtime paint (only maps without paint entries are built from a base): the own atlases' aliases, the
+    // keys (the base's for the objects matched to its, so its meshes and buffers can be taken), a table of
+    // its own, and the base's paint meshes (the same model files)
+    if (ok && d->rtPaint) {
+        bool took;
+        ok = BuildOwnAtlases(d);
+        if (ok && (!PaintKeys(d, b, boxFrom, d->modelFrom, d->shapeFrom) || !PaintTableUpload(d, NULL, &took)))
+            ok = ErrSet("%s: out of memory (paint keys)", d->path);
+        if (ok) PaintBindTable(d);
+        if (ok) PaintMeshesShare(d, b);
+    }
 
     // The box draws (the unit buffer, merged meshes and instanced buffers of the same boxes: the base's)
     LiveBorrow B = { 0 };
@@ -20777,7 +21064,7 @@ static SceneData *VarBuild(MS_Scene *s, const VarAssign *a, SceneData *base)
         d->borrow = ref;
         d->buildSeq = ++p->vs.seq;
         d->retireTo = p;
-        if (base && p->gpu && ref->paintCount == 0 && !ref->anyPaint && d->paintCount == 0 && base->gpu) d->base = base;
+        if (base && p->gpu && ref->paintCount == 0 && (!ref->anyPaint || ref->rtPaint) && d->paintCount == 0 && base->gpu) d->base = base;
         ok = FinishLoad(d, &p->opt, p->gpu, a);
         if (ok && d->base) ok = SetUpload(s, d, mix, &ls);
         if (ok && !VarMapState(d)) ok = ErrSet("%s: out of memory", d->path);
@@ -20982,6 +21269,7 @@ static void VarPublishSet(MS_Scene *s, SceneData *d)
 #ifdef MONOLITH_EDITOR
     if (p->pv) MS_EditPreviewEnd(s);
 #endif
+    RtClear(p);                         // (a switch clears runtime paint: docs/painting.md 19.1)
     bool kept = p->gpu && p->opt.variationCaches == MS_VARIATION_CACHES_KEPT;
     unsigned int was = s->version++;
     if (p->frameVersion == was) p->frameVersion = s->version;      // (not a load: no first-frame log)
@@ -21017,6 +21305,7 @@ static void VarPublishSet(MS_Scene *s, SceneData *d)
     }
     p->d = d;
     Publish(s, d);
+    if (d->rtPaint) PaintBindTable(d);  // (runtime paint: shared aliases read the shown set's table)
     if (p->gpu) VarSwitchCaches(s, was, old, d, tilesFor);
     // The units' poses (the units are the same in every set: `movable` lines', then the groups made movable)
     for (int m = 0; m < old->movableCount && m < d->movableCount && d->units; m++) {
@@ -21228,6 +21517,46 @@ static void VarWarmFrame(MS_Scene *s, RenderTexture2D target)
     MS_Draw(s, cam, target);
 }
 
+// What a warm-up frame changes and the scene keeps as it was (WarmKeep, WarmRestore)
+typedef struct {
+    R3D_Environment env;
+    MS_CacheStats stats;
+    unsigned int frameVersion;
+    int firstFrames;
+    double firstFrameMs[2], frameStart;
+    Vector3 viewPos;
+    bool fogZoneWrote;
+    float fogBase[4], fogWritten[4];
+    Color fogBaseColor, fogWrittenColor;
+} WarmState;
+
+static WarmState WarmKeep(const MS_Private *p)
+{
+    WarmState w = { .env = *R3D_GetEnvironment(), .stats = p->stats, .frameVersion = p->frameVersion, .firstFrames = p->firstFrames,
+                    .firstFrameMs = { p->firstFrameMs[0], p->firstFrameMs[1] }, .frameStart = p->frameStart, .viewPos = p->viewPos,
+                    .fogZoneWrote = p->fogZoneWrote, .fogBaseColor = p->fogBaseColor, .fogWrittenColor = p->fogWrittenColor };
+    memcpy(w.fogBase, p->fogBase, sizeof(w.fogBase));
+    memcpy(w.fogWritten, p->fogWritten, sizeof(w.fogWritten));
+    return w;
+}
+
+static void WarmRestore(MS_Private *p, const WarmState *w)
+{
+    R3D_SetEnvironment(&w->env);
+    p->stats = w->stats;
+    p->frameVersion = w->frameVersion;     // (the next frame is the load's first)
+    p->firstFrames = w->firstFrames;
+    p->firstFrameMs[0] = w->firstFrameMs[0];
+    p->firstFrameMs[1] = w->firstFrameMs[1];
+    p->frameStart = w->frameStart;
+    p->viewPos = w->viewPos;
+    p->fogZoneWrote = w->fogZoneWrote;
+    memcpy(p->fogBase, w->fogBase, sizeof(w->fogBase));
+    memcpy(p->fogWritten, w->fogWritten, sizeof(w->fogWritten));
+    p->fogBaseColor = w->fogBaseColor;
+    p->fogWrittenColor = w->fogWrittenColor;
+}
+
 // The warm-up after VarPrebuild (see above); logged when a set was drawn
 static void VarWarmUp(MS_Scene *s)
 {
@@ -21235,18 +21564,7 @@ static void VarWarmUp(MS_Scene *s)
     if (!p->gpu || !p->vs.ref || !R3D_GetEnvironment()) return;
     SceneData *shown = p->d;
     double t0 = GetTime();
-    // (what the frames change and the scene keeps as it was)
-    R3D_Environment env = *R3D_GetEnvironment();
-    MS_CacheStats stats = p->stats;
-    unsigned int frameVersion = p->frameVersion;
-    int firstFrames = p->firstFrames;
-    double firstFrameMs[2] = { p->firstFrameMs[0], p->firstFrameMs[1] }, frameStart = p->frameStart;
-    Vector3 viewPos = p->viewPos;
-    bool fogZoneWrote = p->fogZoneWrote;
-    float fogBase[4], fogWritten[4];
-    memcpy(fogBase, p->fogBase, sizeof(fogBase));
-    memcpy(fogWritten, p->fogWritten, sizeof(fogWritten));
-    Color fogBaseColor = p->fogBaseColor, fogWrittenColor = p->fogWrittenColor;
+    WarmState keep = WarmKeep(p);
     float detail = p->rs.detailDistance;
 
     unsigned long long *keys = NULL;
@@ -21286,23 +21604,48 @@ static void VarWarmUp(MS_Scene *s)
     }
     if (target.id) UnloadRenderTexture(target);
     free(keys);
-    R3D_SetEnvironment(&env);
-    p->stats = stats;
-    p->frameVersion = frameVersion;     // (the next frame is the load's first)
-    p->firstFrames = firstFrames;
-    p->firstFrameMs[0] = firstFrameMs[0];
-    p->firstFrameMs[1] = firstFrameMs[1];
-    p->frameStart = frameStart;
-    p->viewPos = viewPos;
-    p->fogZoneWrote = fogZoneWrote;
-    memcpy(p->fogBase, fogBase, sizeof(fogBase));
-    memcpy(p->fogWritten, fogWritten, sizeof(fogWritten));
-    p->fogBaseColor = fogBaseColor;
-    p->fogWrittenColor = fogWrittenColor;
+    WarmRestore(p, &keep);
     if (!ok) TraceLog(LOG_WARNING, "monolith_scene: variations: out of memory (shader warm-up)");
     if (warmed > 0)
         TraceLog(LOG_INFO, "monolith_scene: variations: shader variants of %d set%s drawn in %.1f ms (a switch compiles none)", warmed,
                  warmed == 1 ? "" : "s", (GetTime() - t0) * 1000.0);
+}
+
+// Runtime paint, bound on first paint (region "Runtime paint: bound on first paint"): R3D compiles a variant at
+// its first draw, so a lazy material's paint alias would compile its variants (depth pre-pass, shadow depth,
+// forward) in the frame after its first region: a stutter at a game's first mark. So the load draws one frame
+// with every lazy material and own atlas bound, as VarWarmUp draws a set (into a 1 x 1 target, from above the
+// map, every draw distance off), then they wait again; the scene's frame state is as it was after it.
+static void RtWarmUp(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    SceneData *d = p->d;
+    if (!p->gpu || !d->rtPaint || !R3D_GetEnvironment()) return;
+    int lazy = 0;
+    for (int m = 0; m < d->materialCount; m++) lazy += d->matDefs[m].rtLazy;
+    for (int a = 0; a < d->ownAtlasCount; a++) lazy += d->ownAtlases[a].rtLazy;
+    if (lazy == 0) return;
+    RenderTexture2D target = LoadRenderTexture(1, 1);
+    if (!target.id) return;
+    double t0 = GetTime();
+    WarmState keep = WarmKeep(p);
+    float detail = p->rs.detailDistance;
+    // (not MS_ApplyEnvironment: the surface variants don't depend on it, and applying it here changed the
+    // image of the frames after it on a map with fog and SSIL; R3D's environment is the one before the load)
+    R3D_GetEnvironment()->autoExposure.enabled = false;     // (its history would carry into the first frame)
+    unsigned int fogCache = p->fogCacheVersion;
+    RtBindAll(d, true);
+    p->rs.detailDistance = 0.0f;
+    VarWarmFrame(s, target);
+    p->rs.detailDistance = detail;
+    RtBindAll(d, false);
+    SunTilesClear(&p->tiles);       // (drawn for the warm-up eye: the first frame picks its tiles as a load does)
+    p->camCache = (SunShadowCache){ 0 };
+    p->fogCacheVersion = fogCache;  // (its bake sits in a tile slot the first frame may draw into: baked again then)
+    UnloadRenderTexture(target);
+    WarmRestore(p, &keep);
+    TraceLog(LOG_INFO, "monolith_scene: runtime paint: shader variants of %d paint alias%s drawn in %.1f ms (a first mark compiles "
+             "none)", lazy, lazy == 1 ? "" : "es", (GetTime() - t0) * 1000.0);
 }
 
 // What set d holds of its own and shares with the set it was built from (MS_GetVariationStats; each piece
@@ -22249,6 +22592,1793 @@ void MS_GetGroupPose(const MS_Scene *s, int group, Quaternion *rotation, Vector3
 }
 
 // #endregion
+
+// ======================================================================================
+// #region Public API: runtime paint (monolith's docs/painting.md 19)
+// ======================================================================================
+
+// --- Region sizes and packing (docs/painting.md 5.1, 5.2, 17): the rules every new paint region
+// follows (public, so a program that sizes regions of its own gets the same results)
+
+#define PAINT_PACK_CELL     4           // the packer's grid (mip levels 1 and 2 stay inside the border)
+#define PAINT_PACK_BORDER   2           // transparent texels around a region
+
+static int PaintClampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// The paint grid (docs/painting.md 17): the region "Small helpers: the paint layer" computes it
+float MS_PaintGridOf(const MS_Scene *s, int material)
+{
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (!d || material >= d->materialCount) return 0.0f;
+    return PaintGridOf(d, material < 0 ? -1 : material);
+}
+
+bool MS_BoxFaceCells(const MS_Scene *s, int box, int face, float rho, int *w, int *h, Vector2 *offset)
+{
+    *w = *h = 0;
+    *offset = (Vector2){ 0 };
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (!d || box < 0 || box >= d->boxCount || face < 0 || face > 5 || !(rho > 0.0f)) return false;
+    GridSpan su = BoxFaceSpan(d, box, face, false, rho), sv = BoxFaceSpan(d, box, face, true, rho);
+    *w = su.cells;
+    *h = sv.cells;
+    *offset = (Vector2){ (float)su.frac, (float)sv.frac };
+    return true;
+}
+
+// The albedo texture a model slot shows through its own UVs (17.4): the override's albedo_map (or
+// the model's own texture with `inherit albedo`), else the model's own material's; its size when it
+// is shown 1:1 (uv_scale 1 1, uv_offset 0 0), the slot's own UVs carry paint (PUV_OWN: they pass the
+// overlap and evenness tests, and the file has no unwrap) and the texture is more than one texel
+static bool PaintSlotTexels(SceneData *d, int material, int file, int slot, int *w, int *h)
+{
+    *w = *h = 0;
+    if (!d || !d->filePaint || file < 0 || file >= d->modelFileCount || !d->modelFiles[file].loaded ||
+        material >= d->materialCount) return false;
+    const R3D_Model *model = &d->modelFiles[file].model;
+    if (slot < 0 || slot >= model->materialCount || !model->materials || FileUvKind(d, file, slot) != PUV_OWN) return false;
+    const R3D_Material *own = &model->materials[slot];
+    const R3D_Material *shown = material >= 0 ? &d->materials[material].material : own;
+    if (shown->uvScale.x != 1.0f || shown->uvScale.y != 1.0f || shown->uvOffset.x != 0.0f || shown->uvOffset.y != 0.0f)
+        return false;
+    int tw = 0, th = 0;
+    if (material < 0 || (d->matDefs[material].inherit & INHERIT_ALBEDO)) {
+        if (own->albedo.texture.id) {
+            tw = own->albedo.texture.width;
+            th = own->albedo.texture.height;
+        }
+    } else if (d->matDefs[material].maps[MAP_ALBEDO]) {
+        char full[MS_PATH_MAX + MS_PATH_MAX];
+        snprintf(full, sizeof(full), "%s%s", d->root, d->matDefs[material].maps[MAP_ALBEDO]);
+        ImageFileSize(full, &tw, &th);
+    }
+    if (tw <= 0 || th <= 0 || (tw == 1 && th == 1)) return false;
+    *w = tw;
+    *h = th;
+    return true;
+}
+
+bool MS_PaintSlotTexels(const MS_Scene *s, int material, int file, int slot, int *w, int *h)
+{
+    return PaintSlotTexels(s && s->priv ? s->priv->d : NULL, material, file, slot, w, h);
+}
+
+// Face f of box b: its size along the face's u and v (R3D's unit cube: +-x faces u along z, +-y
+// faces v along z; a turned box: along its own axes)
+static void PaintFaceDims(const SceneData *d, int b, int f, float *su, float *sv)
+{
+    const MS_TurnedBox *t = TurnedOf(d, b);
+    Vector3 s = t ? t->size : Vector3Subtract(d->boxes[b].max, d->boxes[b].min);
+    int axis = f / 2;
+    *su = axis == 0 ? s.z : s.x;
+    *sv = axis == 1 ? s.z : s.y;
+}
+
+// A face group's region at density rho (5.2): the largest face of the group, each side ceil(rho x its
+// edge), clamped to PAINT_RECT_MIN .. MAX
+static void PaintBoxRect(const SceneData *d, int b, unsigned char faces, float rho, int *w, int *h)
+{
+    int best = -1;
+    float bestA = -1.0f;
+    for (int f = 0; f < 6; f++) {
+        if (!(faces & (1u << f))) continue;
+        float su, sv;
+        PaintFaceDims(d, b, f, &su, &sv);
+        if (su * sv > bestA) { bestA = su * sv; best = f; }
+    }
+    float su = 0.0f, sv = 0.0f;
+    if (best >= 0) PaintFaceDims(d, b, best, &su, &sv);
+    *w = PaintClampI((int)ceilf(rho * su - 1e-4f), MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
+    *h = PaintClampI((int)ceilf(rho * sv - 1e-4f), MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
+}
+
+void MS_PaintBoxRectSize(const MS_Scene *s, int box, unsigned char faces, float rho, int *w, int *h)
+{
+    *w = *h = MS_PAINT_RECT_MIN;
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (d && box >= 0 && box < d->boxCount) PaintBoxRect(d, box, faces, rho, w, h);
+}
+
+// Ramanujan's perimeter of an ellipse with semi-axes a and b
+static float EllipsePerimeter(float a, float b)
+{
+    const double pi = 3.14159265358979323846;
+    return (float)(pi * (3.0 * (a + b) - sqrt((3.0 * a + b) * (a + 3.0 * b))));
+}
+
+// The length of a shape's part along its part UV's u and v, metres (from the kind's analytic surface:
+// the runtime's meshes are its 32-segment approximation); a capsule's cap is min(sx, sz) / 2 high, at
+// most sy / 2, as the meshes build it
+static void PaintShapePartDims(const MS_Shape *S, int part, float *su, float *sv)
+{
+    Vector3 z = S->shape.size;
+    float around = EllipsePerimeter(z.x * 0.5f, z.z * 0.5f), r = (z.x + z.z) * 0.25f;
+    switch (S->kind) {
+    case MS_SHAPE_CUBE: {
+        int axis = part / 2;
+        *su = axis == 0 ? z.z : z.x;
+        *sv = axis == 1 ? z.z : z.y;
+        return;
+    }
+    case MS_SHAPE_SPHERE: *su = around; *sv = 0.5f * EllipsePerimeter(r, z.y * 0.5f); return;
+    case MS_SHAPE_CYLINDER:
+        if (part == 0) { *su = around; *sv = z.y; } else { *su = z.x; *sv = z.z; }
+        return;
+    case MS_SHAPE_CONE:
+        if (part == 0) { *su = around; *sv = sqrtf(z.y * z.y + r * r); } else { *su = z.x; *sv = z.z; }
+        return;
+    case MS_SHAPE_CAPSULE: {
+        float c = fminf(fminf(z.x, z.z) * 0.5f, z.y * 0.5f);
+        *su = around;
+        *sv = part == 0 ? fmaxf(z.y - 2.0f * c, 0.0f) : 0.25f * EllipsePerimeter(r, c);
+        return;
+    }
+    default: *su = z.x; *sv = z.z; return;
+    }
+}
+
+void MS_ShapePartSize(const MS_Scene *s, int shape, int part, float *su, float *sv)
+{
+    *su = *sv = 0.0f;
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (d && shape >= 0 && shape < d->shapeCount) PaintShapePartDims(&d->shapes[shape], part, su, sv);
+}
+
+// A shape part group's region at rho texels per metre (5.2): per axis the longest of its parts
+static void PaintShapeRect(const MS_Shape *S, unsigned char parts, float rho, bool grid, int *w, int *h)
+{
+    float su = 0.0f, sv = 0.0f;
+    for (int f = 0; f < MS_ShapePartCount(S->kind); f++) {
+        if (!(parts & (1u << f))) continue;
+        float a, b;
+        PaintShapePartDims(S, f, &a, &b);
+        su = fmaxf(su, a);
+        sv = fmaxf(sv, b);
+    }
+    double W = ceil((double)rho * su - 1e-4), H = ceil((double)rho * sv - 1e-4);
+    *w = (int)fmin(fmax(W, 1.0), 1e9);
+    *h = (int)fmin(fmax(H, 1.0), 1e9);
+    if (!grid) {
+        *w = PaintClampI(*w, MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
+        *h = PaintClampI(*h, MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
+    }
+}
+
+void MS_PaintShapeRectSize(const MS_Scene *s, int shape, unsigned char parts, float rho, bool grid, int *w, int *h)
+{
+    *w = *h = 1;
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (d && shape >= 0 && shape < d->shapeCount) PaintShapeRect(&d->shapes[shape], parts, rho, grid, w, h);
+}
+
+// --- Where a shape's part UV lies (its analytic surface; the meshes are its 32-segment approximation)
+
+// A capsule's cap height (min(sx, sz) / 2, at most sy / 2), as the runtime builds it
+static float PaintCapsuleCap(Vector3 size) { return fminf(fminf(size.x, size.z) * 0.5f, size.y * 0.5f); }
+
+// Part `part` of shape s at part UV uv: the point in the shape's own frame, in metres from its centre
+// along its own axes
+static Vector3 PaintShapeLocal(const MS_Shape *S, int part, Vector2 uv)
+{
+    Vector3 size = S->shape.size, l = { 0 };
+    // (around a round kind: u from -z, counter-clockwise seen from above, as the runtime's Around)
+    double a = 2.0 * PI * uv.x;
+    Vector3 dir = { (float)-sin(a), 0.0f, (float)-cos(a) };
+    float u = uv.x, v = uv.y;
+    switch (S->kind) {
+    case MS_SHAPE_CUBE:
+        switch (part) {
+        case 0:  l = (Vector3){ 0.5f, v - 0.5f, 0.5f - u }; break;
+        case 1:  l = (Vector3){ -0.5f, v - 0.5f, u - 0.5f }; break;
+        case 2:  l = (Vector3){ u - 0.5f, 0.5f, 0.5f - v }; break;
+        case 3:  l = (Vector3){ u - 0.5f, -0.5f, v - 0.5f }; break;
+        case 4:  l = (Vector3){ u - 0.5f, v - 0.5f, 0.5f }; break;
+        default: l = (Vector3){ 0.5f - u, v - 0.5f, -0.5f }; break;
+        }
+        break;
+    case MS_SHAPE_SPHERE: {
+        double b = PI * v;        // (v from the bottom pole)
+        float r = 0.5f * (float)sin(b);
+        l = (Vector3){ dir.x * r, -0.5f * (float)cos(b), dir.z * r };
+        break;
+    }
+    case MS_SHAPE_CYLINDER:
+        if (part == 0) l = (Vector3){ dir.x * 0.5f, v - 0.5f, dir.z * 0.5f };
+        else if (part == 1) l = (Vector3){ u - 0.5f, 0.5f, 0.5f - v };
+        else l = (Vector3){ u - 0.5f, -0.5f, v - 0.5f };
+        break;
+    case MS_SHAPE_CONE:
+        if (part == 0) l = (Vector3){ dir.x * 0.5f * (1.0f - v), v - 0.5f, dir.z * 0.5f * (1.0f - v) };
+        else l = (Vector3){ u - 0.5f, -0.5f, v - 0.5f };
+        break;
+    case MS_SHAPE_CAPSULE: {
+        // (the side between the caps; a cap's v from its rim to its pole; heights in metres)
+        float c = PaintCapsuleCap(size), side = size.y - 2.0f * c, y;
+        float r = 0.5f;
+        if (part == 0) y = (v - 0.5f) * fmaxf(side, 0.0f);
+        else {
+            double t = 0.5 * PI * v;
+            r = 0.5f * (float)cos(t);
+            y = (size.y * 0.5f - c) + c * (float)sin(t);
+            if (part == 2) y = -y;
+        }
+        l = (Vector3){ dir.x * r, size.y > 0.0f ? y / size.y : 0.0f, dir.z * r };
+        break;
+    }
+    default:    // a plane: its top seen from above, its bottom from below
+        l = part == 0 ? (Vector3){ u - 0.5f, 0.0f, 0.5f - v } : (Vector3){ u - 0.5f, 0.0f, v - 0.5f };
+        break;
+    }
+    return (Vector3){ l.x * size.x, l.y * size.y, l.z * size.z };
+}
+
+// Part `part` of shape S at part UV uv, in the world (turned with the shape)
+static Vector3 PaintShapePoint(const MS_Shape *S, int part, Vector2 uv)
+{
+    const MS_TurnedBox *T = &S->shape;
+    Vector3 l = PaintShapeLocal(S, part, uv);
+    Vector3 p = Vector3Add(T->center, Vector3Scale(T->axis[0], l.x));
+    p = Vector3Add(p, Vector3Scale(T->axis[1], l.y));
+    return Vector3Add(p, Vector3Scale(T->axis[2], l.z));
+}
+
+Vector3 MS_ShapePartPoint(const MS_Scene *s, int shape, int part, Vector2 uv)
+{
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (!d || shape < 0 || shape >= d->shapeCount) return (Vector3){ 0 };
+    return PaintShapePoint(&d->shapes[shape], part, uv);
+}
+
+// Slot `slot` of model instance `model`: its world area and its share of the paint domain (17.4, 5.2),
+// summed per triangle in the slot's file order. A triangle counts toward the area when it has paint
+// UVs or texture coordinates, toward the share when it has paint UVs.
+static bool PaintSlotAreas(SceneData *d, int model, int slot, double *A, double *a)
+{
+    *A = *a = 0.0;
+    if (model < 0 || model >= d->modelCount) return false;
+    const MS_ModelInstance *M = &d->models[model];
+    const ModelPick *mp = &d->modelPick[M->file];
+    const R3D_Model *mdl = &d->modelFiles[M->file].model;
+    if (!mp->meshTri || !mp->triAt || !mdl->meshMaterials) return true;
+    int kind = d->filePaint && d->modelFiles[M->file].loaded ? FileUvKind(d, M->file, slot) : PUV_NEEDS_UNWRAP;
+    bool paint = (kind == PUV_OWN && mp->uv) || kind == PUV_UNWRAP;
+    if (!paint && !mp->uv) return true;
+    for (int i = 0; i < mp->meshCount && i < mdl->meshCount; i++) {
+        if (mdl->meshMaterials[i] != slot) continue;
+        int n = mp->meshTri[i + 1] - mp->meshTri[i];
+        for (int k = 0; k < n; k++) {
+            const unsigned int *v = &mp->tri[3 * mp->triAt[mp->meshTri[i] + k]];
+            Vector3 p[3];
+            Vector2 puv[3];
+            for (int c = 0; c < 3; c++) {
+                p[c] = Vector3Transform(mp->pos[v[c]], M->transform);
+                if (kind == PUV_UNWRAP) {
+                    const UnwrapMesh *U = &d->filePaint[M->file].unwrap.meshes[i];
+                    unsigned int u = U->indices[3 * k + c];
+                    puv[c] = (Vector2){ U->uv[2 * u] / 65535.0f, U->uv[2 * u + 1] / 65535.0f };
+                } else if (paint) puv[c] = Unorm16Uv(mp->uv[v[c]]);
+            }
+            *A += 0.5 * Vector3Length(Vector3CrossProduct(Vector3Subtract(p[1], p[0]), Vector3Subtract(p[2], p[0])));
+            if (paint)
+                *a += 0.5 * fabs((double)(puv[1].x - puv[0].x) * (puv[2].y - puv[0].y) -
+                                 (double)(puv[1].y - puv[0].y) * (puv[2].x - puv[0].x));
+        }
+    }
+    return true;
+}
+
+bool MS_PaintSlotAreas(const MS_Scene *s, int model, int slot, double *A, double *a)
+{
+    *A = *a = 0.0;
+    SceneData *d = s && s->priv ? s->priv->d : NULL;
+    return d && PaintSlotAreas(d, model, slot, A, a);
+}
+
+// A free place for a w x h region in a W x H atlas that holds rects[] (x y w h), bottom-left on
+// PAINT_PACK_CELL cells. Each rectangle owns the cells from its own to PAINT_PACK_CELL texels past its
+// far edges (its border and the next one's), so a region placed here starts on the grid and keeps
+// PAINT_PACK_BORDER texels of transparent border on every side, and a rectangle placed anywhere (by
+// hand) is avoided. False: no room, or out of memory.
+static bool PaintPackFind(const int *rects, int n, int W, int H, int w, int h, int *outX, int *outY)
+{
+    const int CELL = PAINT_PACK_CELL, BORDER = PAINT_PACK_BORDER;
+    int gw = W / CELL, gh = H / CELL;
+    if (w > W || h > H || gw <= 0 || gh <= 0) return false;
+    int *sat = calloc((size_t)(gw + 1) * (size_t)(gh + 1), sizeof(int));
+    unsigned char *occ = calloc((size_t)gw * (size_t)gh, 1);
+    bool found = false;
+    if (sat && occ) {
+        for (int i = 0; i < n; i++) {
+            const int *r = &rects[4 * i];
+            int cx0 = r[0] / CELL, cy0 = r[1] / CELL;
+            int cx1 = (r[0] + r[2] + 2 * BORDER + CELL - 1) / CELL, cy1 = (r[1] + r[3] + 2 * BORDER + CELL - 1) / CELL;
+            for (int cy = cy0; cy < cy1 && cy < gh; cy++)
+                for (int cx = cx0; cx < cx1 && cx < gw; cx++) occ[(size_t)cy * gw + cx] = 1;
+        }
+        for (int y = 0; y < gh; y++)
+            for (int x = 0; x < gw; x++)
+                sat[(size_t)(y + 1) * (gw + 1) + x + 1] = occ[(size_t)y * gw + x] + sat[(size_t)y * (gw + 1) + x + 1] +
+                                                          sat[(size_t)(y + 1) * (gw + 1) + x] - sat[(size_t)y * (gw + 1) + x];
+        int cw = (w + 2 * BORDER + CELL - 1) / CELL, ch = (h + 2 * BORDER + CELL - 1) / CELL;
+        for (int cy = 0; cy * CELL + h <= H && !found; cy++)
+            for (int cx = 0; cx * CELL + w <= W && !found; cx++) {
+                int x1 = cx + cw < gw ? cx + cw : gw, y1 = cy + ch < gh ? cy + ch : gh;
+                int used = sat[(size_t)y1 * (gw + 1) + x1] - sat[(size_t)cy * (gw + 1) + x1] - sat[(size_t)y1 * (gw + 1) + cx] +
+                           sat[(size_t)cy * (gw + 1) + cx];
+                if (used == 0) {
+                    *outX = cx * CELL;
+                    *outY = cy * CELL;
+                    found = true;
+                }
+            }
+    }
+    free(sat);
+    free(occ);
+    return found;
+}
+
+bool MS_PaintPack(const int *rects, int n, int *W, int *H, int w, int h, int *x, int *y)
+{
+    if (*W <= 0 || *H <= 0) {
+        int side = 1, want = w > h ? w : h;
+        while (side < want && side < MS_PAINT_ATLAS_MAX) side *= 2;
+        *W = *H = PaintClampI(side, MS_PAINT_ATLAS_MIN, MS_PAINT_ATLAS_MAX);
+    }
+    for (;;) {
+        if (PaintPackFind(rects, n, *W, *H, w, h, x, y)) return true;
+        if (*W >= MS_PAINT_ATLAS_MAX && *H >= MS_PAINT_ATLAS_MAX) return false;
+        if ((*W <= *H && *W < MS_PAINT_ATLAS_MAX) || *H >= MS_PAINT_ATLAS_MAX) *W *= 2;
+        else *H *= 2;
+    }
+}
+
+// --- Runtime paint's state (docs/painting.md 19.3-19.7): per atlas it wrote into, the texels now
+// (straight-alpha RGBA8, on the CPU), the texels as loaded (the texture cache's copy), the texture it
+// draws with, the rectangles its packer avoids and what the next commit uploads; per region (a surface
+// it gave a rectangle of its own) the key and rectangle. Belongs to the scene data it was made for
+// (RtPaint.d): anything that replaces or switches that data clears it first (RtClear).
+
+#define RT_DIRTY_MAX        16          // changed rectangles per atlas until the next commit (more: their bounds)
+#define RT_PAINT_REACH      0.05f       // MS_PaintAt: how far from the point along the normal the surface may lie
+
+typedef struct {
+    int material, own;                  // materials[] index, or -1 with own: ownAtlases[] index
+    int w, h;                           // its size now
+    int baseW, baseH;                   // as loaded (0 0: created by runtime paint)
+    const unsigned char *base;          // the texels as loaded (not owned: TexEntry.straight), NULL: created
+    unsigned char *live;                // the texels now, w x h
+    Texture2D tex, loadedTex;           // the texture drawn now; the one the load bound (the cache's, or paintBlank)
+    bool ownTex;                        // tex is runtime paint's (created, or grown): unloaded by RtClear
+    bool nearest;
+    int *rects, rectCount, rectCap;     // the packer's rectangles (x y w h): the map's entries, then the regions
+    int regions;
+    int dirty[RT_DIRTY_MAX][4];         // x0 y0 x1 y1, changed since the last commit
+    int dirtyCount;
+    int touched[4];                     // the bounds of every texel painted since the load or the last clear
+    bool grown;
+    // Its mip levels 1.. on the CPU as the texture holds them (premultiplied, sRGB-encoded RGBA8), so a
+    // commit recomputes and uploads only the levels' texels under its dirty rectangles (RtMips); NULL
+    // until its first commit (and again after a growth)
+    unsigned char **mips;
+    int mipCount;
+} RtAtlas;
+
+typedef struct { int key, atlas, x, y, w, h; } RtRegion;
+
+// The paint-UV triangles of a model file's slot, by island (triangles joined over equal paint-UV
+// edges), for clipping a stamp to the island it lands on (docs/painting.md 7.3)
+typedef struct {
+    int file, slot;
+    int triCount;
+    Vector2 *puv;                       // 3 per triangle, the slot's triangles in file order
+    Vector3 *pos;                       //   and their model-space corners
+    int *island;                        // per triangle: its island
+    int *order, *islandStart;           // triangles sorted by island; island i's are order[islandStart[i] ..
+    int islandCount;                    //   islandStart[i + 1])
+} RtSlot;
+
+struct RtPaint {
+    const SceneData *d;
+    RtAtlas *atlases;
+    int atlasCount, atlasCap;
+    RtRegion *regions;
+    int regionCount, regionCap;
+    int *keyRegion;                     // per paint key: its region, -1 none (NULL until the first region)
+    RtSlot *slots;
+    int slotCount, slotCap;
+    float *tableBase;                   // the paint table as loaded (NULL until a region changes it)
+    int tableRow0, tableRow1;           // rows to upload (row0 > row1: none)
+    bool dirtyAny;
+    unsigned char *scratch;             // premultiplied rows of a commit; a model stamp's island mask
+    int scratchCap;
+    unsigned char *mask;
+    int maskCap;
+    unsigned char *stampPx;             // an image stamp converted to RGBA8 (kept: grown to the largest)
+    int stampCap;
+    long long bytesAdded;
+    unsigned int clearFbo;              // the framebuffer RtClearedTexture clears new atlases through (0: none yet)
+    MS_PaintRuntimeStats stats;
+};
+
+static bool RtMipsBuild(RtAtlas *A, bool zero);
+static void RtMipsGrow(RtAtlas *A, int ow, int oh);
+
+static void RtMipsFree(RtAtlas *A)
+{
+    for (int l = 0; A->mips && l < A->mipCount; l++) free(A->mips[l]);
+    free(A->mips);
+    A->mips = NULL;
+    A->mipCount = 0;
+}
+
+static void RtAtlasFree(RtAtlas *A)
+{
+    RtMipsFree(A);
+    if (A->ownTex && A->tex.id) rlUnloadTexture(A->tex.id);
+    free(A->live);
+    free(A->rects);
+    memset(A, 0, sizeof(*A));
+}
+
+// Everything runtime paint holds, freed without touching the scene's textures and table (they go with
+// their scene data)
+static void RtFree(MS_Private *p)
+{
+    struct RtPaint *rt = p->rt;
+    if (!rt) return;
+    for (int i = 0; i < rt->atlasCount; i++) RtAtlasFree(&rt->atlases[i]);
+    free(rt->atlases);
+    free(rt->regions);
+    free(rt->keyRegion);
+    for (int i = 0; i < rt->slotCount; i++) {
+        free(rt->slots[i].puv);
+        free(rt->slots[i].pos);
+        free(rt->slots[i].island);
+        free(rt->slots[i].order);
+        free(rt->slots[i].islandStart);
+    }
+    free(rt->slots);
+    free(rt->tableBase);
+    free(rt->scratch);
+    free(rt->mask);
+    free(rt->stampPx);
+    if (rt->clearFbo) rlUnloadFramebuffer(rt->clearFbo);
+    free(rt);
+    p->rt = NULL;
+}
+
+// The paint alias that samples atlas A (a material's, or an own atlas's)
+static R3D_SurfaceShader *RtAliasOf(const SceneData *d, const RtAtlas *A)
+{
+    return A->material >= 0 ? d->materials[A->material].material.shader : d->ownAtlases[A->own].shader;
+}
+
+// RGBA8 rows x0..x1, y0..y1 of a straight-alpha image premultiplied (PremulLut) into the scratch; NULL
+// when out of memory
+static const unsigned char *RtPremulRows(struct RtPaint *rt, const unsigned char *px, int stride, int x0, int y0, int x1, int y1)
+{
+    int w = x1 - x0, h = y1 - y0;
+    if (!MS_RESERVE(rt->scratch, rt->scratchCap, w * h * 4)) return NULL;
+    for (int y = 0; y < h; y++) memcpy(rt->scratch + (size_t)y * w * 4, px + ((size_t)(y0 + y) * stride + x0) * 4, (size_t)w * 4);
+    PremultiplyRgba8(rt->scratch, (size_t)w * (size_t)h);
+    return rt->scratch;
+}
+
+// Uploads rectangle x0..x1, y0..y1 of A's live texels to texture `tex` (premultiplied)
+static bool RtUpload(struct RtPaint *rt, const RtAtlas *A, Texture2D tex, const unsigned char *px, int x0, int y0, int x1, int y1)
+{
+    const unsigned char *rows = RtPremulRows(rt, px, A->w, x0, y0, x1, y1);
+    if (!rows) return false;
+    rlUpdateTexture(tex.id, x0, y0, x1 - x0, y1 - y0, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, rows);
+    return true;
+}
+
+// A changed rectangle of atlas A (atlas texels, exclusive ends): merged with any it overlaps or
+// touches; past RT_DIRTY_MAX the bounds of all of them
+static void RtDirty(struct RtPaint *rt, RtAtlas *A, int x0, int y0, int x1, int y1)
+{
+    if (x1 <= x0 || y1 <= y0) return;
+    rt->dirtyAny = true;
+    for (int again = 1; again; ) {
+        again = 0;
+        for (int i = 0; i < A->dirtyCount; i++) {
+            int *r = A->dirty[i];
+            if (r[0] > x1 || x0 > r[2] || r[1] > y1 || y0 > r[3]) continue;
+            x0 = r[0] < x0 ? r[0] : x0;
+            y0 = r[1] < y0 ? r[1] : y0;
+            x1 = r[2] > x1 ? r[2] : x1;
+            y1 = r[3] > y1 ? r[3] : y1;
+            memcpy(r, A->dirty[--A->dirtyCount], sizeof(A->dirty[0]));
+            again = 1;
+            break;
+        }
+    }
+    if (A->dirtyCount == RT_DIRTY_MAX) {
+        for (int i = 0; i < A->dirtyCount; i++) {
+            const int *r = A->dirty[i];
+            x0 = r[0] < x0 ? r[0] : x0;
+            y0 = r[1] < y0 ? r[1] : y0;
+            x1 = r[2] > x1 ? r[2] : x1;
+            y1 = r[3] > y1 ? r[3] : y1;
+        }
+        A->dirtyCount = 0;
+    }
+    int *r = A->dirty[A->dirtyCount++];
+    r[0] = x0; r[1] = y0; r[2] = x1; r[3] = y1;
+    int *t = A->touched;
+    if (t[2] <= t[0]) { t[0] = x0; t[1] = y0; t[2] = x1; t[3] = y1; }
+    else {
+        t[0] = x0 < t[0] ? x0 : t[0];
+        t[1] = y0 < t[1] ? y0 : t[1];
+        t[2] = x1 > t[2] ? x1 : t[2];
+        t[3] = y1 > t[3] ? y1 : t[3];
+    }
+}
+
+// Rows k0..k1 of the paint table changed (the base copy is made before the first change)
+static bool RtTableChanging(struct RtPaint *rt, const SceneData *d)
+{
+    if (rt->tableBase) return true;
+    size_t n = (size_t)d->paintTableRows * PAINT_TABLE_W * 4;
+    if (!(rt->tableBase = malloc(n * sizeof(float)))) return false;
+    memcpy(rt->tableBase, d->paintTable, n * sizeof(float));
+    return true;
+}
+
+static void RtTableRow(struct RtPaint *rt, int key)
+{
+    int row = key / PAINT_TABLE_W;
+    if (rt->tableRow0 > rt->tableRow1) rt->tableRow0 = rt->tableRow1 = row;
+    else {
+        if (row < rt->tableRow0) rt->tableRow0 = row;
+        if (row > rt->tableRow1) rt->tableRow1 = row;
+    }
+    rt->dirtyAny = true;
+}
+
+// The bytes an atlas of w x h adds against the budget: its texture with mipmaps, its live copy and its
+// mip levels on the CPU
+static long long RtAtlasBytes(int w, int h) { return (long long)w * h * 4 * 4 / 3 + (long long)w * h * 4 * 4 / 3; }
+
+// Whether `bytes` more fit the budget; logs the first refusal
+static bool RtBudget(MS_Private *p, long long bytes)
+{
+    struct RtPaint *rt = p->rt;
+    long long budget = (long long)(p->opt.runtimePaintBudgetMiB > 0 ? p->opt.runtimePaintBudgetMiB : 64) << 20;
+    if (rt->bytesAdded + bytes <= budget) return true;
+    if (!p->rtWarnedFull) {
+        p->rtWarnedFull = true;
+        TraceLog(LOG_WARNING, "monolith_scene: runtime paint: the atlas memory budget (%lld MiB) is used up; further paint that "
+                 "needs a new region or a larger atlas is refused", budget >> 20);
+    }
+    return false;
+}
+
+// The atlas a surface drawn with material m (-1: model file `file`'s slot `slot` with its own material)
+// is painted in: found, or set up (its live copy from the texels as loaded, or a new atlas: created
+// with its first region, RtGrowTo). -1 when out of memory or the own atlas is missing.
+static int RtAtlasOf(MS_Private *p, int m, int file, int slot)
+{
+    struct RtPaint *rt = p->rt;
+    SceneData *d = p->d;
+    int own = m >= 0 ? -1 : OwnAtlasFind(d, file, slot);
+    if (m < 0 && own < 0) return -1;
+    for (int i = 0; i < rt->atlasCount; i++)
+        if (rt->atlases[i].material == m && (m >= 0 || rt->atlases[i].own == own)) return i;
+    RtAtlas *A = MS_PUSH(rt->atlases, rt->atlasCount, rt->atlasCap);
+    if (!A) return -1;
+    memset(A, 0, sizeof(*A));
+    A->material = m;
+    A->own = own;
+    A->loadedTex = A->tex = m >= 0 ? d->matDefs[m].paintTex : d->ownAtlases[own].tex;
+    A->nearest = m >= 0 ? d->matDefs[m].paintFilter == TEX_NEAREST : d->ownAtlases[own].nearest;
+    // (a map atlas: its texels as loaded, from the texture cache)
+    for (int i = 0; A->tex.id && A->tex.id != d->paintBlank.id && i < d->textureCount; i++)
+        if (d->textures[i].tex.id == A->tex.id && d->textures[i].premul && d->textures[i].straight) {
+            A->base = d->textures[i].straight;
+            A->baseW = A->w = A->tex.width;
+            A->baseH = A->h = A->tex.height;
+        }
+    if (A->base && !(A->live = malloc((size_t)A->w * A->h * 4))) { rt->atlasCount--; return -1; }
+    if (A->base) memcpy(A->live, A->base, (size_t)A->w * A->h * 4);
+    if (A->base) RtMipsBuild(A, false);     // (its CPU mip levels, from the texels as loaded)
+    if (!A->base) A->nearest = PaintGridOf(d, m) > 0.0f;     // (a new atlas: pixel look on a grid, 17.7)
+    // The map's rectangles in it (active or not: they never move)
+    for (int i = 0; i < d->paintCount; i++) {
+        const PaintDef *e = &d->paints[i];
+        if (m >= 0 ? e->material != m : e->material >= 0 || e->ownAtlas != own) continue;
+        if (!MS_RESERVE(A->rects, A->rectCap, 4 * (A->rectCount + 1))) { RtAtlasFree(A); rt->atlasCount--; return -1; }
+        int *r = &A->rects[4 * A->rectCount++];
+        r[0] = e->x; r[1] = e->y; r[2] = e->w; r[3] = e->h;
+    }
+    rt->stats.atlases = rt->atlasCount;
+    return rt->atlasCount - 1;
+}
+
+// GL 1.1 state a GPU clear saves and restores (opengl32.dll exports them; see MS_InitRenderer's note)
+extern void glGetFloatv(unsigned int pname, float *data);
+extern void glClearColor(float r, float g, float b, float a);
+extern unsigned char glIsEnabled(unsigned int cap);
+extern void glColorMask(unsigned char r, unsigned char g, unsigned char b, unsigned char a);
+#define MS_GL_SCISSOR_TEST 0x0C11
+#define MS_GL_COLOR_CLEAR_VALUE 0x0C22
+#define MS_GL_COLOR_WRITEMASK 0x0C23
+#define MS_GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#define MS_GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#define MS_GL_DRAW_FRAMEBUFFER 0x8CA9
+#define MS_GL_READ_FRAMEBUFFER 0x8CA8
+
+// A transparent atlas texture of w x h with its whole mip chain (sRGB, as R3D_LoadTextureFromImageEx makes
+// it): allocated without texels and every level cleared through a framebuffer. Uploading a zeroed image and
+// generating its mips cost ~4-13 ms of CPU per 1024 x 1024 atlas (a stutter at a first mark); this costs
+// ~0.1 ms. The framebuffer (rt->clearFbo) is made once and kept until RtFree; the GL state it touches
+// (framebuffer bindings, clear colour, colour mask, scissor test) is as it was after it. { 0 } when the
+// framebuffer isn't complete (the caller uploads zeros then).
+static Texture2D RtClearedTexture(struct RtPaint *rt, int w, int h)
+{
+    int levels = 1;
+    for (int lw = w, lh = h; lw > 1 || lh > 1; levels++) { lw = lw > 1 ? lw / 2 : 1; lh = lh > 1 ? lh / 2 : 1; }
+    Image img = { NULL, w, h, levels, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    Texture2D tex = R3D_LoadTextureFromImageEx(img, TEXTURE_WRAP_CLAMP, TEXTURE_FILTER_TRILINEAR, true);
+    if (!tex.id) return tex;
+    int drawFbo = 0, readFbo = 0, mask[4] = { 1, 1, 1, 1 };
+    float clear[4] = { 0 };
+    glGetIntegerv(MS_GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    glGetIntegerv(MS_GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+    glGetIntegerv(MS_GL_COLOR_WRITEMASK, mask);
+    glGetFloatv(MS_GL_COLOR_CLEAR_VALUE, clear);
+    bool scissor = glIsEnabled(MS_GL_SCISSOR_TEST);
+    if (scissor) glDisable(MS_GL_SCISSOR_TEST);
+    glColorMask(1, 1, 1, 1);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    if (!rt->clearFbo) rt->clearFbo = rlLoadFramebuffer();
+    bool ok = rt->clearFbo != 0;
+    for (int l = 0; ok && l < levels; l++) {
+        rlFramebufferAttach(rt->clearFbo, tex.id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, l);
+        if (!(ok = rlFramebufferComplete(rt->clearFbo))) break;     // (it unbinds the framebuffer)
+        rlEnableFramebuffer(rt->clearFbo);
+        rlClearScreenBuffers();
+    }
+    if (rt->clearFbo) rlFramebufferAttach(rt->clearFbo, 0, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+    rlBindFramebuffer(MS_GL_DRAW_FRAMEBUFFER, (unsigned int)drawFbo);
+    rlBindFramebuffer(MS_GL_READ_FRAMEBUFFER, (unsigned int)readFbo);
+    glClearColor(clear[0], clear[1], clear[2], clear[3]);
+    glColorMask((unsigned char)mask[0], (unsigned char)mask[1], (unsigned char)mask[2], (unsigned char)mask[3]);
+    if (scissor) glEnable(MS_GL_SCISSOR_TEST);
+    if (!ok) {
+        rlUnloadTexture(tex.id);
+        return (Texture2D){ 0 };
+    }
+    return tex;
+}
+
+// Atlas A at w x h (a new one, or one grown: its texels kept where they are, the rest transparent):
+// the live copy extended, a texture of the new size uploaded whole and bound to the material's paint
+// alias, every key of the atlas renormalised in the table. False when out of memory (nothing changed).
+static bool RtGrowTo(MS_Private *p, int ai, int w, int h)
+{
+    double t0 = GetTime();
+    struct RtPaint *rt = p->rt;
+    SceneData *d = p->d;
+    RtAtlas *A = &rt->atlases[ai];
+    int ow = A->w, oh = A->h;
+    unsigned char *live = calloc((size_t)w * h, 4);
+    if (!live || !RtTableChanging(rt, d)) { free(live); return false; }
+    for (int y = 0; y < oh && A->live; y++) memcpy(live + (size_t)y * w * 4, A->live + (size_t)y * ow * 4, (size_t)ow * 4);
+    // (the texture's texels: the old ones premultiplied, the new part transparent; a new atlas: cleared on
+    // the GPU, RtClearedTexture)
+    Texture2D tex = A->live && ow > 0 && oh > 0 ? (Texture2D){ 0 } : RtClearedTexture(rt, w, h);
+    if (!tex.id) {
+        unsigned char *pre = calloc((size_t)w * h, 4);
+        if (!pre) { free(live); return false; }
+        for (int y = 0; y < oh && A->live; y++) {
+            memcpy(pre + (size_t)y * w * 4, A->live + (size_t)y * ow * 4, (size_t)ow * 4);
+            PremultiplyRgba8(pre + (size_t)y * w * 4, (size_t)ow);
+        }
+        Image img = { pre, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+        tex = R3D_LoadTextureFromImageEx(img, TEXTURE_WRAP_CLAMP, TEXTURE_FILTER_TRILINEAR, true);
+        free(pre);
+    }
+    if (!tex.id) { free(live); return false; }
+    if (A->nearest) {
+        rlTextureParameters(tex.id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_NEAREST);
+        rlTextureParameters(tex.id, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_NEAREST_MIP_LINEAR);
+    }
+    if (A->ownTex && A->tex.id) rlUnloadTexture(A->tex.id);
+    // The keys of the atlas: its normalised rectangles scale by the old size over the new (a doubling:
+    // exact in float)
+    if (ow > 0 && oh > 0 && (ow != w || oh != h)) {
+        float sx = (float)ow / (float)w, sy = (float)oh / (float)h;
+        for (int i = 0; i < d->paintCount; i++) {
+            const PaintDef *e = &d->paints[i];
+            if (!e->active || (A->material >= 0 ? e->material != A->material : e->material >= 0 || e->ownAtlas != A->own)) continue;
+            int first = e->kind == PAINT_BOX ? d->boxPaintKey[e->object] : e->kind == PAINT_SHAPE ? d->shapePaintKey[e->object]
+                      : d->modelPaintKey[e->object] + e->slot;
+            for (int f = 0; f < 6; f++) {
+                if (e->kind != PAINT_MODEL ? !(e->faces >> f & 1) : f > 0) continue;
+                int key = first + (e->kind != PAINT_MODEL ? f : 0);
+                float *t = &d->paintTable[4 * (size_t)key];
+                t[0] *= sx; t[1] *= sy; t[2] *= sx; t[3] *= sy;
+                RtTableRow(rt, key);
+            }
+        }
+        for (int i = 0; i < rt->regionCount; i++) {
+            if (rt->regions[i].atlas != ai) continue;
+            float *t = &d->paintTable[4 * (size_t)rt->regions[i].key];
+            t[0] *= sx; t[1] *= sy; t[2] *= sx; t[3] *= sy;
+            RtTableRow(rt, rt->regions[i].key);
+        }
+        A->grown = true;
+        rt->stats.growths++;
+    }
+    free(A->live);
+    A->live = live;
+    A->w = w;
+    A->h = h;
+    A->tex = tex;
+    A->ownTex = true;
+    A->dirtyCount = 0;              // (the whole texture is new)
+    RtMipsGrow(A, ow, oh);          // (the CPU levels of the new size)
+    R3D_SetSurfaceShaderSampler(RtAliasOf(d, A), "ms_paint", tex);
+    p->textureGeneration++;
+    if (ow > 0 && oh > 0)
+        TraceLog(LOG_INFO, "monolith_scene: runtime paint: the atlas of %s grew from %dx%d to %dx%d in %.2f ms", A->material >= 0 ?
+                 d->materials[A->material].name : "a model's own material", ow, oh, w, h, (GetTime() - t0) * 1000.0);
+    return true;
+}
+
+// A region of w x h for paint key `key` in atlas ai: packed beside every rectangle the atlas holds
+// (growing it when needed), its table entry (`span`: a box face on a grid, its cells' mapping; else
+// the whole region). MS_PAINT_OK, _FULL (no room at 4096 x 4096, or the budget), or _TOO_LARGE.
+static MS_PaintStatus RtAllocRegion(MS_Private *p, int ai, int key, int w, int h, const GridSpan *su, const GridSpan *sv, int *region)
+{
+    struct RtPaint *rt = p->rt;
+    SceneData *d = p->d;
+    RtAtlas *A = &rt->atlases[ai];
+    if (w > MS_PAINT_RECT_MAX || h > MS_PAINT_RECT_MAX) return MS_PAINT_TOO_LARGE;
+    int W = A->w, H = A->h, x, y;
+    if (W <= 0 || H <= 0) {
+        int side = p->opt.runtimePaintAtlasSize > 0 ? p->opt.runtimePaintAtlasSize : 1024, s = MS_PAINT_ATLAS_MIN;
+        while (s < side && s < MS_PAINT_ATLAS_MAX) s *= 2;
+        W = H = s;
+    }
+    if (!MS_PaintPack(A->rects, A->rectCount, &W, &H, w, h, &x, &y)) return MS_PAINT_FULL;
+    if (W != A->w || H != A->h) {
+        long long add = RtAtlasBytes(W, H) - (A->ownTex ? RtAtlasBytes(A->w, A->h) : 0);
+        if (!RtBudget(p, add)) return MS_PAINT_FULL;
+        if (!RtGrowTo(p, ai, W, H)) return MS_PAINT_FULL;
+        A = &rt->atlases[ai];
+        rt->bytesAdded += add;
+    }
+    if (!rt->keyRegion) {
+        if (!(rt->keyRegion = malloc(sizeof(int) * (size_t)d->paintKeyCount))) return MS_PAINT_FULL;
+        for (int k = 0; k < d->paintKeyCount; k++) rt->keyRegion[k] = -1;
+    }
+    RtRegion *R = MS_PUSH(rt->regions, rt->regionCount, rt->regionCap);
+    if (!R || !RtTableChanging(rt, d) || !MS_RESERVE(A->rects, A->rectCap, 4 * (A->rectCount + 1))) {
+        if (R) rt->regionCount--;
+        return MS_PAINT_FULL;
+    }
+    *R = (RtRegion){ key, ai, x, y, w, h };
+    int *r = &A->rects[4 * A->rectCount++];
+    r[0] = x; r[1] = y; r[2] = w; r[3] = h;
+    A->regions++;
+    rt->keyRegion[key] = rt->regionCount - 1;
+    // (a map atlas may hold texels there that no entry uses any more, 5.1: the region and its border
+    // cleared; a created atlas is transparent already)
+    if (A->base) {
+        int x0 = x - 2 > 0 ? x - 2 : 0, y0 = y - 2 > 0 ? y - 2 : 0;
+        int x1 = x + w + 2 < A->w ? x + w + 2 : A->w, y1 = y + h + 2 < A->h ? y + h + 2 : A->h;
+        bool any = false;
+        for (int yy = y0; yy < y1; yy++) {
+            unsigned char *row = A->live + ((size_t)yy * A->w + x0) * 4;
+            for (int k = 0; k < (x1 - x0) * 4 && !any; k++) any = row[k] != 0;
+            memset(row, 0, (size_t)(x1 - x0) * 4);
+        }
+        if (any) RtDirty(rt, A, x0, y0, x1, y1);
+    }
+    float *t = &d->paintTable[4 * (size_t)key];
+    if (su && sv) {
+        t[0] = (float)((x + su->frac) / (double)A->w);
+        t[1] = (float)((y + sv->frac) / (double)A->h);
+        t[2] = (float)((x + su->end) / (double)A->w);
+        t[3] = (float)((y + sv->end) / (double)A->h);
+    } else {
+        t[0] = (float)x / (float)A->w;
+        t[1] = (float)y / (float)A->h;
+        t[2] = (float)(x + w) / (float)A->w;
+        t[3] = (float)(y + h) / (float)A->h;
+    }
+    RtTableRow(rt, key);
+    RtBind(d, A->material, A->own, true);      // (its first region: it draws with its paint alias from now)
+    rt->stats.regions = rt->regionCount;
+    *region = rt->regionCount - 1;
+    return MS_PAINT_OK;
+}
+
+// The paint-UV triangles of model file `file`'s slot `slot` and their islands (built on the first
+// stamp on the slot); NULL when out of memory
+static const RtSlot *RtSlotOf(MS_Private *p, int file, int slot)
+{
+    struct RtPaint *rt = p->rt;
+    SceneData *d = p->d;
+    for (int i = 0; i < rt->slotCount; i++)
+        if (rt->slots[i].file == file && rt->slots[i].slot == slot) return &rt->slots[i];
+    const ModelPick *mp = &d->modelPick[file];
+    const R3D_Model *mdl = &d->modelFiles[file].model;
+    int kind = FileUvKind(d, file, slot);
+    if (!mp->meshTri || !mp->triAt || !mdl->meshMaterials || (kind == PUV_OWN && !mp->uv) || (kind != PUV_OWN && kind != PUV_UNWRAP))
+        return NULL;
+    int n = 0;
+    for (int i = 0; i < mp->meshCount && i < mdl->meshCount; i++)
+        if (mdl->meshMaterials[i] == slot) n += mp->meshTri[i + 1] - mp->meshTri[i];
+    RtSlot S = { .file = file, .slot = slot, .triCount = n };
+    S.puv = malloc(sizeof(Vector2) * 3 * (size_t)(n > 0 ? n : 1));
+    S.pos = malloc(sizeof(Vector3) * 3 * (size_t)(n > 0 ? n : 1));
+    S.island = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    S.order = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1));
+    S.islandStart = malloc(sizeof(int) * (size_t)(n + 1));
+    UvEdge *edges = malloc(sizeof(UvEdge) * 3 * (size_t)(n > 0 ? n : 1));
+    bool ok = S.puv && S.pos && S.island && S.order && S.islandStart && edges;
+    // (the triangles' paint UVs, as the paint meshes hold them)
+    for (int i = 0, t = 0; ok && i < mp->meshCount && i < mdl->meshCount; i++) {
+        if (mdl->meshMaterials[i] != slot) continue;
+        int cnt = mp->meshTri[i + 1] - mp->meshTri[i];
+        for (int k = 0; k < cnt; k++, t++) {
+            const unsigned int *v = &mp->tri[3 * mp->triAt[mp->meshTri[i] + k]];
+            for (int c = 0; c < 3; c++) {
+                if (kind == PUV_UNWRAP) {
+                    const UnwrapMesh *U = &d->filePaint[file].unwrap.meshes[i];
+                    unsigned int u = U->indices[3 * k + c];
+                    S.puv[3 * t + c] = (Vector2){ U->uv[2 * u] / 65535.0f, U->uv[2 * u + 1] / 65535.0f };
+                } else S.puv[3 * t + c] = Unorm16Uv(mp->uv[v[c]]);
+                S.pos[3 * t + c] = mp->pos[v[c]];
+            }
+        }
+    }
+    // (islands: triangles that share a paint-UV edge, both ends exactly equal)
+    for (int i = 0; ok && i < n; i++) {
+        S.island[i] = i;
+        for (int e = 0; e < 3; e++) {
+            Vector2 a = S.puv[3 * i + e], b = S.puv[3 * i + (e + 1) % 3];
+            bool swap = a.x > b.x || (a.x == b.x && a.y > b.y);
+            edges[3 * i + e] = swap ? (UvEdge){ b.x, b.y, a.x, a.y, i } : (UvEdge){ a.x, a.y, b.x, b.y, i };
+        }
+    }
+    if (ok) qsort(edges, 3 * (size_t)n, sizeof(UvEdge), CompareUvEdges);
+    for (int e = 1; ok && e < 3 * n; e++)
+        if (memcmp(&edges[e], &edges[e - 1], 4 * sizeof(float)) == 0) {
+            int a = UfFind(S.island, edges[e].tri), b = UfFind(S.island, edges[e - 1].tri);
+            if (a != b) S.island[a] = b;
+        }
+    free(edges);
+    // (islands numbered 0..; the triangles sorted by island, counting sort)
+    for (int i = 0; ok && i < n; i++) S.island[i] = UfFind(S.island, i);
+    int *num = ok ? malloc(sizeof(int) * (size_t)(n > 0 ? n : 1)) : NULL;
+    ok = ok && num;
+    for (int i = 0; ok && i < n; i++) num[i] = -1;
+    for (int i = 0; ok && i < n; i++) {
+        int root = S.island[i];
+        if (num[root] < 0) num[root] = S.islandCount++;
+    }
+    for (int i = 0; ok && i < n; i++) S.island[i] = num[S.island[i]];
+    free(num);
+    for (int i = 0; ok && i <= S.islandCount; i++) S.islandStart[i] = 0;
+    for (int i = 0; ok && i < n; i++) S.islandStart[S.island[i] + 1]++;
+    for (int i = 0; ok && i < S.islandCount; i++) S.islandStart[i + 1] += S.islandStart[i];
+    for (int i = 0; ok && i < n; i++) S.order[S.islandStart[S.island[i]]++] = i;
+    for (int i = S.islandCount; ok && i > 0; i--) S.islandStart[i] = S.islandStart[i - 1];
+    if (ok) S.islandStart[0] = 0;
+    RtSlot *dst = ok ? MS_PUSH(rt->slots, rt->slotCount, rt->slotCap) : NULL;
+    if (!dst) {
+        free(S.puv); free(S.pos); free(S.island); free(S.order); free(S.islandStart);
+        return NULL;
+    }
+    *dst = S;
+    return dst;
+}
+
+// The surface a hit names, for paint: its paint key and atlas, the region it paints in (a map entry's
+// rectangle, a region of runtime paint, or none yet), the hit's texel in it and the texels the stamp may
+// cover; for a region still to be made, its size and table mapping
+typedef struct {
+    int kind, object, face, slot, material, file;
+    int key;
+    float rho;                          // the grid of the material (0: none)
+    bool grid;                          // a box face on a grid: texel-exact stamps
+    int entry, region;                  // the map's entry (paints[]) or runtime paint's region, -1 none
+    int x, y, w, h;                     // the region's rectangle (atlas texels)
+    int need[2];                        // without a region: the size a new one gets
+    GridSpan su, sv;                    // a box face on a grid: its cells (17.2)
+    float cu, cv;                       // the hit in the region's texels (from its corner)
+    int clip[4];                        // texels the stamp may cover, from the region's corner: x0 y0 x1 y1
+    float len[2];                       // boxes and shapes: the face's / part's length along u and v (metres)
+    float jx[2], jy[2];                 // the stamp's frame (RtSurfacePlace): a texel offset (du, dv) lies
+                                        //   jx . (du, dv) metres right and jy . (du, dv) metres up on the surface
+    const RtSlot *island;               // a model slot: its triangles and islands
+    int tri;                            //   and the hit's triangle in it
+} RtSurface;
+
+// The surface of a hit (RtSurface), without changing anything. MS_PAINT_OK, _MISS (not a surface,
+// out of date), _NOT_PAINTABLE or _TOO_LARGE.
+static MS_PaintStatus RtSurfaceOf(MS_Private *p, const MS_SurfaceHit *hit, RtSurface *S)
+{
+    SceneData *d = p->d;
+    memset(S, 0, sizeof(*S));
+    S->entry = S->region = S->tri = -1;
+    S->object = hit->hit.obj.index;
+    S->material = hit->material;
+    S->file = -1;
+    S->face = S->slot = -1;
+    double rhoFree = p->opt.runtimePaintDensity > 0.0f ? p->opt.runtimePaintDensity : 64.0;
+    float su = 0.0f, sv = 0.0f;        // the surface's size along u and v (metres)
+    if (hit->hit.obj.kind == MS_OBJ_BOX) {
+        int b = S->object;
+        if (b < 0 || b >= d->boxCount || hit->face < 0 || hit->face > 5 || d->boxRefs[b].material != hit->material) return MS_PAINT_MISS;
+        if ((d->boxOut && d->boxOut[b]) || !d->matDefs[S->material].painted) return MS_PAINT_NOT_PAINTABLE;
+        S->kind = PAINT_BOX;
+        S->face = hit->face;
+        S->key = BoxPaintKey(d, S->material, b);
+        if (S->key <= 0) return MS_PAINT_NOT_PAINTABLE;
+        S->key += S->face;
+        PaintFaceDims(d, b, S->face, &su, &sv);
+        S->len[0] = su;
+        S->len[1] = sv;
+    } else if (hit->hit.obj.kind == MS_OBJ_SHAPE) {
+        int i = S->object;
+        if (i < 0 || i >= d->shapeCount || d->shapes[i].ref.material != hit->material || hit->face < 0 ||
+            hit->face >= MS_ShapePartCount(d->shapes[i].kind)) return MS_PAINT_MISS;
+        if (!d->matDefs[S->material].painted || !d->shapePaintKey || d->shapePaintKey[i] <= 0) return MS_PAINT_NOT_PAINTABLE;
+        S->kind = PAINT_SHAPE;
+        S->face = hit->face;
+        S->key = d->shapePaintKey[i] + S->face;
+        PaintShapePartDims(&d->shapes[i], S->face, &su, &sv);
+        S->len[0] = su;
+        S->len[1] = sv;
+    } else if (hit->hit.obj.kind == MS_OBJ_MODEL) {
+        int i = S->object;
+        if (i < 0 || i >= d->modelCount || hit->slot < 0) return MS_PAINT_MISS;
+        const MS_ModelInstance *M = &d->models[i];
+        const R3D_Model *mdl = &d->modelFiles[M->file].model;
+        if (hit->slot >= mdl->materialCount || SlotMaterial(d, M, hit->slot) != hit->material) return MS_PAINT_MISS;
+        S->kind = PAINT_MODEL;
+        S->slot = hit->slot;
+        S->file = M->file;
+        int own = S->material < 0 ? OwnAtlasFind(d, M->file, S->slot) : -1;
+        bool painted = S->material >= 0 ? d->matDefs[S->material].painted : own >= 0 && d->ownAtlases[own].painted;
+        int uv = FileUvKind(d, M->file, S->slot);
+        if (!painted || !d->filePaint || !d->filePaint[M->file].painted || (uv != PUV_OWN && uv != PUV_UNWRAP) || S->slot > 255 ||
+            !d->modelPaintKey || d->modelPaintKey[i] <= 0 || hit->paintUv.x < 0.0f) return MS_PAINT_NOT_PAINTABLE;
+        S->key = d->modelPaintKey[i] + S->slot;
+        if (!(S->island = RtSlotOf(p, M->file, S->slot))) return MS_PAINT_NOT_PAINTABLE;
+        // (the hit's triangle among the slot's: those of the meshes before it drawn with the slot, then its own)
+        const ModelPick *mp = &d->modelPick[M->file];
+        if (hit->mesh < 0 || hit->mesh >= mp->meshCount || hit->triangle < 0) return MS_PAINT_MISS;
+        int k = hit->triangle;
+        for (int m = 0; m < hit->mesh; m++)
+            if (mdl->meshMaterials[m] == S->slot) k += mp->meshTri[m + 1] - mp->meshTri[m];
+        if (k >= S->island->triCount) return MS_PAINT_MISS;
+        S->tri = k;
+    } else return MS_PAINT_MISS;
+    S->rho = PaintGridOf(d, S->material);
+    if (S->key >= d->paintKeyCount) return MS_PAINT_MISS;
+    if (!PaintRuntimeOf(d, S->material)) return MS_PAINT_NOT_PAINTABLE;     // (`paint_runtime off`)
+
+    // Its region: the map's entry, a region of its own, or the size a new one gets
+    S->entry = PaintEntryOf(d, S->kind, S->object, S->material, S->face, S->slot);
+    struct RtPaint *rt = p->rt;
+    if (S->entry < 0 && rt && rt->keyRegion && rt->keyRegion[S->key] >= 0) S->region = rt->keyRegion[S->key];
+    if (S->entry >= 0) {
+        const PaintDef *e = &d->paints[S->entry];
+        S->x = e->x; S->y = e->y; S->w = e->w; S->h = e->h;
+    } else if (S->region >= 0) {
+        const RtRegion *R = &rt->regions[S->region];
+        S->x = R->x; S->y = R->y; S->w = R->w; S->h = R->h;
+    }
+    int w = 0, h = 0;
+    if (S->kind == PAINT_BOX && S->rho > 0.0f) {
+        S->grid = true;
+        S->su = BoxFaceSpan(d, S->object, S->face, false, S->rho);
+        S->sv = BoxFaceSpan(d, S->object, S->face, true, S->rho);
+        w = S->su.cells;
+        h = S->sv.cells;
+    } else if (S->kind == PAINT_MODEL) {
+        // (a new region's size: the slot's areas are summed only then, once per region)
+        int tw = 0, th = 0;
+        double rho = S->rho > 0.0f ? S->rho : rhoFree;
+        if (S->entry >= 0 || S->region >= 0) w = h = 1;
+        else if (PaintSlotTexels(d, S->material, S->file, S->slot, &tw, &th)) {
+            while (tw > MS_PAINT_RECT_MAX || th > MS_PAINT_RECT_MAX) { tw = (tw + 1) / 2; th = (th + 1) / 2; }
+            w = tw; h = th;
+        } else {
+            double A = 0.0, a = 0.0;
+            PaintSlotAreas(d, S->object, S->slot, &A, &a);
+            double side = a > 0.0 && A > 0.0 ? rho * sqrt(A / a) : 4.0;
+            w = h = (int)fmin(ceil(side - 1e-4), 1e9);
+        }
+    } else {
+        double rho = S->rho > 0.0f ? S->rho : rhoFree;
+        w = (int)fmin(ceil(rho * su - 1e-4), 1e9);
+        h = (int)fmin(ceil(rho * sv - 1e-4), 1e9);
+    }
+    if (!S->grid) {
+        if (w < MS_PAINT_RECT_MIN && S->rho <= 0.0f) w = MS_PAINT_RECT_MIN;
+        if (h < MS_PAINT_RECT_MIN && S->rho <= 0.0f) h = MS_PAINT_RECT_MIN;
+    }
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    S->need[0] = w;
+    S->need[1] = h;
+    if (S->entry < 0 && S->region < 0 && (w > MS_PAINT_RECT_MAX || h > MS_PAINT_RECT_MAX)) return MS_PAINT_TOO_LARGE;
+    return MS_PAINT_OK;
+}
+
+// The stamp's frame on a surface (docs/painting.md 19.5): from the surface's texel axes in the world,
+// dP/du and dP/dv (metres per texel), and its outward normal n, the 2 x 2 map from a texel offset to
+// metres along "right" and "up" on the surface. Up is world up laid into the surface; on a floor or a
+// ceiling (the normal within ~18 degrees of vertical) world -z instead; right = up x n, so the image is
+// seen the right way round from outside whatever the texels' handedness (a mirrored UV island too).
+// False when the axes are degenerate.
+static bool RtFrame(RtSurface *S, Vector3 dPdu, Vector3 dPdv, Vector3 n)
+{
+    float ln = Vector3Length(n);
+    if (!(ln > 0.0f)) return false;
+    n = Vector3Scale(n, 1.0f / ln);
+    Vector3 up0 = fabsf(n.y) > 0.95f ? (Vector3){ 0.0f, 0.0f, -1.0f } : (Vector3){ 0.0f, 1.0f, 0.0f };
+    Vector3 up = Vector3Subtract(up0, Vector3Scale(n, Vector3DotProduct(n, up0)));
+    float lu = Vector3Length(up);
+    if (!(lu > 1e-6f)) return false;
+    up = Vector3Scale(up, 1.0f / lu);
+    Vector3 right = Vector3CrossProduct(up, n);
+    S->jx[0] = Vector3DotProduct(dPdu, right);
+    S->jx[1] = Vector3DotProduct(dPdv, right);
+    S->jy[0] = Vector3DotProduct(dPdu, up);
+    S->jy[1] = Vector3DotProduct(dPdv, up);
+    float det = S->jx[0] * S->jy[1] - S->jx[1] * S->jy[0];
+    return fabsf(det) > 1e-14f && isfinite(det);
+}
+
+// The hit's texel position, the texels a stamp may cover and the stamp's frame (RtFrame), once the region
+// is known: a box face's axes (metres per texel: the face's length over its texels, or 1 / the grid), a
+// shape part's from its analytic surface at the hit (the part UV's derivatives over the region's size), a
+// model slot's from the hit triangle (its corners in the world against their paint UVs in texels)
+static void RtSurfacePlace(MS_Private *p, RtSurface *S, const MS_SurfaceHit *hit)
+{
+    const SceneData *d = p->d;
+    Vector3 dPdu = { 0 }, dPdv = { 0 };
+    if (S->kind == PAINT_BOX) {
+        const MS_TurnedBox *T = TurnedOf(d, S->object);
+        int f = S->face;
+        static const Vector3 AX[3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+        Vector3 au = T ? T->axis[FACE_U_AXIS[f]] : AX[FACE_U_AXIS[f]], av = T ? T->axis[FACE_V_AXIS[f]] : AX[FACE_V_AXIS[f]];
+        float mu = S->grid ? 1.0f / S->rho : S->len[0] / (float)S->w, mv = S->grid ? 1.0f / S->rho : S->len[1] / (float)S->h;
+        dPdu = Vector3Scale(au, (float)FACE_U_SIGN[f] * mu);
+        dPdv = Vector3Scale(av, (float)FACE_V_SIGN[f] * mv);
+    } else if (S->kind == PAINT_SHAPE) {
+        const MS_Shape *Sh = &d->shapes[S->object];
+        Vector2 q = hit->paintUv;
+        const float e = 0.01f;
+        float u0 = fmaxf(q.x - e, 0.0f), u1 = fminf(q.x + e, 1.0f), v0 = fmaxf(q.y - e, 0.0f), v1 = fminf(q.y + e, 1.0f);
+        Vector3 du = Vector3Subtract(PaintShapePoint(Sh, S->face, (Vector2){ u1, q.y }), PaintShapePoint(Sh, S->face, (Vector2){ u0, q.y }));
+        Vector3 dv = Vector3Subtract(PaintShapePoint(Sh, S->face, (Vector2){ q.x, v1 }), PaintShapePoint(Sh, S->face, (Vector2){ q.x, v0 }));
+        if (u1 > u0) dPdu = Vector3Scale(du, 1.0f / ((u1 - u0) * (float)S->w));
+        if (v1 > v0) dPdv = Vector3Scale(dv, 1.0f / ((v1 - v0) * (float)S->h));
+    } else if (S->kind == PAINT_MODEL && S->island && S->tri >= 0) {
+        const Matrix *X = &d->models[S->object].transform;
+        Vector3 P[3];
+        Vector2 Q[3];
+        for (int c = 0; c < 3; c++) {
+            P[c] = Vector3Transform(S->island->pos[3 * S->tri + c], *X);
+            Q[c] = (Vector2){ S->island->puv[3 * S->tri + c].x * (float)S->w, S->island->puv[3 * S->tri + c].y * (float)S->h };
+        }
+        Vector3 e1 = Vector3Subtract(P[1], P[0]), e2 = Vector3Subtract(P[2], P[0]);
+        float a = Q[1].x - Q[0].x, b = Q[2].x - Q[0].x, c = Q[1].y - Q[0].y, dd = Q[2].y - Q[0].y;
+        float det = a * dd - b * c;
+        if (fabsf(det) > 1e-12f) {
+            // [e1 e2] = [dPdu dPdv] [[a b] [c dd]]: the inverse on the right
+            dPdu = Vector3Scale(Vector3Subtract(Vector3Scale(e1, dd), Vector3Scale(e2, c)), 1.0f / det);
+            dPdv = Vector3Scale(Vector3Subtract(Vector3Scale(e2, a), Vector3Scale(e1, b)), 1.0f / det);
+        }
+    }
+    if (!RtFrame(S, dPdu, dPdv, hit->hit.normal)) {
+        // (degenerate: u right and v up at the grid's or the free density's texel size)
+        float m = S->rho > 0.0f ? 1.0f / S->rho : 1.0f / (p->opt.runtimePaintDensity > 0.0f ? p->opt.runtimePaintDensity : 64.0f);
+        S->jx[0] = m; S->jx[1] = 0.0f; S->jy[0] = 0.0f; S->jy[1] = m;
+    }
+    if (S->grid) {
+        S->cu = hit->paintTexel.x;
+        S->cv = hit->paintTexel.y;
+        S->clip[0] = S->clip[1] = 0;
+        S->clip[2] = S->su.cells < S->w ? S->su.cells : S->w;
+        S->clip[3] = S->sv.cells < S->h ? S->sv.cells : S->h;
+    } else {
+        S->cu = hit->paintUv.x * (float)S->w;
+        S->cv = hit->paintUv.y * (float)S->h;
+        S->clip[0] = S->clip[1] = 0;
+        S->clip[2] = S->w;
+        S->clip[3] = S->h;
+    }
+}
+
+// Source-over in straight-alpha sRGB bytes (as the map's paint is stored and composited):
+// colour s at alpha a (0..1) over texel t
+static void RtOver(unsigned char *t, const unsigned char *s, float a)
+{
+    float da = t[3] / 255.0f, oa = a + da * (1.0f - a);
+    if (oa <= 0.0f) { t[0] = t[1] = t[2] = t[3] = 0; return; }
+    for (int c = 0; c < 3; c++) t[c] = (unsigned char)PaintClampI((int)lroundf((s[c] * a + t[c] * da * (1.0f - a)) / oa), 0, 255);
+    t[3] = (unsigned char)PaintClampI((int)lroundf(oa * 255.0f), 0, 255);
+}
+
+// One texel under the brush (docs/painting.md 19.6): colour `s` (straight RGBA8, its alpha the colour's
+// and the stamp's), shape coverage `cov` (0..1), the texel as loaded `base` (NULL: transparent)
+static void RtBlend(unsigned char *t, const unsigned char *s, float cov, const unsigned char *base, MS_PaintBlend blend)
+{
+    float c = cov * s[3] / 255.0f;
+    switch (blend) {
+    case MS_PAINT_REPLACE:
+        for (int k = 0; k < 4; k++) t[k] = (unsigned char)PaintClampI((int)lroundf(t[k] + (s[k] - t[k]) * cov), 0, 255);
+        break;
+    case MS_PAINT_ERASE:
+        for (int k = 0; k < 4; k++) {
+            int b = base ? base[k] : 0;
+            t[k] = (unsigned char)PaintClampI((int)lroundf(t[k] + (b - t[k]) * c), 0, 255);
+        }
+        break;
+    case MS_PAINT_MULTIPLY: {
+        unsigned char m[4] = { s[0], s[1], s[2], s[3] };
+        if (t[3] > 0)
+            for (int k = 0; k < 3; k++) m[k] = (unsigned char)((t[k] * s[k] + 127) / 255);
+        RtOver(t, m, c);
+        break;
+    }
+    default: RtOver(t, s, c); break;
+    }
+}
+
+// The island mask of a model stamp: texels of rectangle bx0..bx1, by0..by1 (region texels) that the
+// hit triangle's island touches (conservatively), in rt->mask; false when out of memory
+static bool RtIslandMask(struct RtPaint *rt, const RtSurface *S, int bx0, int by0, int bx1, int by1)
+{
+    int mw = bx1 - bx0, mh = by1 - by0;
+    if (!MS_RESERVE(rt->mask, rt->maskCap, mw * mh)) return false;
+    memset(rt->mask, 0, (size_t)mw * mh);
+    const RtSlot *I = S->island;
+    int isl = I->island[S->tri];
+    for (int o = I->islandStart[isl]; o < I->islandStart[isl + 1]; o++) {
+        int t = I->order[o];
+        Vector2 q[3];
+        float mnx = INFINITY, mny = INFINITY, mxx = -INFINITY, mxy = -INFINITY;
+        for (int c = 0; c < 3; c++) {
+            q[c] = (Vector2){ I->puv[3 * t + c].x * (float)S->w, I->puv[3 * t + c].y * (float)S->h };
+            mnx = fminf(mnx, q[c].x); mxx = fmaxf(mxx, q[c].x);
+            mny = fminf(mny, q[c].y); mxy = fmaxf(mxy, q[c].y);
+        }
+        int x0 = (int)floorf(mnx), x1 = (int)floorf(mxx), y0 = (int)floorf(mny), y1 = (int)floorf(mxy);
+        if (x0 < bx0) x0 = bx0;
+        if (y0 < by0) y0 = by0;
+        if (x1 > bx1 - 1) x1 = bx1 - 1;
+        if (y1 > by1 - 1) y1 = by1 - 1;
+        float area = (q[1].x - q[0].x) * (q[2].y - q[0].y) - (q[2].x - q[0].x) * (q[1].y - q[0].y);
+        for (int y = y0; area != 0.0f && y <= y1; y++)
+            for (int x = x0; x <= x1; x++) {
+                unsigned char *m = &rt->mask[(size_t)(y - by0) * mw + (x - bx0)];
+                if (!*m && TriOverlapsSquare(q, (float)x, (float)y, (float)x + 1.0f, (float)y + 1.0f)) *m = 1;
+            }
+    }
+    return true;
+}
+
+// The brush's footprint and colour at texel (x, y) of the region: coverage 0..1 into *cov, the colour
+// (straight RGBA8, a stamp image's texel tinted) into s. Coordinates in brush widths on the surface: the
+// texel offset from the centre through the surface's frame (RtFrame: right, up) over the brush's width,
+// then turned by the rotation (counter-clockwise seen from outside).
+typedef struct {
+    float cu, cv;                       // centre (region texels)
+    float m[2][2];                      // texel offset -> brush widths right (row 0) and up (row 1)
+    float cosr, sinr;
+    float aspect;                       // a stamp image: its height over its width
+    bool grid;
+    const MS_PaintBrush *brush;
+    const unsigned char *img;           // RGBA8 stamp image or NULL
+    int iw, ih;
+} RtBrush;
+
+// A texel position (region texels) in the brush's turned frame, brush widths: *lu right, *lv up
+static void RtBrushAt(const RtBrush *B, float x, float y, float *lu, float *lv)
+{
+    float du = x - B->cu, dv = y - B->cv;
+    float fx = B->m[0][0] * du + B->m[0][1] * dv, fy = B->m[1][0] * du + B->m[1][1] * dv;
+    *lu = B->cosr * fx + B->sinr * fy;
+    *lv = -B->sinr * fx + B->cosr * fy;
+}
+
+// Whether the footprint holds every sample of the texel around (x, y) (1), none of them (0), or neither
+// (-1): the texel's centre in the turned frame against the footprint's edge, `reach` the most a sample lies
+// from the centre (brush widths), with a margin against rounding
+static int RtShapeWhole(const RtBrush *B, float x, float y, float reach)
+{
+    float lu, lv;
+    RtBrushAt(B, x, y, &lu, &lv);
+    const float eps = 1e-3f;
+    if (B->brush->shape == MS_PAINT_SQUARE) {
+        float m = fmaxf(fabsf(lu), fabsf(lv));
+        return m + reach <= 0.5f - eps ? 1 : m - reach > 0.5f + eps ? 0 : -1;
+    }
+    float r = sqrtf(lu * lu + lv * lv);
+    return r + reach <= 0.5f - eps ? 1 : r - reach > 0.5f + eps ? 0 : -1;
+}
+
+// The share of a texel's 4 x 4 samples inside the footprint (texel corner x, y): RtShapeAt's arithmetic, each
+// product computed once per sample row and column (the same operations, so the same result)
+static float RtShapeSamples(const RtBrush *B, float x, float y)
+{
+    float pu[4][2], pv[4][2];
+    for (int k = 0; k < 4; k++) {
+        float du = x + ((float)k + 0.5f) / 4.0f - B->cu, dv = y + ((float)k + 0.5f) / 4.0f - B->cv;
+        pu[k][0] = B->m[0][0] * du; pu[k][1] = B->m[1][0] * du;
+        pv[k][0] = B->m[0][1] * dv; pv[k][1] = B->m[1][1] * dv;
+    }
+    bool square = B->brush->shape == MS_PAINT_SQUARE;
+    int in = 0;
+    for (int j = 0; j < 16; j++) {
+        float fx = pu[j & 3][0] + pv[j >> 2][0], fy = pu[j & 3][1] + pv[j >> 2][1];
+        float lu = B->cosr * fx + B->sinr * fy, lv = -B->sinr * fx + B->cosr * fy;
+        in += square ? fabsf(lu) <= 0.5f && fabsf(lv) <= 0.5f : lu * lu + lv * lv <= 0.25f;
+    }
+    return (float)in / 16.0f;
+}
+
+static float RtShapeAt(const RtBrush *B, float x, float y)
+{
+    float lu, lv;
+    RtBrushAt(B, x, y, &lu, &lv);
+    if (B->brush->shape == MS_PAINT_SQUARE) return fabsf(lu) <= 0.5f && fabsf(lv) <= 0.5f ? 1.0f : 0.0f;
+    return lu * lu + lv * lv <= 0.25f ? 1.0f : 0.0f;
+}
+
+static void RtImageAt(const RtBrush *B, float x, float y, unsigned char *s, float *cov)
+{
+    float lu, lv;
+    RtBrushAt(B, x, y, &lu, &lv);
+    float hh = 0.5f * B->aspect;
+    float ix = (lu + 0.5f) * (float)B->iw, iy = (hh - lv) / (2.0f * hh) * (float)B->ih;     // (row 0: the image's top)
+    float px[4] = { 0 };
+    if (B->grid) {
+        int xi = (int)floorf(ix), yi = (int)floorf(iy);
+        if (xi >= 0 && yi >= 0 && xi < B->iw && yi < B->ih)
+            for (int k = 0; k < 4; k++) px[k] = B->img[((size_t)yi * B->iw + xi) * 4 + k];
+    } else {
+        // (bilinear, premultiplied while filtering; outside the image: transparent)
+        float gx = ix - 0.5f, gy = iy - 0.5f;
+        int x0 = (int)floorf(gx), y0 = (int)floorf(gy);
+        float tx = gx - (float)x0, ty = gy - (float)y0;
+        for (int j = 0; j < 4; j++) {
+            int xi = x0 + (j & 1), yi = y0 + (j >> 1);
+            if (xi < 0 || yi < 0 || xi >= B->iw || yi >= B->ih) continue;
+            const unsigned char *q = &B->img[((size_t)yi * B->iw + xi) * 4];
+            float wgt = ((j & 1) ? tx : 1.0f - tx) * ((j >> 1) ? ty : 1.0f - ty), a = q[3] / 255.0f;
+            for (int k = 0; k < 3; k++) px[k] += wgt * q[k] * a;
+            px[3] += wgt * q[3];
+        }
+        if (px[3] > 0.0f)
+            for (int k = 0; k < 3; k++) px[k] = px[k] * 255.0f / px[3];
+    }
+    Color c = B->brush->color;
+    s[0] = (unsigned char)PaintClampI((int)lroundf(px[0] * c.r / 255.0f), 0, 255);
+    s[1] = (unsigned char)PaintClampI((int)lroundf(px[1] * c.g / 255.0f), 0, 255);
+    s[2] = (unsigned char)PaintClampI((int)lroundf(px[2] * c.b / 255.0f), 0, 255);
+    s[3] = c.a;
+    *cov = px[3] / 255.0f;
+}
+
+// The stamp on the region of S in atlas A (docs/painting.md 19.5): blended into the live texels, the
+// changed rectangle marked dirty. False when nothing changed or out of memory.
+static bool RtStamp(MS_Private *p, RtAtlas *A, const RtSurface *S, const MS_PaintBrush *brush)
+{
+    struct RtPaint *rt = p->rt;
+    // (on a paint grid every texel is a grid cell: texel-exact stamps on boxes, shapes and models alike)
+    RtBrush B = { .cu = S->cu, .cv = S->cv, .grid = S->rho > 0.0f, .brush = brush, .aspect = 1.0f };
+    // The brush's width in metres (in texels: times the surface's mean metres per texel)
+    float det = S->jx[0] * S->jy[1] - S->jx[1] * S->jy[0];
+    float width = brush->sizeInTexels ? brush->size * sqrtf(fabsf(det)) : brush->size;
+    if (!(width > 0.0f) || !(fabsf(det) > 0.0f)) return false;
+    B.m[0][0] = S->jx[0] / width; B.m[0][1] = S->jx[1] / width;
+    B.m[1][0] = S->jy[0] / width; B.m[1][1] = S->jy[1] / width;
+    // (the inverse: brush widths -> texels, for the centre's snap and the footprint's bounds)
+    float bdet = B.m[0][0] * B.m[1][1] - B.m[0][1] * B.m[1][0];
+    float inv[2][2] = { { B.m[1][1] / bdet, -B.m[0][1] / bdet }, { -B.m[1][0] / bdet, B.m[0][0] / bdet } };
+    float wu = sqrtf(inv[0][0] * inv[0][0] + inv[0][1] * inv[0][1]), wv = sqrtf(inv[1][0] * inv[1][0] + inv[1][1] * inv[1][1]);
+    float rad = brush->rotation * (float)(PI / 180.0);
+    B.cosr = cosf(rad);
+    B.sinr = sinf(rad);
+    if (brush->stamp && brush->stamp->data && brush->stamp->width > 0 && brush->stamp->height > 0) {
+        const Image *im = brush->stamp;
+        B.iw = im->width;
+        B.ih = im->height;
+        B.aspect = (float)im->height / (float)im->width;
+        if (im->format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) B.img = im->data;
+        else {
+            // (another format: converted per call, kept in a scratch grown to the largest)
+            Image c = ImageCopy(*im);
+            if (c.data) ImageFormat(&c, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+            bool ok = c.data && c.format == PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 && MS_RESERVE(rt->stampPx, rt->stampCap, B.iw * B.ih * 4);
+            if (ok) memcpy(rt->stampPx, c.data, (size_t)B.iw * B.ih * 4);
+            UnloadImage(c);
+            if (!ok) return false;
+            B.img = rt->stampPx;
+        }
+    }
+    // On a grid: the centre on the hit's cell (an odd width) or the nearest cell corner (an even one)
+    if (B.grid) {
+        B.cu = ((int)lroundf(wu) & 1) ? floorf(B.cu) + 0.5f : roundf(B.cu);
+        B.cv = ((int)lroundf(wv) & 1) ? floorf(B.cv) + 0.5f : roundf(B.cv);
+    }
+    // The texels the footprint can reach (its turned bounds through the inverse), inside the clip
+    float reach = 0.5f * sqrtf(1.0f + B.aspect * B.aspect);
+    float eu = reach * (fabsf(inv[0][0]) + fabsf(inv[0][1])), ev = reach * (fabsf(inv[1][0]) + fabsf(inv[1][1]));
+    int bx0 = (int)floorf(B.cu - eu) - 1, bx1 = (int)ceilf(B.cu + eu) + 1;
+    int by0 = (int)floorf(B.cv - ev) - 1, by1 = (int)ceilf(B.cv + ev) + 1;
+    if (bx0 < S->clip[0]) bx0 = S->clip[0];
+    if (by0 < S->clip[1]) by0 = S->clip[1];
+    if (bx1 > S->clip[2]) bx1 = S->clip[2];
+    if (by1 > S->clip[3]) by1 = S->clip[3];
+    if (bx1 <= bx0 || by1 <= by0) return false;
+    if (S->island && !RtIslandMask(rt, S, bx0, by0, bx1, by1)) return false;
+    // (how far a sample of a texel lies from its centre, in brush widths: the 4 x 4 samples lie within 3/8
+    // texel of it along each axis)
+    float ha = 0.375f * (fabsf(B.m[0][0]) + fabsf(B.m[0][1])), hb = 0.375f * (fabsf(B.m[1][0]) + fabsf(B.m[1][1]));
+    float reachT = sqrtf(ha * ha + hb * hb);
+    Color col = brush->color;
+    int cx0 = INT_MAX, cy0 = INT_MAX, cx1 = INT_MIN, cy1 = INT_MIN;
+    for (int y = by0; y < by1; y++)
+        for (int x = bx0; x < bx1; x++) {
+            if (S->island && !rt->mask[(size_t)(y - by0) * (bx1 - bx0) + (x - bx0)]) continue;
+            unsigned char s[4] = { col.r, col.g, col.b, col.a };
+            float cov = 0.0f;
+            if (B.img) RtImageAt(&B, (float)x + 0.5f, (float)y + 0.5f, s, &cov);
+            else if (B.grid) cov = RtShapeAt(&B, (float)x + 0.5f, (float)y + 0.5f);
+            else {
+                // (anti-aliased: the share of 4 x 4 samples inside; a texel the footprint holds whole, or misses
+                // whole, by more than the texel's reach is 1 or 0 without them: the same result)
+                int whole = RtShapeWhole(&B, (float)x + 0.5f, (float)y + 0.5f, reachT);
+                if (whole >= 0) cov = (float)whole;
+                else cov = RtShapeSamples(&B, (float)x, (float)y);
+            }
+            if (cov <= 0.0f) continue;
+            int ax = S->x + x, ay = S->y + y;
+            if (ax < 0 || ay < 0 || ax >= A->w || ay >= A->h) continue;
+            unsigned char *t = &A->live[((size_t)ay * A->w + ax) * 4];
+            const unsigned char *base = A->base && ax < A->baseW && ay < A->baseH ? &A->base[((size_t)ay * A->baseW + ax) * 4] : NULL;
+            unsigned char before[4] = { t[0], t[1], t[2], t[3] };
+            RtBlend(t, s, cov, base, brush->blend);
+            if (memcmp(before, t, 4) == 0) continue;
+            if (ax < cx0) cx0 = ax;
+            if (ay < cy0) cy0 = ay;
+            if (ax + 1 > cx1) cx1 = ax + 1;
+            if (ay + 1 > cy1) cy1 = ay + 1;
+        }
+    if (cx1 <= cx0) return false;
+    RtDirty(rt, A, cx0, cy0, cx1, cy1);
+    return true;
+}
+
+// The runtime paint state of a scene, made on its first use; NULL when out of memory
+static struct RtPaint *RtGet(MS_Private *p)
+{
+    if (p->rt && p->rt->d == p->d) return p->rt;
+    RtFree(p);          // (made for scene data that is gone: RtClear runs before data is replaced)
+    if (!(p->rt = calloc(1, sizeof(*p->rt)))) return NULL;
+    p->rt->d = p->d;
+    p->rt->tableRow0 = 1;
+    p->rt->tableRow1 = 0;
+    return p->rt;
+}
+
+// Takes every runtime paint away (docs/painting.md 19.7), on the scene data it was made for: created
+// and grown textures unloaded and the aliases back on the textures the load bound, the painted texels
+// of the map's atlases uploaded again as loaded, the paint table as loaded. Called before anything
+// replaces or switches the scene data (a load, a live edit, a variation switch), and by
+// MS_PaintClearRuntime. GPU work happens here, not in the next commit: the data may go right after.
+static void RtClear(MS_Private *p)
+{
+    struct RtPaint *rt = p->rt;
+    if (!rt) return;
+    SceneData *d = (SceneData *)rt->d;
+    bool changed = rt->regionCount > 0;
+    for (int i = 0; d && d->gpu && i < rt->atlasCount; i++) {
+        RtAtlas *A = &rt->atlases[i];
+        RtBind(d, A->material, A->own, false);    // (drawn as unpainted again: bound on first paint)
+        if (A->ownTex) {
+            R3D_SetSurfaceShaderSampler(RtAliasOf(d, A), "ms_paint", A->loadedTex);
+            rlUnloadTexture(A->tex.id);
+            A->tex = A->loadedTex;
+            A->ownTex = false;
+            changed = true;
+        }
+        // (the texels painted into the texture the load made: back as loaded)
+        int *t = A->touched;
+        int x1 = t[2] < A->baseW ? t[2] : A->baseW, y1 = t[3] < A->baseH ? t[3] : A->baseH;
+        if (A->base && A->loadedTex.id && x1 > t[0] && y1 > t[1]) {
+            const unsigned char *rows = RtPremulRows(rt, A->base, A->baseW, t[0], t[1], x1, y1);
+            if (rows) {
+                rlUpdateTexture(A->loadedTex.id, t[0], t[1], x1 - t[0], y1 - t[1], PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, rows);
+                int mipmaps;
+                rlGenTextureMipmaps(A->loadedTex.id, A->baseW, A->baseH, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, &mipmaps);
+            }
+            changed = true;
+        }
+    }
+    if (d && rt->tableBase) {
+        memcpy(d->paintTable, rt->tableBase, (size_t)d->paintTableRows * PAINT_TABLE_W * 4 * sizeof(float));
+        if (d->gpu && d->paintTableTex.id)
+            rlUpdateTexture(d->paintTableTex.id, 0, 0, PAINT_TABLE_W, d->paintTableRows, PIXELFORMAT_UNCOMPRESSED_R32G32B32A32,
+                            d->paintTable);
+    }
+    RtFree(p);
+    if (changed) p->textureGeneration++;
+}
+
+// --- Mip levels of the dirty rectangles on the CPU (docs/painting.md 19.7): level L's texel is the mean of
+// its (up to) four texels of level L - 1, premultiplied and in linear light (the texture is sRGB: the GPU
+// filters linear values), encoded again, as a driver builds the chain. A commit recomputes each level only
+// under the dirty rectangles (with the rest of each level kept on the CPU) and uploads those texels: the
+// cost follows the paint, not the atlas.
+
+// GL 1.1 functions (opengl32.dll exports them; see MS_InitRenderer's note)
+extern void glBindTexture(unsigned int target, unsigned int texture);
+extern void glTexSubImage2D(unsigned int target, int level, int x, int y, int w, int h, unsigned int format, unsigned int type,
+                            const void *pixels);
+#define MS_GL_TEXTURE_2D        0x0DE1
+#define MS_GL_RGBA              0x1908
+#define MS_GL_UNSIGNED_BYTE     0x1401
+
+// sRGB byte -> linear (a table of the arithmetic, built once)
+static float g_srgbLinear[256];
+static atomic_bool g_srgbLinearReady;
+
+static const float *SrgbLinear(void)
+{
+    if (atomic_load(&g_srgbLinearReady)) return g_srgbLinear;
+    for (int c = 0; c < 256; c++) {
+        float s = (float)c / 255.0f;
+        g_srgbLinear[c] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+    }
+    atomic_store(&g_srgbLinearReady, true);
+    return g_srgbLinear;
+}
+
+// Linear -> the nearest sRGB byte: the linear values halfway between two bytes' (byte k + 1/2 decoded),
+// searched (exact rounding without a power per texel)
+static float g_srgbHalf[255];
+static atomic_bool g_srgbHalfReady;
+
+static unsigned char LinearSrgbByte(float v)
+{
+    if (!atomic_load(&g_srgbHalfReady)) {
+        for (int k = 0; k < 255; k++) {
+            float s = ((float)k + 0.5f) / 255.0f;
+            g_srgbHalf[k] = s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+        }
+        atomic_store(&g_srgbHalfReady, true);
+    }
+    int lo = 0, hi = 255;               // (the byte: how many halfway values lie below v)
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (g_srgbHalf[mid] < v) lo = mid + 1;
+        else hi = mid;
+    }
+    return (unsigned char)lo;
+}
+
+static int RtLevelSize(int n, int l) { int s = n >> l; return s > 0 ? s : 1; }
+
+// Level l's texels x0..x1, y0..y1 (level texels) from level l - 1 (level 0: the live texels, premultiplied)
+static void RtMipRect(const RtAtlas *A, int l, int x0, int y0, int x1, int y1)
+{
+    const float *lin = SrgbLinear();
+    int pw = RtLevelSize(A->w, l - 1), ph = RtLevelSize(A->h, l - 1), w = RtLevelSize(A->w, l);
+    const unsigned char *src = l == 1 ? A->live : A->mips[l - 2];
+    unsigned char *dst = A->mips[l - 1];
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+            float acc[4] = { 0 };
+            int n = 0;
+            for (int j = 0; j < 4; j++) {
+                int sx = 2 * x + (j & 1), sy = 2 * y + (j >> 1);
+                if (sx >= pw || sy >= ph) continue;
+                const unsigned char *t = &src[((size_t)sy * pw + sx) * 4];
+                float a = t[3] / 255.0f, k = l == 1 ? a : 1.0f;     // (level 0 is straight alpha)
+                for (int c = 0; c < 3; c++) acc[c] += lin[t[c]] * k;
+                acc[3] += a;
+                n++;
+            }
+            unsigned char *o = &dst[((size_t)y * w + x) * 4];
+            if (n == 0) { o[0] = o[1] = o[2] = o[3] = 0; continue; }
+            for (int c = 0; c < 3; c++) o[c] = LinearSrgbByte(acc[c] / (float)n);
+            int a = (int)floorf(acc[3] / (float)n * 255.0f + 0.5f);
+            o[3] = (unsigned char)(a > 255 ? 255 : a);
+        }
+}
+
+// The CPU levels of atlas A, all of them from its live texels (a map atlas's first paint, a growth), or
+// transparent (`zero`: a new atlas). False when out of memory (commits then let the driver make the chain).
+static bool RtMipsBuild(RtAtlas *A, bool zero)
+{
+    int levels = 0;
+    for (int m = A->w > A->h ? A->w : A->h; m > 1; m >>= 1) levels++;
+    if (!(A->mips = calloc(levels > 0 ? (size_t)levels : 1, sizeof(unsigned char *)))) return false;
+    A->mipCount = levels;
+    for (int l = 1; l <= levels; l++) {
+        size_t bytes = (size_t)RtLevelSize(A->w, l) * RtLevelSize(A->h, l) * 4;
+        if (!(A->mips[l - 1] = zero ? calloc(bytes, 1) : malloc(bytes))) { RtMipsFree(A); return false; }
+        if (!zero) RtMipRect(A, l, 0, 0, RtLevelSize(A->w, l), RtLevelSize(A->h, l));
+    }
+    return true;
+}
+
+// The CPU levels after atlas A grew from ow x oh (its texels kept where they were, the rest transparent):
+// each old level copied into the new one at the same place (a level texel's children don't move), then
+// along the old content's last column and row of each level the texels whose children the old size cut
+// off (an odd size, or a side already down to 1) recomputed; the rest is transparent. A new atlas (ow 0):
+// all transparent. Out of memory: none (commits then let the driver make the chain).
+static void RtMipsGrow(RtAtlas *A, int ow, int oh)
+{
+    unsigned char **old = A->mips;
+    int oldCount = A->mipCount;
+    A->mips = NULL;
+    A->mipCount = 0;
+    bool ok = RtMipsBuild(A, true);
+    for (int l = 1; ok && ow > 0 && oh > 0 && l <= A->mipCount; l++) {
+        int nw = RtLevelSize(A->w, l), nh = RtLevelSize(A->h, l);
+        int cw = RtLevelSize(ow, l), ch = RtLevelSize(oh, l);
+        if (l <= oldCount && old && old[l - 1])
+            for (int y = 0; y < ch && y < nh; y++)
+                memcpy(A->mips[l - 1] + (size_t)y * nw * 4, old[l - 1] + (size_t)y * cw * 4, (size_t)(cw < nw ? cw : nw) * 4);
+        else {
+            // (a level the old atlas didn't have: all of the old content's part)
+            RtMipRect(A, l, 0, 0, cw + 1 < nw ? cw + 1 : nw, ch + 1 < nh ? ch + 1 : nh);
+            continue;
+        }
+        int x0 = cw > 1 ? cw - 1 : 0, x1 = cw + 1 < nw ? cw + 1 : nw, y0 = ch > 1 ? ch - 1 : 0, y1 = ch + 1 < nh ? ch + 1 : nh;
+        RtMipRect(A, l, x0, 0, x1, y1);
+        RtMipRect(A, l, 0, y0, x1, y1);
+    }
+    for (int l = 0; old && l < oldCount; l++) free(old[l]);
+    free(old);
+}
+
+// Every level's texels under level-0 rectangle r (x0 y0 x1 y1): recomputed, then uploaded rectangle by
+// rectangle (rows packed into the scratch). False when out of memory.
+static bool RtMipsUpdate(struct RtPaint *rt, RtAtlas *A, const int *r)
+{
+    int x0 = r[0], y0 = r[1], x1 = r[2], y1 = r[3];
+    glBindTexture(MS_GL_TEXTURE_2D, A->tex.id);
+    for (int l = 1; l <= A->mipCount; l++) {
+        x0 >>= 1; y0 >>= 1;
+        x1 = (x1 + 1) >> 1; y1 = (y1 + 1) >> 1;
+        int w = RtLevelSize(A->w, l), h = RtLevelSize(A->h, l);
+        if (x1 > w) x1 = w;
+        if (y1 > h) y1 = h;
+        if (x1 <= x0) x1 = x0 + 1;
+        if (y1 <= y0) y1 = y0 + 1;
+        RtMipRect(A, l, x0, y0, x1, y1);
+        int rw = x1 - x0, rh = y1 - y0;
+        if (!MS_RESERVE(rt->scratch, rt->scratchCap, rw * rh * 4)) { glBindTexture(MS_GL_TEXTURE_2D, 0); return false; }
+        for (int y = 0; y < rh; y++) memcpy(rt->scratch + (size_t)y * rw * 4, A->mips[l - 1] + ((size_t)(y0 + y) * w + x0) * 4, (size_t)rw * 4);
+        glTexSubImage2D(MS_GL_TEXTURE_2D, l, x0, y0, rw, rh, MS_GL_RGBA, MS_GL_UNSIGNED_BYTE, rt->scratch);
+    }
+    glBindTexture(MS_GL_TEXTURE_2D, 0);
+    return true;
+}
+
+// The status of a paint call on a scene without runtime paint, or with a stale hit
+static MS_PaintStatus RtCheck(const MS_Scene *s)
+{
+    if (!s || !s->priv || !s->priv->d) return MS_PAINT_MISS;
+    return s->priv->d->rtPaint && s->priv->d->gpu ? MS_PAINT_OK : MS_PAINT_OFF;
+}
+
+MS_PaintStatus MS_PaintHit(MS_Scene *s, const MS_SurfaceHit *hit, const MS_PaintBrush *brush)
+{
+    MS_PaintStatus st = RtCheck(s);
+    if (st != MS_PAINT_OK) return st;
+    if (!hit || !brush || hit->hit.obj.kind == MS_OBJ_NONE) return MS_PAINT_MISS;
+    MS_Private *p = s->priv;
+    if (!RtGet(p)) return MS_PAINT_FULL;
+    RtSurface S;
+    if ((st = RtSurfaceOf(p, hit, &S)) != MS_PAINT_OK) return st;
+    int ai = RtAtlasOf(p, S.material, S.file, S.slot);
+    if (ai < 0) return S.material < 0 ? MS_PAINT_NOT_PAINTABLE : MS_PAINT_FULL;
+    RtAtlas *A = &p->rt->atlases[ai];
+    // (a map entry's rectangle needs the atlas's texels as loaded: a map atlas always has them)
+    if (S.entry >= 0 && !A->live) return MS_PAINT_NOT_PAINTABLE;
+    if (S.entry < 0 && S.region < 0) {
+        st = RtAllocRegion(p, ai, S.key, S.need[0], S.need[1], S.grid ? &S.su : NULL, S.grid ? &S.sv : NULL, &S.region);
+        if (st != MS_PAINT_OK) {
+            // (a new atlas that never got its first region is not kept)
+            if (A->w == 0 && A->regions == 0 && ai == p->rt->atlasCount - 1) {
+                RtAtlasFree(A);
+                p->rt->atlasCount--;
+            }
+            return st;
+        }
+        const RtRegion *R = &p->rt->regions[S.region];
+        S.x = R->x; S.y = R->y; S.w = R->w; S.h = R->h;
+        A = &p->rt->atlases[ai];
+    }
+    RtSurfacePlace(p, &S, hit);
+    RtStamp(p, A, &S, brush);
+    p->rt->stats.paints++;
+    return MS_PAINT_OK;
+}
+
+MS_PaintStatus MS_PaintAt(MS_Scene *s, Vector3 point, Vector3 normal, const MS_PaintBrush *brush)
+{
+    MS_PaintStatus st = RtCheck(s);
+    if (st != MS_PAINT_OK) return st;
+    float len = Vector3Length(normal);
+    if (!(len > 0.0f)) return MS_PAINT_MISS;
+    Vector3 n = Vector3Scale(normal, 1.0f / len);
+    MS_SurfaceHit hit;
+    if (!MS_RaycastSurface(s, Vector3Add(point, Vector3Scale(n, RT_PAINT_REACH)), Vector3Negate(n), 2.0f * RT_PAINT_REACH, &hit))
+        return MS_PAINT_MISS;
+    return MS_PaintHit(s, &hit, brush);
+}
+
+MS_PaintStatus MS_PaintRead(const MS_Scene *s, const MS_SurfaceHit *hit, Color *out)
+{
+    *out = (Color){ 0 };
+    MS_PaintStatus st = RtCheck(s);
+    if (st != MS_PAINT_OK) return st;
+    if (!hit || hit->hit.obj.kind == MS_OBJ_NONE) return MS_PAINT_MISS;
+    MS_Private *p = s->priv;
+    RtSurface S;
+    if ((st = RtSurfaceOf(p, hit, &S)) != MS_PAINT_OK) return st == MS_PAINT_TOO_LARGE ? MS_PAINT_OK : st;
+    if (S.entry < 0 && S.region < 0) return MS_PAINT_OK;            // (no paint there)
+    RtSurfacePlace(p, &S, hit);
+    int x = (int)floorf(S.cu), y = (int)floorf(S.cv);
+    if (x < S.clip[0] || y < S.clip[1] || x >= S.clip[2] || y >= S.clip[3]) return MS_PAINT_OK;
+    x += S.x;
+    y += S.y;
+    // The live texels when runtime paint has touched the atlas, else the map's as loaded
+    const struct RtPaint *rt = p->rt && p->rt->d == p->d ? p->rt : NULL;
+    for (int i = 0; rt && i < rt->atlasCount; i++) {
+        const RtAtlas *A = &rt->atlases[i];
+        if (A->material != S.material || (S.material < 0 && A->own != OwnAtlasFind(p->d, S.file, S.slot))) continue;
+        if (A->live && x < A->w && y < A->h) {
+            const unsigned char *t = &A->live[((size_t)y * A->w + x) * 4];
+            *out = (Color){ t[0], t[1], t[2], t[3] };
+        }
+        return MS_PAINT_OK;
+    }
+    const SceneData *d = p->d;
+    Texture2D tex = S.material >= 0 ? d->matDefs[S.material].paintTex : d->ownAtlases[OwnAtlasFind(d, S.file, S.slot)].tex;
+    for (int i = 0; tex.id && i < d->textureCount; i++)
+        if (d->textures[i].tex.id == tex.id && d->textures[i].premul && d->textures[i].straight && x < tex.width && y < tex.height) {
+            const unsigned char *t = &d->textures[i].straight[((size_t)y * tex.width + x) * 4];
+            *out = (Color){ t[0], t[1], t[2], t[3] };
+            break;
+        }
+    return MS_PAINT_OK;
+}
+
+void MS_PaintClearRuntime(MS_Scene *s)
+{
+    if (s && s->priv) RtClear(s->priv);
+}
+
+void MS_PaintCommit(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    struct RtPaint *rt = p->rt;
+    if (!rt || !rt->dirtyAny) {
+        if (rt && rt->stats.lastCommitRects) rt->stats.lastCommitRects = 0;
+        return;
+    }
+    SceneData *d = p->d;
+    if (rt->d != d || !d->gpu) {
+        RtFree(p);
+        return;
+    }
+    double t0 = GetTime();
+    int rects = 0;
+    long long texels = 0;
+    for (int i = 0; i < rt->atlasCount; i++) {
+        RtAtlas *A = &rt->atlases[i];
+        if (A->dirtyCount == 0) continue;
+        for (int k = 0; k < A->dirtyCount; k++) {
+            const int *r = A->dirty[k];
+            if (RtUpload(rt, A, A->tex, A->live, r[0], r[1], r[2], r[3])) {
+                rects++;
+                texels += (long long)(r[2] - r[0]) * (r[3] - r[1]);
+            }
+        }
+        // The mip levels under the rectangles (without CPU levels, out of memory: the driver's whole chain)
+        bool cpu = A->mips != NULL;
+        for (int k = 0; cpu && k < A->dirtyCount; k++) cpu = RtMipsUpdate(rt, A, A->dirty[k]);
+        if (!cpu) {
+            int mipmaps;
+            rlGenTextureMipmaps(A->tex.id, A->w, A->h, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, &mipmaps);
+        }
+        A->dirtyCount = 0;
+    }
+    if (rt->tableRow0 <= rt->tableRow1 && d->paintTableTex.id) {
+        int r0 = rt->tableRow0, n = rt->tableRow1 - rt->tableRow0 + 1;
+        rlUpdateTexture(d->paintTableTex.id, 0, r0, PAINT_TABLE_W, n, PIXELFORMAT_UNCOMPRESSED_R32G32B32A32,
+                        &d->paintTable[(size_t)r0 * PAINT_TABLE_W * 4]);
+    }
+    rt->tableRow0 = 1;
+    rt->tableRow1 = 0;
+    rt->dirtyAny = false;
+    p->textureGeneration++;
+    rt->stats.lastCommitRects = rects;
+    rt->stats.lastCommitTexels = texels;
+    rt->stats.lastCommitMs = (GetTime() - t0) * 1000.0;
+}
+
+bool MS_GetPaintRuntimeStats(const MS_Scene *s, MS_PaintRuntimeStats *out)
+{
+    *out = (MS_PaintRuntimeStats){ 0 };
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    if (!d || !d->rtPaint) return true;
+    const struct RtPaint *rt = s->priv->rt && s->priv->rt->d == d ? s->priv->rt : NULL;
+    if (rt) *out = rt->stats;
+    out->keys = d->paintKeyCount > 1 ? d->paintKeyCount - 1 : 0;      // (key 0 is "no paint")
+    out->paintableMaterials = out->refusedMaterials = 0;
+    for (int m = 0; m < d->materialCount; m++) {
+        out->paintableMaterials += d->matDefs[m].painted;
+        out->refusedMaterials += d->matDefs[m].paintRefused;
+    }
+    out->regions = rt ? rt->regionCount : 0;
+    out->atlases = rt ? rt->atlasCount : 0;
+    out->atlasesCreated = 0;
+    for (int i = 0; rt && i < rt->atlasCount; i++) out->atlasesCreated += rt->atlases[i].base == NULL;
+    out->bytesAdded = rt ? rt->bytesAdded : 0;
+    return true;
+}
+
+bool MS_GetPaintRuntimeAtlas(const MS_Scene *s, int i, MS_PaintRuntimeAtlas *out)
+{
+    *out = (MS_PaintRuntimeAtlas){ .material = -1, .file = -1, .slot = -1 };
+    const SceneData *d = s && s->priv ? s->priv->d : NULL;
+    const struct RtPaint *rt = d && s->priv->rt && s->priv->rt->d == d ? s->priv->rt : NULL;
+    if (!rt || i < 0 || i >= rt->atlasCount) return false;
+    const RtAtlas *A = &rt->atlases[i];
+    out->material = A->material;
+    if (A->material < 0) {
+        out->file = d->ownAtlases[A->own].file;
+        out->slot = d->ownAtlases[A->own].slot;
+    }
+    out->width = A->w;
+    out->height = A->h;
+    out->created = A->base == NULL;
+    out->regions = A->regions;
+    out->pixels = A->live;
+    return true;
+}
+
+// #endregion
 #ifdef MONOLITH_EDITOR
 // ======================================================================================
 // #region Public API: writing the environment (editor)
@@ -22308,7 +24438,8 @@ bool MS_WriteEnvironment(const MS_Scene *s, FILE *f)
     WriteDefKeys(f, e, "volumetricFog.");   // the density fade, only when the map sets one
     fprintf(f, "# Quality presets: exposure factor when a preset turns bloom off (keeps the mean brightness)\n");
     WriteDefKeys(f, e, "bloom.");
-    fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid; 0 none\n");
+    fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid, 0 none; whether materials without\n"
+               "# paint_runtime take runtime paint (1 / 0)\n");
     WriteDefKeys(f, e, "paint.");
     return !ferror(f);
 }

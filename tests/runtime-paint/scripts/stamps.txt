@@ -1,0 +1,7 @@
+# View 2: image stamps (a white heart tinted, a smiley, a soft blob) on the merged box and the instanced box
+stamp ../stamps/heart8.png -30 2 -8 0 1 0 0.8 0 255 60 90 255 over
+stamp ../stamps/smiley16.png -30 1 -7 0 0 1 0.9 0 255 255 255 255 over
+stamp ../stamps/smiley16.png -26 2 -8 0 1 0 0.9 45 255 255 255 255 over
+stamp ../stamps/blob32.png -26 1 -7 0 0 1 1.2 0 40 20 10 200 multiply
+frame
+print

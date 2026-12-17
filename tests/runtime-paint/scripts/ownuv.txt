@@ -1,0 +1,8 @@
+# View 15 "Own UVs": paintcube at x -6 (1.5 m, scale 1.5), the model whose own UVs pass the paint rules (no unwrap):
+# a mark on three faces and a stamp
+ray -6 1 22 0 0 -1 0.3 0 220 30 30 255 over disc
+ray -6 6 16 0 -1 0 0.3 0 30 60 220 255 over square
+ray -12 0.8 16 1 0 0 0.3 0 30 200 60 255 over disc
+stamp ../stamps/smiley16.png -6 1.0 16.75 0 0 1 0.5 0 255 255 255 255 over
+frame
+print

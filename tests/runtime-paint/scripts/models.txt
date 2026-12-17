@@ -1,0 +1,10 @@
+# View 6 "Models", rays from above (y 10, straight down) so each one hits the model it names:
+# the sedan (a palette: needs an unwrap, has none: not-paintable), the rock (a .paintuv sidecar, its own material: ok),
+# the pine (not-paintable), the paintcube (its own UVs: ok; also in view 15, ownuv.txt)
+ray -30 10 16 0 -1 0 0.5 0 220 30 30 255 over disc
+ray -22 10 16 0 -1 0 0.5 0 220 30 30 255 over disc
+ray -22.3 10 16.2 0 -1 0 0.3 0 30 60 220 255 over square
+ray -14 10 16 0 -1 0 0.5 0 220 30 30 255 over disc
+ray -6 10 16 0 -1 0 0.4 0 30 200 60 255 over disc
+frame
+print

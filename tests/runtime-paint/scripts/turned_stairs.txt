@@ -1,0 +1,9 @@
+# View 3 "Turned and stairs": the turned box (x -19), two steps of the stairs (x -14).
+# ray <ox oy oz> <dx dy dz> <size> <rot> <r g b a> <blend> [disc|square]
+ray -19 1.2 -2 0 0 -1 0.8 0 220 30 30 255 over disc
+ray -19 6 -8 0 -1 0 0.6 30 30 60 220 255 over square
+paint -14 0.9 -7.5 0 1 0 0.8 0 220 30 30 255 over disc
+paint -14 1.5 -8.7 0 1 0 0.8 0 30 60 220 255 over disc
+paint -14 0.6 -6.6 0 0 1 0.5 0 250 220 30 255 over square
+frame
+print

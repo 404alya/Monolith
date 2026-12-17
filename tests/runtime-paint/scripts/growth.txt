@@ -1,0 +1,15 @@
+# Run with --runtime-paint-atlas 256 (side of a new atlas). The free material's atlas is created at 256 x 256;
+# the merged box's top needs 128 x 128 texels (2 m at 64 texels/m), the next faces don't fit beside it and the
+# atlas doubles (print: growths, the atlas's size). Paints made earlier stay where they were.
+print
+paint -30 2 -8 0 1 0 0.9 0 220 30 30 255 over disc
+print
+paint -30 1 -7 0 0 1 0.7 0 30 60 220 255 over disc
+paint -26 2 -8 0 1 0 0.7 0 30 200 60 255 over disc
+paint -26 1 -7 0 0 1 0.7 0 250 220 30 255 over disc
+ray -19 1.2 -2 0 0 -1 0.5 0 220 30 30 255 over disc
+paint -14 1.5 -8.7 0 1 0 0.7 0 30 60 220 255 over disc
+frame
+print
+paint -30 2 -8 0 1 0 0.5 0 250 250 250 255 over disc
+read -30 2 -8 0 1 0

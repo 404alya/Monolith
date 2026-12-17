@@ -1,0 +1,7 @@
+# View 9 "Glass and cutout": the alpha-blended pane (x -18) over a box behind it, and the cutout leaf (x -13)
+paint -18 1 -24 0 0 1 0.8 0 220 30 30 255 over disc
+paint -18.8 1.6 -24 0 0 1 0.4 0 250 220 30 255 over square
+paint -13 1 -24.95 0 0 1 0.9 0 220 30 30 255 over disc
+paint -13 1 -25 0 0 -1 0.5 0 30 60 220 255 over disc
+frame
+print

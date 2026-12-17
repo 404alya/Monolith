@@ -1,0 +1,8 @@
+# View 12 "Far 190 m" (eye 40 m up at z 190, over the rows in front): the 2 m boxes of row A from 190 m, where a
+# face is ~10 pixels: no z-fighting, the paint exactly on the face. +z faces and tops in saturated colours.
+paint -30 1 -7 0 0 1 1.9 0 255 0 0 255 over square
+paint -30 2 -8 0 1 0 1.9 0 0 0 255 255 over square
+paint -26 1 -7 0 0 1 1.9 0 0 255 0 255 over square
+paint -26 2 -8 0 1 0 1.9 0 255 255 0 255 over square
+frame
+print

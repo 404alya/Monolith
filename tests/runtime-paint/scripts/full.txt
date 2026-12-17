@@ -1,0 +1,16 @@
+# Run with --runtime-paint-atlas 256 --runtime-paint-budget 1 (MiB; a 1024 atlas alone is 9.3 MiB). A 1 MiB budget holds one 256 x 256 atlas (with mips and its CPU copy)
+# but not the doubling it needs for these faces: later paints on new faces say `full`; faces already painted keep painting.
+print
+paint -30 2 -8 0 1 0 0.5 0 220 30 30 255 over disc
+paint -26 2 -8 0 1 0 0.5 0 220 30 30 255 over disc
+paint -8 1.5 -8 0 1 0 0.5 0 220 30 30 255 over disc
+paint -5 1.5 -8 0 1 0 0.5 0 220 30 30 255 over disc
+paint -2 1.5 -8 0 1 0 0.5 0 220 30 30 255 over disc
+paint -30 1 -7 0 0 1 0.5 0 30 60 220 255 over disc
+paint -26 1 -7 0 0 1 0.5 0 30 60 220 255 over disc
+paint -8 1 -7 0 0 1 0.5 0 30 60 220 255 over disc
+paint -5 1 -7 0 0 1 0.5 0 30 60 220 255 over disc
+paint -2 1 -7 0 0 1 0.5 0 30 60 220 255 over disc
+paint -30 2 -8 0 1 0 0.3 0 250 250 250 255 over disc
+frame
+print

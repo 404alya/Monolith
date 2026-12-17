@@ -2152,6 +2152,7 @@ static int BuildLinux(int argc, char **argv)
             {NULL, "examples/05_entities/main.c"},
             {NULL, "examples/06_doors/main.c"},
             {NULL, "examples/07_variations/main.c"},
+            {NULL, "examples/08_runtime_paint/main.c"},
         };
         for (size_t i = 0; i < NOB_ARRAY_LEN(examples); i++) {
             ENTRY_BEGIN();

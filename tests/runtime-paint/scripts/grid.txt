@@ -1,0 +1,24 @@
+# View 7 "Grid": box 40 (editor paint: a 2x2-cell checker on its top) and box 41 beside it (no entry), both
+# on a 16 texels per metre grid. 1t = one grid cell: a diagonal of cells crosses the boundary x -29, cells
+# line up with the checker's. Then an 8t heart (0.5 m) and a bigger square across the edge.
+paint -29.4700 2 -24.4700 0 1 0 1t 0 0 160 255 255 over square
+paint -29.4075 2 -24.4075 0 1 0 1t 0 0 160 255 255 over square
+paint -29.3450 2 -24.3450 0 1 0 1t 0 0 160 255 255 over square
+paint -29.2825 2 -24.2825 0 1 0 1t 0 0 160 255 255 over square
+paint -29.2200 2 -24.2200 0 1 0 1t 0 0 160 255 255 over square
+paint -29.1575 2 -24.1575 0 1 0 1t 0 0 160 255 255 over square
+paint -29.0950 2 -24.0950 0 1 0 1t 0 0 160 255 255 over square
+paint -29.0325 2 -24.0325 0 1 0 1t 0 0 160 255 255 over square
+paint -28.9700 2 -23.9700 0 1 0 1t 0 0 160 255 255 over square
+paint -28.9075 2 -23.9075 0 1 0 1t 0 0 160 255 255 over square
+paint -28.8450 2 -23.8450 0 1 0 1t 0 0 160 255 255 over square
+paint -28.7825 2 -23.7825 0 1 0 1t 0 0 160 255 255 over square
+paint -28.7200 2 -23.7200 0 1 0 1t 0 0 160 255 255 over square
+paint -28.6575 2 -23.6575 0 1 0 1t 0 0 160 255 255 over square
+paint -28.5950 2 -23.5950 0 1 0 1t 0 0 160 255 255 over square
+paint -28.5325 2 -23.5325 0 1 0 1t 0 0 160 255 255 over square
+stamp ../stamps/heart8.png -27.6 2 -24.5 0 1 0 8t 0 255 60 90 255 over
+paint -28 2 -23.4 0 1 0 6t 0 40 200 80 255 over square
+paint -28 2 -25 0 1 0 1t 0 0 0 0 255 over square
+frame
+print

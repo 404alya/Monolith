@@ -943,6 +943,25 @@ int main(int argc, char **argv)
                                     "stroke px 600 600 1000 640\nfaces 0 0 1 1 2 2\nundo\nprint\nsave\nprint\n", false);
     RUN("paint-grid", 0, M, "--shot", T("paintgrid2.png"), "--view", "1", "--map", T("paint-grid"), "--paint-script",
         T("paint-grid2.txt"));
+    // Runtime paint (docs/painting.md 19): --runtime-paint-script on a copy of tests/runtime-paint: paint, stamp,
+    // ray, read, clear, frame, print (a stamp image, an atlas that grows from 256 and a 1 MiB budget)
+    CopyTree("tests/runtime-paint", T("runtime-paint"));
+    WriteText(T("runtime-paint.txt"),
+              "print\npaint -30 2 -8 0 1 0 0.9 0 220 30 30 255 over disc\npaint -30 1 -7 0 0 1 0.7 0 30 60 220 255 over square\n"
+              "ray -19 1.2 -2 0 0 -1 0.8 0 220 30 30 255 over disc\nray -14 1.5 25 0 0 -1 0.5 0 220 30 30 255 over disc\n"
+              "ray -30 1 25 0 0 -1 0.5 0 220 30 30 255 over disc\nstamp runtime-paint/stamps/heart8.png -26 2 -8 0 1 0 0.8 0 255 60 90 255 over\n"
+              "paint -23 1.4 -23 0 0 1 0.35 0 250 220 30 255 multiply disc\npaint -28.97 2 -24 0 1 0 1t 0 0 160 255 255 replace square\n"
+              "paint -30 2 -8 0 1 0 0.3 0 0 0 0 255 erase disc\nread -30 2 -8 0 1 0\nframe\nprint\nclear\nframe\nprint\n"
+              "paint 60 -0.05 -10 0 1 0 0.5 0 220 30 30 255 over disc\npaint -30 2 -8 0 1 0 0.5 0 220 30 30 255 over disc\nframe\n", false);
+    RUN("runtime-paint", 0, M, "--shot", T("runtime-paint.png"), "--view", "2", "--map", T("runtime-paint"), "--runtime-paint-script",
+        T("runtime-paint.txt"));
+    RUN("runtime-paint-ownuv", 0, M, "--shot", T("runtime-paint4.png"), "--view", "15", "--map", T("runtime-paint"),
+        "--runtime-paint-script", T("runtime-paint/scripts/ownuv.txt"));
+    RUN("runtime-paint-growth", 0, M, "--shot", T("runtime-paint2.png"), "--view", "2", "--map", T("runtime-paint"),
+        "--runtime-paint-atlas", "256", "--runtime-paint-script", T("runtime-paint/scripts/growth.txt"));
+    RUN("runtime-paint-full", 0, M, "--shot", T("runtime-paint3.png"), "--view", "2", "--map", T("runtime-paint"),
+        "--runtime-paint-atlas", "256", "--runtime-paint-budget", "1", "--runtime-paint-script", T("runtime-paint/scripts/full.txt"));
+    RUN("runtime-paint-dump", 0, M, "--map", T("runtime-paint"), "--runtime-paint", "--dump-scene", T("runtime-paint-dump.txt"));
     RUN("draw-panel-grid", 0, M, "--shot", T("drawpanel5.png"), "--view", "1", "--map", T("paint-grid"), "--shot-hud",
         "--draw-panel", "density", "--cursor", "800", "380");
     RUN("draw-mode-hud", 0, M, "--shot", T("drawmode.png"), "--view", "1", "--map", T("paint-models"), "--shot-hud",
@@ -1566,6 +1585,9 @@ int main(int argc, char **argv)
         // timed map switches while it draws
         RUN("ex-07-variations", 0, nob_temp_sprintf("%s/07_variations/variations", exDir), "--shot", T("e7.png"),
             "--check", "--cycle", "0.1", "--camp", "thaw");
+        // 08: runtime paint: marks painted along a path for 20 frames (the paint calls, the commits, the shadows)
+        RUN("ex-08-runtime-paint", 0, nob_temp_sprintf("%s/08_runtime_paint/runtime_paint", exDir), "--shot", T("e8.png"),
+            "--auto", "--view", "2");
     }
 
     // ---------------------------------------------------------------------------------------------------------

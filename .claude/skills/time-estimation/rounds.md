@@ -10,10 +10,10 @@ What tasks really took, on the developer's machine, for the `time-estimator` sub
 | Regression of every package (11 packages: dumps, compile, 47 viewpoint shots) | ~2–3 min per run | `--show-notes`-style variants are a second run |
 | `./build.sh` after a change | < 1 min | incremental |
 | `./build.sh --win` + `./build.sh examples` | ~2–3 min | |
-| `./build.sh test` (all 12–16 unit tests) | ~10–15 min (11 min for 16 on 2026-12-11; 24 min once) | the paint-grid test is most of it; run single tests (`./build.sh test parse_error`) while working |
+| `./build.sh test` (all 12–18 unit tests) | ~10–35 min (11 min for 16 on 2026-12-11; 24 min once; 33 min for 18 on 2026-12-17) | the paint-grid test is most of it; run single tests (`./build.sh test parse_error`) while working |
 | `--export` of a small package + `./build.sh` in it | ~2 min | prebuilt libraries |
 | `build/tools/leakcheck` | ~9 min | once, at the end |
-| Independent verifier agent (dumps, shots, scripts, export) | ~5 min | it re-renders its own baseline |
+| Independent verifier agent (dumps, shots, scripts, export) | ~5–20 min | it re-renders its own baseline; 18 min with a worktree build, 2 regressions and 20 scripts (2026-12-17) |
 | Writing code for a new map statement end to end (parser, dumps, drawing, edit ops, keys) | ~15–20 min | the edit-mode keys and `mapedit.c` ops were the largest part |
 | Agent stream: ~500–1000 lines of C plus tests and docs, in a worktree | ~20 min | 2026-12-11, streams A and B |
 | A map split by `move-to-file` (organize request) plus its proof | ~3 min | 2026-12-11, one 4 329-line map |
@@ -223,3 +223,30 @@ Plan: the lead (phase 1 `MonoScratchDir` + design note, phase 2 run-sh and its t
 | **Total** | **55–85 min** | **~70 min (16:50–18:00)** | |
 
 Why it was off: the phases fit their rows; agent B was much faster than the docs row (mechanical edits with a precise brief). The one surprise was environmental: moving a test folder under `$HOME` changed what the AI programs it starts can see. Agent A built `test-guards` but its brief said not to run it, so the failure showed up only in phase 5, and the second leak check doubled the final wait.
+
+## 2026-12-17: runtime paint (games paint surfaces at run time)
+
+Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-17_runtime-paint.md`. Plan: lead + agent A (opus, phases 1, 2, 4) + agent B (sonnet, tools and test package) as the prompt had it; then, from the developer's answer to the opted-in cost, agent C (opus, a cheaper stage, then the cold first-paint frame) and an opt-out key (A); a verifier (sonnet).
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Phase 0: §19, header and stubs, 3 builds, baseline | 20–30 min | 11 min (12:53–13:04) | baseline build 16 s, regression of 5 maps (113 files, 5 parallel jobs) 6 min in the background |
+| B phase 3 (beside A) + 3 additions | 25–35 min | ~46 min agent time (two rounds) | its builds |
+| A phase 1 | 30–50 min | 54 min (13:04–13:58) | its regressions |
+| Merges B and A1 (4 builds, maps both ways) | 12–18 min | ~30 min | builds ~4 min, check (regression + solo re-renders) ~6–8 min per pass |
+| Bench after phase 1 (5 maps, 25 full runs) | 12–18 min | 25 min, then the variation-set bug it found (A ~15 min, merge 10 min), then a re-bench of 20 runs (16 min) | full run 50–80 s each |
+| A phase 2 | 30–60 min | ~17 min after the go (its code was mostly written during the variation fix) | |
+| Developer decision on the opted-in cost | (decision point) | a few minutes | |
+| Opt-out key (A, not in the estimate) | — | ~25 min + merge 11 min | compiled round trip, unit tests compiled / parse_error |
+| Cheaper stage (C, not in the estimate) | — | ~30 min + bench 15 min (one aborted: a regression still running) + merge 11 min | |
+| A phase 4 | 20–35 min | ~42 min | |
+| Merge A4 + web export check | 15–25 min (with the stress bench) | ~20 min (web needed `EMSDK`, an export build and two web-shots) | web libs ~2 min, web export ~3 min |
+| Stress bench | (in the row above) | 12 min, then a redesign of the harness (B, 2 min) and a re-run (8 runs, 5 min) | |
+| Paint-call perf (A) + cold first-paint frame (C), in parallel (not in the estimate) | — | A 6 min, C 40 min, merge and checks 10 min, final stress 8 min, a clock-state check 5 min | |
+| Verifier | 15–25 min | 18 min | its own worktree build and regressions |
+| Fixes of its findings (docs, two comments: lead) | 10–20 min | 8 min | none |
+| Unit tests (all 18) | in the final tree row | 33 min in the background (beside the verifier) | |
+| Final tree: 5 builds + leak check | 30–40 min | 23 min for builds + leak check (11 min), then a fix of one leak-check entry (a stamp path B's untested entry got wrong) and its re-run (10 min) | leak check ~10–11 min per run |
+| **Total** | **~3.5–5 h (likely ~4 h)** | **~6 h 15 min** (12:53–19:07) | |
+
+Why it was off: four steps were added during the round (the opt-out key and the cheaper stage at the developer's request, then the cold first-paint frame and the paint-call cost found by the stress bench), and the phase-1 bench found a real bug (variation sets built in full under the option) that cost a fix, a merge and a re-bench; the planned steps themselves ran near their estimates. The laptop changed clock state twice, which made un-paired comparisons useless and cost two extra check runs. All unit tests took 33 min (the table says 11–24).

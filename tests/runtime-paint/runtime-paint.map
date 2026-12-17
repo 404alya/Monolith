@@ -1,0 +1,113 @@
+monolith 3
+# runtime-paint.map -- the test package of runtime paint (docs/painting.md 19): one object of every draw
+# kind, on free and grid materials, with editor paint, transparency, a cutout, emission, a movable unit, a
+# variation and a 500 m ground face, so scripted runtime paint (scripts/*.txt) can be checked kind by kind.
+# Brief: MAP.md. Not a level.
+
+variation 0 "plain"
+variation 1 "alt"
+
+# --- Materials
+material "default" albedo 180 180 180 roughness 0.9 metalness 0
+material "pave" albedo 150 150 146 roughness 0.9 metalness 0
+material "free" albedo 176 170 160 roughness 0.85 metalness 0
+material "inst" albedo 150 170 190 roughness 0.8 metalness 0 instanced on
+material "grid" albedo 170 150 130 roughness 0.85 metalness 0 paint_grid 16
+material "gridp" albedo 170 150 130 roughness 0.85 metalness 0 paint_grid 16 paint "textures/paint/gridp.png" paint_filter nearest
+material "editor" albedo 150 165 150 roughness 0.85 metalness 0 paint "textures/paint/editor.png"
+material "glass" albedo 120 180 220 90 roughness 0.1 metalness 0 transparency alpha
+material "cutout" albedo_map "textures/leaf.png" roughness 0.8 metalness 0 alpha_cutoff 0.5 cull none
+material "glow" albedo 90 60 30 emission 255 170 60 emission_energy 2.5 roughness 0.7 metalness 0
+material "heavy" shader "shaders/samplers3.glsl" alpha_cutoff 0 sampler u_a "textures/leaf.png" sampler u_b "textures/paint/editor.png" sampler u_c "textures/paint/gridp.png"
+material "door" albedo 120 90 70 roughness 0.8 metalness 0
+material "noruntime" albedo 140 120 170 roughness 0.85 metalness 0 paint_runtime off
+
+# --- Environment (a few keys; the rest are the built-in defaults)
+env sun.direction 0.45 -0.7 -0.55
+env sun.energy 2
+env sun.range 120
+env shadow.size 2048
+env volumetricFog.enabled off
+env fog.mode disabled
+
+spawn -20 0 30 180
+viewpoint "Overview" -12 30 45 -12 0 0
+viewpoint "Merged and instanced" -28 3 -2 -28 1 -8
+viewpoint "Turned and stairs" -17 3.5 -1 -17 1 -8
+viewpoint "Repeat" -5 3 -2 -5 0.8 -8
+viewpoint "Shapes" -17.5 3 11 -17.5 1 4
+viewpoint "Models" -22 3.5 25 -22 1 16
+viewpoint "Grid" -29 5 -18 -29 2 -24
+viewpoint "Editor paint" -23 3 -18 -23 1 -24
+viewpoint "Glass and cutout" -15 2.5 -17 -15 1 -24.5
+viewpoint "Emissive and movable" -5 3 -17 -5 1 -24
+viewpoint "Variation" 4 3 -17 4 1.5 -24
+viewpoint "Far 190 m" -28 40 190 -28 1 -8
+viewpoint "Ground 500 m" 40 4 10 80 0 -10
+viewpoint "Three samplers" 10 3 -17 10 1 -24
+viewpoint "Own UVs" -6 2.5 22 -6 0.8 16
+viewpoint "Runtime paint off" 14 3 -17 14 1 -24
+
+# --- Geometry
+group "ground"
+use "pave"
+box -40 -1 -40 40 0 40
+use "free"
+box -250 -2 -250 250 -0.05 250
+
+group "row A (z -8): merged, instanced, turned, stairs, repeat"
+use "free"
+box -31 0 -9 -29 2 -7
+box -34 0 -9 -32.5 1.2 -7
+use "inst"
+box -27 0 -9 -25 2 -7
+box -23.5 0 -9 -22.5 1 -7
+use "free"
+box -20 0.2 -9 -18 2.2 -7 rot 25 15 10
+stairs -14 0 -6 3 5 0.3 0.6
+repeat 3 3 0 0 box -9 0 -9 -7 1.5 -7
+
+group "row B (z 4): every shape kind"
+use "free"
+shape cube -30 0 4 2 2 2
+shape sphere -25 0 4 2 2 2
+shape cylinder -20 0 4 2 2 2
+shape cone -15 0 4 2 2.2 2
+shape capsule -10 0 4 1.4 2.4 1.4
+shape plane -5 0.01 4 2.4 0 2.4
+
+group "row C (z 16): models"
+use "default"
+model "models/sedan.glb" -30 0 16 origin bottom scale 1.5
+model "models/rock_largeA.glb" -22 0 16 origin bottom scale 2
+model "models/tree_pineTallC.glb" -14 0 16 origin bottom scale 2
+model "models/paintcube.glb" -6 0 16 origin bottom scale 1.5
+
+group "row D (z -24): materials and units"
+use "gridp"
+id 40 box -31 0 -25 -29 2 -23
+use "grid"
+id 41 box -29 0 -25 -27 2 -23
+use "editor"
+id 42 box -24 0 -25 -22 2 -23
+use "glass"
+box -20 0 -24.2 -16 2 -24
+use "free"
+box -19 0 -27 -17 2 -26
+use "cutout"
+box -14 0 -25 -12 2 -24.95
+use "glow"
+box -9 0 -25 -7 2 -23
+use "door"
+id 70 block -3 0 -23.9 2 2 0.2 pivot edge -x -z movable
+use "free"
+id 71 box 3 0 -25 5 2 -23 variant "alt" 3 0 -25 5 3.5 -23
+use "heavy"
+id 90 box 9 0 -25 11 2 -23
+# box 91: a material with `paint_runtime off` (runtime paint leaves it alone: not-paintable)
+use "noruntime"
+id 91 box 13 0 -25 15 2 -23
+use "default"
+
+paint "gridp" 40:0 +y 0 0 32 32
+paint "editor" 42:0 +z 0 0 128 128

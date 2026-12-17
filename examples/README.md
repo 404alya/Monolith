@@ -11,6 +11,7 @@ own project. Each one has its own README.
 | [`05_entities`](05_entities/) | The scene's entities and components (stable ids, transforms, source lines), and a game's own components and systems on top of them; built like an exported game (no hot reload). |
 | [`06_doors`](06_doors/) | Movable objects: a door line marked `movable` and a door group (found by its group id) swung about their hinges with `MS_SetMovablePose` / `MS_SetGroupPose`; shadows, collisions and rays follow. A self-check (`--check`); built like an exported game. |
 | [`07_variations`](07_variations/) | Map variations: a level loaded in winter (`MS_LoadOptions.variation`), switched at run time (`MS_SetVariation`), one group and one object shown in another variation (`MS_SetGroupVariation`, `MS_SetEntityVariation`), presence (`MS_EntityPresent`) and collision following. A self-check (`--check`); built like an exported game. |
+| [`08_runtime_paint`](08_runtime_paint/) | Runtime paint: a scene loaded with `MS_LoadOptions.runtimePaint`, marks painted where the camera looks (`MS_RaycastSurface` + `MS_PaintHit`, `MS_PaintAt`, brushes, an image stamp, erase, `MS_PaintClearRuntime`); the stress bench of the test harness. Built like an exported game. |
 
 ## Build
 
@@ -30,7 +31,7 @@ committed.
 
 A game build of the runtime reads only compiled maps (`<name>.mapb`, [docs/compiled-map.md](../docs/compiled-map.md)):
 it has no text parser. So `./build.sh examples` copies `01_minimal/scene/` next to each game-style
-program (`06_doors`: its own `scene/`, with the model of `tests/pivots/models`; `07_variations`: monolith's `tests/variations`) and compiles its map there with `build/linux/monolith --compile` (which is why
+program (`06_doors`: its own `scene/`, with the model of `tests/pivots/models`; `07_variations`: monolith's `tests/variations`; `08_runtime_paint`: monolith's `tests/runtime-paint`) and compiles its map there with `build/linux/monolith --compile` (which is why
 `./build.sh` comes first, also before `--win`). `03_live_editing` is an editor build and loads
 the text, which it hot-reloads. To open another package with a game-style example, compile it
 first: `build/linux/monolith --map <package> --compile <package>/<name>.mapb`.

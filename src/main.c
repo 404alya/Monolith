@@ -19,6 +19,7 @@
 #include "inspect.h"
 #include "bake.h"
 #include "dumpscene.h"
+#include "runtimepaint.h"
 #include "flatten.h"
 #include "trireport.h"
 #include "mapedit.h"
@@ -632,6 +633,7 @@ static struct {
     int *benchShadowUpdates;    // per view
     PoseArg *poses;             // --pose
     VarArg *varArgs;            // --switch-variation, --group-variation, --entity-variation
+    RtpScript rtpScript;        // --runtime-paint-script (parsed before the window opens)
     ExportTarget *exports;      // --export <dir> [--export-only <parts>] [--export-overwrite], in order
     int exportCount, exportCap;
 } mainHeap;
@@ -654,6 +656,7 @@ static void FreeMainHeap(void)
     free(mainHeap.exports);
     free(mainHeap.benchShadowUpdates);
     free(mainHeap.poses);
+    RtpFree(&mainHeap.rtpScript);
     memset(&mainHeap, 0, sizeof(mainHeap));
 }
 
@@ -869,6 +872,10 @@ static int Run(int argc, char **argv)
     const char *editScriptPath = NULL;      // --edit-script
     const char *paintScriptPath = NULL;     // --paint-script (docs/painting.md 14)
     bool drawModeFlag = false;              // --draw-mode
+    bool runtimePaintFlag = false;          // --runtime-paint (docs/painting.md 19)
+    const char *rtpScriptPath = NULL;       // --runtime-paint-script (implies --runtime-paint)
+    int rtpBudgetMiB = 0, rtpAtlasSide = 0; // --runtime-paint-budget <MiB>, --runtime-paint-atlas <side> (0: the defaults)
+    bool rtpScriptDone = false;             // (the script ran)
     Vector2 cursorArg = { 0 };              // --cursor x y
     bool cursorSet = false;
     bool drawPanelFlag = false;             // --draw-panel [section]
@@ -1180,6 +1187,14 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--edit-script") == 0) { NEED(1); editScriptPath = argv[++i]; }
         else if (strcmp(a, "--paint-script") == 0) { NEED(1); paintScriptPath = argv[++i]; }
         else if (strcmp(a, "--draw-mode") == 0) drawModeFlag = true;
+        else if (strcmp(a, "--runtime-paint") == 0) runtimePaintFlag = true;
+        else if (strcmp(a, "--runtime-paint-budget") == 0) { NEED(1); INT(1, rtpBudgetMiB); if (rtpBudgetMiB < 1 || rtpBudgetMiB > 4096) { fprintf(stderr, "monolith: --runtime-paint-budget takes 1..4096 (MiB)\n"); return 1; } runtimePaintFlag = true; i++; }
+        else if (strcmp(a, "--runtime-paint-atlas") == 0) {
+            NEED(1); INT(1, rtpAtlasSide);
+            if (rtpAtlasSide < 256 || rtpAtlasSide > 4096 || (rtpAtlasSide & (rtpAtlasSide - 1))) { fprintf(stderr, "monolith: --runtime-paint-atlas takes a power of two, 256..4096\n"); return 1; }
+            runtimePaintFlag = true; i++;
+        }
+        else if (strcmp(a, "--runtime-paint-script") == 0) { NEED(1); rtpScriptPath = argv[++i]; runtimePaintFlag = true; }
         else if (strcmp(a, "--cursor") == 0) {
             NEED(2);
             NUM(1, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, cursorArg.x);
@@ -1374,7 +1389,7 @@ static int Run(int argc, char **argv)
         static const char *const REFUSED[] = {
             "--apply-edits", "--edit-script", "--paint-script", "--new-map", "--submit", "--submit-wait",
             "--close-submitted", "--type", "--classify", "--edit-mode", "--edit-id", "--edit-modal",
-            "--edit-save", "--model-picker", "--model-picker-key", "--draw-mode", "--draw-panel", "--draw-state", "--cursor", "--region",
+            "--edit-save", "--runtime-paint", "--runtime-paint-script", "--runtime-paint-budget", "--runtime-paint-atlas", "--model-picker", "--model-picker-key", "--draw-mode", "--draw-panel", "--draw-state", "--cursor", "--region",
             "--volume", "--sketch", "--work-plane", "--bake-surface", "--bake-face", "--bake-size", "--bake-texels", "--bake-levels", "--export",
             "--export-only", "--export-overwrite", "--compile",
         };
@@ -1450,6 +1465,22 @@ static int Run(int argc, char **argv)
         fprintf(stderr, "monolith: --paint-script runs inside --shot or --apply-edits: give one of them\n");
         return 1;
     }
+    // --runtime-paint (docs/painting.md 19): windowless runs only; never together with the draw mode, so runtime
+    // paint can't reach a saved atlas or the map text
+    if (runtimePaintFlag && !shotPath && !(bench && headless) && !dumpScenePath && !dumpPath && !dumpEntitiesPath) {
+        fprintf(stderr, "monolith: --runtime-paint / --runtime-paint-script run with --shot, --bench --headless or --dump-boxes / --dump-scene / --dump-entities: give one of them\n");
+        return 1;
+    }
+    if (rtpScriptPath && !shotPath && !(bench && headless)) {
+        fprintf(stderr, "monolith: --runtime-paint-script runs inside --shot or --bench --headless: give one of them\n");
+        return 1;
+    }
+    if (runtimePaintFlag && (drawModeFlag || drawPanelFlag || paintScriptPath || applyEditsPath)) {
+        fprintf(stderr, "monolith: --runtime-paint can't be combined with --draw-mode, --draw-panel, --paint-script or --apply-edits: "
+                        "draw mode is refused while runtime paint is on (runtime paint never reaches a saved atlas or the map)\n");
+        return 1;
+    }
+    if (rtpScriptPath && !RtpLoad(&mainHeap.rtpScript, rtpScriptPath)) return 1;
     if ((drawModeFlag || drawPanelFlag) && !shotPath) {
         fprintf(stderr, "monolith: --draw-mode / --draw-panel need --shot\n");
         return 1;
@@ -1576,6 +1607,9 @@ static int Run(int argc, char **argv)
     // (shadow size, cascades, taps: init hints, so load options; the range is applied by MS_ApplyQuality)
     MS_LoadOptions loadOpt = { .noGpu = true };
     MS_QualityLoadOptions(&gfx.q, &loadOpt);
+    loadOpt.runtimePaintBudgetMiB = rtpBudgetMiB;
+    loadOpt.runtimePaintAtlasSize = rtpAtlasSide;
+    loadOpt.runtimePaint = runtimePaintFlag;     // (also for the reloads the run makes: MS_Reload keeps the options)
     // Variations: the editor builds a variation's set at its first switch (docs/variations.md 7); every
     // other run prebuilds, unless --variation-build says otherwise
     loadOpt.variationBuild = variationBuild >= 0 ? (MS_VariationBuild)variationBuild
@@ -1695,7 +1729,7 @@ static int Run(int argc, char **argv)
             MS_Unload(peek);
             return r == 0 ? 0 : 1;      // 0: exported
         }
-        if (dumpScenePath && peek->modelCount == 0 && !editScriptPath && !dumpCollisionPath) {
+        if (dumpScenePath && peek->modelCount == 0 && !editScriptPath && !dumpCollisionPath && !runtimePaintFlag) {
             // Without models nothing needs the GPU: no window at all
             bool ok = DumpScene(peek, dumpScenePath, dumpSceneDiff, variationDump);
             fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
@@ -1841,6 +1875,7 @@ static int Run(int argc, char **argv)
             if (dumpScenePath) {
                 bool w = DumpScene(scene, dumpScenePath, dumpSceneDiff, variationDump);
                 fprintf(w ? stdout : stderr, w ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
+                if (runtimePaintFlag) RtpPrint(scene);      // (the keys: every surface that can take paint)
                 ok = ok && w;
             }
             MS_Unload(scene);
@@ -1852,6 +1887,7 @@ static int Run(int argc, char **argv)
             bool ok = !dumpScenePath || DumpScene(scene, dumpScenePath, dumpSceneDiff, variationDump);
             if (dumpScenePath)
                 fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the scene to %s\n" : "monolith: cannot write %s\n", dumpScenePath);
+            if (ok && runtimePaintFlag) RtpPrint(scene);    // (the keys: every surface that can take paint)
             if (ok && dumpCollisionPath) {
                 ok = DumpCollision(scene, dumpCollisionPath);
                 fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the collision dump to %s\n" : "monolith: cannot write %s\n",
@@ -2501,6 +2537,12 @@ static int Run(int argc, char **argv)
             if (!drawModeFlag && !drawPanelFlag) DrawModeClose(&drawMode);
             ApplyEnvironment(&effects);
         }
+        // --runtime-paint-script: with --shot after 10 frames (every cache drawn once), with --bench --headless
+        // at the first measured frame (docs/painting.md 19.9)
+        if (rtpScriptPath && !rtpScriptDone && ((shotPath && frame == 10) || (bench && benchFrame == 0 && benchView == 0))) {
+            rtpScriptDone = true;
+            RtpRun(&mainHeap.rtpScript, scene);
+        }
         // --edit-modal: the transform modal opens on the selection after 10 frames (every cache
         // drawn), as G / ALT+R / S or a gizmo drag would (r90, reset, rot: that edit now);
         // "... commit" / "... cancel" ends it after 20 frames
@@ -2616,7 +2658,9 @@ static int Run(int argc, char **argv)
                                   IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
                 bool drawKey = !idPanel && !modal && !typing && !designer.promptOpen && !designer.snipping && IsKeyPressed(KEY_B) &&
                                !IsKeyDown(KEY_LEFT_CONTROL) && !IsKeyDown(KEY_RIGHT_CONTROL) && !IsKeyDown(KEY_LEFT_ALT) && !IsKeyDown(KEY_RIGHT_ALT);
-                if (drawKey && !MONOLITH_EDITING) {
+                if (drawKey && runtimePaintFlag) {
+                    DesignerMessageStatic(&designer, true, MSG_DRAW_RUNTIME_PAINT);
+                } else if (drawKey && !MONOLITH_EDITING) {
                     DesignerMessageStatic(&designer, true, MSG_VIEW_ONLY);
                 } else if (drawKey) {
                     DrawModeOpen(&drawMode, &edit, &designer);      // (B: the draw mode, edit / volume mode end; nothing else this frame)

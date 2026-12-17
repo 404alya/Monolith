@@ -1,0 +1,12 @@
+# Paint on several kinds, then clear: the second print's atlases equal the first's (the map as loaded), and a
+# shot of this run is pixel-identical to the unpainted shot of the same view (view 2)
+print
+paint -30 2 -8 0 1 0 0.9 0 220 30 30 255 over disc
+paint -26 2 -8 0 1 0 0.9 0 220 30 30 255 over disc
+paint -23 1.4 -23 0 0 1 0.35 0 250 220 30 255 over disc
+paint -28.97 2 -24 0 1 0 1t 0 0 160 255 255 over square
+frame
+print
+clear
+frame
+print

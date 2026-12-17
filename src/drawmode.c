@@ -22,7 +22,6 @@
 #define SUBDIV_DEPTH    10
 #define STROKE_KEY      1000        // EditModeConfirm's key for a stroke (LMB again within 3 s)
 #define BORDER          2           // transparent texels around a rectangle
-#define CELL            4           // the packer's grid (mip levels 1 and 2 stay inside the border)
 #define SHADER_LIMIT    16384       // R3D's limit of a surface shader's source (bytes)
 #define STAGE_BYTES     2000        // what the paint stage adds to a shader (the empty one: ~1.9 KB)
 
@@ -93,13 +92,6 @@ static unsigned long long PixelHash(const Image *img)
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
     h ^= (unsigned long long)img->width * 31u + (unsigned long long)img->height;
     return h ? h : 1;      // (0 means "never written")
-}
-
-static int Pow2Ceil(float x)
-{
-    int p = 1;
-    while (p < x && p < (1 << 20)) p <<= 1;
-    return p;
 }
 
 static int ClampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -327,22 +319,11 @@ static void FaceDims(int b, int f, float *su, float *sv)
     *sv = axis == 1 ? s.z : s.y;
 }
 
-// A box face group's rectangle at density rho (docs/painting.md 5.2): the largest face of the group,
-// each side ceil(rho * its edge), 4..2048
+// A box face group's rectangle at density rho (docs/painting.md 5.2): the runtime's rule (the largest
+// face of the group, each side ceil(rho * its edge), 4..2048)
 static void BoxRectSize(float rho, int b, unsigned char faces, int *w, int *h)
 {
-    int best = -1;
-    float bestA = -1.0f;
-    for (int f = 0; f < 6; f++) {
-        if (!(faces & (1u << f))) continue;
-        float su, sv;
-        FaceDims(b, f, &su, &sv);
-        if (su * sv > bestA) { bestA = su * sv; best = f; }
-    }
-    float su = 0.0f, sv = 0.0f;
-    if (best >= 0) FaceDims(b, best, &su, &sv);
-    *w = ClampI((int)ceilf(rho * su - 1e-4f), DRAW_RECT_MIN, DRAW_RECT_MAX);
-    *h = ClampI((int)ceilf(rho * sv - 1e-4f), DRAW_RECT_MIN, DRAW_RECT_MAX);
+    MS_PaintBoxRectSize(scene, b, faces, rho, w, h);
 }
 
 // Face f of box b on a grid of rho texels per metre (docs/painting.md 17.2): the cells it covers
@@ -387,81 +368,11 @@ static bool BoxGroupCells(int b, unsigned char faces, float rho, int *w, int *h,
 // u and v (its rectangle at a density), all from the kind's analytic surface (the runtime's meshes are
 // its 32-segment approximation: points lie on the true surface, within 0.5 % of the size off a facet)
 
-#define SHAPE_SEG_PI 3.14159265358979323846
-
-// Ramanujan's perimeter of an ellipse with semi-axes a and b
-static float EllipsePerimeter(float a, float b)
-{
-    return (float)(SHAPE_SEG_PI * (3.0 * (a + b) - sqrt((3.0 * a + b) * (a + 3.0 * b))));
-}
-
-// A capsule's cap height (min(sx, sz) / 2, at most sy / 2), as the runtime builds it
-static float CapsuleCap(Vector3 size) { return fminf(fminf(size.x, size.z) * 0.5f, size.y * 0.5f); }
-
-// Part `part` of shape s at part UV uv: the point in the shape's own frame, in metres from its centre
-// along its own axes
-static Vector3 ShapeLocal(const MS_Shape *S, int part, Vector2 uv)
-{
-    Vector3 size = S->shape.size, l = { 0 };
-    // (around a round kind: u from -z, counter-clockwise seen from above, as the runtime's Around)
-    double a = 2.0 * SHAPE_SEG_PI * uv.x;
-    Vector3 dir = { (float)-sin(a), 0.0f, (float)-cos(a) };
-    float u = uv.x, v = uv.y;
-    switch (S->kind) {
-    case MS_SHAPE_CUBE:
-        switch (part) {
-        case 0:  l = (Vector3){ 0.5f, v - 0.5f, 0.5f - u }; break;
-        case 1:  l = (Vector3){ -0.5f, v - 0.5f, u - 0.5f }; break;
-        case 2:  l = (Vector3){ u - 0.5f, 0.5f, 0.5f - v }; break;
-        case 3:  l = (Vector3){ u - 0.5f, -0.5f, v - 0.5f }; break;
-        case 4:  l = (Vector3){ u - 0.5f, v - 0.5f, 0.5f }; break;
-        default: l = (Vector3){ 0.5f - u, v - 0.5f, -0.5f }; break;
-        }
-        break;
-    case MS_SHAPE_SPHERE: {
-        double b = SHAPE_SEG_PI * v;        // (v from the bottom pole)
-        float r = 0.5f * (float)sin(b);
-        l = (Vector3){ dir.x * r, -0.5f * (float)cos(b), dir.z * r };
-        break;
-    }
-    case MS_SHAPE_CYLINDER:
-        if (part == 0) l = (Vector3){ dir.x * 0.5f, v - 0.5f, dir.z * 0.5f };
-        else if (part == 1) l = (Vector3){ u - 0.5f, 0.5f, 0.5f - v };
-        else l = (Vector3){ u - 0.5f, -0.5f, v - 0.5f };
-        break;
-    case MS_SHAPE_CONE:
-        if (part == 0) l = (Vector3){ dir.x * 0.5f * (1.0f - v), v - 0.5f, dir.z * 0.5f * (1.0f - v) };
-        else l = (Vector3){ u - 0.5f, -0.5f, v - 0.5f };
-        break;
-    case MS_SHAPE_CAPSULE: {
-        // (the side between the caps; a cap's v from its rim to its pole; heights in metres)
-        float c = CapsuleCap(size), side = size.y - 2.0f * c, y;
-        float r = 0.5f;
-        if (part == 0) y = (v - 0.5f) * fmaxf(side, 0.0f);
-        else {
-            double t = 0.5 * SHAPE_SEG_PI * v;
-            r = 0.5f * (float)cos(t);
-            y = (size.y * 0.5f - c) + c * (float)sin(t);
-            if (part == 2) y = -y;
-        }
-        l = (Vector3){ dir.x * r, size.y > 0.0f ? y / size.y : 0.0f, dir.z * r };
-        break;
-    }
-    default:    // a plane: its top seen from above, its bottom from below
-        l = part == 0 ? (Vector3){ u - 0.5f, 0.0f, 0.5f - v } : (Vector3){ u - 0.5f, 0.0f, v - 0.5f };
-        break;
-    }
-    return (Vector3){ l.x * size.x, l.y * size.y, l.z * size.z };
-}
-
-// Part `part` of shape s at part UV uv, in the world (turned with the shape)
+// Part `part` of shape s at part UV uv, in the world (turned with the shape): the runtime's
+// MS_ShapePartPoint (the kind's analytic surface)
 static Vector3 ShapePartPoint(int s, int part, Vector2 uv)
 {
-    const MS_TurnedBox *T = &scene->shapes[s].shape;
-    Vector3 l = ShapeLocal(&scene->shapes[s], part, uv);
-    Vector3 p = Vector3Add(T->center, Vector3Scale(T->axis[0], l.x));
-    p = Vector3Add(p, Vector3Scale(T->axis[1], l.y));
-    return Vector3Add(p, Vector3Scale(T->axis[2], l.z));
+    return MS_ShapePartPoint(scene, s, part, uv);
 }
 
 // Whether a part is curved (a line on it is drawn in pieces): the round sides, a sphere, a capsule's caps
@@ -472,57 +383,20 @@ static bool PartCurved(MS_ObjRef o, int part)
     return k == MS_SHAPE_SPHERE || k == MS_SHAPE_CAPSULE || ((k == MS_SHAPE_CYLINDER || k == MS_SHAPE_CONE) && part == 0);
 }
 
-// The length of shape s's part `part` along its part UV's u and v, in metres (*su around a round side,
-// *sv up it or from a rim to a pole); a flat part: its rectangle's sides
+// The length of shape s's part `part` along its part UV's u and v, in metres (the runtime's
+// MS_ShapePartSize: around a round side, up it or from a rim to a pole; a flat part: its sides)
 static void ShapePartDims(int s, int part, float *su, float *sv)
 {
-    const MS_Shape *S = &scene->shapes[s];
-    Vector3 z = S->shape.size;
-    float around = EllipsePerimeter(z.x * 0.5f, z.z * 0.5f), r = (z.x + z.z) * 0.25f;
-    switch (S->kind) {
-    case MS_SHAPE_CUBE: {
-        int axis = part / 2;
-        *su = axis == 0 ? z.z : z.x;
-        *sv = axis == 1 ? z.z : z.y;
-        return;
-    }
-    case MS_SHAPE_SPHERE: *su = around; *sv = 0.5f * EllipsePerimeter(r, z.y * 0.5f); return;
-    case MS_SHAPE_CYLINDER:
-        if (part == 0) { *su = around; *sv = z.y; } else { *su = z.x; *sv = z.z; }
-        return;
-    case MS_SHAPE_CONE:
-        if (part == 0) { *su = around; *sv = sqrtf(z.y * z.y + r * r); } else { *su = z.x; *sv = z.z; }
-        return;
-    case MS_SHAPE_CAPSULE: {
-        float c = CapsuleCap(z);
-        *su = around;
-        *sv = part == 0 ? fmaxf(z.y - 2.0f * c, 0.0f) : 0.25f * EllipsePerimeter(r, c);
-        return;
-    }
-    default: *su = z.x; *sv = z.z; return;
-    }
+    MS_ShapePartSize(scene, s, part, su, sv);
 }
 
-// A shape part group's rectangle at rho texels per metre: per axis the largest of its parts' lengths
-// (ShapePartDims) times rho; without a grid each side DRAW_RECT_MIN .. DRAW_RECT_MAX, on a grid at least
-// 1 (the caller refuses one above DRAW_RECT_MAX: a part maps onto its rectangle like a model slot)
+// A shape part group's rectangle at rho texels per metre (the runtime's MS_PaintShapeRectSize): per
+// axis the largest of its parts' lengths times rho; without a grid each side DRAW_RECT_MIN ..
+// DRAW_RECT_MAX, on a grid at least 1 (the caller refuses one above DRAW_RECT_MAX: a part maps onto
+// its rectangle like a model slot)
 static void ShapeRectSize(float rho, bool grid, int s, unsigned char parts, int *w, int *h)
 {
-    float su = 0.0f, sv = 0.0f;
-    for (int f = 0; f < MS_ShapePartCount(scene->shapes[s].kind); f++) {
-        if (!(parts & (1u << f))) continue;
-        float a, b;
-        ShapePartDims(s, f, &a, &b);
-        su = fmaxf(su, a);
-        sv = fmaxf(sv, b);
-    }
-    double W = ceil((double)rho * su - 1e-4), H = ceil((double)rho * sv - 1e-4);
-    *w = (int)fmin(fmax(W, 1.0), 1e9);
-    *h = (int)fmin(fmax(H, 1.0), 1e9);
-    if (!grid) {
-        *w = ClampI(*w, DRAW_RECT_MIN, DRAW_RECT_MAX);
-        *h = ClampI(*h, DRAW_RECT_MIN, DRAW_RECT_MAX);
-    }
+    MS_PaintShapeRectSize(scene, s, parts, rho, grid, w, h);
 }
 
 // The largest of a model instance's three scales (docs/painting.md 17.5: the unwrap's texels per unit)
@@ -534,23 +408,10 @@ static float InstanceScale(int model)
 }
 
 // A model slot in this instance: its world area *A, and the share *a of the 0..1 paint domain its
-// triangles cover (0 while it has no paint UVs)
+// triangles cover (0 while it has no paint UVs): the runtime's MS_PaintSlotAreas
 static void SlotAreas(int model, int slot, double *A, double *a)
 {
-    const MS_ModelInstance *M = &scene->models[model];
-    int n = MS_ModelSlotTriangleCount(scene, M->file, slot);
-    *A = *a = 0.0;
-    for (int k = 0; k < n; k++) {
-        Vector2 uv[3], puv[3];
-        Vector3 p[3];
-        bool paint = MS_ModelSlotPaintTriangle(scene, M->file, slot, k, puv, p);
-        if (!paint && !MS_ModelSlotTriangle(scene, M->file, slot, k, uv, p)) continue;
-        for (int v = 0; v < 3; v++) p[v] = Vector3Transform(p[v], M->transform);
-        *A += 0.5 * Vector3Length(Vector3CrossProduct(Vector3Subtract(p[1], p[0]), Vector3Subtract(p[2], p[0])));
-        if (paint)
-            *a += 0.5 * fabs((double)(puv[1].x - puv[0].x) * (puv[2].y - puv[0].y) -
-                             (double)(puv[1].y - puv[0].y) * (puv[2].x - puv[0].x));
-    }
+    MS_PaintSlotAreas(scene, model, slot, A, a);
 }
 
 // The unwrap of model file `file` made this session (NULL: none)
@@ -884,48 +745,6 @@ static void NewAtlasRel(const DrawMode *dm, const char *material, char *out, int
 // #region The packer (docs/painting.md 5.1)
 // ======================================================================================
 
-// A free place for a w x h rectangle in a W x H atlas that holds rects[] (x y w h): bottom-left on
-// 4-texel cells. Each rectangle owns the cells from its own to 4 texels past its far edges (its border
-// of 2 and the next one's), so rectangles placed here start on the grid, keep 2 texels of transparent
-// border on every side, and a rectangle the text placed anywhere is avoided. The atlas's edges need
-// no border (the sampler clamps)
-static bool PackFind(const int *rects, int n, int W, int H, int w, int h, int *outX, int *outY)
-{
-    int gw = W / CELL, gh = H / CELL;
-    if (w > W || h > H || gw <= 0 || gh <= 0) return false;
-    int *sat = calloc((size_t)(gw + 1) * (size_t)(gh + 1), sizeof(int));
-    unsigned char *occ = calloc((size_t)gw * (size_t)gh, 1);
-    bool found = false;
-    if (sat && occ) {
-        for (int i = 0; i < n; i++) {
-            const int *r = &rects[4 * i];
-            int cx0 = r[0] / CELL, cy0 = r[1] / CELL;
-            int cx1 = (r[0] + r[2] + 2 * BORDER + CELL - 1) / CELL, cy1 = (r[1] + r[3] + 2 * BORDER + CELL - 1) / CELL;
-            for (int cy = cy0; cy < cy1 && cy < gh; cy++)
-                for (int cx = cx0; cx < cx1 && cx < gw; cx++) occ[(size_t)cy * gw + cx] = 1;
-        }
-        for (int y = 0; y < gh; y++)
-            for (int x = 0; x < gw; x++)
-                sat[(size_t)(y + 1) * (gw + 1) + x + 1] = occ[(size_t)y * gw + x] + sat[(size_t)y * (gw + 1) + x + 1] +
-                                                          sat[(size_t)(y + 1) * (gw + 1) + x] - sat[(size_t)y * (gw + 1) + x];
-        int cw = (w + 2 * BORDER + CELL - 1) / CELL, ch = (h + 2 * BORDER + CELL - 1) / CELL;
-        for (int cy = 0; cy * CELL + h <= H && !found; cy++)
-            for (int cx = 0; cx * CELL + w <= W && !found; cx++) {
-                int x1 = cx + cw < gw ? cx + cw : gw, y1 = cy + ch < gh ? cy + ch : gh;
-                int used = sat[(size_t)y1 * (gw + 1) + x1] - sat[(size_t)cy * (gw + 1) + x1] - sat[(size_t)y1 * (gw + 1) + cx] +
-                           sat[(size_t)cy * (gw + 1) + cx];
-                if (used == 0) {
-                    *outX = cx * CELL;
-                    *outY = cy * CELL;
-                    found = true;
-                }
-            }
-    }
-    free(sat);
-    free(occ);
-    return found;
-}
-
 // A rectangle of w x h in atlas `rel` (W x H now, 0: no image yet) next to every entry the text
 // has in it (but `exclude`, an MS_PaintEntryAt index or -1): *x *y, and the atlas's size after (it
 // grows: its width doubles, then its height, up to 4096 x 4096). False: full
@@ -941,14 +760,8 @@ static bool AllocRect(const char *rel, int W, int H, int w, int h, int exclude, 
         int *r = &rects[4 * count++];
         r[0] = e->x; r[1] = e->y; r[2] = e->w; r[3] = e->h;
     }
-    if (W <= 0 || H <= 0) W = H = ClampI(Pow2Ceil((float)(w > h ? w : h)), DRAW_ATLAS_MIN, DRAW_ATLAS_MAX);
-    bool ok = false;
-    for (;;) {
-        if (PackFind(rects, count, W, H, w, h, x, y)) { ok = true; break; }
-        if (W >= DRAW_ATLAS_MAX && H >= DRAW_ATLAS_MAX) break;
-        if ((W <= H && W < DRAW_ATLAS_MAX) || H >= DRAW_ATLAS_MAX) W *= 2;
-        else H *= 2;
-    }
+    // (the runtime's packer: bottom-left on 4-texel cells with 2-texel borders, growing as needed)
+    bool ok = MS_PaintPack(rects, count, &W, &H, w, h, x, y);
     free(rects);
     *outW = W;
     *outH = H;

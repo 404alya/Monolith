@@ -25,12 +25,13 @@ enum { S_STRINGS = 1, S_BOXES = 2, S_MATERIALS = 4, S_LIGHTS = 7, S_MODEL_FILES 
        S_VARIATIONS = 25, S_VAR_LISTS = 26, S_VAR_ENV = 27, S_VAR_MATERIALS = 28, S_VAR_SWAPS = 29, S_VAR_GROUP_KEYS = 30,
        S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SECTIONS = 39 };
 // A material record and its line files, face layout, filter and padding bytes, its paint atlas path,
-// paint filter and padding, noPrepass, drawDistance, paintGrid, the paint key's line and file, noShadow
-enum { MAT_SIZE = 216, MAT_FILE = 48, MAT_SHADER_FILE = 52, MAT_MAP_FILE = 56, MAT_UV_SCALE = 104, MAT_CULL = 124,
+// paint filter and padding, noPrepass, drawDistance, paintGrid, the paint key's line and file, noShadow,
+// paintRuntime and its padding
+enum { MAT_SIZE = 220, MAT_FILE = 48, MAT_SHADER_FILE = 52, MAT_MAP_FILE = 56, MAT_UV_SCALE = 104, MAT_CULL = 124,
        MAT_UNIFORM_FIRST = 156, MAT_UNIFORM_COUNT = 160, MAT_UV_FACES = 172, MAT_FILTER = 178, MAT_PAD = 179, MAT_PAINT = 180,
        MAT_PAINT_FILTER = 184, MAT_PAD2 = 185, MAT_NO_PREPASS = 188, MAT_DRAW_DISTANCE = 192, MAT_PAINT_GRID = 196,
        MAT_NO_COLLIDE = 200, MAT_PAINT_LINE = 204, MAT_PAINT_FILE = 208,
-       MAT_NO_SHADOW = 212 };
+       MAT_NO_SHADOW = 212, MAT_PAINT_RUNTIME = 216, MAT_PAD3 = 217 };
 // A box record (corners, then its source reference: line, file, statement, group, material, copy, part)
 // and a light record (its direction, clip switch and box, shadow biases, then the same reference)
 enum { BOX_SIZE = 52, BOX_FILE = 28, BOX_STATEMENT = 32, BOX_GROUP = 36, BOX_MATERIAL = 40,
@@ -361,11 +362,21 @@ int main(int argc, char **argv)
     CASE("material paint grid 2000", Wr32(c, mats + MAT_PAINT_GRID, 0x44FA0000u));
     CASE("material paint grid -2", Wr32(c, mats + MAT_PAINT_GRID, 0xC0000000u));
     CASE("material paint grid NaN", Wr32(c, mats + MAT_PAINT_GRID, 0x7FC00000u));
+    CASE("material paint_runtime 2", c[mats + MAT_PAINT_RUNTIME] = 2);
+    CASE("material paint_runtime -2", c[mats + MAT_PAINT_RUNTIME] = (unsigned char)-2);
+    CASE("material padding 3 nonzero", c[mats + MAT_PAD3 + 1] = 1);
     {
         unsigned char *ok = Copy(orig, size);
         Wr32(ok, mats + MAT_PAINT_GRID, 0x41C00000u);      // (24)
         if (!Load(ok, size)) { printf("FAIL paint grid 24 on material 0: %s\n", MS_LastError()); fails++; }
         else printf("ok   paint grid 24 on material 0 loads\n");
+        free(ok);
+    }
+    {
+        unsigned char *ok = Copy(orig, size);
+        ok[mats + MAT_PAINT_RUNTIME] = 0;                   // (paint_runtime off)
+        if (!Load(ok, size)) { printf("FAIL paint_runtime off on material 0: %s\n", MS_LastError()); fails++; }
+        else printf("ok   paint_runtime off on material 0 loads\n");
         free(ok);
     }
     // A layout needs uv_scale 1 1 (tests/models: material 2, "tiles", has 2 2); material 0 loads with one

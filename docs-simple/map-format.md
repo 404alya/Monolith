@@ -61,7 +61,7 @@ use "needles"                                   # following boxes use it
 use "default"                                   # back to plain grey
 ```
 
-Colours are 0 to 255. Other keys name textures (`albedo_map`, `normal_map`), `collide off` (the player walks through, e.g. grass) and `shadow off`. A material is defined before a `use` names it. Hand-painted texels (draw mode) are stored in `paint` lines at the end of the file: [painting](painting.md).
+Colours are 0 to 255. Other keys name textures (`albedo_map`, `normal_map`), `collide off` (the player walks through, e.g. grass) and `shadow off`. A material is defined before a `use` names it. Hand-painted texels (draw mode) are stored in `paint` lines at the end of the file: [painting](painting.md). `paint_runtime off` keeps a game's run-time paint (marks, blood) off a material; `env paint.runtime 0` does it for the whole map.
 
 **Environment.** One `env <key> <value>` line per setting; every key has a default, and `--new-map` writes them all out.
 

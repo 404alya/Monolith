@@ -1,0 +1,5 @@
+# View 11 "Variation": box 71 (x 4); the top is cast from above so it is hit in both variations (--variation 1: the taller "alt" box)
+paint 4 1 -23 0 0 1 0.8 0 220 30 30 255 over disc
+ray 4 8 -24 0 -1 0 0.6 0 30 60 220 255 over square
+frame
+print

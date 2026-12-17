@@ -1,0 +1,8 @@
+# View 8 "Editor paint": box 42's +z face holds the map's ring (a `paint` entry); runtime paint lands in that
+# entry's rectangle, in place. Over the ring, a read, then erase (back to the map's own texels).
+read -23 1 -23 0 0 1
+paint -23 1.4 -23 0 0 1 0.35 0 250 220 30 255 over disc
+paint -23 0.6 -23 0 0 1 0.5 0 30 200 60 200 multiply square
+read -23 1.4 -23 0 0 1
+frame
+print

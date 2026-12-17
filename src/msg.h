@@ -44,6 +44,7 @@ static inline const char *MsgNameOr(const char *name) { return name ? name : "in
 // The view-only build's refusal (MONOLITH_EDITING 0, common.h): the HUD line of a refused key, the
 // error of a refused flag
 #define MSG_VIEW_ONLY "view-only build: editing and requests need the Linux editor"
+#define MSG_DRAW_RUNTIME_PAINT "draw mode is off while runtime paint is on (--runtime-paint)"
 
 // A heap printf for one-off texts (sized to fit; free it). NULL when out of memory.
 char *MonoStrf(const char *fmt, ...) MSG_PRINTF(1, 2);

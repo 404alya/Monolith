@@ -1,0 +1,7 @@
+# View 4 "Repeat": the three copies of `repeat 3 3 0 0 box ...` (x -8, -5, -2): each copy its own region
+paint -8 1.5 -8 0 1 0 0.8 0 220 30 30 255 over disc
+paint -5 1.5 -8 0 1 0 0.8 0 30 200 60 255 over disc
+paint -2 1.5 -8 0 1 0 0.8 0 30 60 220 255 over disc
+paint -5 0.8 -7 0 0 1 0.6 0 250 220 30 255 over square
+frame
+print

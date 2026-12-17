@@ -27,11 +27,11 @@ typedef enum {
 #define DRAW_RECENT_COLORS 8
 #define DRAW_SIZE_MAX 256
 #define DRAW_DENSITY_DEFAULT 64.0f      // texels per metre of new paint (docs/painting.md 5.2)
-#define DRAW_RECT_MIN 4                 // a box face group's rectangle: each side 4 .. 2048 texels (on a
+#define DRAW_RECT_MIN MS_PAINT_RECT_MIN // a box face group's rectangle: each side 4 .. 2048 texels (on a
                                         // paint grid: its cells, 1 .. 2048; a model slot's: 1 .. 2048)
-#define DRAW_RECT_MAX 2048
-#define DRAW_ATLAS_MIN 256              // an atlas: a power-of-two square from 256, growing to 4096 x 4096
-#define DRAW_ATLAS_MAX 4096
+#define DRAW_RECT_MAX MS_PAINT_RECT_MAX
+#define DRAW_ATLAS_MIN MS_PAINT_ATLAS_MIN // an atlas: a power-of-two square from 256, growing to 4096 x 4096
+#define DRAW_ATLAS_MAX MS_PAINT_ATLAS_MAX
 #define DRAW_TILE 64                    // undo tile side (texels)
 
 // One atlas: the pixels of one textures/paint/ PNG (straight alpha RGBA8), the material it belongs

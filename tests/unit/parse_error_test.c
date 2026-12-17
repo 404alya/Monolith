@@ -253,6 +253,11 @@ int main(int argc, char **argv)
                 "paint.grid must be >= 0 and <= 1024");
     ExpectExact("env-paint-grid-negative", "monolith 3\nenv paint.grid -1\nbox 0 0 0 1 1 1\n", 2,
                 "paint.grid must be >= 0 and <= 1024");
+    // Runtime paint's opt-out (docs/painting.md 19.1): on / off on a material, 1 / 0 map-wide
+    ExpectExact("paint-runtime-word", "monolith 3\nmaterial \"a\" paint_runtime maybe\nbox 0 0 0 1 1 1\n", 2,
+                "bad switch 'maybe' (expected off on)");
+    ExpectExact("env-paint-runtime-two", "monolith 3\nenv paint.runtime 2\nbox 0 0 0 1 1 1\n", 2,
+                "paint.runtime must be 1 (materials take runtime paint) or 0");
     // The sun's shadow cascades (env shadow.cascades 1..4; 0 and 5 are refused)
     ExpectExact("env-shadow-cascades-zero", "monolith 3\nenv shadow.cascades 0\nbox 0 0 0 1 1 1\n", 2,
                 "shadow.cascades must be 1..4");
@@ -539,8 +544,11 @@ int main(int argc, char **argv)
                 "\"a\" is swapped twice in \"w\" (also on line 7)");
     ExpectExact("var-swap-self", V "in \"w\" swap \"a\" \"a\"\n", 7, "swap \"a\" to itself");
     ExpectExact("var-material-paint", V "in \"w\" material \"a\" paint \"x.png\"\n", 7,
-                "paint atlases don't vary: in ... material takes every material key but paint, paint_filter and paint_grid "
-                "(got paint)");
+                "paint atlases don't vary: in ... material takes every material key but paint, paint_filter, paint_grid "
+                "and paint_runtime (got paint)");
+    ExpectExact("var-material-paint-runtime", V "in \"w\" material \"a\" paint_runtime off\n", 7,
+                "paint atlases don't vary: in ... material takes every material key but paint, paint_filter, paint_grid "
+                "and paint_runtime (got paint_runtime)");
     ExpectExact("var-material-key", V "in \"w\" material \"a\" glow 1\n", 7, "unknown material key 'glow'");
     ExpectExact("var-group-none", V B "\nin \"w\" group \"g\" shadow on\n", 8, "in \"w\" group \"g\": no group has that name");
     ExpectExact("var-group-shadow", V "group \"g\"\n" B "\nin \"w\" group \"g\" shadow on\n", 9,

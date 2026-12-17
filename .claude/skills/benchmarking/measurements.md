@@ -695,3 +695,31 @@ Machine B: GeForce GTX 1660 Ti, driver 620.85.02, Intel i5-10400F, Linux 7.3.8-1
 | monolith 3, 7 | 0.510 -> 0.530 ms (**+0.020 ms**, +3.9 %) | +0.019 / +0.021 / +0.020 | noise (-0.10 mean) | noise |
 
 The cost is the pixels between 75 % and 100 % of the range (both lookups) and past it (the far map's alone, the cascades skipped; the min/max early-out decides most of them). The far map's own draw (the whole level, once per load and after an edit that reaches it) was not timed; the shadow min/max pass stays at 0.001 ms. Memory: one more layer of the layer size M (ultra 8192 / 4 cascades: M = 4096, 32 MB at 16 bit; low 2048 / 2: M = 1440, 4 MB) plus its min/max tiles (RG32F, (M / 16)^2 x 8 B: 0.5 MB at M = 4096).
+
+## Runtime paint (2026-12-17, machine A)
+
+The runtime-paint round (`docs/painting.md` §19). NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, Linux 7.2.5-1-cachyos, `--bench --headless` full runs (600 frames per view), `__GL_SYNC_TO_VBLANK=0`, interleaved pairs. The machine changed clock state twice during the day (pine_forest 7.3 → 9.1 ms for the same binary; the example harness 2.6 → 5.5 ms): only paired runs taken back to back are compared.
+
+**Opted in, nothing painted** (`--runtime-paint` against the same binary without it), relative frame time per pair:
+
+| Map | Phase 1 (every material on its paint alias) | After the variation fix | After "bind on first paint" |
+|---|---|---|---|
+| monolith | +10.0 %, +12.0 % (its variation set built in full: +290 MiB GPU, 118 extra paint-alias compiles, vfog radiance +0.72 ms) | +1.5 %, +1.3 % (geometry 0.53 → 0.56 GPU ms) | 9.71 / 9.75, 9.03 / 9.04 ms (option / none): noise |
+| hysteria | +1.0 %, +1.6 % | +0.6 %, +2.8 % (geometry 2.00 → 2.27 GPU ms) | four pairs +6.8, +0.5, −4.5, −0.1 %: noise |
+| hysteria-whitespace | +0.4 %, −11.6 % | +0.2 %, +0.5 % | — |
+| pine_forest | +5.6 %, +39.7 % (outlier) | +1.0 %, +0.8 % | — |
+| voxel-test | +0.5 %, +0.4 % | −0.1 %, +0.4 % | — |
+
+The cost left after the variation fix was the paint stage itself (a vertex `texelFetch`, three varyings, a flat test per pixel), largest on vertex-heavy hysteria; binding each material's paint alias only at its first paint removed it. Without the option every map stayed within noise of the HEAD build throughout.
+
+**Stress** (`examples/08_runtime_paint` test build, `--paint-stress N --paint-stress-view 7` (grid boxes) and 2; 8 cm discs; a cold burst in the view's first timed frame, a warm one 120 frames later; the final build: CPU edge-only coverage, warm-up at load):
+
+| N | Cold burst frame | Warm burst: calls + commit | Warm burst frame | Frames after |
+|---|---|---|---|---|
+| 100 | 14.7–15.0 ms | 0.16 + 0.8 ms | 7.4–7.7 ms | at the view's normal (~7 ms in that clock state) |
+| 1000 | 18.6–22.4 ms | 1.35–2.5 + 2.4–5.7 ms | 12.9–17.9 ms | normal |
+| 5000 | 31.6–32.8 ms | 6.3–6.6 + 4.2–4.3 ms | 26–28 ms (incl. the harness's 9.5 ms of raycasts) | normal |
+
+Before the two fixes of the last step: cold bursts 160–200 ms at every N (R3D compiling the paint aliases' variants at their first draw, ~140 ms; a 1024² atlas uploaded as a zeroed image with mips, 4–13 ms each), warm paint calls ~3.5 µs per disc (16 anti-aliasing samples on every texel). The fixes: a hidden warm-up frame at load under the option, atlases cleared on the GPU, exact coverage only on edge texels (output bit-identical).
+
+**Mip levels**: the CPU's 2 × 2 box filter over the dirty region against `rlGenTextureMipmaps` on a 1024² atlas with 40 marks: level 1 309 of 1705 painted texels differ (36 by more than 1/255, at most 3/255); rendered at 4–56 m the images differ by less than one level. The developer approved the CPU levels. Growth of a 2048 × 1024 atlas to 2048²: 35 ms (231 ms before carrying the CPU levels over).
