@@ -12,7 +12,7 @@ What you are most likely to hit, each as symptom, then what to do.
 
 ## Starting
 
-**`cannot load the map`.** Without `--map` monolith opens `maps/monolith`, which is not in the repo. Start with `--map maps/<name>`, or create a map with `--new-map <name>` (or `/new-map <name>` in Claude Code).
+**`cannot load the map`.** Without `--map` monolith opens `maps/pine_forest`; another map needs `--map maps/<name>`. Or create a map with `--new-map <name>` (or `/new-map <name>` in Claude Code).
 
 **`map format N is older than this monolith (3)`.** The map was written for an earlier monolith. Run `/migrate-map <package>` in Claude Code in this repository: it rewrites the map, checks the result against the old reader and keeps the original as `<name>.map.v<N>`. If it refuses, its report says why and the map stays as it was. A map with no `monolith N` line at the top counts as format 1.
 

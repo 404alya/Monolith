@@ -37,7 +37,7 @@ A level is a **map package**: a folder `maps/<name>/` with a plain-text `.map` f
 ./build/linux/monolith --map maps/pine_forest
 ```
 
-Always pass `--map` (a fresh clone has no default map). To make your own:
+Without `--map` monolith opens `maps/pine_forest`. To make your own:
 
 ```bash
 ./build/linux/monolith --new-map my_level      # creates maps/my_level/ (ground, daylight, a brief template)

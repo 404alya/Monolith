@@ -1601,7 +1601,7 @@ static int TypeSize(int type)
     }
 }
 
-// The built-in environment (docs/map-format.md 2.5): the look the default map was built
+// The built-in environment (docs/map-format.md 2.5): the look the monolith map was built
 // with, which used to be hard-coded in SetupEnvironment() and main(). A map overrides
 // any key with `env`; a map without env lines gets exactly these.
 static void BuiltinEnvironment(EnvDef *e)
@@ -1673,7 +1673,7 @@ static void BuiltinEnvironment(EnvDef *e)
         .shadowSize = 8192, .shadowCascades = 4,
     };
     // Bloom here is mostly a uniform ~20% lift (threshold 0, MIX 0.04): without it, exposure
-    // x1.19 keeps the mean brightness (matched over the default map's 26 verification shots)
+    // x1.19 keeps the mean brightness (matched over the monolith map's 26 verification shots)
     e->bloomOffExposure = 1.19f;
     e->paintRuntime = 1;
 }
@@ -9903,7 +9903,7 @@ static float FitRadius(float range, float fovy, float aspect)
 // light space, rendered once and then only sampled (R3D_PushLightFixedShadow, R3D
 // patch 7). Which tile is used depends only on the eye position, so turning never
 // re-renders anything, and the two tiles per cascade cached in R3D's directional layers cover
-// the play area around the tile home (for the default map: every viewpoint and
+// the play area around the tile home (for the monolith map: every viewpoint and
 // verification shot), so there a tile is drawn once per map load. Elsewhere a new tile is
 // drawn when the eye enters a new cell (with one cascade: every ~90 m of travel across the sun direction; the
 // nearer cascades have smaller cells, 11 m for the first at range 100 and four cascades).
@@ -10031,7 +10031,7 @@ static CascadeFit CascadeGeometry(float range, int cascades, int k)
 }
 
 // The grid is laid out so `home` sits on a cell boundary in light-space y and in the
-// middle of a cell in x and z (for the default map, home (10, 38, 2) puts the eye positions
+// middle of a cell in x and z (for the monolith map, home (10, 38, 2) puts the eye positions
 // of all 7 viewpoints and all verification shots into two cells, i.e. the two cached tiles).
 // Picks the tile that covers everything within `range` of `eye` and returns its index
 // (= which of the shadow maps to push: slot 2k or 2k+1 for cascade k). *render is set when that tile must be
@@ -19205,7 +19205,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     if (q->fogLengthScale > 0.0f && q->fogLengthScale != 1.0f) env->volumetricFog.length *= q->fogLengthScale;
     if (!q->distanceFog) env->fog.mode = R3D_FOG_DISABLED;
     // Without bloom the map's env bloom.offExposure keeps the mean brightness (bloom with
-    // threshold 0 is mostly a uniform lift; default 1.19, matched on the default map)
+    // threshold 0 is mostly a uniform lift; default 1.19, matched on the monolith map)
     if (!q->bloom && env->bloom.mode != R3D_BLOOM_DISABLED) {
         env->bloom.mode = R3D_BLOOM_DISABLED;
         env->tonemap.exposure *= s->priv->d ? s->priv->d->env.bloomOffExposure : 1.19f;

@@ -17,7 +17,7 @@ Design principles:
 - **Assets are traceable.** Recorded source and licence for every external file; models are restyled through material overrides, never by editing the file.
 - **Plain C on a lightweight renderer.**
 
-Reference maps: `maps/monolith/` (the default: brutalist concrete, boxes only, one procedural shader) and `maps/pine_forest/` (stylised low-poly forest at dusk, restyled CC0 models, a texture, point lights). Engine changes keep every map pixel-identical.
+Reference maps: `maps/pine_forest/` (the default, opened without `--map`: stylised low-poly forest at dusk, restyled CC0 models, a texture, point lights) and `maps/monolith/` (brutalist concrete, boxes only, one procedural shader). Engine changes keep every map pixel-identical.
 
 ## 2. Technology
 
@@ -59,7 +59,7 @@ monolith/
 │   │                            #   request queue, known issues, troubleshooting, glossary
 │   └── code/                    # one reference page per source file whose top comment was long (code/README.md)
 ├── maps/                        # map packages (docs/map-format.md), copied next to the executable by the build (nob.c)
-│   ├── monolith/                # default map (kept outside the repository): monolith.map, MAP.md, shaders/, ...
+│   ├── monolith/                # the monolith map (kept outside the repository): monolith.map, MAP.md, shaders/, ...
 │   └── pine_forest/             # pine_forest.map, MAP.md, ASSETS.md, models/ (+ sidecars), textures/
 ├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c,
 │                                #   export/ (viewer.c, page.html, nob.c + build.sh templates for --export)

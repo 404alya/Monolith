@@ -160,7 +160,7 @@ static void ApplyEnvironment(const EffectState *fx)
     R3D_Environment *env = R3D_GetEnvironment();
     for (int k = 0; k < fx->fxCount; k++) ApplyFxSetting(env, fx->fx[k]);
 
-    // Flipping a mode that is off turns on the mode the default map uses
+    // Flipping a mode that is off turns on the mode the monolith map uses
     if (fx->flip[0]) env->volumetricFog.enabled = !env->volumetricFog.enabled;
     if (fx->flip[1]) env->fog.mode = env->fog.mode ? R3D_FOG_DISABLED : R3D_FOG_EXP2;
     if (fx->flip[2]) env->ssao.enabled = !env->ssao.enabled;
@@ -217,7 +217,7 @@ static int FpsTarget(int cap)
 // A still camera over an unchanged scene produces the same R3D image every frame: R3D has
 // no temporal effects in this setup (no TAA, no auto exposure, no history buffers; SSAO,
 // SSIL and fog noise are keyed on screen position only, and the per-frame TIME /
-// FRAME_INDEX only reach surface shaders, which the default map's concrete.glsl doesn't
+// FRAME_INDEX only reach surface shaders, which the monolith map's concrete.glsl doesn't
 // read; a map shader animated by TIME would freeze while the camera is still). So when nothing
 // that feeds R3D changed since the last frame, the frame is composited from a cached copy
 // of R3D's colour + depth instead of re-rendering it.
@@ -1573,7 +1573,8 @@ static int Run(int argc, char **argv)
     // --- Map: parse it before opening a window, so a broken map just prints the error, and
     // the sun's shadow map size (an R3D init hint) is known before R3D_Init
     char defaultMap[1100];
-    snprintf(defaultMap, sizeof(defaultMap), "%smonolith", mapsDir);
+    // (the default map is pine_forest: it is tracked in the repository, so a fresh clone opens it)
+    snprintf(defaultMap, sizeof(defaultMap), "%spine_forest", mapsDir);
     // (an edit script writes the map file: never the default one by accident)
     if (applyEditsPath && !mapPath) {
         fprintf(stderr, "monolith: --apply-edits needs --map <package or .map file> (it rewrites that map file)\n");

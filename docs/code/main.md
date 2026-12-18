@@ -2,7 +2,7 @@
 
 monolith is an AI-assisted map designer with deterministic edits, for 3D levels of any style (raylib + R3D).
 
-The level is a map package (`maps/<name>/`): a plain-text `<name>.map` of boxes, models, materials, lights and environment, plus its design brief `MAP.md`, shaders, models, textures and `ASSETS.md`. The format is described in [monolith_scene.md](monolith_scene.md) (the scene runtime). The scene runtime (`runtime/monolith_scene.h`) loads, draws and hot-reloads the package while the editor runs. The default map is `maps/monolith/`.
+The level is a map package (`maps/<name>/`): a plain-text `<name>.map` of boxes, models, materials, lights and environment, plus its design brief `MAP.md`, shaders, models, textures and `ASSETS.md`. The format is described in [monolith_scene.md](monolith_scene.md) (the scene runtime). The scene runtime (`runtime/monolith_scene.h`) loads, draws and hot-reloads the package while the editor runs. The default map is `maps/pine_forest/` (opened without `--map`).
 
 In spectator mode you point at things, select boxes and models or drag out screen regions, and type a request. The editor writes `requests/<id>/` and queues it for the request coordinator: one Claude Code session (with another AI program, `MONOLITH_AI`: `build/tools/request-runner`) in its own terminal, which the editor starts when none runs (`.claude/skills/coordinator`) and which hands each request to a subagent (`.claude/skills/map-request`).
 
@@ -270,7 +270,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--settings-set key=value` | change one setting as if in the panel (repeatable, after every other flag): applies to this run and is saved to the settings file (in the automated runs listed below only with `--settings <file>`). Keys = the file's (`settings.c`), e.g. `preset=medium`, `render_scale=0.75`, `ao=baked` |
 | `--settings-change key=value` | with `--shot`: after 10 frames, apply this change through the panel's live path (repeatable; `shadow_size`, `shadow_cascades` and `shadow_taps` restart the renderer). The shot must equal a run started with `--settings-set key=value` |
 | `--fx key=value` | override one effect setting, repeatable, e.g. `--fx ssil.radius=2.5` (keys: `ssao.`/`ssil.samples`, `.radius`; `ssao.intensity`/`.power`; `ssil.gi`/`.ao`; `bloom.levels`/`.intensity`; `exposure`; `vfog.step`/`.length`). Applied after the map's environment and the quality settings (`--quality`, `--ao`, `--bloom`, ...). Values must lie in the range of the matching env key (e.g. `bloom.levels` 0..1) |
-| `--shadow <size> <range>` | sun shadow map size (px) and distance (m), overriding the map's `env shadow.size` / `sun.range` (the default map: 8192 100) |
+| `--shadow <size> <range>` | sun shadow map size (px) and distance (m), overriding the map's `env shadow.size` / `sun.range` (the monolith map: 8192 100) |
 | `--shadow-cascades <n>` | sun shadow cascades 1..4, overriding the map's `env shadow.cascades` (`MS_Quality.shadowCascades`, an R3D init hint) |
 | `--shadow-taps <n>` | PCF taps of a wide sun cascade, 8 / 16 / 32 (`MS_Quality.shadowTaps`, R3D's `R3D_HINT_SHADOW_DIR_WIDE_TAPS`, patch 44) |
 | `--shadow-camera` | sun shadow from R3D's camera-fitted map, re-rendered only when the cached map no longer covers the view (the pre-tile path; default: static world-fixed tiles drawn once per map load, see `monolith_scene.c`; A/B tests) |
@@ -319,7 +319,7 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 
 | Flag | Meaning |
 |---|---|
-| `--map <path>` | load this map package (folder) or `.map` file instead of `maps/monolith/` (see below) |
+| `--map <path>` | load this map package (folder) or `.map` file instead of the default `maps/pine_forest/` (see below) |
 | `--reload-test <path>` | with `--shot`: after 10 frames, load this map (package or file) through the hot-reload path (as if the map had changed), then render the remaining frames. The shot must equal a plain `--shot --map <path>` (proves that every static cache is rebuilt on reload) |
 | `--pose <target> <yawDeg>` | with `--shot`, `--bench --headless` or a `--dump-*`: right after the load, turn a movable object about its pivot by `yawDeg` about the vertical (repeatable; [movable-objects.md](../movable-objects.md)). `<target>`: `<key>:<index>` (an entity id as `--dump-entities` prints it, decimal key: the unit of a `movable` line's copy, e.g. `21:0`), a group name (`"door: east"`: the group is made movable, `MS_MakeGroupMovable`, and turned), or a name prefix ending in `*` (every group whose name starts with it, e.g. `"door*"`). Exit 1 when it names nothing or the group is refused (it holds a `movable` line). For shots, dumps and benches of movable objects |
 | `--swing <degPerSecond>` | with `--shot` or `--bench --headless`: every movable unit (the `movable` lines' and the groups `--pose` made movable) swings about the vertical through its pivot between 0 and 90 degrees, a new pose every frame (from the frame count at 60 per second, so a bench is the same on any machine): the swinging-door case of the movable objects' benches (`.claude/skills/benchmarking/measurements.md`) |

@@ -1,6 +1,6 @@
 # Command line
 
-The flags and environment variables you are likely to use. Run the editor as `./build/linux/monolith [flags]`; without `--map` it opens `maps/monolith`, which is not in the repo, so pass a map.
+The flags and environment variables you are likely to use. Run the editor as `./build/linux/monolith [flags]`; without `--map` it opens `maps/pine_forest`.
 
 ## Flags by task
 
