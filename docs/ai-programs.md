@@ -124,7 +124,7 @@ The address above is Ollama's; LM Studio's is `http://localhost:1234/v1`. Then u
 
 ## 5. What is different from Claude Code
 
-- The terminal shows the request runner, not a session: type `status`, `pause`, `resume`, `stop`, `cancel <n>`, or the answer to a question.
+- The terminal shows the request runner, not a session: type `status`, `pause`, `resume`, `stop`, `cancel <n>`, the answer to a question, or `approve <n>` / `deny <n> [text]` when a request wants to change code.
 - The runner checks a result before it counts as done: the map must load and have no new flickering faces, a code change must build without warnings. The model gets one try to fix a fault.
 - A session ends after 60 minutes, or 10 without any output.
 - Helper agents (rounds with several agents, the `time-estimator`) run through `build/tools/agent-run` ([code/agent-run.md](code/agent-run.md)) instead of Claude Code's Agent tool. Each program's prompt has the table of its commands.

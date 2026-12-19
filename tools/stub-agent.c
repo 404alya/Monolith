@@ -249,13 +249,19 @@ int main(int argc, char **argv)
         SayCommand(gCodex ? "echo wrapped" : guard);
         SayEnded();
     }
-    if (HAS("[code]") && !session) { SayReply("NEEDS-CODE: the engine has to change"); return 0; }
+    if (HAS("[code]") && !session) {
+        if (!HAS("[nofile]")) Write(nob_temp_sprintf("%s/needs-code.md", gBundle), "The \033[31mengine has to change: the map can't do it\nFiles: src/engine.c\n");
+        SayReply("NEEDS-CODE: the engine has to change");
+        return 0;
+    }
+    bool denied = session && strstr(in.items, "did not approve the code change");
+    if (denied && HAS("[again]")) { SayReply("NEEDS-CODE: it really has to change"); return 0; }
     if (HAS("[ask]") && !session) {
         Write(nob_temp_sprintf("%s/question.md", gBundle), "Which side, \033[31mleft or right?\nDetails.\n");
         SayReply("QUESTION");
         return 0;
     }
-    if (HAS("[code]")) Append(nob_temp_sprintf("%s/src/engine.c", ToolEnv("MONOLITH_CODE_REPO", "/nowhere")), "// changed\n");
+    if (HAS("[code]") && !denied) Append(nob_temp_sprintf("%s/src/engine.c", ToolEnv("MONOLITH_CODE_REPO", "/nowhere")), "// changed\n");
     // faults in the map; with "fix" in the marker the second turn takes them back
     const char *fault = HAS("[break") ? "box 1 1\n" : HAS("[flicker") ? "box 0 1 0 2 3 2\nmaterial \"stub\" albedo 9 9 9\nuse \"stub\"\nbox 1 1 0 3 3 2\n" : NULL;
     if (fault && map && !session) Append(map, fault);
@@ -315,6 +321,7 @@ int main(int argc, char **argv)
     }
 
     Nob_String_Builder text = {0};
+    if (denied) nob_sb_append_cstr(&text, "Not done: the change of src/engine.c, which the developer did not approve\n\n");
     nob_sb_appendf(&text, "Stub agent: %s done\n\nIts last prompt: %s\n", gId, session ? in.items : "the start");
     nob_sb_append_null(&text);
     Write(result, text.items);

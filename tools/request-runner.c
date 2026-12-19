@@ -24,8 +24,9 @@ typedef enum {
     BEFORE,         // claimed; the map's dump from before the edit is being made
     RUNNING,        // its session runs
     ASKED,          // its question waits for the developer
+    APPROVAL,       // its code change waits for the developer's yes or no
     READY,          // its next turn (an answer) waits for a free place
-    NEEDS_CODE,     // waits until it runs alone
+    NEEDS_CODE,     // approved: waits until it runs alone
     BUILD,          // the checks before `done`
     DUMP,
     ZFIGHT,
@@ -40,6 +41,7 @@ typedef struct {
     Phase phase;
     bool organize;
     bool code;              // it may change code, and runs alone
+    bool denied;            // the developer said no to its code change
     bool fixed;             // the one resume after a failed check is used up
     bool cancelled;
     bool dumped;            // the dump from before the edit is there
@@ -207,7 +209,7 @@ static void ReadPrompts(void)
     free(skill);
     const char *bundle = "<requests folder>/<id>/";
     if (!gCodeText || !gPrompt || !strstr(gPrompt, bundle) || !strstr(gPrompt, "\n\nDo not change code ") ||
-        !strstr(gPrompt, "NEEDS-CODE") || !strstr(gPrompt, "QUESTION") || !gOrganize || !strstr(gOrganize, bundle) ||
+        !strstr(gPrompt, "NEEDS-CODE") || !strstr(gPrompt, "needs-code.md") || !strstr(gPrompt, "QUESTION") || !gOrganize || !strstr(gOrganize, bundle) ||
         !strstr(gOrganize, "organize"))
         ToolDie(1, "the two prompts for sessions aren't in %s, section 7, where they are expected; nothing was started", SKILL);
 }
@@ -727,6 +729,29 @@ static void AskDeveloper(Request *r)
     free(question);
 }
 
+// The session found out that the request needs a code change: the developer decides (docs/request-queue.md
+// section 5b). Models forget files: without a needs-code.md the reply itself becomes one.
+static void AskApproval(Request *r, const char *reply)
+{
+    char *file = strdup(InBundle(r, "needs-code.md"));
+    if (!Exists(file, true)) {
+        const char *why = strstr(reply, "NEEDS-CODE");
+        why = why ? why + strlen("NEEDS-CODE") : reply;
+        why += strspn(why, " \t\r\n:*`_");
+        const char *text = nob_temp_sprintf("%s\n\n(The session wrote no needs-code.md: this is its reply.)\n", *why ? why : "The session gave no reason");
+        nob_write_entire_file(file, text, strlen(text));
+    }
+    if (!SetState(r, "set", "approval", NULL)) SayOf(r, "needs a code change, but the queue could not write that (the lines above); it still says claimed");
+    r->phase = APPROVAL;
+    char *line = FirstLine(file), *clean = Clean(line, 300);
+    Say("Code change for [%d] %s: %s", Number(r), r->slug, clean);
+    Say("  Type `approve %d` or `deny %d [text]`. More is in %s/%s/needs-code.md", Number(r), Number(r), gShownDir, r->id);
+    Notify(nob_temp_sprintf("A request needs your approval for a code change: %s", r->slug));
+    free(clean);
+    free(line);
+    free(file);
+}
+
 // The request failed because of the program itself or what is behind it. Where the next request would fail the
 // same way, nothing new starts until the developer has seen to it. stopped: why the runner ended it (or NULL).
 static void ProgramFailed(Request *r, AiErrorKind kind, const char *message, const char *stopped)
@@ -781,14 +806,15 @@ static void SessionEnded(Request *r)
             free(err);
         } else if (reply == REPLY_QUESTION && s->session && Exists(InBundle(r, "question.md"), true)) {
             AskDeveloper(r);
-        } else if (reply == REPLY_CODE && !r->code && !r->organize) {
-            r->phase = NEEDS_CODE;
-            SayOf(r, "needs a code change; it goes on once it runs alone");
+        } else if (reply == REPLY_CODE && !r->code && !r->organize && !r->denied) {
+            AskApproval(r, said->reply);
         } else if (result) {
             StartChecks(r);
         } else {
             char *clean = Clean(said->reply ? said->reply : "", 1000);
-            Fail(r, reply == REPLY_QUESTION ? "the session asked a question but wrote none" : "the session ended without a result.md", clean);
+            Fail(r, reply == REPLY_QUESTION ? "the session asked a question but wrote none"
+                  : reply == REPLY_CODE && r->denied ? "it needs a code change, which the developer did not approve"
+                                                     : "the session ended without a result.md", clean);
             free(clean);
         }
     }
@@ -838,26 +864,29 @@ static bool Claimed(const Request *r) { return r->phase != QUEUED && r->phase !=
 static void Schedule(void)
 {
     if (gHeld) return;
-    long working = 0, claimed = 0;
+    long working = 0, claimed = 0, approved = 0;    // (approved: code requests that wait until they run alone)
     bool code = false;
     for (size_t i = 0; i < gRequests.count; i++) {
         const Request *r = gRequests.items[i];
         working += Working(r);
         claimed += Claimed(r);
+        approved += r->phase == NEEDS_CODE;
         code = code || (Claimed(r) && (r->code || r->phase == NEEDS_CODE));
     }
 
-    // a claimed request goes on before a new one starts: an answer, a try to fix, the code change
+    // a claimed request goes on before a new one starts: an answer, a try to fix, the approved code change
     for (size_t i = 0; i < gRequests.count; i++) {
         Request *r = gRequests.items[i];
         if (r->phase == READY && working < gParallel) {
             if (!Run(r)) return;
             working += r->phase == RUNNING;
-        } else if (r->phase == NEEDS_CODE && claimed == 1) {
+        } else if (r->phase == NEEDS_CODE && claimed == approved) {
+            // (alone, but for others that wait for the same: the oldest first, else they would wait for each other)
+            approved--;
             r->code = true;
             // without an id there is nothing to resume: a new session, told from the start that it may
-            Next(r, NEEDS_CODE, r->session.session ? strdup(nob_temp_sprintf("%s Go ahead, including the code change. Your final reply is one "
-                                                                             "line, as before.\n", gCodeText)) : StartPrompt(r));
+            Next(r, NEEDS_CODE, r->session.session ? strdup(nob_temp_sprintf("The developer approved the code change. %s Go ahead, including the code "
+                                                                             "change you described in needs-code.md. Your final reply is one line, as before.\n", gCodeText)) : StartPrompt(r));
             if (!Run(r)) { r->code = false; return; }
         } else if (r->phase == NEEDS_CODE && !r->waitSaid) {
             r->waitSaid = true;
@@ -890,7 +919,7 @@ static void Schedule(void)
 static void Status(void)
 {
     static const char *const WORDS[] = {
-        "queued", "starting", "running", "waits for your answer", "waits for a free place", "waits until it runs alone (code)",
+        "queued", "starting", "running", "waits for your answer", "waits for your approval (code change)", "waits for a free place", "waits until it runs alone (code)",
         "checking: build", "checking: the map loads", "checking: flickering surfaces", "ended, but the queue could not write it", "over",
     };
     _Static_assert(sizeof WORDS / sizeof *WORDS == OVER + 1, "a word for every phase");
@@ -923,15 +952,47 @@ static void Answer(Request *r, const char *text)
                                            "with a first line that starts with \"Not done:\", and stop. Your final reply is one line, as before.\n", text)));
 }
 
+// The developer's yes or no to a code change. Without its record in the bundle nothing goes on: a code change
+// nobody can check afterwards is what this is there to prevent.
+static void Decide(Request *r, bool yes, const char *text)
+{
+    const char *verb = yes ? "approve" : "deny";
+    char *state = FirstLine(InBundle(r, "state"));
+    // (the queue couldn't write `approval` when the session asked: now)
+    bool waits = strncmp(state, "approval ", 9) == 0 || SetState(r, "set", "approval", NULL);
+    free(state);
+    if (!waits || !Queue(verb, r->id, NULL, NULL)) {
+        SayOf(r, "your answer could not be written (the lines above); it still waits: type `%s %d` again", verb, Number(r));
+        return;
+    }
+    if (yes) {
+        SayOf(r, "approved; it goes on once it runs alone");
+        r->phase = NEEDS_CODE;
+        return;
+    }
+    r->denied = true;
+    char *no = strdup(nob_temp_sprintf("The developer did not approve the code change%s%s%s. Do not change code; do what you can without it, or "
+                                       "write result.md with a \"Not done:\" line that names the code change. Don't ask for it again. Your final "
+                                       "reply is one line, as before.\n", *text ? ": \"" : "", text, *text ? "\"" : ""));
+    // without an id there is nothing to resume: a new session, told from the start
+    char *start = r->session.session ? NULL : StartPrompt(r);
+    Next(r, READY, start ? strdup(nob_temp_sprintf("%s\n\n%s", start, no)) : strdup(no));
+    free(start);
+    free(no);
+    SayOf(r, "denied; it goes on without the code change");
+}
+
 static void Typed(char *line)
 {
     line += strspn(line, " \t");
     for (size_t n = strlen(line); n && strchr(" \t\r", line[n - 1]); ) line[--n] = 0;
     if (!*line) return;
     Request *asked = NULL;
-    int questions = 0;
-    for (size_t i = 0; i < gRequests.count; i++)
+    int questions = 0, approvals = 0;
+    for (size_t i = 0; i < gRequests.count; i++) {
         if (gRequests.items[i]->phase == ASKED) { asked = gRequests.items[i]; questions++; }
+        approvals += gRequests.items[i]->phase == APPROVAL;
+    }
 
     const char *rest = line + strcspn(line, " ");
     rest += strspn(rest, " ");
@@ -952,9 +1013,15 @@ static void Typed(char *line)
         Request *r = TakeNumber(&rest);
         if (r && r->phase == ASKED && *rest) Answer(r, rest);
         else Say("Type `answer <n> <text>` with the number of a request that asked something.");
+    } else if ((strncmp(line, "approve", 7) == 0 && (!line[7] || line[7] == ' ')) || (strncmp(line, "deny", 4) == 0 && (!line[4] || line[4] == ' '))) {
+        bool yes = *line == 'a';
+        Request *r = TakeNumber(&rest);
+        if (r && r->phase == APPROVAL && (!yes || !*rest)) Decide(r, yes, rest);
+        else Say("Type `approve <n>` or `deny <n> [text]` with the number of a request that waits for your approval.");
     } else if (questions == 1) Answer(asked, line);
     else if (questions > 1) Say("Several requests asked something: type `answer <n> <text>`.");
-    else Say("Commands: status, pause, resume, stop, cancel <n>, answer <n> <text>");
+    else if (approvals) Say("A code change waits for your approval: type `approve <n>` or `deny <n> [text]`.");
+    else Say("Commands: status, pause, resume, stop, cancel <n>, answer <n> <text>, approve <n>, deny <n> [text]");
 }
 
 // Reads what is there on stdin; a whole line is a command. false: there will be no more of it.
@@ -1078,7 +1145,7 @@ int main(int argc, char **argv)
             size_t left = 0;
             for (size_t i = 0; i < gRequests.count; i++) {
                 const Request *r = gRequests.items[i];
-                bool waits = r->phase == ASKED || r->phase == READY || r->phase == NEEDS_CODE;
+                bool waits = r->phase == ASKED || r->phase == APPROVAL || r->phase == READY || r->phase == NEEDS_CODE;
                 open = open || Working(r) || (waits && !gHeld);
                 left += Claimed(r);
             }

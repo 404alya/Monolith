@@ -1383,6 +1383,23 @@ int main(int argc, char **argv)
         RUN("tool-request-queue-wait", 0, "env", rqEnv, tool[RQ], "wait", "--timeout", "5");
         RUN("tool-request-queue-wait-timeout", 3, "env", rqEnv, tool[RQ], "wait", "--timeout", "1");
         RUN("tool-request-queue-bad-id", 2, "env", rqEnv, tool[RQ], "claim", "../x");
+        // a code change that waits for the developer: no, then yes, then a new run and its end (the code state is
+        // read from the scratch folder, not from the repo)
+        const char *rqCode = strdup(nob_temp_sprintf("MONOLITH_CODE_REPO=%s", td));
+        MkdirP(nob_temp_sprintf("%s/20261113-120200-code", rqDir));
+        WriteText(nob_temp_sprintf("%s/20261113-120200-code/state", rqDir), "claimed 2026-11-13T12:02:00 coordinator\n", false);
+        WriteText(nob_temp_sprintf("%s/20261113-120200-code/needs-code.md", rqDir), "The engine has to change\n", false);
+        WriteText(nob_temp_sprintf("%s/20261113-120200-code/request.json", rqDir),
+                  "{\n  \"format\": 6,\n  \"package\": \"maps/nonexistent\",\n  \"prompt\": \"code\"\n}\n", false);
+        RUN("tool-request-queue-set-approval", 0, "env", rqEnv, tool[RQ], "set", "20261113-120200-code", "approval");
+        RUN("tool-request-queue-deny", 0, "env", rqEnv, tool[RQ], "deny", "20261113-120200-code");
+        RUN("tool-request-queue-approve-refused", 2, "env", rqEnv, tool[RQ], "approve", "20261113-120200-code");
+        RUN("tool-request-queue-set-approval-2", 0, "env", rqEnv, tool[RQ], "set", "20261113-120200-code", "approval");
+        RUN("tool-request-queue-approve", 0, "env", rqEnv, tool[RQ], "approve", "20261113-120200-code");
+        RUN("tool-request-queue-list-approved", 0, "env", rqEnv, tool[RQ], "list");
+        RUN("tool-request-queue-requeue", 0, "env", rqEnv, tool[RQ], "requeue", "20261113-120200-code");
+        RUN("tool-request-queue-claim", 0, "env", rqEnv, rqCode, tool[RQ], "claim", "20261113-120200-code");
+        RUN("tool-request-queue-finish", 0, "env", rqEnv, rqCode, tool[RQ], "finish", "20261113-120200-code", "failed");
         // the usage limit: the hook's JSON on stdin (a reset time in its text), a subagent's report, the manual
         // switch, and both without MONOLITH_ACCOUNT (no fallback: exit 1)
         const char *hookJson = strdup(nob_temp_sprintf("%s/hook.json", td));

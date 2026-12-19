@@ -20,6 +20,7 @@ It applies the scheduling rules of the coordinator skill (`.claude/skills/coordi
 
 - A queued request starts only if no claimed request uses the same map package, and an older queued one on that package goes first.
 - A code request runs alone: it starts only when nothing else runs, and while it waits or runs nothing newer starts.
+- A request that replied `NEEDS-CODE` (`[needs-code]`) goes into `approval` and waits for an answer, with its package taken and nothing else held back. Approved, it is a waiting code request and goes on once no other bundle is open but ones that wait for the same (the oldest first); denied, it goes on at once.
 - At most 3 run at once.
 - After every `finish <id> done` (a worker's `result.md`), the organize step ([request-queue.md §5a](../request-queue.md#5a-organize-requests-map-files-that-grow-too-large)): `request-queue organize <id>`, which makes an organize bundle when a map-text file of the package grew over the limit and checks on its own that the bundle is done and not itself an organize bundle. Never after a cancel. The organize bundle is then scheduled like any bundle of its package (it is queued, its `package=` is the package's); its "work" is the same as an edit bundle's (its prompt has no marker).
 
@@ -31,7 +32,8 @@ A "subagent" is a child process that sleeps `$MONOLITH_STUB_WORK` seconds and wr
 
 | Marker | Effect |
 |---|---|
-| `[code]` | A code request. |
+| `[code]` | A request that asks for code from the start: claimed with `claim <id> code`, no approval. |
+| `[needs-code]` | The worker writes `needs-code.md` instead of a result. The answer is a file a test makes in the bundle: `stub-approve` (the next worker adds a line to `<MONOLITH_CODE_REPO>/src/engine.c` when that variable is set, then `result.md`) or `stub-deny` (`result.md` with `Not done:`, no code). Without one it waits. |
 | `[edit]` | The worker appends to `<package>/stub-edit.txt` right after the claim (for the recovery test). |
 
 A cancel file stops the worker and finishes the bundle as cancelled.
@@ -46,6 +48,9 @@ HH:MM:SS.mmm stub-coordinator: account=<MONOLITH_ACCOUNT or -> config=<CLAUDE_CO
 HH:MM:SS.mmm stub-coordinator: --settings <json>          (only when it was given --settings)
 (request-queue start's own output)
 HH:MM:SS.mmm start <id> <package>[ [code]]
+HH:MM:SS.mmm approval <id> (needs a code change)
+HH:MM:SS.mmm approved <id> | denied <id>
+HH:MM:SS.mmm resume <id> [code]                            (approved, now alone)
 HH:MM:SS.mmm end <id>
 HH:MM:SS.mmm organize <id>: organize: <new-id> <package> | organize: not needed (<why>)   (after every end)
 HH:MM:SS.mmm Organizing <package>: <n> file(s) over <limit> lines (CTRL+K to cancel).   (when it made one)

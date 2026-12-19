@@ -215,11 +215,11 @@ In the panel, drag a slider or click a number to type it (Enter or a click elsew
 
 The editor saves the request with screenshots and everything it knows about the spot into `requests/<date>_<slug>/` and puts it in a queue. The first request opens the **coordinator**: one Claude Code terminal that stays open, takes the requests from the queue one by one (several at once when they are on different maps) and hands each to a helper agent. You don't have to do anything in that terminal; the edit appears in the running editor when it is saved.
 
-The HUD lists the requests, numbered: `classifying` (the AI classifier is picking its model; then the HUD says `request queued [n] (<model>): … (AI: <its reason>)`), `queued`, `running`, `[?]` (a question is waiting for you), and for 20 seconds after it finishes `[done]`, `[failed]` or `[cancelled]` with a one-line summary.
+The HUD lists the requests, numbered: `classifying` (the AI classifier is picking its model; then the HUD says `request queued [n] (<model>): … (AI: <its reason>)`), `queued`, `running`, `[?]` (a question is waiting for you), `[code?]` (a request wants to change the engine's code and waits for your approval), and for 20 seconds after it finishes `[done]`, `[failed]` or `[cancelled]` with a one-line summary.
 
-The list survives a restart: when you start the editor again, the requests still queued, running or asking a question come back with their numbers (in submit order), the real time since you sent them, and the open-requests warning on their map; a request that finished in the last 20 seconds shows as finished and fades. R doesn't fly to a request that finished while the editor was closed, only to one you see finish.
+The list survives a restart: when you start the editor again, the requests still queued, running, asking a question or waiting for an approval come back with their numbers (in submit order), the real time since you sent them, and the open-requests warning on their map; a request that finished in the last 20 seconds shows as finished and fades. R doesn't fly to a request that finished while the editor was closed, only to one you see finish.
 
-When you quit the editor and no request is queued, running or waiting for an answer, the coordinator's terminal closes with it (`MONOLITH_CLOSE_ON_EXIT=0` keeps it open). While a request is still being worked on, or a question waits in the terminal, the terminal stays and the request finishes.
+When you quit the editor and no request is queued, running or waiting for your answer or approval, the coordinator's terminal closes with it (`MONOLITH_CLOSE_ON_EXIT=0` keeps it open). While a request is still being worked on, or a question or an approval waits in the terminal, the terminal stays and the request finishes.
 
 | Key | Action |
 |---|---|
@@ -229,6 +229,8 @@ When you quit the editor and no request is queued, running or waiting for an ans
 | Ctrl+Shift+K | close the coordinator's terminal (press again within 3 s if requests are still open; the next coordinator picks them up) |
 
 **Questions.** When a request is ambiguous (for example "this" with nothing under the crosshair), it shows `[?]` and the question appears in the coordinator's terminal. Answer there; the request continues. You can also type in that terminal: `status`, `pause` / `resume`, `cancel <name>`, or `stop` (finish what is running, start nothing new).
+
+**Code changes need your approval.** When a map request turns out to need a change to monolith's own code, nothing is changed yet: the HUD shows `[code?]` with what would change and why, and the coordinator's terminal asks `Code change for [<name>]: … Approve? (yes / no)`. The details (which files, why the map alone can't do it) are in `requests/<id>/needs-code.md`. **Yes:** the request makes the change once no other request is open. **No** (a reason helps): it does what it can in the map, and its result says `Not done:` with the change you refused. Other requests go on while it waits. A request that asks for engine work in its own words isn't asked about again. If code changed without your approval while a request ran, the terminal says so when it ends; that may also be your own edit, and nothing is taken back.
 
 Each finished request leaves a `result.md` in its folder: what changed (map lines before and after), before/after screenshots, the sources and licences of any downloaded model, and anything left open. A request that changed C code says "restart needed": restart the editor to see it.
 

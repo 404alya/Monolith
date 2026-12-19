@@ -54,7 +54,7 @@ Meaning (status marks only):
 | `UI_CHANGED` | `#ff8cf0` | changed from the preset, unsaved edits | pink "still learning" |
 | `UI_OK` | `#33ff99` | done, saved, request finished | green "can relearn" |
 | `UI_WARN` | `#ff8c1a` | needs a restart, request failed | orange "not used for years" |
-| `UI_ASK` | `#fff67e` | a question waits | category border |
+| `UI_ASK` | `#fff67e` | a question or a code approval waits | category border |
 | `UI_ERROR` | `#ff4d6d` | an error (broken map, refused edit) | none: the site has no red |
 | `UI_NOTE` | `#ffc45c` | a map note's mark and bar (a `note` line without `color`; with one, its own colour) | none |
 | `UI_MODE_EDIT` | `#8975ff` | the edit mode's bar in the HUD | category border |
@@ -142,7 +142,7 @@ weight sits on the grid; bolder weights are not used.
   - The selection line ("selected: …") and the volumes line are marks in the outline colours
     they describe (`SEL_COLOR`, `VOLUME_COLOR`). The SNIP and VOLUME help bars do the same with
     `REGION_COLOR` / `VOLUME_COLOR`, so a bar matches its frames.
-  - Launcher lines: queued and running in `UI_TEXT`, question `UI_ASK`, done `UI_OK` (fading),
+  - Launcher lines: queued and running in `UI_TEXT`, question and code approval `UI_ASK`, done `UI_OK` (fading),
     failed `UI_WARN`, cancelled and "coordinator not running" `UI_DIM`.
   - Errors (a broken map, failed edits, refused strokes) are `UI_ERROR` marks.
   - The keybindings panel's section tabs are buttons on a dark base: the current one is "on".

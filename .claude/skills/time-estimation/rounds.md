@@ -13,6 +13,7 @@ What tasks really took, on the developer's machine, for the `time-estimator` sub
 | `./build.sh test` (all 12–18 unit tests) | ~10–35 min (11 min for 16 on 2026-12-11; 24 min once; 33 min for 18 on 2026-12-17) | the paint-grid test is most of it; run single tests (`./build.sh test parse_error`) while working |
 | `--export` of a small package + `./build.sh` in it | ~2 min | prebuilt libraries |
 | `build/tools/leakcheck` | ~9 min | once, at the end |
+| `build/tools/test-coordinator` | ~80–100 s with its parts side by side; ~6–7 min in one run | 2026-12-19; not beside a map regression or the leak check: the GPU load makes its timing cases fail |
 | Independent verifier agent (dumps, shots, scripts, export) | ~5–20 min | it re-renders its own baseline; 18 min with a worktree build, 2 regressions and 20 scripts (2026-12-17) |
 | Writing code for a new map statement end to end (parser, dumps, drawing, edit ops, keys) | ~15–20 min | the edit-mode keys and `mapedit.c` ops were the largest part |
 | Agent stream: ~500–1000 lines of C plus tests and docs, in a worktree | ~20 min | 2026-12-11, streams A and B |
@@ -250,3 +251,18 @@ Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-17_runtime-paint.md`. Pla
 | **Total** | **~3.5–5 h (likely ~4 h)** | **~6 h 15 min** (12:53–19:07) | |
 
 Why it was off: four steps were added during the round (the opt-out key and the cheaper stage at the developer's request, then the cold first-paint frame and the paint-call cost found by the stress bench), and the phase-1 bench found a real bug (variation sets built in full under the option) that cost a fix, a merge and a re-bench; the planned steps themselves ran near their estimates. The laptop changed clock state twice, which made un-paired comparisons useless and cost two extra check runs. All unit tests took 33 min (the table says 11–24).
+
+## 2026-12-19: a code change waits for the developer's approval (`approval` state)
+
+Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-19_needs-code-approval.md`. Plan: the lead alone, no verifier agent (the lead reread the skill, runner and stub against the design instead).
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| 0 Baseline build in a worktree, reading | 2 min | ~2 min (10:29–10:31) | build 12 s |
+| 1–5 Design, queue, skills, runner, HUD | 46 min | ~2 min (to 10:33) | both builds under 1 min |
+| 6 Stub, tests, splitting `test-coordinator` into parts | 15 min | ~8 min (to 10:41) | approval part 53 s, two runs of all parts 3.7 and 1.7 min |
+| 7 Docs | 10 min | ~2 min (to 10:43) | none |
+| 8 Final checks, a fault found by rereading, its fix | 23 min | ~8 min (to 10:51), then the leak check in the background | map comparison 4 min under load, all test parts 80 s |
+| **Total without the leak check** | **~115 min with it** | **~22 min** | |
+
+Why it was off: the writing steps were estimated several times too long, and the parts of `test-coordinator` now run side by side. One round of checks was lost by running the leak check, the map shots and the test at once (6 timing cases failed; they pass without that load).

@@ -58,7 +58,7 @@ A request needs the map file to show what you see. With unsaved manual edits, **
 
 The editor saves the request, with screenshots and what it knows about the spot, into `requests/<id>/` and queues it. The first request opens the **coordinator**, a Claude Code terminal that takes requests one by one (several at once on different maps) and hands each to a helper agent. When the edit is saved, the running editor reloads it.
 
-The HUD numbers your requests: `classifying`, `queued`, `running`, `[?]` (a question waits for you in the coordinator's terminal; answer there), then `[done]`, `[failed]` or `[cancelled]` for 20 seconds. The list survives an editor restart.
+The HUD numbers your requests: `classifying`, `queued`, `running`, `[?]` (a question waits for you in the coordinator's terminal; answer there), `[code?]` (a request wants to change monolith's code; type yes or no there), then `[done]`, `[failed]` or `[cancelled]` for 20 seconds. The list survives an editor restart.
 
 | Key | Action |
 |---|---|

@@ -15,7 +15,8 @@ It finds the bundle in the prompt on stdin, has one harmless command allowed by 
 |---|---|
 | `[edit]` | adds a line to `<package>/stub-edit.txt` |
 | `[ask]` | a question first (with an escape sequence in it) |
-| `[code]` | `NEEDS-CODE` first, then changes `src/engine.c` in `MONOLITH_CODE_REPO` |
+| `[code]` | writes `needs-code.md` (with an escape sequence in line 1) and replies `NEEDS-CODE`; approved, it changes `src/engine.c` in `MONOLITH_CODE_REPO`; denied, it changes no code and its `result.md` starts with `Not done:` |
+| `[nofile]`, `[again]` | with `[code]`: no `needs-code.md`; `NEEDS-CODE` again after a denial |
 | `[break]`, `[breakfix]` | breaks the map; with `fix` the next turn repairs it |
 | `[flicker]`, `[flickerfix]` | adds two surfaces that z-fight; likewise |
 | `[chatty]`, `[noresult]` | a reply outside the rules, with or without `result.md` |

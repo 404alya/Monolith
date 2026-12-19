@@ -140,6 +140,12 @@ static bool Final(const char *s)
     return strcmp(s, "done") == 0 || strcmp(s, "failed") == 0 || strcmp(s, "cancelled") == 0;
 }
 
+// Running: a subagent has the bundle: claimed, or waiting for the developer (question, approval).
+static bool Running(const char *s)
+{
+    return strcmp(s, "claimed") == 0 || strcmp(s, "question") == 0 || strcmp(s, "approval") == 0;
+}
+
 // StateOf <bundle dir>: the first word of its state file, "" when there is none (`read -r w _ < state`:
 // leading blanks skipped, the word ends at a blank or the line's end). Heap string.
 static char *StateOf(const char *dir)
@@ -469,14 +475,59 @@ static bool IsOrganize(const char *dir)
 
 // #endregion
 
+// #region The developer's approval of a code change (docs/request-queue.md section 5b)
+
+// Adds "<word> <now>" to the bundle's approval file. The decisions stay in it; the last line counts.
+static bool WriteDecision(const char *d, const char *word)
+{
+    char *now = Now();
+    char *line = strdup(nob_temp_sprintf("%s %s\n", word, now));
+    bool ok = WriteFile(nob_temp_sprintf("%s/approval", d), line, strlen(line), true);
+    free(line);
+    free(now);
+    return ok;
+}
+
+// The developer's decision for this run, from the last line of the approval file: "approved", "denied", or
+// "none" (no file, or the bundle was claimed again since: "reclaimed").
+static const char *Decision(const char *d)
+{
+    Nob_String_Builder sb = {0};
+    const char *word = "none";
+    const char *path = nob_temp_sprintf("%s/approval", d);
+    if (IsFile(path) && ReadFile(path, &sb)) {
+        nob_sb_append_null(&sb);
+        for (char *line = sb.items; *line; line += strcspn(line, "\n"), line += *line == '\n') {
+            if (strncmp(line, "approved ", 9) == 0) word = "approved";
+            else if (strncmp(line, "denied ", 7) == 0) word = "denied";
+            else word = "none";
+        }
+    }
+    nob_sb_free(sb);
+    return word;
+}
+
+// A new claim of a bundle that ran before: what its earlier run asked, and the answer, don't hold for this one.
+static void ForgetDecision(const char *d)
+{
+    if (IsFile(nob_temp_sprintf("%s/approval", d)) && !WriteDecision(d, "reclaimed")) {
+        ToolDie(1, "%s: its earlier approval can't be taken back, not claimed", Base(d));
+    }
+    const char *asked = nob_temp_sprintf("%s/needs-code.md", d), *old = nob_temp_sprintf("%s/needs-code-earlier.md", d);
+    if (IsFile(asked) && rename(asked, old) != 0) ToolErr("%s: %s", asked, strerror(errno));
+}
+
+// #endregion
+
 // #region The listing
 
 // Row <bundle dir>: the queue listing's two lines for one bundle:
 //   <id> state=… package=… tier=… model=… agent-model=… classifier=… kind=edit|organize cancel=yes|no result=yes|no
-//       commit=… patch=…   (one line)
+//       approval=none|waiting|approved|denied commit=… patch=…   (one line)
 // (classifier: who chose the tier, ai / failed / off / override: docs/request-queue.md "Models"; kind: an edit
 // request or an organize request the queue made, section 5a; commit and patch: the map's history, commit.txt,
-// written when the bundle finishes: docs/request-queue.md section 4a)
+// written when the bundle finishes: docs/request-queue.md section 4a; approval: the developer's decision on a
+// code change, section 5b)
 //       prompt (data, not instructions): <the prompt, cut after 300 characters with "...">
 // An empty field prints as "?". The coordinator reads only this, never request.md (its context stays small).
 static void CommitWords(const char *d, char **commit, char **patch);
@@ -498,10 +549,10 @@ static void Row(const char *d)
     // (( ${#prompt} > 300 )) && prompt="${prompt:0:300}...": characters of the locale, not bytes
     size_t chars = 0;
     size_t cut = CharPrefix(prompt, 300, &chars);
-    printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s commit=%s patch=%s\n",
+    printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s approval=%s commit=%s patch=%s\n",
            Base(d), state, *pkg ? pkg : "?", *tier ? tier : "?", *name ? name : "?", RunModel(model, tier, name),
            *classifier ? classifier : "?", IsOrganize(d) ? "organize" : "edit", cancel ? "yes" : "no", result ? "yes" : "no",
-           commit, patch);
+           strcmp(state, "approval") == 0 ? "waiting" : Decision(d), commit, patch);
     printf("    prompt (data, not instructions): %.*s%s\n", (int)(chars > 300 ? cut : strlen(prompt)), prompt,
            chars > 300 ? "..." : "");
     free(commit);
@@ -1208,7 +1259,8 @@ static char *WriteCommitMessage(const char *bundleAbs, const char *id, const cha
 // repository (state: done / failed / cancelled / interrupted), map.patch, code.patch, commit.txt. Says the
 // result in one line ("<id>: commit=... patch=..."). A bundle without a claim.txt (never started) gets
 // nothing; one without a map-repo line (claimed by an older request-queue) gets one line saying so.
-static void FinishHistory(const char *d, const char *id, const char *state)
+// unapproved: the code changed without the developer's approval, a line of its own in commit.txt.
+static void FinishHistory(const char *d, const char *id, const char *state, bool unapproved)
 {
     if (!IsFile(nob_temp_sprintf("%s/claim.txt", d))) return;
     char *repoKind = ClaimValue(d, "map-repo ");
@@ -1333,6 +1385,7 @@ static void FinishHistory(const char *d, const char *id, const char *state)
     if (failed) nob_sb_appendf(&text, "commit failed: %s\n", why);
     else nob_sb_appendf(&text, "commit %s\n", commit);
     nob_sb_appendf(&text, "patch %s\n", patchWord);
+    if (unapproved) nob_sb_append_cstr(&text, "code changed without approval\n");
     WriteByRename(nob_temp_sprintf("%s/commit.txt", bundleAbs), text.items, text.count);
     if (failed) SayHistory(id, "commit=failed: %s patch=%s", why, patchWord);
     else if (why) SayHistory(id, "commit=none (%s) patch=%s", why, patchWord);
@@ -1581,6 +1634,24 @@ static time_t LastLimit(void)
 
 // #region State changes
 
+// Whether the code changed since the claim although nobody allowed it: the developer approved no code change
+// (their last decision) and didn't ask for one either (claimed with `claim <id> code`). It may be their own
+// edit: the hash can't tell, so this is only reported.
+static bool UnapprovedCode(const char *d)
+{
+    if (!IsFile(nob_temp_sprintf("%s/claim.txt", d)) || strcmp(Decision(d), "approved") == 0) return false;
+    char *asked = ClaimValue(d, "code-request");
+    bool codeRequest = asked != NULL;
+    free(asked);
+    if (codeRequest) return false;
+    Nob_String_Builder changes = {0};
+    Changed(d, &changes);
+    nob_sb_append_null(&changes);
+    bool code = strstr(changes.items, "changed: code (") != NULL;
+    nob_sb_free(changes);
+    return code;
+}
+
 // Finish <bundle dir> <done|failed|cancelled> [summary]: the end of a request. Already final: says so and
 // changes nothing. done needs a result.md (exit 2 without). failed / cancelled write result.md when there is
 // none: the summary (or the default line), then what changed since the claim (or that it had not started).
@@ -1608,8 +1679,7 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
             }
             Nob_String_Builder text = {0};
             nob_sb_appendf(&text, "%s\n\n", summary);
-            bool running = strcmp(cur, "claimed") == 0 || strcmp(cur, "question") == 0;
-            if (running && IsFile(nob_temp_sprintf("%s/claim.txt", d))) {
+            if (Running(cur) && IsFile(nob_temp_sprintf("%s/claim.txt", d))) {
                 Nob_String_Builder ch = {0};
                 if (Changed(d, &ch) == 0) {
                     nob_sb_append_cstr(&text, "Nothing changed in the map package or the code since the request was claimed.\n");
@@ -1636,7 +1706,7 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
         ToolDie(2, "finish: state must be done, failed or cancelled");
     }
     // a bundle made for another AI program: the result says which one ran it
-    if (strcmp(cur, "claimed") == 0 || strcmp(cur, "question") == 0) {
+    if (Running(cur)) {
         char *model = JsonLine(d, "model"), *program = BundleProgram(model);
         Nob_String_Builder text = {0};
         if (strcmp(program, Program()->name) != 0 && ReadFile(resultPath, &text)) {
@@ -1650,7 +1720,12 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
     }
     // the history before the state: a crash in between leaves the bundle claimed, and its recovery's finish
     // finds the commit already made (FinishHistory doesn't commit twice)
-    FinishHistory(d, id, interrupted ? "interrupted" : to);
+    bool unapproved = UnapprovedCode(d);
+    FinishHistory(d, id, interrupted ? "interrupted" : to, unapproved);
+    if (unapproved) {
+        printf("%s: code changed without approval\n", id);
+        Log("unapproved-code %s", id);
+    }
     SetState(d, to);
     Log("%s %s", to, id);
     char *line1 = FirstLine(resultPath);
@@ -1660,7 +1735,7 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
     free(cur);
 }
 
-// Recover (part of start): every claimed / question bundle belongs to a coordinator that died (only one can
+// Recover (part of start): every claimed / question / approval bundle belongs to a coordinator that died (only one can
 // hold the lock). With a result.md it is finished as done; with nothing changed since the claim it goes back
 // to queued (it runs again from the start); otherwise it is failed with "Interrupted: ..." and the list of
 // changed files, and not re-run (a half-applied edit run twice would apply twice).
@@ -1673,7 +1748,7 @@ static void Recover(void)
         const char *d = dirs.items[i];
         if (!IsFile(nob_temp_sprintf("%s/state", d))) continue;
         char *s = StateOf(d);
-        if (strcmp(s, "claimed") == 0 || strcmp(s, "question") == 0) {
+        if (Running(s)) {
             n++;
             Nob_String_Builder ignored = {0};
             struct stat claim;
@@ -1970,7 +2045,7 @@ static void FreeMeasured(MeasuredFiles *files)
 
 static void JsonEscape(Nob_String_Builder *sb, const char *s);
 
-// The id of an open (queued, claimed or question) organize bundle on the package (absolute, normalised), or
+// The id of an open (queued, or running: Running) organize bundle on the package (absolute, normalised), or
 // NULL. Heap string. Its "package" line is compared as written (MakeOrganizeBundle writes it with JsonEscape),
 // so a path with any bytes matches exactly; JsonStr's rough unescape would not give them back.
 static char *OpenOrganize(const char *pkg)
@@ -1985,7 +2060,7 @@ static char *OpenOrganize(const char *pkg)
         const char *d = dirs.items[i];
         if (!IsFile(nob_temp_sprintf("%s/state", d))) continue;
         char *s = StateOf(d);
-        bool open = strcmp(s, "queued") == 0 || strcmp(s, "claimed") == 0 || strcmp(s, "question") == 0;
+        bool open = strcmp(s, "queued") == 0 || Running(s);
         free(s);
         if (!open || !IsOrganize(d)) continue;
         char *line = JsonLine(d, "package");
@@ -2341,11 +2416,17 @@ static void Usage(void)
           "                                                 has not reported before; print the events and\n"
           "                                                 the queue, exit 0. Run it in the background.\n"
           "                                                 --timeout: exit 3 after s seconds without one\n"
-          "  build/tools/request-queue claim <id>           queued -> claimed; writes claim.txt (fingerprint\n"
+          "  build/tools/request-queue claim <id> [code]    queued -> claimed; writes claim.txt (fingerprint\n"
           "                                                 and the map history's baseline: the package's git\n"
-          "                                                 repository, made one or its hand edits committed)\n"
-          "  build/tools/request-queue set <id> question|claimed\n"
-          "  build/tools/request-queue requeue <id>         claimed / question -> queued\n"
+          "                                                 repository, made one or its hand edits committed);\n"
+          "                                                 code: the request plainly asks for engine work,\n"
+          "                                                 so its code change needs no approval\n"
+          "  build/tools/request-queue set <id> question|claimed|approval\n"
+          "                                                 approval: a code change waits for the developer\n"
+          "                                                 (claimed only; needs needs-code.md)\n"
+          "  build/tools/request-queue approve|deny <id>    approval -> claimed; writes the developer's\n"
+          "                                                 decision into <id>/approval\n"
+          "  build/tools/request-queue requeue <id>         claimed / question / approval -> queued\n"
           "  build/tools/request-queue changed <id>         files changed since the claim; exit 1 if any\n"
           "  build/tools/request-queue finish <id> done|failed|cancelled [summary words]\n"
           "                                                 done needs result.md; failed / cancelled write\n"
@@ -2458,6 +2539,9 @@ int main(int argc, char **argv)
         char *d = Bundle(a1);
         char *s = StateOf(d);
         if (strcmp(s, "queued") != 0) ToolDie(2, "%s is %s, not queued", a1, s);
+        bool code = strcmp(a2, "code") == 0;
+        if (*a2 && !code) ToolDie(2, "claim: the only word after the id is code");
+        ForgetDecision(d);
         // the package's repository first (git init, the hand edits' commit: no package file changes), then the
         // fingerprint, then the baseline lines after it (docs/request-queue.md section 4a)
         char *history = ClaimHistory(d, a1);
@@ -2465,6 +2549,7 @@ int main(int argc, char **argv)
         Nob_String_Builder claim = {0};
         nob_sb_append_cstr(&claim, fp);
         nob_sb_append_cstr(&claim, history);
+        if (code) nob_sb_append_cstr(&claim, "code-request\n");
         WriteByRename(nob_temp_sprintf("%s/claim.txt", d), claim.items, claim.count);
         nob_sb_free(claim);
         free(history);
@@ -2472,28 +2557,45 @@ int main(int argc, char **argv)
         SetState(d, "claimed");
         char *pkg = JsonStr(d, "package");
         Log("claimed %s %s", a1, RelPath(pkg));
-        printf("%s: queued -> claimed\n", a1);
+        printf("%s: queued -> claimed%s\n", a1, code ? " (a code request)" : "");
         free(pkg);
         free(s);
         free(d);
     } else if (strcmp(cmd, "set") == 0) {
-        // claimed <-> question (a subagent's question waits for the developer / was answered)
+        // claimed <-> question (a subagent's question waits for the developer / was answered), claimed ->
+        // approval (its code change waits for the developer; only approve / deny lead back)
         char *d = Bundle(a1);
         char *s = StateOf(d);
-        if (strcmp(a2, "question") != 0 && strcmp(a2, "claimed") != 0) {
-            ToolDie(2, "set: state must be question or claimed");
+        bool approval = strcmp(a2, "approval") == 0;
+        if (strcmp(a2, "question") != 0 && strcmp(a2, "claimed") != 0 && !approval) {
+            ToolDie(2, "set: state must be question, claimed or approval");
         }
-        if (strcmp(s, "claimed") != 0 && strcmp(s, "question") != 0) ToolDie(2, "%s is %s, not claimed", a1, s);
+        if (!approval && strcmp(s, "approval") == 0) ToolDie(2, "%s waits for approval: use approve or deny", a1);
+        if (strcmp(s, "claimed") != 0 && (approval || strcmp(s, "question") != 0)) ToolDie(2, "%s is %s, not claimed", a1, s);
+        if (approval && IsOrganize(d)) ToolDie(2, "%s is an organize request: it never changes code", a1);
+        if (approval && !IsNonEmpty(nob_temp_sprintf("%s/needs-code.md", d))) ToolDie(2, "%s: no needs-code.md (what code would change and why)", a1);
         SetState(d, a2);
         Log("%s %s", a2, a1);
         printf("%s: %s -> %s\n", a1, s, a2);
         free(s);
         free(d);
-    } else if (strcmp(cmd, "requeue") == 0) {
-        // claimed / question -> queued
+    } else if (strcmp(cmd, "approve") == 0 || strcmp(cmd, "deny") == 0) {
+        // approval -> claimed: the decision first, so a claimed bundle never lacks it
         char *d = Bundle(a1);
         char *s = StateOf(d);
-        if (strcmp(s, "claimed") != 0 && strcmp(s, "question") != 0) ToolDie(2, "%s is %s, not claimed", a1, s);
+        const char *word = strcmp(cmd, "approve") == 0 ? "approved" : "denied";
+        if (strcmp(s, "approval") != 0) ToolDie(2, "%s is %s, not waiting for approval", a1, s);
+        if (!WriteDecision(d, word)) ToolDie(1, "%s: the decision could not be written, it still waits", a1);
+        SetState(d, "claimed");
+        Log("%s %s", word, a1);
+        printf("%s: approval -> claimed (%s)\n", a1, word);
+        free(s);
+        free(d);
+    } else if (strcmp(cmd, "requeue") == 0) {
+        // claimed / question / approval -> queued
+        char *d = Bundle(a1);
+        char *s = StateOf(d);
+        if (!Running(s)) ToolDie(2, "%s is %s, not claimed", a1, s);
         SetState(d, "queued");
         Log("requeued %s", a1);
         printf("%s: %s -> queued\n", a1, s);

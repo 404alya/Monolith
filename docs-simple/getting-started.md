@@ -85,9 +85,9 @@ Start the text with `@fast`, `@default` or `@heavy` to pick the model size yours
 
 ## 6. See the result
 
-Your first request opens one extra terminal, the **coordinator**. It works through your requests one by one and hands each to a helper agent. You don't have to do anything there, except answer a question if it asks one. On i3 and sway it moves to workspace 10 (`MONOLITH_WORKSPACE`).
+Your first request opens one extra terminal, the **coordinator**. It works through your requests one by one and hands each to a helper agent. You don't have to do anything there, except answer a question if it asks one, or say yes or no when a request wants to change monolith's code. On i3 and sway it moves to workspace 10 (`MONOLITH_WORKSPACE`).
 
-The HUD lists your requests: `classifying`, `queued`, `running`, `[?]` (a question waits in the coordinator's terminal), and for 20 seconds after the end `[done]`, `[failed]` or `[cancelled]` with a one-line summary.
+The HUD lists your requests: `classifying`, `queued`, `running`, `[?]` (a question waits in the coordinator's terminal), `[code?]` (a code change waits for your yes or no there), and for 20 seconds after the end `[done]`, `[failed]` or `[cancelled]` with a one-line summary.
 
 When the edit is saved the map reloads in the running editor and the change appears. Press **R** to fly back to where you made the request. Each request leaves a folder `requests/<id>/` with a `result.md` (what changed, before and after pictures, sources and licences of any downloaded model), and every finished request is one commit in the map's own git repository, so you can take it back with `git -C maps/<name> revert <commit>`.
 

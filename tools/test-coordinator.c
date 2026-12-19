@@ -1020,8 +1020,29 @@ static void RunnerFolder(const char *program, const char *name)
     setenv("MONOLITH_REQUESTS_DIR", gR, 1);
 }
 
-// All cases of section 12 for one program's output format
-static void RunnerCases(const char *program)
+// Types `<verb> <n>[ <text>]` for the request with this slug, once the runner has asked for its approval
+static void Decide(const Runner *r, const char *slug, const char *verb, const char *text)
+{
+    const char *end = nob_temp_sprintf("] %s: ", slug);
+    char *line = NULL;
+    for (time_t t0 = time(NULL); !line && time(NULL) - t0 < 20; Sleep(0.1)) {
+        char *out = Slurp(r->out);
+        for (char *p = out; !line && (p = strstr(p, "Code change for [")); p++) {
+            size_t n = strcspn(p, "\n");
+            char *one = strndup(p + 17, n - 17);
+            if (strstr(one, end)) line = one;
+            else free(one);
+        }
+        free(out);
+    }
+    if (!line) Bad("the runner didn't ask for the approval of %s (see %s)", slug, r->out);
+    else Type(r, nob_temp_sprintf("%s %ld%s%s", verb, atol(line), text ? " " : "", text ? text : ""));
+    free(line);
+}
+
+// Section 12 for one program's output format: its first half (12), its second (12b to 12d), or both. The halves
+// don't depend on each other
+static void RunnerCases(const char *program, bool first, bool faults)
 {
     const char *R = gR, *L = gLog;
     bool codex = strcmp(program, "codex") == 0;
@@ -1048,14 +1069,17 @@ static void RunnerCases(const char *program)
     setenv("MONOLITH_CODE_REPO", code, 1);
     char *A = RunnerPackage(nob_temp_sprintf("%s_a", program)), *B = RunnerPackage(nob_temp_sprintf("%s_b", program));
 
+    struct stat st;
+    Runner run;
+    if (!first) goto faults;
     Echo("12 (%s). the request runner: scheduling, a question, a code request, cancel, the map history, organize", program);
     RunnerFolder(program, "main");
     char *a1 = RunnerBundle(1, "a1", A, "[edit] one", program), *a2 = RunnerBundle(2, "a2", A, "[edit] two", NULL);
     char *b1 = RunnerBundle(3, "b1", B, "[edit] three", codex ? "opencode" : "codex");
-    Runner run = StartRunner();
-    const char *first[] = {a1, a2, b1};
-    if (!WaitFor(40, AllFinal, first, 3)) Bad("not finished after 40 s (see %s)", run.out);
-    Show(first, 3);
+    run = StartRunner();
+    const char *edits[] = {a1, a2, b1};
+    if (!WaitFor(40, AllFinal, edits, 3)) Bad("not finished after 40 s (see %s)", run.out);
+    Show(edits, 3);
     if (Overlap(a1, a2) == 1) Ok("same package: one after the other");
     else Bad("same package: overlap");
     if (Overlap(a1, b1) == 0) Ok("different packages ran in parallel");
@@ -1072,9 +1096,19 @@ static void RunnerCases(const char *program)
         Ok("the session's environment%s", codex ? ", the developer's MCP servers off" : "");
     else Bad("the session's environment (see %s)", agentLog);
 
-    // a code request: found out by the session, then alone; what is newer waits
+    // a code request: found out by the session, approved by the developer, then alone; what is newer waits
     char *c1 = RunnerBundle(4, "c1", A, "[code] engine", NULL), *b2 = RunnerBundle(5, "b2", B, "[edit] beside it", NULL);
-    WaitText(run.out, "needs a code change", 20);
+    const char *line = nob_temp_sprintf("%s/%s/approval", gR, c1), *approvalFile = strdup(line);
+    bool asked = WaitText(run.out, "] c1: The  [31mengine has to change: the map can't do it", 20);
+    if (asked && StateIs(c1, "approval") && WaitText(notes, "2 monolith A request needs your approval for a code change: c1", 5))
+        Ok("a code change waits for approval: line 1 of needs-code.md in the terminal, one desktop note, state approval");
+    else Bad("no approval asked (see %s, %s)", run.out, notes);
+    Type(&run, "yes");
+    if (WaitText(run.out, "A code change waits for your approval: type", 5) && StateIs(c1, "approval")) Ok("a bare `yes` approves nothing");
+    else Bad("a bare `yes` (see %s)", run.out);
+    Decide(&run, "c1", "approve", NULL);
+    if (!WaitText(run.out, "c1: approved", 10) || !FileHas(approvalFile, StartsWith, "approved ")) Bad("`approve` (see %s)", run.out);
+    free((char *)approvalFile);
     char *b3 = RunnerBundle(6, "b3", B, "newer than the code request", NULL);
     const char *second[] = {c1, b2, b3};
     if (!WaitFor(60, AllFinal, second, 3)) Bad("not finished after 60 s (see %s)", run.out);
@@ -1085,23 +1119,58 @@ static void RunnerCases(const char *program)
         Ok("the code request went on alone, the newer one after it");
     else Bad("the order around the code request (see %s)", run.out);
     free(text);
-    struct stat st;
     if (StateIs(c1, "done") && stat(nob_temp_sprintf("%s/%s/code.patch", gR, c1), &st) == 0 && FileHas(run.out, Contains, "checking its result: ./build.sh"))
         Ok("its change was built, code.patch is there");
     else Bad("the code request's build or code.patch (see %s)", run.out);
+    // two approved at the same time: one after the other, neither waits for the other for ever
+    char *y1 = RunnerBundle(30, "y1", A, "[code] first of two", NULL), *y2 = RunnerBundle(31, "y2", B, "[code] second of two", NULL);
+    const char *both[] = {y1, y2};
+    Decide(&run, "y2", "approve", NULL);
+    Decide(&run, "y1", "approve", NULL);
+    if (WaitFor(40, AllFinal, both, 2) && StateIs(y1, "done") && StateIs(y2, "done")) Ok("two approved code requests: both ran");
+    else Bad("two approved code requests wait for each other (see %s)", run.out);
+    free(y1);
+    free(y2);
     if (codex) {
         AppendLine(nob_temp_sprintf("%s/src/engine.c", code), "// WARN");
         char *w1 = RunnerBundle(7, "w1", A, "[code] with a warning", NULL);
+        Decide(&run, "w1", "approve", NULL);
         ExpectEnd(w1, "failed", "./build.sh gives warnings, also after one try to fix it", "a build with warnings");
         free(w1);
     }
+
+    // denied: no code change; another package goes on while the approval waits; a session that insists, or wrote
+    // no needs-code.md
+    char *engine = Slurp(nob_temp_sprintf("%s/src/engine.c", code));
+    char *d1 = RunnerBundle(20, "d1", A, "[code] denied", NULL), *d2 = RunnerBundle(21, "d2", B, "[code][nofile][again]", NULL);
+    char *O2 = RunnerPackage(nob_temp_sprintf("%s_c", program)), *b5 = RunnerBundle(22, "b5", O2, "beside two approvals", NULL);
+    ExpectEnd(b5, "done", "Stub agent:", "a newer request on another package, while approvals wait");
+    if (StateIs(d1, "approval") && StateIs(d2, "approval") && WaitText(run.out, "] d2: the engine has to change", 5))
+        Ok("both still wait; without a needs-code.md the reply is the reason");
+    else Bad("the waiting approvals (see %s)", run.out);
+    Decide(&run, "d1", "deny", "not $(now)");
+    Decide(&run, "d2", "deny", NULL);
+    ExpectEnd(d1, "done", "Not done: the change of src/engine.c", "a denied code change");
+    ExpectEnd(d2, "failed", "which the developer did not approve", "a session that asks again after the no");
+    char *same = Slurp(nob_temp_sprintf("%s/src/engine.c", code));
+    if (strcmp(engine, same) == 0 && stat(nob_temp_sprintf("%s/%s/code.patch", gR, d1), &st) != 0 &&
+        FileHas(nob_temp_sprintf("%s/%s/approval", gR, d1), StartsWith, "denied ") &&
+        FileHas(nob_temp_sprintf("%s/%s/result.md", gR, d1), Contains, "did not approve the code change: \"not $(now)\""))
+        Ok("no code changed, no code.patch, the denial is recorded and the developer's words reached the session");
+    else Bad("the denied request (see %s/%s)", gR, d1);
+    free(engine);
+    free(same);
+    free(d1);
+    free(d2);
+    free(b5);
+    free(O2);
 
     // a question: cleaned for the terminal, the answer typed there, never on a command line
     char *q1 = RunnerBundle(8, "q1", A, "[ask] which", NULL), *b4 = RunnerBundle(9, "b4", B, "meanwhile", NULL);
     if (WaitText(run.out, "Question for", 20) && StateIs(q1, "question")) Ok("the question is in the terminal, state question");
     else Bad("no question (see %s)", run.out);
-    char *note = WaitText(notes, "question", 5) ? Slurp(notes) : strdup("");
-    if (strcmp(note, "2 monolith A request has a question: q1\n") == 0) Ok("one desktop note for it: fixed text and the slug");
+    char *note = WaitText(notes, "question", 5) ? FindLine(notes, Contains, "question", true) : strdup("");
+    if (strcmp(note, "2 monolith A request has a question: q1") == 0) Ok("one desktop note for it: fixed text and the slug");
     else Bad("the desktop notes: \"%s\"", note);
     free(note);
     ExpectEnd(b4, "done", "Stub agent:", "another package goes on meanwhile");
@@ -1196,6 +1265,13 @@ static void RunnerCases(const char *program)
     else Bad("`stop`: exit %d", ended);
     CheckClean(A);
 
+    char *all[] = {a1, a2, b1, c1, b2, b3, q1, b4, x1, o1, h1, h2, l1, l2, O};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(all); i++) free(all[i]);
+    free((char *)out);
+    free((char *)was);
+
+faults:
+    if (!faults) goto end;
     // sessions that go wrong, all at once, each on its own package
     Echo("12b (%s). faults: replies, dead programs, broken maps, the guard, the time limit", program);
     RunnerFolder(program, "faults");
@@ -1309,16 +1385,257 @@ static void RunnerCases(const char *program)
     free(e1);
     free((char *)terminal);
     free((char *)seen);
+    free(t1);
+    free(p1);
 
+end:
     for (size_t i = NOB_ARRAY_LEN(env); i-- > 0; ) RestoreEnv(env[i]);
-    char *all[] = {a1, a2, b1, c1, b2, b3, q1, b4, x1, o1, h1, h2, l1, l2, t1, p1, A, B, O};
-    for (size_t i = 0; i < NOB_ARRAY_LEN(all); i++) free(all[i]);
-    free((char *)out);
-    free((char *)was);
+    free(A);
+    free(B);
     free((char *)code);
     free((char *)agentLog);
     free((char *)notify);
     free((char *)notes);
+    gR = R;
+    gLog = L;
+}
+
+// #endregion
+
+// #region A code change needs the developer's approval (docs/request-queue.md section 5b)
+
+// A scratch code repository <scratch>/<name> with src/engine.c. Heap string.
+static char *CodeRepository(const char *name)
+{
+    char *code = strdup(nob_temp_sprintf("%s/%s", gT, name));
+    ToolMkdirP(nob_temp_sprintf("%s/src", code));
+    AppendLine(nob_temp_sprintf("%s/src/engine.c", code), "int x;");
+    GitT(NULL, code, "init", "-q", NULL);
+    GitT(NULL, code, "add", "-A", NULL);
+    GitT(NULL, code, "commit", "-q", "-m", "code", NULL);
+    return code;
+}
+
+// request-queue with these words exits with `status`, and the bundle is then in `state`
+static void ExpectQueue(const char *what, int status, const char *id, const char *state, const char *cmd, const char *word)
+{
+    int got = QueueT(cmd, id, word, NULL);
+    char *is = StateOf(id);
+    if (got == status && strcmp(is, state) == 0) Ok("%s: exit %d, %s", what, got, is);
+    else Bad("%s: exit %d, %s (want %d, %s; see queue-direct.out)", what, got, is, status, state);
+    free(is);
+}
+
+// The bundle's row in the listing has approval=<word>
+static void ExpectApproval(const char *id, const char *word)
+{
+    char *out = QueueOut("list", "--all", NULL), *row = LastLineWith(out, id);
+    const char *want = nob_temp_sprintf(" approval=%s commit=", word);
+    if (strstr(row, want)) Ok("list: approval=%s", word);
+    else Bad("list: \"%s\" (want approval=%s)", row, word);
+    free(row);
+    free(out);
+}
+
+// Finishes the bundle as done after a change of the code, and looks for the note about a missing approval
+static void ExpectNote(const char *id, const char *code, bool want, const char *what)
+{
+    AppendLine(nob_temp_sprintf("%s/src/engine.c", code), nob_temp_sprintf("// %s", id));
+    AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, id), "A result");
+    char *out = QueueOut("finish", id, "done", NULL);
+    bool said = strstr(out, nob_temp_sprintf("%s: code changed without approval\n", id)) != NULL;
+    bool written = FileHas(nob_temp_sprintf("%s/%s/commit.txt", gR, id), Exactly, "code changed without approval");
+    struct stat st;
+    bool patch = stat(nob_temp_sprintf("%s/%s/code.patch", gR, id), &st) == 0;
+    if (said == want && written == want && patch && StateIs(id, "done")) Ok("%s: %s", what, want ? "reported, in commit.txt too, nothing taken back" : "not reported");
+    else Bad("%s: said %d, in commit.txt %d (want %d), code.patch %d", what, said, written, want, patch);
+    free(out);
+}
+
+// The bundle waits for the developer
+static bool AllApproval(const char **ids, size_t count)
+{
+    for (size_t i = 0; i < count; i++) if (!StateIs(ids[i] ? ids[i] : "", "approval")) return false;
+    return true;
+}
+
+// Submits a request whose stub subagent replies NEEDS-CODE, and waits until it is in `approval`. Heap string.
+static char *SubmitNeedsCode(const char *map, const char *text)
+{
+    char *id = Submit(map, nob_temp_sprintf("[needs-code] %s", text), NULL, 0);
+    const char *ids[] = {id};
+    if (!WaitFor(30, AllApproval, ids, 1)) Bad("%s is not in approval after 30 s", id ? id : "");
+    return id ? id : strdup("none");
+}
+
+static void ApprovalCases(void)
+{
+    const char *R = gR, *L = gLog;
+    char *P = RunnerPackage("approval_a"), *Q = RunnerPackage("approval_b"), *code = CodeRepository("approval-code");
+    SavedEnv env[] = {
+        SetEnvFor("MONOLITH_REQUESTS_DIR", gR), SetEnvFor("MONOLITH_CODE_REPO", code), SetEnvFor("MONOLITH_STUB_WORK", "3"),
+        SetEnvFor("MONOLITH_CLOSE_METHOD", "signal"), SetEnvFor("MONOLITH_CLOSE_ON_EXIT", ""),
+    };
+    unsetenv("MONOLITH_CLOSE_ON_EXIT");     // (the default: an idle coordinator closes)
+    struct stat st;
+
+    Echo("9b. approval of a code change, the queue alone");
+    RunnerFolder("approval", "direct");
+    const char *N1 = "2026-01-01_000001_denied", *N2 = "2026-01-01_000002_approved", *N3 = "2026-01-01_000003_from-start";
+    const char *N4 = "2026-01-01_000004_again", *N5 = "2026-01-01_000005_unasked", *N6 = "2026-01-01_000006_touched";
+    MakeBundle(N1, P);
+    ExpectQueue("set approval on a queued bundle", 2, N1, "queued", "set", "approval");
+    QueueT("claim", N1, NULL);
+    ExpectQueue("set approval without needs-code.md", 2, N1, "claimed", "set", "approval");
+    ExpectQueue("approve on a claimed bundle", 2, N1, "claimed", "approve", NULL);
+    ExpectQueue("deny on a claimed bundle", 2, N1, "claimed", "deny", NULL);
+    ExpectApproval(N1, "none");
+    AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, N1), "The engine has to change");
+    ExpectQueue("set approval", 0, N1, "approval", "set", "approval");
+    ExpectApproval(N1, "waiting");
+    ExpectQueue("set claimed doesn't go around the answer", 2, N1, "approval", "set", "claimed");
+    ExpectQueue("set question neither", 2, N1, "approval", "set", "question");
+    ExpectQueue("deny", 0, N1, "claimed", "deny", NULL);
+    ExpectApproval(N1, "denied");
+    ExpectNote(N1, code, true, "code changed after a no");
+    ExpectApproval(N1, "denied");
+
+    MakeBundle(N2, P);
+    QueueT("claim", N2, NULL);
+    AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, N2), "The engine has to change");
+    QueueT("set", N2, "approval", NULL);
+    ExpectQueue("approve", 0, N2, "claimed", "approve", NULL);
+    ExpectQueue("approve twice", 2, N2, "claimed", "approve", NULL);
+    ExpectApproval(N2, "approved");
+    ExpectNote(N2, code, false, "code changed after a yes");
+
+    MakeBundle(N3, P);
+    ExpectQueue("claim with another word than code", 2, N3, "queued", "claim", "now");
+    ExpectQueue("claim as a code request", 0, N3, "claimed", "claim", "code");
+    ExpectNote(N3, code, false, "code changed by a request for engine work");
+    MakeBundle(N5, P);
+    QueueT("claim", N5, NULL);
+    ExpectNote(N5, code, true, "code changed and nobody was asked");
+
+    // a dead coordinator: back to the queue, and the earlier yes doesn't hold for the new run
+    MakeBundle(N4, P);
+    QueueT("claim", N4, NULL);
+    AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, N4), "The engine has to change");
+    QueueT("set", N4, "approval", NULL);
+    ExpectQueue("recover, nothing changed", 0, N4, "queued", "recover", NULL);
+    QueueT("claim", N4, NULL);
+    if (stat(nob_temp_sprintf("%s/%s/needs-code-earlier.md", gR, N4), &st) == 0) Ok("claimed again: the earlier needs-code.md is put aside");
+    else Bad("no needs-code-earlier.md");
+    AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, N4), "The engine has to change");
+    QueueT("set", N4, "approval", NULL);
+    QueueT("approve", N4, NULL);
+    ExpectQueue("requeue", 0, N4, "queued", "requeue", NULL);
+    QueueT("claim", N4, NULL);
+    ExpectApproval(N4, "none");
+    ExpectQueue("requeued after a yes: it has to ask again", 2, N4, "claimed", "approve", NULL);
+    ExpectNote(N4, code, true, "code changed on the strength of an earlier run's yes");
+    MakeBundle(N6, P);
+    QueueT("claim", N6, NULL);
+    AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, N6), "The engine has to change");
+    QueueT("set", N6, "approval", NULL);
+    AppendLine(nob_temp_sprintf("%s/approval_a.map", P), "# touched");
+    ExpectQueue("recover, the map changed", 0, N6, "failed", "recover", NULL);
+
+    Echo("10b. approval end to end: the editor, the stub coordinator, approve, deny, cancel, recovery");
+    RunnerFolder("approval", "e2e");
+    const char *coordOut = strdup(nob_temp_sprintf("%s/coordinator.out", gT));
+    char *id = SubmitNeedsCode(P, "approve me");
+    char *hud = EditorRun("approval-hud", P);
+    if (FileHas(hud, Contains, nob_temp_sprintf("monolith: request %s restored [1]: approval", id))) Ok("a restarted editor lists it as approval");
+    else Bad("the restarted editor (see %s)", hud);
+    if (FileHas(hud, Contains, "monolith: on exit: 1 request still queued or running, the coordinator stays open") && LockHeld())
+        Ok("the editor quit: the coordinator stays open for the answer");
+    else Bad("the editor's exit while an approval waits (see %s)", hud);
+    free(hud);
+    char *beside = Submit(Q, "[edit] beside the approval", NULL, 0);
+    ExpectEnd(beside ? beside : "none", "done", "Stub coordinator:", "a newer request on another package");
+    if (StateIs(id, "approval")) Ok("the approval still waits");
+    else Bad("the approval is gone");
+
+    // approved while another one runs: it waits until it is alone, and newer ones wait for it
+    char *older = Submit(Q, "runs when the yes comes", NULL, 0);
+    const char *olderIds[] = {older};
+    if (!WaitFor(20, AllClaimed, olderIds, 1)) Bad("not claimed");
+    AppendLine(nob_temp_sprintf("%s/%s/stub-approve", gR, id), "yes");
+    if (!WaitText(coordOut, nob_temp_sprintf(" approved %s", id), 10)) Bad("not approved (see %s)", coordOut);
+    char *newer = Submit(Q, "newer than the yes", NULL, 0);
+    const char *three[] = {id, older, newer};
+    if (!WaitFor(60, AllFinal, three, 3)) Bad("not finished after 60 s");
+    Show(three, 3);
+    char *text = Slurp(coordOut);
+    const char *end = strstr(text, nob_temp_sprintf(" end %s", older ? older : "?")), *resume = strstr(text, nob_temp_sprintf(" resume %s [code]", id));
+    if (end && resume && end < resume && Overlap(id, newer) == 1) Ok("approved: went on once it was alone, the newer request after it");
+    else Bad("the order around the approved request (see %s)", coordOut);
+    free(text);
+    if (StateIs(id, "done") && stat(nob_temp_sprintf("%s/%s/code.patch", gR, id), &st) == 0 &&
+        !FileHas(nob_temp_sprintf("%s/%s/commit.txt", gR, id), Contains, "without approval"))
+        Ok("it changed the code: code.patch, no note");
+    else Bad("the approved request's end (see %s/%s)", gR, id);
+    free(id);
+
+    // two approved at the same time: one after the other, neither waits for the other for ever
+    char *y1 = SubmitNeedsCode(P, "first of two"), *y2 = SubmitNeedsCode(Q, "second of two");
+    AppendLine(nob_temp_sprintf("%s/%s/stub-approve", gR, y1), "yes");
+    AppendLine(nob_temp_sprintf("%s/%s/stub-approve", gR, y2), "yes");
+    const char *both[] = {y1, y2};
+    bool ended = WaitFor(30, AllFinal, both, 2);
+    text = Slurp(coordOut);
+    end = strstr(text, nob_temp_sprintf(" end %s", y1));
+    resume = strstr(text, nob_temp_sprintf(" resume %s [code]", y2));
+    if (ended && end && resume && end < resume) Ok("two approved code requests: the older one ran, then the other");
+    else Bad("two approved code requests (ended %d; see %s)", ended, coordOut);
+    free(text);
+    free(y1);
+    free(y2);
+
+    id = SubmitNeedsCode(P, "deny me");
+    AppendLine(nob_temp_sprintf("%s/%s/stub-deny", gR, id), "no");
+    ExpectEnd(id, "done", "Not done: the change of src/engine.c", "denied");
+    if (stat(nob_temp_sprintf("%s/%s/code.patch", gR, id), &st) != 0) Ok("no code.patch");
+    else Bad("a denied request has a code.patch");
+    free(id);
+
+    // CTRL+K n in the editor while it waits
+    const char *cancelFlags[] = {"--submit-wait", "10", "--close-submitted"};
+    id = Submit(P, "[needs-code] cancel me", cancelFlags, 3);
+    ExpectEnd(id ? id : "none", "cancelled", "Cancelled by the developer while running", "CTRL+K n during the approval");
+    const char *submitOut = strdup(nob_temp_sprintf("%s/submit-%d.out", gT, gN));
+    if (FileHas(submitOut, Contains, nob_temp_sprintf("request %s: claimed -> approval", id ? id : ""))) Ok("the running editor saw claimed -> approval before it");
+    else Bad("the editor didn't see the approval (see %s)", submitOut);
+    free((char *)submitOut);
+    free(id);
+
+    // the coordinator dies while it waits: the next start puts it back, and it asks again
+    id = SubmitNeedsCode(P, "outlive the coordinator");
+    char *group = LastGroup();
+    if (!KillGroup(group) || !WaitFor(10, LockFree, NULL, 0)) Bad("the coordinator's group %s was not killed", group);
+    bool waits = StateIs(id, "approval");
+    free(Submit(Q, "starts the next coordinator", NULL, 0));
+    const char *ids[] = {id};
+    bool again = WaitText(gLog, nob_temp_sprintf("requeued %s", id), 10) && WaitFor(30, AllApproval, ids, 1);
+    if (waits && again) Ok("killed during the approval: requeued by the next one, and it asks again");
+    else Bad("after the kill: still approval %d, requeued and asked again %d (see %s)", waits, again, gLog);
+    AppendLine(nob_temp_sprintf("%s/%s/stub-deny", gR, id), "no");
+    ExpectEnd(id, "done", "Not done:", "then denied");
+    free(id);
+    free(group);
+    group = LastGroup();
+    KillGroup(group);
+    WaitFor(10, LockFree, NULL, 0);
+    free(group);
+    free(beside);
+    free(older);
+    free(newer);
+    free((char *)coordOut);
+    for (size_t i = NOB_ARRAY_LEN(env); i > 0; i--) RestoreEnv(env[i - 1]);
+    free(P);
+    free(Q);
+    free(code);
     gR = R;
     gLog = L;
 }
@@ -1330,11 +1647,24 @@ int main(int argc, char **argv)
     ToolInit(argv, "test-coordinator", "test-coordinator");
     // cd "$ROOT": monolith, the bundles' paths and the messages are relative to the repo root
     if (chdir(gToolRoot) != 0) ToolDie(1, "cd %s: %s", gToolRoot, strerror(errno));
-    bool keep = false, runnerOnly = false;
+    // the parts don't depend on each other and may run at the same time; none named: all of them
+    bool keep = false, mainPart = false, limitPart = false, historyPart = false, approvalPart = false;
+    bool opencodePart = false, opencodeFaults = false, codexPart = false, codexFaults = false;
     for (int i = 1; i < argc; i++) {
         keep = keep || strcmp(argv[i], "--keep") == 0;
-        runnerOnly = runnerOnly || strcmp(argv[i], "--runner") == 0;
+        bool runner = strcmp(argv[i], "--runner") == 0;
+        mainPart = mainPart || strcmp(argv[i], "--main") == 0;
+        limitPart = limitPart || strcmp(argv[i], "--limit") == 0;
+        historyPart = historyPart || strcmp(argv[i], "--history") == 0;
+        approvalPart = approvalPart || strcmp(argv[i], "--approval") == 0;
+        opencodePart = opencodePart || runner || strcmp(argv[i], "--opencode") == 0;
+        opencodeFaults = opencodeFaults || runner || strcmp(argv[i], "--opencode-faults") == 0;
+        codexPart = codexPart || runner || strcmp(argv[i], "--codex") == 0;
+        codexFaults = codexFaults || runner || strcmp(argv[i], "--codex-faults") == 0;
     }
+
+    if (!mainPart && !limitPart && !historyPart && !approvalPart && !opencodePart && !opencodeFaults && !codexPart && !codexFaults)
+        mainPart = limitPart = historyPart = approvalPart = opencodePart = opencodeFaults = codexPart = codexFaults = true;
 
     // what the test needs: monolith, flock (the editor's lock wrapper uses it), gio (the scratch folder goes to
     // the trash at the end, and the editor refuses to start a coordinator without it), the three programs
@@ -1346,13 +1676,13 @@ int main(int argc, char **argv)
     const char *claude = strdup(ToolProgram("stub-coordinator"));
     ToolProgram("request-queue");  // stub-coordinator runs it: say now, not inside coordinator.out
 
-    // the scratch folder build/coordinator-test/<YYYYmmddHHMMSS>/requests
+    // the scratch folder build/coordinator-test/<YYYYmmddHHMMSS>-<pid>/requests (the pid: parts started together)
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
     char stamp[32];
     strftime(stamp, sizeof stamp, "%Y%m%d%H%M%S", &tm);
-    gT = strdup(nob_temp_sprintf("%s/build/coordinator-test/%s", gToolRoot, stamp));
+    gT = strdup(nob_temp_sprintf("%s/build/coordinator-test/%s-%ld", gToolRoot, stamp, (long)getpid()));
     gR = strdup(nob_temp_sprintf("%s/requests", gT));
     gLog = strdup(nob_temp_sprintf("%s/.coordinator/log", gR));
     if (!ToolMkdirP(gR)) return 1;
@@ -1397,7 +1727,7 @@ int main(int argc, char **argv)
     size_t rootLen = strlen(rootSlash);
 
     Echo("test-coordinator: scratch folder %s", gT + rootLen);
-    if (runnerOnly) goto runner;
+    if (!mainPart && !limitPart && !historyPart) goto parts;
     // three fresh map packages in the scratch folder (it is under build/, which the repo ignores, so --new-map
     // makes each a repository): map_a clean, map_b with hand edits before its first request, map_c made
     // without git in PATH (a plain folder that its first claim turns into a repository)
@@ -1420,6 +1750,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    if (!mainPart) goto limit;
     Echo("0. --new-map makes a repository with one commit; without git a plain folder and a warning");
     {
         char *log = NULL, *status = NULL;
@@ -1688,6 +2019,8 @@ int main(int argc, char **argv)
         Bad("per-request mode (see %s)", argvLog);
     }
 
+limit:
+    if (!limitPart) goto history;
     // 7. the usage limit: the coordinator on main hits it, the editor restarts it on the fallback account
     Echo("7. usage limit: the coordinator restarts on the fallback account; after the reset the next start uses main");
     {
@@ -2007,6 +2340,8 @@ int main(int argc, char **argv)
         free(oldConfig);
     }
 
+history:
+    if (!historyPart) goto parts;
     // 9. the map history run directly (no coordinator): a code request's code.patch, a package tracked by an
     // enclosing repository, no git identity, a bundle claimed by an older request-queue
     Echo("9. map history without a coordinator: code.patch, a tracked package, no identity, an old bundle");
@@ -2533,10 +2868,13 @@ int main(int argc, char **argv)
         gR = R1;
     }
 
-runner:
+parts:
+    // 9b and 10b. a code change that waits for the developer's approval
+    if (approvalPart) ApprovalCases();
+
     // 12. the request runner, which takes the coordinator's place for every other AI program
-    RunnerCases("opencode");
-    RunnerCases("codex");
+    if (opencodePart || opencodeFaults) RunnerCases("opencode", opencodePart, opencodeFaults);
+    if (codexPart || codexFaults) RunnerCases("codex", codexPart, codexFaults);
 
     // the main repo: the queue never touched its HEAD, index or status
     {

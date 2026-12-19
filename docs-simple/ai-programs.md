@@ -44,6 +44,7 @@ Sending requests works as always. The terminal shows a small program instead of 
 |---|---|
 | `status` | see what runs |
 | your answer | answer a question |
+| `approve 2`, `deny 2` | allow or refuse a code change that request 2 asks for (after `deny 2` you can add why) |
 | `cancel 2` | cancel request 2 |
 | `pause`, `resume` | stop starting new requests, go on |
 

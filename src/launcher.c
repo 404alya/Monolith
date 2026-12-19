@@ -2791,7 +2791,7 @@ typedef struct {
     bool closed;                // closed from the editor: off the list, the bundle stays
     int number;                 // [n] in the HUD list, stable while listed (the lowest free number)
     long resultSize;            // size of result.md at the last poll (wait until it settles)
-    char summary[160];          // first line of result.md (queue: of question.md while asking)
+    char summary[160];          // first line of result.md (queue: of question.md / needs-code.md while it waits for the developer)
     Vector3 eye;
     float yaw, pitch;
     bool hasView;               // eye / yaw / pitch are the request's view (R flies there when it is done); false for a
@@ -2956,7 +2956,7 @@ static bool ChildAlive(pid_t pid)
 
 static void CloseEscalate(void);
 
-// Reads the first non-empty line of a bundle file (result.md, question.md) into out, without
+// Reads the first non-empty line of a bundle file (result.md, question.md, needs-code.md) into out, without
 // leading '#'s and blanks. *lastSize: the file's size at the previous call (NULL: accept only
 // a complete line)
 static bool ReadFirstLine(const OpenRequest *q, const char *name, long *lastSize, char *out, int outSize)
@@ -3006,6 +3006,14 @@ static bool ReadResult(OpenRequest *q)
     return ReadFirstLine(q, "result.md", &q->resultSize, q->summary, (int)sizeof(q->summary));
 }
 
+// In a state that waits for the developer (question, approval) the summary is line 1 of the file that says why
+static void ReadAsked(OpenRequest *q)
+{
+    const char *name = strcmp(q->state, "question") == 0 ? "question.md" : strcmp(q->state, "approval") == 0 ? "needs-code.md" : NULL;
+    if (name && !ReadFirstLine(q, name, NULL, q->summary, (int)sizeof(q->summary)))
+        snprintf(q->summary, sizeof(q->summary), "see the coordinator terminal");
+}
+
 static bool StateFinal(const char *s)
 {
     return strcmp(s, "done") == 0 || strcmp(s, "failed") == 0 || strcmp(s, "cancelled") == 0;
@@ -3042,8 +3050,7 @@ void LauncherUpdate(float dt)
         if (q->queue) {
             ReadState(q);
             final = StateFinal(q->state);
-            if (strcmp(q->state, "question") == 0 && !ReadFirstLine(q, "question.md", NULL, q->summary, (int)sizeof(q->summary)))
-                snprintf(q->summary, sizeof(q->summary), "see the coordinator terminal");
+            ReadAsked(q);
         }
         if (checked && q->queue && !final) continue;
         bool result = ReadResult(q);
@@ -3110,6 +3117,9 @@ int LauncherDrawHud(int x, int y)
             if (strcmp(q->state, "question") == 0) {
                 c = UI_ASK;
                 text = TextFormat("[%d] [?] %s: %s (answer in the coordinator terminal)", q->number, q->slug, q->summary);
+            } else if (strcmp(q->state, "approval") == 0) {
+                c = UI_ASK;
+                text = TextFormat("[%d] [code?] %s: %s (approve in the coordinator terminal)", q->number, q->slug, q->summary);
             } else if (strcmp(q->state, "claimed") == 0)
                 text = TextFormat("[%d] ... %s running (%02d:%02d%s)", q->number, q->slug, t / 60, t % 60, cancel);
             else
@@ -3829,7 +3839,7 @@ void LauncherCloseOnExit(void)
         // that used the launcher (interactive, or a --shot run that submitted or restored): a request session's
         // own --shot must never close the coordinator it runs under
         if (off || !launcherActive) return;
-        // Busy = queued, claimed or question in requests/*/state (FlushPending above queued the bundles still
+        // Busy = queued, claimed, question or approval in requests/*/state (FlushPending above queued the bundles still
         // classifying, so they count). request-queue writes done only after the request's commit and map.patch
         // (docs/request-queue.md section 4a), so nothing of a finished request is cut short
         int busy = QueueBusy();
@@ -3860,7 +3870,7 @@ void LauncherCloseOnExit(void)
 // --model $MONOLITH_COORDINATOR_MODEL (default sonnet) [MONOLITH_CLAUDE_ARGS] "<fixed
 // prompt naming .claude/skills/coordinator/SKILL.md>"; with another AI program (MONOLITH_AI) it
 // runs build/tools/request-runner <requests folder> in claude's place, under the same wrapper. The coordinator (build/tools/request-queue) claims bundles
-// and hands each to a subagent; after "queued" only it writes state (claimed, question,
+// and hands each to a subagent; after "queued" only it writes state (claimed, question, approval,
 // done, failed, cancelled). The editor asks for a cancel with requests/<id>/cancel, and turns
 // a queued bundle into "cancelled" itself only while no coordinator holds the lock.
 
@@ -3946,10 +3956,10 @@ static void ReadState(OpenRequest *q)
     snprintf(q->state, sizeof(q->state), "%s", word);
 }
 
-// A state that still needs the coordinator: queued, claimed, or question (the developer answers in its terminal)
+// A state that still needs the coordinator: queued, claimed, or question / approval (the developer answers in its terminal)
 static bool StateOpen(const char *s)
 {
-    return strcmp(s, "queued") == 0 || strcmp(s, "claimed") == 0 || strcmp(s, "question") == 0;
+    return strcmp(s, "queued") == 0 || strcmp(s, "claimed") == 0 || strcmp(s, "question") == 0 || strcmp(s, "approval") == 0;
 }
 
 // The ids of the bundles in the requests folder that have a state file (heap strings), sorted, which is
@@ -4003,7 +4013,7 @@ static bool ListBundles(BundleIds *b)
     return !b->oom;
 }
 
-// How many bundles on disk are queued, claimed or asking a question (-1: the folder can't be listed). Read from
+// How many bundles on disk are queued, claimed or waiting for the developer (-1: the folder can't be listed). Read from
 // the state files, not from the list, so requests of earlier editor runs (and of other editors) count too.
 static int QueueBusy(void)
 {
@@ -4143,8 +4153,7 @@ static void RestoreBundle(const char *id, time_t now, const char *how)
         q->doneTime = clockTime - fmax(difftime(now, at), 0.0);
         if (!ReadFirstLine(q, "result.md", NULL, q->summary, (int)sizeof(q->summary)))
             snprintf(q->summary, sizeof(q->summary), "%s (no result.md)", word);
-    } else if (strcmp(word, "question") == 0 && !ReadFirstLine(q, "question.md", NULL, q->summary, (int)sizeof(q->summary)))
-        snprintf(q->summary, sizeof(q->summary), "see the coordinator terminal");
+    } else ReadAsked(q);
     TraceLog(LOG_INFO, "monolith: request %s %s [%d]: %s%s", q->id, how, q->number, word, q->cancelAsked ? " (cancel asked)" : "");
 }
 
@@ -4313,7 +4322,7 @@ static void CoordinatorLimitCheck(int alive)
 // Organize bundles (docs/request-queue.md section 5a) are written by build/tools/request-queue, not by the editor,
 // so a running editor learns of them from disk: every lock test (CoordinatorCheck, every COORD_CHECK_INTERVAL s
 // while the queue is in use) lists the requests folder (one level, no recursion) and adds each open (queued,
-// claimed, question) bundle whose request.json has the line ORGANIZE_KIND_LINE and that isn't listed yet, as
+// claimed, question, approval) bundle whose request.json has the line ORGANIZE_KIND_LINE and that isn't listed yet, as
 // LauncherRestore does, so the HUD shows it and CTRL+K n cancels it. Open, not only queued: the coordinator may
 // claim it before the next test. Every id looked at once and settled (finished, not an organize bundle, or
 // picked up) goes into `organizeSettled` (a heap list, freed by LauncherShutdown) and is never read again, so a

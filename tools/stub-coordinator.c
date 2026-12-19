@@ -218,21 +218,27 @@ static bool Has(Names *set, const char *name)
     return false;
 }
 
-// Starts the "subagent" of a claimed bundle: a child that (with [edit]) appends a line to the package's
-// stub-edit.txt, sleeps MONOLITH_STUB_WORK seconds and writes the bundle's result.md, then exits. Returns its
-// pid.
-static pid_t StartWorker(const char *id, const char *pkg, bool edit, double work)
+// What a worker does in its turn. The last three are a [needs-code] request's: it finds out that the engine has
+// to change (needs-code.md, no result), then goes on with the developer's yes or no.
+typedef enum { WORK_EDIT, WORK_ASK, WORK_APPROVED, WORK_DENIED } Work;
+
+// Starts the "subagent" of a claimed bundle: a child that (with [edit], but not before it asks) appends a line
+// to the package's stub-edit.txt, sleeps MONOLITH_STUB_WORK seconds and writes the bundle's result.md (or its
+// needs-code.md), then exits. An approved one changes <MONOLITH_CODE_REPO>/src/engine.c (never the real
+// repository: nothing when the variable isn't set). Returns its pid.
+static pid_t StartWorker(const char *id, const char *pkg, bool edit, Work kind, double work)
 {
     // abs: the package as an absolute path (relative ones are relative to the repo root)
     char *abs = pkg[0] == '/' ? strdup(pkg) : strdup(nob_temp_sprintf("%s/%s", gToolRoot, pkg));
     const char *requests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
-    char *result = strdup(nob_temp_sprintf("%s/%s/result.md", requests, id));
+    char *result = strdup(nob_temp_sprintf("%s/%s/%s", requests, id, kind == WORK_ASK ? "needs-code.md" : "result.md"));
+    const char *code = ToolEnv("MONOLITH_CODE_REPO", "");
     fflush(stdout);
     fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
         // the child: no stdio buffers of the parent are flushed again (_exit), nothing else is touched
-        if (edit) {
+        if (edit && kind != WORK_ASK) {
             const char *editPath = nob_temp_sprintf("%s/stub-edit.txt", abs);
             FILE *f = fopen(editPath, "ab");
             if (f) {
@@ -240,11 +246,21 @@ static pid_t StartWorker(const char *id, const char *pkg, bool edit, double work
                 if (fclose(f) != 0) ToolErr("%s: %s", editPath, strerror(errno));
             }
         }
+        if (kind == WORK_APPROVED && *code) {
+            const char *engine = nob_temp_sprintf("%s/src/engine.c", code);
+            FILE *f = fopen(engine, "ab");
+            if (f) {
+                fprintf(f, "// changed for %s\n", id);
+                if (fclose(f) != 0) ToolErr("%s: %s", engine, strerror(errno));
+            }
+        }
         struct timespec ts = {(time_t)work, (long)((work - (double)(time_t)work) * 1e9)};
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
         FILE *f = fopen(result, "wb");
         if (f) {
-            fprintf(f, "Stub coordinator: %s done\n\nNothing was changed (test double).\n", id);
+            if (kind == WORK_ASK) fprintf(f, "Stub: the engine has to change for this\n\nFiles: src/engine.c\n");
+            else if (kind == WORK_DENIED) fprintf(f, "Not done: the change of src/engine.c, not approved (%s)\n", id);
+            else fprintf(f, "Stub coordinator: %s done\n\nNothing was changed (test double).\n", id);
             if (fclose(f) != 0) {
                 ToolErr("%s: %s", result, strerror(errno));
                 _exit(1);
@@ -255,6 +271,22 @@ static pid_t StartWorker(const char *id, const char *pkg, bool edit, double work
     free(abs);
     free(result);
     return pid;
+}
+
+// Starts a worker and remembers it as the bundle's.
+static void StartTurn(const char *id, const char *pkg, const char *prompt, Work kind, double work)
+{
+    pid_t pid = StartWorker(id, pkg, strstr(prompt, "[edit]") != NULL, kind, work);
+    if (pid > 0) nob_da_append(&gChildren, pid);
+    ForgetWorker(id);
+    nob_da_append(&gWorkers, ((Worker){strdup(id), pid}));
+}
+
+// The developer's answer to a code change: a test makes the file stub-approve or stub-deny in the bundle.
+static bool Answered(const char *id, const char *name)
+{
+    const char *requests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
+    return access(nob_temp_sprintf("%s/%s/%s", requests, id, name), F_OK) == 0;
 }
 
 // Whether $MONOLITH_ACCOUNT ("main" when unset) is in the comma-separated MONOLITH_STUB_LIMITED: this
@@ -341,8 +373,10 @@ int main(int argc, char **argv)
         size_t promptCount;
         ReadList(&rows, &count, &prompts, &promptCount);
         Names busy = {0};
-        int running = 0;
+        int running = 0, open = 0;      // subagents at work; every bundle that isn't queued (it keeps code from starting)
         bool code = false;
+        size_t approved = count;        // the oldest approved code request that hasn't gone on yet (count: none)
+        int waiting = 0;                // how many of those there are
 
         // The running ones: finished (result.md), cancelled, or still busy
         for (size_t i = 0; i < count; i++) {
@@ -350,7 +384,7 @@ int main(int argc, char **argv)
             char *pkg = Field(rows[i].rest, "package");
             const char *id = rows[i].id;
             const char *prompt = i < promptCount ? prompts[i] : "";
-            if (strcmp(state, "claimed") == 0 || strcmp(state, "question") == 0) {
+            if (strcmp(state, "claimed") == 0 || strcmp(state, "question") == 0 || strcmp(state, "approval") == 0) {
                 if (strstr(rows[i].rest, " result=yes")) {
                     if (Queue(true, "finish", id, "done", NULL) == 0) {
                         printf("%s end %s\n", T(t), id);
@@ -365,12 +399,44 @@ int main(int argc, char **argv)
                         printf("%s cancelled %s\n", T(t), id);
                     }
                 } else {
-                    running++;
+                    open++;
                     nob_da_append(&busy, strdup(pkg));
                     if (strstr(prompt, "[code]")) code = true;
+                    char *decision = Field(rows[i].rest, "approval");
+                    Worker *w = FindWorker(id);
+                    if (strcmp(state, "approval") == 0) {
+                        // waits for the developer, like a question: holds nothing back but its package
+                        if (Answered(id, "stub-approve")) {
+                            if (Queue(true, "approve", id, NULL, NULL) == 0) printf("%s approved %s\n", T(t), id);
+                        } else if (Answered(id, "stub-deny") && Queue(true, "deny", id, NULL, NULL) == 0) {
+                            printf("%s denied %s\n", T(t), id);
+                            StartTurn(id, pkg, prompt, WORK_DENIED, work);
+                            running++;
+                        }
+                    } else if (strcmp(decision, "approved") == 0) {
+                        code = true;
+                        if (w) running++;
+                        else if (waiting++ == 0) approved = i;
+                    } else if (strstr(prompt, "[needs-code]") && strcmp(decision, "none") == 0 && w && !Alive(w->pid)) {
+                        // its worker has ended without a result: it replied NEEDS-CODE
+                        ForgetWorker(id);
+                        if (Queue(true, "set", id, "approval", NULL) == 0) printf("%s approval %s (needs a code change)\n", T(t), id);
+                    } else {
+                        running++;
+                    }
+                    free(decision);
                 }
             }
             free(state);
+            free(pkg);
+        }
+
+        // The approved code request goes on once every other open bundle only waits for the same
+        if (approved < count && open == waiting) {
+            char *pkg = Field(rows[approved].rest, "package");
+            printf("%s resume %s [code]\n", T(t), rows[approved].id);
+            StartTurn(rows[approved].id, pkg, approved < promptCount ? prompts[approved] : "", WORK_APPROVED, work);
+            running++;
             free(pkg);
         }
 
@@ -389,7 +455,7 @@ int main(int argc, char **argv)
                     }
                 } else if (code) {
                     stop = true;  // a code request runs or waits: nothing newer starts
-                } else if (isCode && running > 0) {
+                } else if (isCode && open > 0) {
                     code = true;
                     printf("%s wait %s (code request: waits until it is alone)\n", T(t), id);
                     stop = true;
@@ -397,13 +463,11 @@ int main(int argc, char **argv)
                     // same package is claimed (or an older one waits): the next one
                 } else if (running >= MAX_RUNNING) {
                     stop = true;
-                } else if (Queue(true, "claim", id, NULL, NULL) == 0) {
+                } else if (Queue(true, "claim", id, isCode ? "code" : NULL, NULL) == 0) {
                     printf("%s start %s %s%s\n", T(t), id, pkg, isCode ? " [code]" : "");
-                    pid_t pid = StartWorker(id, pkg, strstr(prompt, "[edit]") != NULL, work);
-                    if (pid > 0) nob_da_append(&gChildren, pid);
-                    ForgetWorker(id);
-                    nob_da_append(&gWorkers, ((Worker){strdup(id), pid}));
+                    StartTurn(id, pkg, prompt, strstr(prompt, "[needs-code]") ? WORK_ASK : WORK_EDIT, work);
                     running++;
+                    open++;
                     nob_da_append(&busy, strdup(pkg));
                     if (isCode) code = true;
                 }

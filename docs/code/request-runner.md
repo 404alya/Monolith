@@ -1,6 +1,6 @@
 # `tools/request-runner.c`: the request queue without a coordinator session
 
-`build/tools/request-runner <requests folder>` runs the request queue for every AI program but Claude Code ([ai-programs.md](../ai-programs.md)). It sits in the coordinator's terminal, under the same lock, and does what the coordinator session does for Claude: it applies the scheduling rules of the `coordinator` skill (§4), starts one session of the AI program per request, shows questions, and changes state only through [`request-queue`](request-queue.md). Because the rules are fixed, no model is needed for them. Built by `./build.sh --tools request-runner`.
+`build/tools/request-runner <requests folder>` runs the request queue for every AI program but Claude Code ([ai-programs.md](../ai-programs.md)). It sits in the coordinator's terminal, under the same lock, and does what the coordinator session does for Claude: it applies the scheduling rules of the `coordinator` skill (§4), starts one session of the AI program per request, shows questions and code changes that wait for approval, and changes state only through [`request-queue`](request-queue.md). Because the rules are fixed, no model is needed for them. Built by `./build.sh --tools request-runner`.
 
 ## What it needs
 
@@ -24,10 +24,12 @@ Each request has a number, in the order the runner saw them (not the editor's nu
 | `stop` | start nothing new; the runner ends when the claimed requests have. On hold it waits only for sessions that still run; the next runner takes up the rest |
 | `cancel <n>` | cancels a request, as CTRL+K in the editor does |
 | `answer <n> <text>` | answers a question. With one open question, any line that isn't a command is its answer |
+| `approve <n>` | lets a request change the code; it goes on once it runs alone |
+| `deny <n> [text]` | it goes on without the code change; the text reaches the session |
 
-Text from questions, results and errors is data: control characters are removed before it is printed. When stdin isn't a terminal and ends, the runner goes on without it.
+A bare `yes` approves nothing: an approval always names its request. Text from questions, `needs-code.md`, results and errors is data: control characters are removed before it is printed. When stdin isn't a terminal and ends, the runner goes on without it.
 
-**Desktop notes.** The sessions have no terminal, so the runner says when the developer is needed: `notify-send "monolith" "<text>"` when a question waits, when nothing new starts because of an error (login, usage limit, no connection, no model), and when Codex doesn't run the guard. The text is fixed, plus at most the bundle's slug. `MONOLITH_NOTIFY` names another program; empty turns the notes off. A missing program is ignored, one that hangs is ended after 5 seconds, and the runner never waits for it.
+**Desktop notes.** The sessions have no terminal, so the runner says when the developer is needed: `notify-send "monolith" "<text>"` when a question or a code change waits, when nothing new starts because of an error (login, usage limit, no connection, no model), and when Codex doesn't run the guard. The text is fixed, plus at most the bundle's slug. `MONOLITH_NOTIFY` names another program; empty turns the notes off. A missing program is ignored, one that hangs is ended after 5 seconds, and the runner never waits for it.
 
 ## One request
 
@@ -39,7 +41,7 @@ Text from questions, results and errors is data: control characters are removed 
 |---|---|
 | `DONE`, `FAILED`, or anything outside the rules | by `result.md`: there, the checks below and then `done`; missing, `failed` |
 | `QUESTION` (with a `question.md`) | state `question`, line 1 on the terminal; the answer goes to the resumed session through stdin |
-| `NEEDS-CODE` | stays claimed; nothing new starts; resumed once no other request is open |
+| `NEEDS-CODE` | state `approval`, line 1 of `needs-code.md` on the terminal (without the file, the reply becomes it); newer requests go on ([request-queue.md §5b](../request-queue.md#5b-code-changes-need-the-developers-approval)). `approve`: `claimed`, nothing new starts, resumed with code allowed once no other request is open (other approved ones that wait don't count; the oldest goes first). `deny`: resumed at once, told to change no code; its result is checked as any map request's, without a build. `NEEDS-CODE` again after that: by `result.md`, else `failed` |
 | the program ends with an error | `failed`, with the program's own message on line 1 (the error it reported, else the last line of its stderr) |
 
 **The hold.** An error that the next request would run into as well also holds the queue: nothing new starts until `resume`, and the terminal says what to do. These are a login error, a usage limit, a server that can't be reached, and no model at all (OpenCode without `MONOLITH_MODEL*` and without one in its own configuration). A wrong model *name* doesn't hold, since it may be one tier's only; line 1 then says to check `MONOLITH_MODEL*`.
@@ -48,7 +50,7 @@ Text from questions, results and errors is data: control characters are removed 
 
 | Changed | Check |
 |---|---|
-| code, by a request that runs alone | `./build.sh` ends without an error and without `warning:`. The changed sources under `src/`, `runtime/` and `submodules/r3d/` get a new time first, so they are compiled again: the session has usually built them already, and the compiler warns only about what it compiles |
+| code, by an approved request (it runs alone) | `./build.sh` ends without an error and without `warning:`. The changed sources under `src/`, `runtime/` and `submodules/r3d/` get a new time first, so they are compiled again: the session has usually built them already, and the compiler warns only about what it compiles |
 | the map, or the code | the map loads (`--dump-scene`), then `check_zfight.py <after> --before <before>` finds no new pair |
 
 A fault: the session is resumed **once** with the check's output. A second one: `failed`, the output in `result.md`, the change stays (a map change is committed as for every failed request; a code change is taken back with `git apply -R` and the bundle's `code.patch`). A check that can't run (`check_zfight.py` exit 2, no `python3`, no dump from before) is noted in `result.md` and doesn't fail the request. A check that takes longer than 10 minutes counts as one that can't run, except the build, where it is a fault. Code that changed under a request that does *not* run alone is the developer's own work: only noted, since a build there would disturb the other requests.
@@ -68,7 +70,7 @@ Codex skips a hook that isn't trusted, without a word. Before every turn the run
 
 ## When the queue can't write
 
-Every change of state is checked on disk and tried twice. If the end of a request can't be written, the terminal says so and the request stays open, with its package taken; the runner tries again every 30 seconds and on `resume`. If only `question` or `claimed` can't be written, it says so and goes on.
+Every change of state is checked on disk and tried twice. If the end of a request can't be written, the terminal says so and the request stays open, with its package taken; the runner tries again every 30 seconds and on `resume`. If only `question`, `approval` or the `claimed` after an answer can't be written, it says so and goes on. An approval or denial that can't be recorded doesn't count: the request still waits, and the terminal says to type it again.
 
 ## When the runner ends
 

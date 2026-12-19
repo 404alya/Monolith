@@ -64,7 +64,7 @@ The repository carries everything Claude Code needs: `AGENTS.md` (guard rails an
 
 ### Troubleshooting
 
-The first request opens one terminal, the **coordinator**, which works through every request you send and hands each to a helper agent; you answer its questions there. If `claude` is missing, the HUD says `coordinator: not started: claude not found …` (without `gio`: `coordinator: not started: gio not found …`) and your requests stay queued until it can start. On i3 / sway the terminal moves to workspace 10 (`MONOLITH_WORKSPACE`).
+The first request opens one terminal, the **coordinator**, which works through every request you send and hands each to a helper agent; you answer its questions there, and approve or refuse a change to monolith's own code. If `claude` is missing, the HUD says `coordinator: not started: claude not found …` (without `gio`: `coordinator: not started: gio not found …`) and your requests stay queued until it can start. On i3 / sway the terminal moves to workspace 10 (`MONOLITH_WORKSPACE`).
 
 ### Permissions
 
