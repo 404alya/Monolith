@@ -201,6 +201,8 @@ typedef struct {
     Vector3 direction;                  // as written; the light gets it normalized
     Color color;
     float energy, specular, fogEnergy, range, softness, depthBias, slopeBias;
+    float normalOffset;                 // m: the ambient pass looks the sun shadow up this far out along the
+                                        //   surface normal (R3D patch 54); 0 = at the surface, as R3D does
     int shadowSize;
     int shadowCascades;                 // 1..4, an R3D init hint like shadowSize
     int fileShadowSize;                 // shadow.size as the map gives it (before any override)
@@ -230,6 +232,12 @@ typedef struct {
     bool homeSet, fogRegionSet;
     Vector3 home;
     BoundingBox fogRegion;
+    // `skyLight.*`: the sky-visibility volume (R3D patch 52) that dims the ambient light where little
+    // sky is seen. voxel in m, floor = the ambient left with no sky, full = the visibility that keeps
+    // all of it; the region (when set) bounds the volume
+    bool skyLightEnabled, skyLightRegionSet;
+    float skyLightVoxel, skyLightFloor, skyLightFull;
+    BoundingBox skyLightRegion;
 } EnvDef;
 
 // A loaded texture. premul: a paint atlas, uploaded with its colour premultiplied by its alpha (in
@@ -973,6 +981,8 @@ struct MS_Private {
     Matrix sunFarViewProj;
     unsigned int fogCacheVersion;               // scene version the fog volume was baked for, 0 = none
     unsigned int aoVersion;                     // scene version the occlusion volume was baked for, 0 = none
+    unsigned int skyVersion;                    // scene version the sky-visibility volume was baked for, 0 = none
+    bool skyLoaded;                             //   R3D holds one (R3D_ClearSkyVisibility to drop it)
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
     unsigned int frameVersion;                  // scene version MS_PushLights last saw
@@ -1513,6 +1523,7 @@ static const KeyDef DEF_KEYS[] = {
     KD("sun.softness", T_F, sun.softness),
     KD("sun.depthBias", T_F, sun.depthBias),
     KD("sun.slopeBias", T_F, sun.slopeBias),
+    KD("sun.normalOffset", T_F, sun.normalOffset),
     KD("shadow.size", T_I, sun.shadowSize),
     KD("shadow.cascades", T_I, sun.shadowCascades),
     KD("bloom.offExposure", T_F, bloomOffExposure),
@@ -1523,6 +1534,11 @@ static const KeyDef DEF_KEYS[] = {
     KD("fogCache.region", T_BOX, fogRegion),
     KD("paint.grid", T_F, paintGrid),
     KD("paint.runtime", T_I, paintRuntime),
+    KD("skyLight.enabled", T_B, skyLightEnabled),
+    KD("skyLight.voxel", T_F, skyLightVoxel),
+    KD("skyLight.floor", T_F, skyLightFloor),
+    KD("skyLight.full", T_F, skyLightFull),
+    KD("skyLight.region", T_BOX, skyLightRegion),
 };
 
 // R3D_ProceduralSky fields, as sky.<name> and ambientSky.<name>
@@ -1676,6 +1692,10 @@ static void BuiltinEnvironment(EnvDef *e)
     // x1.19 keeps the mean brightness (matched over the monolith map's 26 verification shots)
     e->bloomOffExposure = 1.19f;
     e->paintRuntime = 1;
+    // The sky-visibility volume: off (the ambient light the same everywhere, as R3D draws it)
+    e->skyLightVoxel = 1.0f;
+    e->skyLightFloor = 0.1f;
+    e->skyLightFull = 0.5f;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -1771,10 +1791,12 @@ static const EnvRange ENV_RANGES[] = {
     { "tonemap.exposure", 0, 1e6f, false }, { "tonemap.white", 0, 1e6f, true },
     { "background.energy", 0, 1e6f, false }, { "ambient.energy", 0, 1e6f, false },
     { "sun.energy", 0, 1e6f, false }, { "sun.fogEnergy", 0, 1e6f, false }, { "sun.softness", 0, 1e6f, false },
+    { "sun.normalOffset", 0, 2, false },
     { "bloom.offExposure", 0, 100, true },
     { "volumetricFog.fadeStart", 0, 10000, false }, { "volumetricFog.fadeEnd", 0, 10000, false },
     { "volumetricFog.fadeNear", 0, 10000, false },
     { "paint.grid", 0, 1024, false },
+    { "skyLight.voxel", 0.25f, 2, false }, { "skyLight.floor", 0, 1, false }, { "skyLight.full", 0, 1, true },
 };
 
 #ifdef MONOLITH_EDITOR
@@ -3667,6 +3689,7 @@ static void EnvMarkSet(EnvDef *e, const char *key, int sky, bool amb)
 {
     if (strcmp(key, "shadow.home") == 0) e->homeSet = true;
     if (strcmp(key, "fogCache.region") == 0) e->fogRegionSet = true;
+    if (strcmp(key, "skyLight.region") == 0) e->skyLightRegionSet = true;
     if (sky >= 0 && amb) e->ambientSet |= 1u << sky;
     if (sky >= 0 && !amb && strcmp(SKY_KEYS[sky].key, "sunDirection") == 0) e->skySunDirSet = true;
 }
@@ -5005,6 +5028,7 @@ static bool ParseEnv(Parser *P, Token *tok, int n)
         if (!ParseValue(P, DEF_KEYS[i].type, &tok[2], n - 2, dst)) return false;
         if (strcmp(key, "shadow.home") == 0) e->homeSet = true;
         if (strcmp(key, "fogCache.region") == 0) e->fogRegionSet = true;
+        if (strcmp(key, "skyLight.region") == 0) e->skyLightRegionSet = true;
         return CheckEnvValue(key, DEF_KEYS[i].type, dst, P->path, P->line);
     }
     bool amb = strncmp(key, "ambientSky.", 11) == 0;
@@ -9068,6 +9092,7 @@ static void CmPutEnvironment(CmWriter *W, const EnvDef *e)
         const char *k = DEF_KEYS[i].key;
         if ((strcmp(k, "shadow.home") == 0 && !e->homeSet) ||
             (strcmp(k, "fogCache.region") == 0 && !e->fogRegionSet) ||
+            (strcmp(k, "skyLight.region") == 0 && !e->skyLightRegionSet) ||
             (DEF_KEYS[i].type == T_PATH && !((const char *)e + DEF_KEYS[i].off)[0]))
             continue;       // optional and not set by the map (the reader keeps the built-in value)
         CmPutEnv(W, k, DEF_KEYS[i].type, (const char *)e + DEF_KEYS[i].off);
@@ -9867,6 +9892,507 @@ static bool BakeOcclusionVolume(MS_Private *p, const SceneData *d, float voxel, 
     p->aoRegion = region;
     p->aoVoxel = voxel;
     p->aoIntensity = intensity;
+    return true;
+}
+
+// Sky-visibility volume (env skyLight.*, R3D patch 52): how much sky each voxel sees, which the ambient
+// pass multiplies the ambient light (the sky's IBL) by, so a room no sky reaches is dark however bright
+// the sky is outside. R3D's ambient light is the same everywhere; SSAO, SSIL and the occlusion volume
+// above only darken within a few metres. Two passes over the voxels near a surface (the only ones the
+// ambient pass reads: one voxel out along the normal, trilinear), each ray tested against the boxes
+// through the colliders' BVH (models and shapes are not in it, like the occlusion volume):
+//   1. up: the share of SKY_UP_RAYS cosine-weighted rays into the upper hemisphere that hit no box
+//      within SKY_RAY_LENGTH (the sky seen directly);
+//   2. out: the mean over SKY_ALL_RAYS rays in every direction of 1 for a ray that hits nothing, else
+//      the hit surface's `up` (one bounce: a wall or a floor that sees the sky passes it on), so an
+//      outdoor street is ~1, a room with a window a fraction, a corridor deep inside a block 0.
+// Voxels inside a box take the darkest of their free neighbours (for the trilinear filter); voxels farther
+// than SKY_BAND voxels from every box are open (255). A third pass (SkyEdges) records per voxel where the
+// boxes cut the segments to its +x, +y, +z neighbours' centres, so the ambient pass (R3D patch 53) leaves
+// out of its read the voxels a wall separates from the point it reads. The rays of each voxel are turned about the
+// vertical by a hash of its index (noise instead of banding); threads take z slices, and every voxel's
+// value depends only on the boxes, so the bytes are the same however many threads run.
+#define SKY_VOLUME_BUDGET   (32.0 * 1024.0 * 1024.0)
+#define SKY_UP_RAYS         16
+#define SKY_ALL_RAYS        32
+#define SKY_RAY_LENGTH      80.0f       // pass 1: farther than this is sky
+#define SKY_BOUNCE_LENGTH   40.0f       // pass 2: farther than this counts as open
+#define SKY_OPEN            153         // pass 1 at least this (0.6): pass 2 keeps it (outdoors)
+#define SKY_BAND            2.0f        // voxels: those within this many voxels of a box are computed
+#define SKY_THREADS         16          // at most (with the calling thread)
+#define SKY_GRID_MARGIN     8.0f        // m: boxes this far outside the volume still block its rays
+#define SKY_GRID_CELLS      (8.0 * 1024.0 * 1024.0)   // at most (cells grow past 2 voxels to stay under)
+
+// The boxes by cell of a uniform grid over the volume (+ SKY_GRID_MARGIN): cell c holds
+// boxes[start[c] .. start[c + 1]), the boxes whose bounds overlap it (turned ones by their AABB)
+typedef struct {
+    float gmin[3], cell;
+    int gdim[3];
+    uint32_t *start;
+    int *boxes;
+} SkyGrid;
+
+typedef struct {
+    const SceneData *d;
+    const float *dist;                      // signed distance from each voxel centre to the boxes (AoSplat)
+    unsigned char *up, *out;                // pass 1 / pass 2 results (up: solid voxels already filled)
+    uint16_t *edge;                         // pass 3: where boxes cut the segments to the +x, +y, +z
+                                            //   neighbours' centres (SkyEdges)
+    float rmin[3], voxel, band;
+    int dim[3], pass;
+    SkyGrid grid;
+    Vector3 upDir[SKY_UP_RAYS], allDir[SKY_ALL_RAYS];
+    atomic_int next;                        // the next z slice to take
+} SkyJob;
+
+// The grid's cell range [lo, hi] of bounds b, false when it misses the grid
+static bool SkyGridRange(const SkyGrid *g, const BoundingBox *b, int lo[3], int hi[3])
+{
+    const float *mn = (const float *)&b->min, *mx = (const float *)&b->max;
+    for (int a = 0; a < 3; a++) {
+        lo[a] = CellKey((mn[a] - g->gmin[a]) / g->cell);
+        hi[a] = CellKey((mx[a] - g->gmin[a]) / g->cell);
+        if (lo[a] < 0) lo[a] = 0;
+        if (hi[a] > g->gdim[a] - 1) hi[a] = g->gdim[a] - 1;
+        if (lo[a] > hi[a]) return false;
+    }
+    return true;
+}
+
+// Builds the grid of d's boxes over region (grown by SKY_GRID_MARGIN; cells of about 2 voxels, at most
+// SKY_GRID_CELLS of them). False when out of memory
+static bool SkyGridBuild(SkyGrid *g, const SceneData *d, BoundingBox region, float voxel)
+{
+    memset(g, 0, sizeof(*g));
+    Vector3 lo = Vector3SubtractValue(region.min, SKY_GRID_MARGIN), hi = Vector3AddValue(region.max, SKY_GRID_MARGIN);
+    Vector3 size = Vector3Subtract(hi, lo);
+    g->cell = fmaxf(2.0f * voxel, (float)cbrt((double)size.x * size.y * size.z / SKY_GRID_CELLS));
+    memcpy(g->gmin, &lo, sizeof(g->gmin));
+    size_t cells = 1;
+    for (int a = 0; a < 3; a++) {
+        g->gdim[a] = (int)ceilf(((const float *)&size)[a] / g->cell);
+        if (g->gdim[a] < 1) g->gdim[a] = 1;
+        cells *= (size_t)g->gdim[a];
+    }
+    g->start = calloc(cells + 1, sizeof(uint32_t));
+    if (!g->start) return false;
+    // counts (in start[c + 1]), their running sums (start[c]: where cell c begins), then the boxes
+    size_t total = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int b = 0; b < d->boxCount; b++) {
+            if ((d->boxOut && d->boxOut[b]) || Gone(d->boxGone, b)) continue;
+            int l[3], h[3];
+            if (!SkyGridRange(g, &d->boxes[b], l, h)) continue;
+            for (int z = l[2]; z <= h[2]; z++)
+                for (int y = l[1]; y <= h[1]; y++)
+                    for (int x = l[0]; x <= h[0]; x++) {
+                        size_t c = ((size_t)z * g->gdim[1] + y) * g->gdim[0] + x;
+                        if (pass == 0) g->start[c + 1]++;
+                        else g->boxes[g->start[c]++] = b;
+                    }
+        }
+        if (pass == 0) {
+            for (size_t c = 0; c < cells; c++) g->start[c + 1] += g->start[c];
+            total = g->start[cells];
+            g->boxes = malloc(sizeof(int) * (total ? total : 1));
+            if (!g->boxes) { free(g->start); g->start = NULL; return false; }
+        }
+    }
+    // start[c] was the write cursor of cell c, so it ends at cell c's end: shift right by one cell
+    for (size_t c = cells; c > 0; c--) g->start[c] = g->start[c - 1];
+    g->start[0] = 0;
+    return true;
+}
+
+static void SkyGridFree(SkyGrid *g)
+{
+    free(g->start);
+    free(g->boxes);
+    memset(g, 0, sizeof(*g));
+}
+
+// Where the ray o + t dir (any t >= 0) hits box i first (t >= 0; a box the origin is inside doesn't
+// count), or INFINITY
+static inline float SkyRayBox(const SceneData *d, int i, const float O[3], const float inv[3], Vector3 o, Vector3 dir)
+{
+    const float *bmn = (const float *)&d->boxes[i].min, *bmx = (const float *)&d->boxes[i].max;
+    const float *RO = O, *RI = inv;
+    float lo[3], hi[3], to[3], ti[3];
+    const MS_TurnedBox *T = TurnedOf(d, i);
+    if (T) {
+        // the same slab test in the box's own frame
+        Vector3 rel = Vector3Subtract(o, T->center);
+        for (int a = 0; a < 3; a++) {
+            float dd = Vector3DotProduct(dir, T->axis[a]);
+            to[a] = Vector3DotProduct(rel, T->axis[a]);
+            ti[a] = fabsf(dd) > 1e-12f ? 1.0f / dd : (dd < 0.0f ? -1e12f : 1e12f);
+            hi[a] = ((const float *)&T->size)[a] * 0.5f;
+            lo[a] = -hi[a];
+        }
+        bmn = lo;
+        bmx = hi;
+        RO = to;
+        RI = ti;
+    }
+    float b0 = -INFINITY, b1 = INFINITY;
+    for (int a = 0; a < 3; a++) {
+        float a1 = (bmn[a] - RO[a]) * RI[a], a2 = (bmx[a] - RO[a]) * RI[a];
+        if (a1 > a2) { float t = a1; a1 = a2; a2 = t; }
+        b0 = fmaxf(b0, a1);
+        b1 = fminf(b1, a2);
+    }
+    return b0 > b1 || b0 < 0.0f ? INFINITY : b0;
+}
+
+// The nearest box hit along o + t * dir with 0 <= t <= maxT, walking the grid's cells along the ray
+// (3-D DDA) from o, which lies in the grid; INFINITY when none (also when the ray leaves the grid).
+// any: the first hit found is enough (pass 1)
+static float SkyRay(const SkyJob *J, Vector3 o, Vector3 dir, float maxT, bool any)
+{
+    const SkyGrid *g = &J->grid;
+    const float O[3] = { o.x, o.y, o.z }, D[3] = { dir.x, dir.y, dir.z };
+    float inv[3], tMax[3], tDelta[3];
+    int cell[3], step[3];
+    for (int a = 0; a < 3; a++) {
+        inv[a] = fabsf(D[a]) > 1e-12f ? 1.0f / D[a] : (D[a] < 0.0f ? -1e12f : 1e12f);
+        float f = (O[a] - g->gmin[a]) / g->cell;
+        cell[a] = (int)floorf(f);
+        if (cell[a] < 0 || cell[a] >= g->gdim[a]) return INFINITY;
+        step[a] = D[a] >= 0.0f ? 1 : -1;
+        float edge = g->gmin[a] + (float)(cell[a] + (step[a] > 0)) * g->cell;
+        tMax[a] = (edge - O[a]) * inv[a];
+        tDelta[a] = g->cell * fabsf(inv[a]);
+    }
+    float best = INFINITY;
+    for (;;) {
+        size_t c = ((size_t)cell[2] * g->gdim[1] + cell[1]) * g->gdim[0] + cell[0];
+        for (uint32_t k = g->start[c]; k < g->start[c + 1]; k++) {
+            float t = SkyRayBox(J->d, g->boxes[k], O, inv, o, dir);
+            if (t < best) best = t;
+        }
+        int a = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
+        float tExit = tMax[a];
+        if (best <= maxT && (any || best <= tExit)) return best;
+        if (tExit > maxT) return INFINITY;
+        cell[a] += step[a];
+        if (cell[a] < 0 || cell[a] >= g->gdim[a]) return INFINITY;
+        tMax[a] += tDelta[a];
+    }
+}
+
+// The voxel holding world point q, or -1 outside the volume
+static long SkyVoxelAt(const SkyJob *J, Vector3 q)
+{
+    const float Q[3] = { q.x, q.y, q.z };
+    long idx = 0, stride = 1;
+    for (int a = 0; a < 3; a++) {
+        float f = floorf((Q[a] - J->rmin[a]) / J->voxel);
+        if (!(f >= 0.0f) || f >= (float)J->dim[a]) return -1;
+        idx += (long)f * stride;
+        stride *= J->dim[a];
+    }
+    return idx;
+}
+
+// Voxel (x, y, z) of the job's pass (only for voxels near a box, outside every box)
+static unsigned char SkyVoxel(const SkyJob *J, int x, int y, int z, size_t idx)
+{
+    Vector3 c = { J->rmin[0] + ((float)x + 0.5f) * J->voxel, J->rmin[1] + ((float)y + 0.5f) * J->voxel,
+                  J->rmin[2] + ((float)z + 0.5f) * J->voxel };
+    // this voxel's turn of the ray sets about the vertical (a hash of its index)
+    uint32_t h = (uint32_t)idx * 2654435761u;
+    h ^= h >> 15;
+    float ang = (float)(h & 0xffff) * (2.0f * PI / 65536.0f), cs = cosf(ang), sn = sinf(ang);
+    if (J->pass == 1) {
+        int open = 0;
+        for (int r = 0; r < SKY_UP_RAYS; r++) {
+            Vector3 v = J->upDir[r], dir = { v.x * cs - v.z * sn, v.y, v.x * sn + v.z * cs };
+            if (SkyRay(J, c, dir, SKY_RAY_LENGTH, true) == INFINITY) open++;
+        }
+        return (unsigned char)((open * 255 + SKY_UP_RAYS / 2) / SKY_UP_RAYS);
+    }
+    int sum = 0;
+    for (int r = 0; r < SKY_ALL_RAYS; r++) {
+        Vector3 v = J->allDir[r], dir = { v.x * cs - v.z * sn, v.y, v.x * sn + v.z * cs };
+        float t = SkyRay(J, c, dir, SKY_BOUNCE_LENGTH, false);
+        if (t == INFINITY) { sum += 255; continue; }
+        // the surface's own sky: the voxel half a voxel back from the hit, on the ray's side
+        long q = SkyVoxelAt(J, Vector3Add(c, Vector3Scale(dir, fmaxf(t - 0.5f * J->voxel, 0.0f))));
+        sum += q < 0 ? 255 : J->up[q];
+    }
+    return (unsigned char)((sum + SKY_ALL_RAYS / 2) / SKY_ALL_RAYS);
+}
+
+// The part [*t0, *t1] (in units of the segment, within [0, 1]) of the segment o + t * dir, t in [0, 1],
+// that lies inside box i; false when none, or none of positive length (a segment that only runs along
+// a face, or touches one, is not cut: a floor whose top is level with a row of voxel centres doesn't
+// cut the segments between them)
+static bool SkySegmentBox(const SceneData *d, int i, Vector3 o, Vector3 dir, float *t0, float *t1)
+{
+    const float *bmn = (const float *)&d->boxes[i].min, *bmx = (const float *)&d->boxes[i].max;
+    float O[3] = { o.x, o.y, o.z }, D[3] = { dir.x, dir.y, dir.z }, lo[3], hi[3];
+    const MS_TurnedBox *T = TurnedOf(d, i);
+    if (T) {
+        Vector3 rel = Vector3Subtract(o, T->center);
+        for (int a = 0; a < 3; a++) {
+            O[a] = Vector3DotProduct(rel, T->axis[a]);
+            D[a] = Vector3DotProduct(dir, T->axis[a]);
+            hi[a] = ((const float *)&T->size)[a] * 0.5f;
+            lo[a] = -hi[a];
+        }
+        bmn = lo;
+        bmx = hi;
+    }
+    float b0 = 0.0f, b1 = 1.0f;
+    for (int a = 0; a < 3; a++) {
+        if (fabsf(D[a]) < 1e-9f) {
+            if (!(O[a] > bmn[a] && O[a] < bmx[a])) return false;   // parallel: strictly inside, or not cut
+            continue;
+        }
+        float a1 = (bmn[a] - O[a]) / D[a], a2 = (bmx[a] - O[a]) / D[a];
+        if (a1 > a2) { float t = a1; a1 = a2; a2 = t; }
+        b0 = fmaxf(b0, a1);
+        b1 = fminf(b1, a2);
+    }
+    if (!(b1 - b0 > 1e-5f)) return false;
+    *t0 = b0;
+    *t1 = b1;
+    return true;
+}
+
+// Voxel (x, y, z)'s edge word (pass 3): per axis a (5 bits at 5 * a) where the boxes cut the segment from
+// its centre to the centre of its +a neighbour: 0 = not cut, else k = 1 + floor(31 * m) (at most 31),
+// m the middle of the cut part (from the first entry to the last exit). The ambient pass leaves out of
+// its trilinear read the voxels a box separates from the point it reads (R3D patch 53), so a wall or a
+// ceiling thinner than a voxel that lies between two rows of voxel centres doesn't blend the other
+// side's sky into the room (no voxel centre is inside it, so SkyFillSolid can't help there)
+static uint16_t SkyEdges(const SkyJob *J, int x, int y, int z)
+{
+    const int at[3] = { x, y, z };
+    const float c[3] = { J->rmin[0] + ((float)x + 0.5f) * J->voxel, J->rmin[1] + ((float)y + 0.5f) * J->voxel,
+                         J->rmin[2] + ((float)z + 0.5f) * J->voxel };
+    const SkyGrid *g = &J->grid;
+    uint16_t word = 0;
+    for (int a = 0; a < 3; a++) {
+        if (at[a] + 1 >= J->dim[a]) continue;
+        float e[3] = { c[0], c[1], c[2] };
+        e[a] += J->voxel;
+        BoundingBox seg = { { c[0], c[1], c[2] }, { e[0], e[1], e[2] } };
+        int lo[3], hi[3];
+        if (!SkyGridRange(g, &seg, lo, hi)) continue;
+        Vector3 o = { c[0], c[1], c[2] }, dir = { 0 };
+        ((float *)&dir)[a] = J->voxel;
+        float first = INFINITY, last = -INFINITY;
+        for (int cz = lo[2]; cz <= hi[2]; cz++)
+            for (int cy = lo[1]; cy <= hi[1]; cy++)
+                for (int cx = lo[0]; cx <= hi[0]; cx++) {
+                    size_t cell = ((size_t)cz * g->gdim[1] + cy) * g->gdim[0] + cx;
+                    for (uint32_t k = g->start[cell]; k < g->start[cell + 1]; k++) {
+                        float t0, t1;
+                        if (!SkySegmentBox(J->d, g->boxes[k], o, dir, &t0, &t1)) continue;
+                        first = fminf(first, t0);
+                        last = fmaxf(last, t1);
+                    }
+                }
+        if (first > last) continue;
+        int q = 1 + (int)(31.0f * 0.5f * (first + last));
+        word |= (uint16_t)((q > 31 ? 31 : q) << (5 * a));
+    }
+    return word;
+}
+
+// Takes z slices until none is left: each voxel near a box and outside every box gets its value
+// (pass 3: each voxel within a voxel of a box, inside or out, its edge word)
+static void SkyWork(SkyJob *J)
+{
+    unsigned char *dst = J->pass == 1 ? J->up : J->out;
+    for (;;) {
+        int z = atomic_fetch_add(&J->next, 1);
+        if (z >= J->dim[2]) return;
+        if (J->pass == 3) {
+            for (int y = 0; y < J->dim[1]; y++)
+                for (int x = 0; x < J->dim[0]; x++) {
+                    size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
+                    // (a box that cuts a segment of length voxel from the centre is within voxel of it)
+                    J->edge[idx] = J->dist[idx] <= J->voxel * 1.001f ? SkyEdges(J, x, y, z) : 0;
+                }
+            continue;
+        }
+        for (int y = 0; y < J->dim[1]; y++)
+            for (int x = 0; x < J->dim[0]; x++) {
+                size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
+                float e = J->dist[idx];
+                if (e <= 0.0f) continue;                    // inside a box: filled afterwards
+                if (e > J->band) dst[idx] = 255;
+                else if (J->pass == 2 && J->up[idx] >= SKY_OPEN) dst[idx] = J->up[idx];   // (open: the bounce
+                                                                                       //  changes little)
+                else dst[idx] = SkyVoxel(J, x, y, z, idx);
+            }
+    }
+}
+
+static void *SkyThread(void *arg)
+{
+    SkyWork(arg);
+    return NULL;
+}
+
+// One pass over the volume on up to SKY_THREADS threads
+static void SkyPass(SkyJob *J, int pass)
+{
+    J->pass = pass;
+    atomic_store(&J->next, 0);
+    pthread_t thread[SKY_THREADS - 1];
+    int threads = 0;
+    while (threads < SKY_THREADS - 1 && J->dim[2] > (threads + 1) * 2 && pthread_create(&thread[threads], NULL, SkyThread, J) == 0)
+        threads++;
+    SkyWork(J);
+    for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
+}
+
+// The voxels inside a box (dist <= 0) of g: the darkest of their free face neighbours (0 without any), so
+// the trilinear filter at a surface blends only values of free space. The darkest, not the mean: a wall
+// thinner than a voxel is one solid voxel between the open street and a closed room, and the mean put
+// half the street's sky into it, which the room's ceiling and floor beside the wall read (a lit strip
+// along every edge) and pass 2 bounced into the room. The darker side is the one that reads it most
+// (outdoors anything from skyLight.full up keeps all the ambient light, so the blend barely shows there).
+// Second step (2026-12-20): a solid voxel that has free neighbours takes the darkest of its solid
+// neighbours that have some too. A wall corner (the voxel where two thin walls meet, its free face
+// neighbours all on the street side) was the one voxel left with the street's sky, and the ceiling of
+// the room beside the corner read it as a lit patch (the voxels deep inside a mass have none, so a
+// thick block doesn't darken its faces).
+// scratch: a copy of g's size
+static void SkyFillSolid(const SkyJob *J, unsigned char *g, unsigned char *scratch)
+{
+    size_t count = (size_t)J->dim[0] * J->dim[1] * J->dim[2];
+    unsigned char *has = calloc(count, 1);     // solid voxels with a free face neighbour (NULL: skip the second step)
+    memcpy(scratch, g, count);
+    const long step[3] = { 1, J->dim[0], (long)J->dim[0] * J->dim[1] };
+    for (int z = 0; z < J->dim[2]; z++)
+        for (int y = 0; y < J->dim[1]; y++)
+            for (int x = 0; x < J->dim[0]; x++) {
+                size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
+                if (J->dist[idx] > 0.0f) continue;
+                const int at[3] = { x, y, z };
+                int darkest = 255, n = 0;
+                for (int a = 0; a < 3; a++)
+                    for (int s = -1; s <= 1; s += 2) {
+                        int c = at[a] + s;
+                        if (c < 0 || c >= J->dim[a]) continue;
+                        size_t q = (size_t)((long)idx + s * step[a]);
+                        if (J->dist[q] <= 0.0f) continue;
+                        if (scratch[q] < darkest) darkest = scratch[q];
+                        n++;
+                    }
+                g[idx] = (unsigned char)(n ? darkest : 0);
+                if (has && n) has[idx] = 1;
+            }
+    if (!has) return;
+    memcpy(scratch, g, count);
+    for (int z = 0; z < J->dim[2]; z++)
+        for (int y = 0; y < J->dim[1]; y++)
+            for (int x = 0; x < J->dim[0]; x++) {
+                size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
+                if (!has[idx]) continue;
+                const int at[3] = { x, y, z };
+                for (int a = 0; a < 3; a++)
+                    for (int s = -1; s <= 1; s += 2) {
+                        int c = at[a] + s;
+                        if (c < 0 || c >= J->dim[a]) continue;
+                        size_t q = (size_t)((long)idx + s * step[a]);
+                        if (has[q] && scratch[q] < g[idx]) g[idx] = scratch[q];
+                    }
+            }
+    free(has);
+}
+
+// The volume's region: the map's skyLight.region, else the content bounds (+2 m); either cut to the
+// GPU's 3D texture size and shrunk around its centre to SKY_VOLUME_BUDGET voxels
+static BoundingBox SkyLayout(const SceneData *d, float voxel, int dim[3])
+{
+    BoundingBox r;
+    if (d->env.skyLightRegionSet) {
+        r = ClampRegionTo3DLimit(d, d->env.skyLightRegion, voxel, "sky light volume");
+        Vector3 size = Vector3Subtract(r.max, r.min);
+        double voxels = (double)(size.x / voxel) * (size.y / voxel) * (size.z / voxel);
+        if (voxels > SKY_VOLUME_BUDGET) {
+            float s = (float)cbrt(SKY_VOLUME_BUDGET / voxels);
+            Vector3 c = Vector3Scale(Vector3Add(r.min, r.max), 0.5f), half = Vector3Scale(size, 0.5f * s);
+            TraceLog(LOG_WARNING, "monolith_scene: sky light volume: skyLight.region is %.0f M voxels of %.2f m, over %.0f M: "
+                     "only its middle %.0f %% per axis is covered", voxels / 1e6, voxel, SKY_VOLUME_BUDGET / 1e6, s * 100.0f);
+            r = (BoundingBox){ Vector3Subtract(c, half), Vector3Add(c, half) };
+        }
+    } else r = BudgetRegion(d, voxel, SKY_VOLUME_BUDGET, "sky light volume");
+    int max3D = Max3DTextureSize();
+    for (int a = 0; a < 3; a++) {
+        float size = ((const float *)&r.max)[a] - ((const float *)&r.min)[a];
+        dim[a] = (int)ceilf(size / voxel);
+        if (dim[a] < 2) dim[a] = 2;
+        if (max3D > 2 && dim[a] > max3D) dim[a] = max3D;
+    }
+    return r;
+}
+
+// The sky-visibility volume of d, baked and uploaded (R3D_SetSkyVisibility). False when out of memory
+// (logged; the caller clears the volume)
+static bool BakeSkyVisibility(const SceneData *d)
+{
+    double t0 = GetTime();
+    const EnvDef *e = &d->env;
+    float voxel = e->skyLightVoxel;
+    int dim[3];
+    BoundingBox region = SkyLayout(d, voxel, dim);
+    size_t count = (size_t)dim[0] * dim[1] * dim[2];
+    float *dist = malloc(count * sizeof(float)), *axis = malloc(sizeof(float) * (dim[0] + dim[1] + dim[2]));
+    unsigned char *up = malloc(count), *out = malloc(count);
+    uint16_t *edge = malloc(count * sizeof(uint16_t));
+    if (!dist || !axis || !up || !out || !edge) {
+        free(dist); free(axis); free(up); free(out); free(edge);
+        TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (%d x %d x %d)", dim[0], dim[1], dim[2]);
+        return false;
+    }
+    // The signed distance to the boxes, as the occlusion volume has it (within AO_DIST_MAX of a box)
+    for (size_t i = 0; i < count; i++) dist[i] = AO_DIST_MAX;
+    static const int ZERO[3] = { 0, 0, 0 };
+    for (int b = 0; b < d->boxCount; b++) AoSplat(d, b, (const float *)&region.min, voxel, ZERO, dim, dist, axis);
+    free(axis);
+    double tDist = GetTime();
+
+    SkyJob J = { .d = d, .dist = dist, .up = up, .out = out, .edge = edge, .voxel = voxel,
+                 .band = fminf(SKY_BAND * voxel, AO_DIST_MAX * 0.99f) };
+    memcpy(J.rmin, &region.min, sizeof(J.rmin));
+    memcpy(J.dim, dim, sizeof(J.dim));
+    // Fibonacci sets: cosine-weighted over the upper hemisphere, and even over the sphere
+    const float golden = PI * (3.0f - sqrtf(5.0f));
+    for (int k = 0; k < SKY_UP_RAYS; k++) {
+        float u = ((float)k + 0.5f) / SKY_UP_RAYS, r = sqrtf(u), phi = (float)k * golden;
+        J.upDir[k] = (Vector3){ r * cosf(phi), sqrtf(1.0f - u), r * sinf(phi) };
+    }
+    for (int k = 0; k < SKY_ALL_RAYS; k++) {
+        float y = 1.0f - 2.0f * ((float)k + 0.5f) / SKY_ALL_RAYS, r = sqrtf(fmaxf(0.0f, 1.0f - y * y)), phi = (float)k * golden;
+        J.allDir[k] = (Vector3){ r * cosf(phi), y, r * sinf(phi) };
+    }
+    atomic_init(&J.next, 0);
+    if (!SkyGridBuild(&J.grid, d, region, voxel)) {
+        free(dist); free(up); free(out); free(edge);
+        TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (box grid)");
+        return false;
+    }
+    memset(up, 0, count);
+    memset(out, 0, count);
+    SkyPass(&J, 1);
+    double t1 = GetTime();
+    SkyFillSolid(&J, up, out);      // (out as scratch: pass 2 writes every free voxel of it)
+    SkyPass(&J, 2);
+    TraceLog(LOG_DEBUG, "monolith_scene: sky light volume: distances %.0f ms, grid + pass 1 %.0f ms, pass 2 %.0f ms",
+             (tDist - t0) * 1000.0, (t1 - tDist) * 1000.0, (GetTime() - t1) * 1000.0);
+    SkyFillSolid(&J, out, up);
+    SkyPass(&J, 3);
+    R3D_SetSkyVisibility(out, edge, dim[0], dim[1], dim[2], region.min, voxel, e->skyLightFloor, e->skyLightFull);
+    SkyGridFree(&J.grid);
+    free(dist); free(up); free(out); free(edge);
+    TraceLog(LOG_INFO, "monolith_scene: sky light volume %d x %d x %d (%.1f MB, %.2f m voxels) baked in %.0f ms",
+             dim[0], dim[1], dim[2], 3.0 * count / (1024.0 * 1024.0), voxel, (GetTime() - t0) * 1000.0);
     return true;
 }
 #endif
@@ -14774,6 +15300,7 @@ void MS_Unload(MS_Scene *s)
         if (p->gpu) {
 #ifdef MS_PATCHED_R3D
             if (p->aoVersion) R3D_ClearWorldOcclusion();
+            if (p->skyLoaded) R3D_ClearSkyVisibility();
 #endif
             if (p->sunShadowLoaded)
                 for (int i = 0; i < SunTileCount(); i++) R3D_UnloadShadowMap(p->sunShadowBase[i]);
@@ -17224,6 +17751,21 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
         if (!keep || dirtyBoxes > 0 || DirtyAll(p)) st->aoDirty = true;
         if (keep) p->aoVersion = s->version;     // else baked in full by the next MS_DrawGeometry
     }
+    if (p->skyVersion && p->skyVersion == oldVersion) {
+        // (no partial update: every voxel's rays reach SKY_RAY_LENGTH, so any box change bakes it again)
+        const EnvDef *a = &old->env, *b = &d->env;
+        bool keep = !fogAo || (!DirtyAll(p) && dirtyBoxes == 0);
+        keep = keep && a->skyLightEnabled == b->skyLightEnabled && a->skyLightVoxel == b->skyLightVoxel &&
+               a->skyLightFloor == b->skyLightFloor && a->skyLightFull == b->skyLightFull &&
+               a->skyLightRegionSet == b->skyLightRegionSet &&
+               (!a->skyLightRegionSet || memcmp(&a->skyLightRegion, &b->skyLightRegion, sizeof(BoundingBox)) == 0);
+        if (keep) {
+            int dimA[3], dimB[3];
+            BoundingBox ra = SkyLayout(old, a->skyLightVoxel, dimA), rb = SkyLayout(d, b->skyLightVoxel, dimB);
+            keep = memcmp(&ra, &rb, sizeof(BoundingBox)) == 0 && memcmp(dimA, dimB, sizeof(dimA)) == 0;
+        }
+        if (keep) p->skyVersion = s->version;   // else baked in full by the next MS_DrawGeometry
+    }
 #else
     (void)old;
     (void)dirtyBoxes;
@@ -19614,6 +20156,10 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     // reaches are drawn again in full.
     struct Units *u = d->units;
     bool moved = u && u->anyMoved;
+#ifdef MS_PATCHED_R3D
+    // R3D patch 54: where the ambient pass looks the sun shadow up (the map's sun.normalOffset, 0 without one)
+    R3D_SetSunNormalOffset(d->env.sun.normalOffset);
+#endif
     if (SunOn(p)) {
         R3D_Light sun = d->sunLight;
         ApplySunZones(d, camera.position, &sun);     // (a fog zone's sun.color / sun.energy)
@@ -20150,6 +20696,16 @@ void MS_DrawGeometry(MS_Scene *s)
         p->aoVersion = s->version;
         p->stats.aoBakes++;
     }
+    // Sky-visibility volume (env skyLight.*): once per map load and box change, like the occlusion volume
+    if (d->env.skyLightEnabled && p->skyVersion != s->version) {
+        p->skyLoaded = BakeSkyVisibility(d);
+        if (!p->skyLoaded) R3D_ClearSkyVisibility();
+        p->skyVersion = s->version;
+    } else if (!d->env.skyLightEnabled && p->skyLoaded) {
+        R3D_ClearSkyVisibility();
+        p->skyLoaded = false;
+        p->skyVersion = 0;
+    }
     bool fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
 #ifdef MONOLITH_EDITOR
     // (the fog cache keeps every object: its bake waits while the draw filter hides some)
@@ -20203,6 +20759,7 @@ static void UnitsStamp(MS_Scene *s)
     if (p->camCache.valid && p->camCache.version == old) p->camCache.version = s->version;
     if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
+    if (p->skyVersion && p->skyVersion == old) p->skyVersion = s->version;
 #ifdef MONOLITH_EDITOR
     if (p->clip && p->clip->version == old) p->clip->version = s->version;
 #endif
@@ -20269,6 +20826,7 @@ int MS_MakeGroupMovable(MS_Scene *s, int group)
     }
     // Its objects leave the occlusion volume and the fog cache: both baked again by the next frame
     if (p->aoVersion) p->aoVersion = 0;
+    if (p->skyVersion) p->skyVersion = 0;
     if (p->fogCacheVersion) p->fogCacheVersion = 0;
     s->movables = d->movables;
     s->movableCount = d->movableCount;
@@ -24403,6 +24961,8 @@ static void WriteDefKeys(FILE *f, const EnvDef *e, const char *prefix)
         if (strcmp(k->key, "sky.panorama") == 0 && e->skyMode != SKY_PANORAMA) continue;
         if (strcmp(k->key, "shadow.home") == 0 && !e->homeSet) continue;
         if (strcmp(k->key, "fogCache.region") == 0 && !e->fogRegionSet) continue;
+        if (strcmp(k->key, "skyLight.region") == 0 && !e->skyLightRegionSet) continue;
+        if (strncmp(k->key, "skyLight.", 9) == 0 && !e->skyLightEnabled) continue;   // (only a map that uses it)
         if (strcmp(k->key, "volumetricFog.fadeNear") == 0) { if (!(e->vfogFadeNear > 0.0f)) continue; }
         else if (strncmp(k->key, "volumetricFog.fade", 18) == 0 && !(e->vfogFadeEnd > 0.0f)) continue;
         WriteKey(f, "", k->key, k->type, (const char *)e + k->off);
@@ -24436,6 +24996,8 @@ bool MS_WriteEnvironment(const MS_Scene *s, FILE *f)
     for (int i = 0; i < COUNT(ENV_KEYS); i++)
         WriteKey(f, "", ENV_KEYS[i].key, ENV_KEYS[i].type, (const char *)&e->env + ENV_KEYS[i].off);
     WriteDefKeys(f, e, "volumetricFog.");   // the density fade, only when the map sets one
+    if (e->skyLightEnabled) fprintf(f, "# Sky light: the ambient light dimmed where little sky is seen (a baked volume)\n");
+    WriteDefKeys(f, e, "skyLight.");        // only when the map turns it on
     fprintf(f, "# Quality presets: exposure factor when a preset turns bloom off (keeps the mean brightness)\n");
     WriteDefKeys(f, e, "bloom.");
     fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid, 0 none; whether materials without\n"

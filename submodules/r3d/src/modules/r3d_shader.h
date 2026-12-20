@@ -309,6 +309,10 @@ typedef enum {
   R3D_SHADER_SAMPLER_SHADOW_OMNI_2 = 6,
   R3D_SHADER_SAMPLER_SHADOW_OMNI_3 = 7,
 
+  // Baked sky-visibility volume (local patch 52, see patches.md)
+  R3D_SHADER_SAMPLER_SKY_VIS = 8,
+  R3D_SHADER_SAMPLER_SKY_EDGE = 9,     //< local patch 53: its edge words (R16UI)
+
   // Shadow maps
   R3D_SHADER_SAMPLER_SHADOW_DIR = 10,
   R3D_SHADER_SAMPLER_SHADOW_SPOT = 11,
@@ -404,6 +408,8 @@ static const GLenum R3D_MOD_SHADER_SAMPLER_TYPES[R3D_SHADER_SAMPLER_COUNT] = {
     [R3D_SHADER_SAMPLER_SHADOW_DIR_MINMAX] = GL_TEXTURE_2D_ARRAY,
     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = GL_TEXTURE_3D,
     [R3D_SHADER_SAMPLER_WORLD_AO] = GL_TEXTURE_3D,
+    [R3D_SHADER_SAMPLER_SKY_VIS] = GL_TEXTURE_3D,
+    [R3D_SHADER_SAMPLER_SKY_EDGE] = GL_TEXTURE_3D,
     [R3D_SHADER_SAMPLER_BUFFER_SCENE] = GL_TEXTURE_2D,
     [R3D_SHADER_SAMPLER_BUFFER_ALBEDO] = GL_TEXTURE_2D,
     [R3D_SHADER_SAMPLER_BUFFER_NORMAL] = GL_TEXTURE_2D,
@@ -1171,6 +1177,13 @@ typedef struct {
   r3d_shader_uniform_vec3_t uWorldAoInvExtent;
   r3d_shader_uniform_vec2_t uWorldAoDecode;
   r3d_shader_uniform_float_t uWorldAoIntensity;
+  r3d_shader_uniform_sampler_t uSkyVisTex; //< local patch 52
+  r3d_shader_uniform_int_t uSkyVisEnabled;
+  r3d_shader_uniform_vec3_t uSkyVisMin;
+  r3d_shader_uniform_vec3_t uSkyVisInvExtent;
+  r3d_shader_uniform_vec3_t uSkyVisParams;
+  r3d_shader_uniform_sampler_t uSkyEdgeTex; //< local patch 53
+  r3d_shader_uniform_int_t uSkyEdgeEnabled;
   r3d_shader_uniform_sampler_t uShadowDirTex; //< local patch 25: the sun
   r3d_shader_uniform_sampler_t uShadowSpotTex;
   r3d_shader_uniform_sampler_t uShadowOmniTex;
@@ -1180,6 +1193,7 @@ typedef struct {
   r3d_shader_uniform_mat4_t uSunFarViewProj; //< local patch 50: the sun's far map
   r3d_shader_uniform_vec4_t uSunFar;
   r3d_shader_uniform_float_t uSunFarFogDist; //< local patch 51
+  r3d_shader_uniform_float_t uSunNormalOffset; //< local patch 54
   r3d_shader_uniform_sampler_t uRadianceTex; //< local patch 26: compose fused
   r3d_shader_uniform_sampler_t uSpecularTex;
   r3d_shader_uniform_int_t uCompose;

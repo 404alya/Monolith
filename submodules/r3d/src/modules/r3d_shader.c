@@ -1552,6 +1552,8 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
     SET_SAMPLER(ambient, uBrdfLutTex, R3D_SHADER_SAMPLER_IBL_BRDF_LUT);
 
     SET_SAMPLER(ambient, uWorldAoTex, R3D_SHADER_SAMPLER_WORLD_AO);
+    SET_SAMPLER(ambient, uSkyVisTex, R3D_SHADER_SAMPLER_SKY_VIS);    // local patch 52
+    SET_SAMPLER(ambient, uSkyEdgeTex, R3D_SHADER_SAMPLER_SKY_EDGE);  // local patch 53
 
     // Local patch 25: the sun
     SET_SAMPLER(ambient, uShadowDirTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
@@ -1563,6 +1565,7 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
     GET_LOCATION(ambient, uSunFarViewProj);     // local patch 50
     GET_LOCATION(ambient, uSunFar);
     GET_LOCATION(ambient, uSunFarFogDist);      // local patch 51
+    GET_LOCATION(ambient, uSunNormalOffset);    // local patch 54
 
     // Local patch 26: compose fused
     SET_SAMPLER(ambient, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_RADIANCE);
@@ -1573,6 +1576,11 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
     GET_LOCATION(ambient, uWorldAoInvExtent);
     GET_LOCATION(ambient, uWorldAoDecode);
     GET_LOCATION(ambient, uWorldAoIntensity);
+    GET_LOCATION(ambient, uSkyVisEnabled);      // local patch 52
+    GET_LOCATION(ambient, uSkyVisMin);
+    GET_LOCATION(ambient, uSkyVisInvExtent);
+    GET_LOCATION(ambient, uSkyVisParams);
+    GET_LOCATION(ambient, uSkyEdgeEnabled);     // local patch 53
 
     return true;
 }
@@ -2219,6 +2227,9 @@ static const uint8_t WEB_SAMPLER_UNITS[R3D_SHADER_SAMPLER_COUNT] = {
     // Volumes and the cube capture: other targets of the material units
     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = 1,
     [R3D_SHADER_SAMPLER_WORLD_AO] = 2,
+    [R3D_SHADER_SAMPLER_SKY_VIS] = 4,      // (local patch 52: unit 4 is a material's ORM map, not in the ambient pass)
+    [R3D_SHADER_SAMPLER_SKY_EDGE] = 3,     // (local patch 53: unit 3 is a material's normal map and the cube capture's source,
+                                           //  neither in the ambient pass)
     [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = 3,
 };
 

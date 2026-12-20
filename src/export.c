@@ -871,6 +871,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "the camera and keep their shadows (patch 30) | they are drawn as before (the image of `detailDistance` 0) |\n"
         "| Fog cache (`fogCacheVoxel`) | optional baked fog sun visibility (patch 8) | not available (off) |\n"
         "| Occlusion volume (`aoVolumeVoxel`) | optional baked world-space AO for the ambient light (patch 11) | not available (off) |\n"
+        "| Sky light (`env skyLight.*`) | the ambient light dimmed where little sky is seen, a volume baked at load (patch 52) | not available (the ambient light is the same everywhere) |\n"
         "| Post passes | bloom composite folded into tonemapping, FXAA writes the final target, depth pyramid only as deep as used (patch 10) | same image, ~0.25 ms more GPU |\n\n"
         "What that means for the image, honestly:\n\n"
         "- **Same image:** patches 2, 3, 6 and 10 skip work whose result is discarded (0 pixels differ).\n"

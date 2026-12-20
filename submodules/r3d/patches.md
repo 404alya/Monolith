@@ -5888,3 +5888,630 @@ index df2999e..4565a4d 100644
 ```
 
 **Verification** (laptop: Intel HD Graphics 5500 (BDW GT2), Mesa 25.2.8, i5-5300U, on mains). `./build.sh` zero warnings; the ambient shader compiles on Mesa with no GL errors (`INTEL_DEBUG=fs`: 3436 → 3444 instructions, sends and spills unchanged). Shots against patch 50 (1600 × 900): hysteria-whitespace, 12 viewpoints × low and ultra, 0 changed pixels; pine_forest's 5 viewpoints plus 3 at 120–250 m, variations base and winter × low and ultra, 0 to 217 pixels changed by 1–2 levels, one pixel at a tree tip against the sky by 7 (low, view 5); blizzard 0. Bench (`--bench --headless`, full runs, 1366 × 768 headless build, `preset = low`, pine_forest with the 3 far viewpoints, 3 interleaved pairs against patch 50), ambient pass, paired medians: far views −0.19 / −0.58 / −0.92 ms (−2.7 / −8.1 / −15.1 %, the same sign in every pair), the map's own 5 views within ±0.2 ms; all views −0.27 ms (−3.6 %); frame time within the noise (±1 ms between pairs). Not run: `check_r3d_shaders.py` (no glslangValidator on this machine), `--win` (no MinGW), `--web` (no Emscripten), maps/monolith (not on this machine).
+
+## Patch 52: a baked sky-visibility volume dims the ambient light (2026-12-19)
+
+**Symptom.** A corridor deep inside a building, a room with no window, an underground passage: every place no sky reaches is lit by the ambient light (the IBL of the ambient sky) exactly as brightly as the open street (liminal_voxel request 2026-12-19: "Place where light no exists should be dark"). Lowering `ambient.energy` darkens the outdoor shade by the same factor.
+
+**Cause.** R3D's ambient light has no visibility term: `E_ComputeAmbientAndProbes` scales the IBL only by the pixel's occlusion (material AO x SSAO / SSIL x patch 11's distance-field AO), all of which reach a few metres at most.
+
+**Fix.** A second baked world-space volume next to patch 11, read in the ambient pass:
+- `include/r3d/r3d_draw.h`, `src/r3d_draw.c`: `R3D_SetSkyVisibility(visibility, w, h, d, min, voxelSize, floor, full)` (an R8 3D texture, trilinear, clamp to edge) and `R3D_ClearSkyVisibility()`; `pass_deferred_ambient` binds it and sets `uSkyVisEnabled`, `uSkyVisMin`, `uSkyVisInvExtent`, `uSkyVisParams` (offset along the normal = one voxel, floor, 1 / full).
+- `src/r3d_core.c`: `R3D_Close` clears it.
+- `src/modules/r3d_shader.h/.c`: sampler `R3D_SHADER_SAMPLER_SKY_VIS` = 8 (a unit no sampler used: 8 and 9 were free between the omni tiers and the shadow maps; on the web unit 4, a material's ORM map, which the ambient pass doesn't read), the uniforms of the ambient program.
+- `shaders/deferred/ambient.frag`: `SkyVisibility(P, N)`: the volume one voxel out along the normal, `mix(floor, 1, clamp(v / full, 0, 1))`, faded to 1 over the outer 1/32 of the volume and 1 outside it; `orm.x *= SkyVisibility(P, N)` after the world AO, so it scales the IBL diffuse and specular like the other occlusion terms. Lights, the sun, emission and SSIL's bounce are not touched.
+
+Without a volume (`uSkyVisEnabled` 0) the shader does what it did: every map without `env skyLight.enabled on` is unchanged. The app side (`runtime/monolith_scene.c`, `BakeSkyVisibility`; the keys `skyLight.*`): the volume's bytes are baked on the CPU from the boxes (two passes of rays through a grid of the boxes: the sky seen directly, then one bounce), see `docs/code/monolith_scene.md`, "Sky light".
+
+Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/r3d_core.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `shaders/deferred/ambient.frag`.
+
+```diff
+diff --git a/include/r3d/r3d_draw.h b/include/r3d/r3d_draw.h
+index 50394c7..142e241 100644
+--- a/include/r3d/r3d_draw.h
++++ b/include/r3d/r3d_draw.h
+@@ -274,6 +274,24 @@ R3DAPI void R3D_SetWorldOcclusion(const unsigned char *distance, int w, int h, i
+ /** @brief Drops the world occlusion volume (and frees its texture). */
+ R3DAPI void R3D_ClearWorldOcclusion(void);
+ 
++/**
++ * @brief Sets a baked sky-visibility volume for the ambient light.
++ *
++ * Local monolith patch 52 (see patches.md). 'visibility' is a w x h x d grid (x fastest, then y,
++ * then z) of one byte per voxel: how much of the sky (directly or over one bounce) is seen from the
++ * voxel centre, 0 (none: a closed room) to 255 (open sky). Voxel (i, j, k) is centred at
++ * min + (i + 0.5, j + 0.5, k + 0.5) * voxelSize. The ambient pass reads it (trilinear) one voxel out
++ * along each pixel's normal and scales the ambient light (IBL diffuse and specular) by
++ * mix(floor, 1, clamp(v / full, 0, 1)): places that see no sky keep 'floor' of it, places that see
++ * at least 'full' of it keep all. Outside the volume, and near its border, the factor fades to 1.
++ * VRAM: one byte per voxel. The volume stays until the next call or R3D_ClearSkyVisibility().
++ */
++R3DAPI void R3D_SetSkyVisibility(const unsigned char *visibility, int w, int h, int d, Vector3 min, float voxelSize,
++                                 float floor, float full);
++
++/** @brief Drops the sky-visibility volume (and frees its texture). */
++R3DAPI void R3D_ClearSkyVisibility(void);
++
+ /**
+  * @brief Queues a probe to be rendered for the current frame.
+  *
+diff --git a/shaders/deferred/ambient.frag b/shaders/deferred/ambient.frag
+index 0cf8a9a..b962338 100644
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -64,6 +64,13 @@ uniform vec3 uWorldAoInvExtent;     //< 1 / volume size
+ uniform vec2 uWorldAoDecode;        //< distance (m) = value * x + y
+ uniform float uWorldAoIntensity;
+ 
++// Local patch 52: baked sky visibility (R3D_SetSkyVisibility)
++uniform sampler3D uSkyVisTex;       //< how much sky a voxel sees, 0 (none) to 1 (open sky)
++uniform bool uSkyVisEnabled;
++uniform vec3 uSkyVisMin;            //< volume corner (world)
++uniform vec3 uSkyVisInvExtent;      //< 1 / volume size
++uniform vec3 uSkyVisParams;         //< offset along the normal (m: one voxel), floor, 1 / full
++
+ // Local patch 25: the sun (the first visible directional light, in uLight) is lit here, not
+ // in the lights pass, which saves its G-buffer read and its blend into both targets
+ uniform sampler2DArrayShadow uShadowDirTex;
+@@ -128,6 +135,24 @@ float WorldOcclusion(vec3 P, vec3 N)
+     return mix(1.0, ao, inside);
+ }
+ 
++// ================================
++// Sky visibility (local patch 52)
++// ================================
++
++// The ambient light that reaches P: the volume read one voxel out along the normal (so the voxel
++// that decides is in front of the surface, not behind a thin wall), mapped from [0, full] to
++// [floor, 1]. Static (world position and normal only); outside the volume and near its border 1.
++float SkyVisibility(vec3 P, vec3 N)
++{
++    vec3 uvw = (P + N * uSkyVisParams.x - uSkyVisMin) * uSkyVisInvExtent;
++    vec3 edge = min(uvw, 1.0 - uvw);
++    float inside = clamp(min(edge.x, min(edge.y, edge.z)) * 32.0, 0.0, 1.0);
++    if (inside <= 0.0) return 1.0;
++    float v = texture(uSkyVisTex, uvw).r;
++    float sky = mix(uSkyVisParams.y, 1.0, clamp(v * uSkyVisParams.z, 0.0, 1.0));
++    return mix(1.0, sky, inside);
++}
++
+ // ================================
+ // Sun (local patch 25)
+ // ================================
+@@ -246,6 +271,11 @@ void main()
+         orm.x *= WorldOcclusion(P, N);
+     }
+ 
++    if (uSkyVisEnabled)
++    {
++        orm.x *= SkyVisibility(P, N);
++    }
++
+     vec3 diff = vec3(0.0);
+     vec3 spec = vec3(0.0);
+     E_ComputeAmbientAndProbes(diff, spec, kD, orm.rgb, F0, P, N, V, NoV);
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 4184a58..919727d 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -1552,6 +1552,7 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
+     SET_SAMPLER(ambient, uBrdfLutTex, R3D_SHADER_SAMPLER_IBL_BRDF_LUT);
+ 
+     SET_SAMPLER(ambient, uWorldAoTex, R3D_SHADER_SAMPLER_WORLD_AO);
++    SET_SAMPLER(ambient, uSkyVisTex, R3D_SHADER_SAMPLER_SKY_VIS);    // local patch 52
+ 
+     // Local patch 25: the sun
+     SET_SAMPLER(ambient, uShadowDirTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
+@@ -1573,6 +1574,10 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
+     GET_LOCATION(ambient, uWorldAoInvExtent);
+     GET_LOCATION(ambient, uWorldAoDecode);
+     GET_LOCATION(ambient, uWorldAoIntensity);
++    GET_LOCATION(ambient, uSkyVisEnabled);      // local patch 52
++    GET_LOCATION(ambient, uSkyVisMin);
++    GET_LOCATION(ambient, uSkyVisInvExtent);
++    GET_LOCATION(ambient, uSkyVisParams);
+ 
+     return true;
+ }
+@@ -2219,6 +2224,7 @@ static const uint8_t WEB_SAMPLER_UNITS[R3D_SHADER_SAMPLER_COUNT] = {
+     // Volumes and the cube capture: other targets of the material units
+     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = 1,
+     [R3D_SHADER_SAMPLER_WORLD_AO] = 2,
++    [R3D_SHADER_SAMPLER_SKY_VIS] = 4,      // (local patch 52: unit 4 is a material's ORM map, not in the ambient pass)
+     [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = 3,
+ };
+ 
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index c4b36f1..886bd1a 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -309,6 +309,9 @@ typedef enum {
+   R3D_SHADER_SAMPLER_SHADOW_OMNI_2 = 6,
+   R3D_SHADER_SAMPLER_SHADOW_OMNI_3 = 7,
+ 
++  // Baked sky-visibility volume (local patch 52, see patches.md)
++  R3D_SHADER_SAMPLER_SKY_VIS = 8,
++
+   // Shadow maps
+   R3D_SHADER_SAMPLER_SHADOW_DIR = 10,
+   R3D_SHADER_SAMPLER_SHADOW_SPOT = 11,
+@@ -404,6 +407,7 @@ static const GLenum R3D_MOD_SHADER_SAMPLER_TYPES[R3D_SHADER_SAMPLER_COUNT] = {
+     [R3D_SHADER_SAMPLER_SHADOW_DIR_MINMAX] = GL_TEXTURE_2D_ARRAY,
+     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_WORLD_AO] = GL_TEXTURE_3D,
++    [R3D_SHADER_SAMPLER_SKY_VIS] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_BUFFER_SCENE] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_BUFFER_ALBEDO] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_BUFFER_NORMAL] = GL_TEXTURE_2D,
+@@ -1171,6 +1175,11 @@ typedef struct {
+   r3d_shader_uniform_vec3_t uWorldAoInvExtent;
+   r3d_shader_uniform_vec2_t uWorldAoDecode;
+   r3d_shader_uniform_float_t uWorldAoIntensity;
++  r3d_shader_uniform_sampler_t uSkyVisTex; //< local patch 52
++  r3d_shader_uniform_int_t uSkyVisEnabled;
++  r3d_shader_uniform_vec3_t uSkyVisMin;
++  r3d_shader_uniform_vec3_t uSkyVisInvExtent;
++  r3d_shader_uniform_vec3_t uSkyVisParams;
+   r3d_shader_uniform_sampler_t uShadowDirTex; //< local patch 25: the sun
+   r3d_shader_uniform_sampler_t uShadowSpotTex;
+   r3d_shader_uniform_sampler_t uShadowOmniTex;
+diff --git a/src/r3d_core.c b/src/r3d_core.c
+index f998d71..31928ce 100644
+--- a/src/r3d_core.c
++++ b/src/r3d_core.c
+@@ -233,6 +233,7 @@ bool R3D_Init(int resWidth, int resHeight)
+ void R3D_Close(void)
+ {
+     R3D_ClearWorldOcclusion();  // local patch 11
++    R3D_ClearSkyVisibility();   // local patch 52
+     r3d_stack_destroy(R3D.stack);
+     r3d_texture_quit();
+     r3d_target_quit();
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index 4565a4d..06b875a 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -655,6 +655,54 @@ void R3D_ClearWorldOcclusion(void)
+     memset(&worldAo, 0, sizeof(worldAo));
+ }
+ 
++// Local patch 52: baked sky-visibility volume, see R3D_SetSkyVisibility()
++static struct {
++    GLuint texture;
++    Vector3 min, invExtent;
++    Vector3 params;         //< offset along the normal (m), floor, 1 / full
++} skyVis;
++
++void R3D_SetSkyVisibility(const unsigned char *visibility, int w, int h, int d, Vector3 min, float voxelSize,
++                          float floor, float full)
++{
++    if (!visibility || w <= 0 || h <= 0 || d <= 0 || voxelSize <= 0.0f || !(full > 0.0f))
++    {
++        R3D_TRACELOG(LOG_WARNING, "R3D_SetSkyVisibility: invalid volume");
++        R3D_ClearSkyVisibility();
++        return;
++    }
++
++    if (skyVis.texture == 0) glGenTextures(1, &skyVis.texture);
++
++    glBindTexture(GL_TEXTURE_3D, skyVis.texture);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++    r3d_driver_clear_errors();
++    glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, w, h, d, 0, GL_RED, GL_UNSIGNED_BYTE, visibility);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    if (r3d_driver_check_error("Sky visibility -> texture upload"))
++    {
++        glBindTexture(GL_TEXTURE_3D, 0);
++        R3D_ClearSkyVisibility();
++        return;
++    }
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
++    glBindTexture(GL_TEXTURE_3D, 0);
++
++    skyVis.min = min;
++    skyVis.invExtent = (Vector3){ 1.0f / (voxelSize * w), 1.0f / (voxelSize * h), 1.0f / (voxelSize * d) };
++    skyVis.params = (Vector3){ voxelSize, floor < 0.0f ? 0.0f : floor > 1.0f ? 1.0f : floor, 1.0f / full };
++}
++
++void R3D_ClearSkyVisibility(void)
++{
++    if (skyVis.texture != 0) glDeleteTextures(1, &skyVis.texture);
++    memset(&skyVis, 0, sizeof(skyVis));
++}
++
+ void R3D_BakeFogSunVisibility(R3D_ShadowMap map, Matrix lightViewProj, BoundingBox region, float voxelSize, int subsamples)
+ {
+     r3d_light_request_fog_sunvol(&map, lightViewProj, region, voxelSize, subsamples);
+@@ -2973,6 +3021,16 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
+         R3D_SHADER_SET_FLOAT(deferred.ambient, uWorldAoIntensity, worldAo.intensity);
+     }
+ 
++    // Local patch 52: baked sky visibility
++    R3D_SHADER_SET_INT(deferred.ambient, uSkyVisEnabled, skyVis.texture != 0 ? 1 : 0);
++    if (skyVis.texture != 0)
++    {
++        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyVisTex, skyVis.texture);
++        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisMin, skyVis.min);
++        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisInvExtent, skyVis.invExtent);
++        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisParams, skyVis.params);
++    }
++
+     // Local patch 25: the sun, see deferred_sun()
+     const r3d_light_data_t* sun = deferred_sun();
+     R3D_SHADER_SET_INT(deferred.ambient, uSunEnabled, sun != NULL ? 1 : 0);
+```
+
+**Verification** (desktop, 16 threads; GPU and driver not recorded by the request session). `./build.sh`, `./build.sh --win`, `./build.sh examples` (and `test`), `./build.sh --web` (R3D's web libraries) zero warnings; the runtime compiles with and without `MS_PATCHED_R3D` and `MONOLITH_EDITOR`; `check_r3d_shaders.py` (GL and `--es`) every shader ok. Every map in `maps/` (hysteria, hysteria-whitespace, liminal_voxel before its edit, monolith, pine_forest, voxel-test; 53 viewpoints plus a yaw sweep 0/60/.../300 from view 1 of each, 89 shots) against the build before (191a3b5): `--dump-boxes` identical, every shot 0 changed pixels except 5 (liminal_voxel views 2, 7, 12, 15 and hysteria-whitespace view 13), which differ just as much between two runs of the old build (animated water and shaders). With the volume (liminal_voxel, `skyLight.voxel 1`, 340 x 120 x 345 voxels, 48 561 boxes): baked in ~1.1 s, two runs pixel-identical; after a live edit (`--edit-script`, a 23-box `repeat` line removed) the volume's bytes equal those of a fresh load of the `--apply-edits` result (FNV hash of both passes), the shots differ in 169 pixels by at most 9 levels near the removed floor (3 pixels without the volume). Not measured: the ambient pass's GPU cost (one trilinear fetch per pixel).
+
+
+## Patch 53: the sky-visibility read leaves out voxels behind a wall (2026-12-20)
+
+**Symptom.** liminal_voxel (request 2026-12-20 "Sky light still leaks through walls", the third on it): inside a closed room the ceiling along every outer wall, and the inner corner where two outer walls meet, glowed with the street's ambient light, although patch 52's bake already filled wall voxels with their darker side (two app-side fixes in `SkyFillSolid`).
+
+**Cause.** liminal_voxel's walls, floors and roofs are 0.25 m thick on a 0.25 m grid; most of them lie *between* two rows of 1 m voxel centres (a wall at x 25.75..26 between the centres at 25.5 and 26.5), so no voxel is inside them and `SkyFillSolid` never sees them. The ambient pass's trilinear read, one voxel out along the normal, then blends the voxel on the other side of the wall (the street, the roof's top) into the room wherever the point read is within half a voxel of the wall: the ceiling beside the wall and the wall beside the ceiling. One value per voxel can't fix it (darkening the street voxel darkens the street at the wall's foot, the first attempt of the second request).
+
+**Fix.** The app bakes a second grid next to the visibility (`runtime/monolith_scene.c`, `SkyEdges`): per voxel a 16-bit word with, per axis, where boxes cut the segment from its centre to its +axis neighbour's centre (5 bits: 0 = not cut, else k for a cut around (k - 0.5) / 31 of the way). The ambient pass reads the 8 voxels of the trilinear read with `texelFetch` (`SkyVisRead`) and weights each by how little the cuts separate it from the point read: per axis, the 4 edges along it, weighted bilinearly over the other two axes, shut out the voxels on the far side of a cut from the point; the rest are renormalised, with 1/1000 of the plain trilinear value mixed in so a point with no voxel on its side (between two walls closer than a voxel) falls back to it smoothly. Where no edge of the cell is cut the result is the trilinear value. The weights are continuous across cell borders (the shared face's edges and weights agree), so no seams appear where nothing is cut.
+- `include/r3d/r3d_draw.h`, `src/r3d_draw.c`: `R3D_SetSkyVisibility` takes `const unsigned short *edges` (NULL: the plain trilinear read, as before), uploaded as an R16UI 3D texture (nearest; `skyVis.edges`), freed by `R3D_ClearSkyVisibility`; `pass_deferred_ambient` sets `uSkyEdgeEnabled` and binds `uSkyEdgeTex`.
+- `src/modules/r3d_shader.h/.c`: sampler `R3D_SHADER_SAMPLER_SKY_EDGE` = 9 (free between patch 52's 8 and the shadow maps; on the web unit 3, a material's normal map and the cube capture's source, neither in the ambient pass), the ambient program's two new uniforms.
+- `shaders/generic/es_prelude.glsl`: `precision highp usampler3D;` (GLSL ES has no default precision for it).
+- `shaders/deferred/ambient.frag`: `SkyVisRead(uvw)`; `SkyVisibility` uses it when `uSkyEdgeEnabled`.
+
+Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `shaders/generic/es_prelude.glsl`, `shaders/deferred/ambient.frag`.
+
+```diff
+--- a/include/r3d/r3d_draw.h
++++ b/include/r3d/r3d_draw.h
+@@ -284,10 +284,18 @@
+  * along each pixel's normal and scales the ambient light (IBL diffuse and specular) by
+  * mix(floor, 1, clamp(v / full, 0, 1)): places that see no sky keep 'floor' of it, places that see
+  * at least 'full' of it keep all. Outside the volume, and near its border, the factor fades to 1.
+- * VRAM: one byte per voxel. The volume stays until the next call or R3D_ClearSkyVisibility().
++ *
++ * Local patch 53: 'edges' (may be NULL) is a grid of the same size of one 16-bit word per voxel:
++ * per axis a (x, y, z: 5 bits at bit 5 * a) where geometry cuts the segment from the voxel's centre
++ * to the centre of its +a neighbour, 0 = not cut, else k (1..31) for a cut around (k - 0.5) / 31
++ * of the way. With it the read leaves out the voxels that geometry separates from the point it
++ * reads (a wall or a ceiling thinner than a voxel blends no light from its other side); without it
++ * the read is the plain trilinear one.
++ * VRAM: one byte per voxel, three with 'edges'. The volume stays until the next call or
++ * R3D_ClearSkyVisibility().
+  */
+-R3DAPI void R3D_SetSkyVisibility(const unsigned char *visibility, int w, int h, int d, Vector3 min, float voxelSize,
+-                                 float floor, float full);
++R3DAPI void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short *edges, int w, int h, int d,
++                                 Vector3 min, float voxelSize, float floor, float full);
+ 
+ /** @brief Drops the sky-visibility volume (and frees its texture). */
+ R3DAPI void R3D_ClearSkyVisibility(void);
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -70,6 +70,9 @@
+ uniform vec3 uSkyVisMin;            //< volume corner (world)
+ uniform vec3 uSkyVisInvExtent;      //< 1 / volume size
+ uniform vec3 uSkyVisParams;         //< offset along the normal (m: one voxel), floor, 1 / full
++uniform usampler3D uSkyEdgeTex;     //< local patch 53: per voxel where geometry cuts the segments to its
++                                    //  +x, +y, +z neighbours' centres (5 bits each, 0 = not cut)
++uniform bool uSkyEdgeEnabled;
+ 
+ // Local patch 25: the sun (the first visible directional light, in uLight) is lit here, not
+ // in the lights pass, which saves its G-buffer read and its blend into both targets
+@@ -139,6 +142,67 @@
+ // Sky visibility (local patch 52)
+ // ================================
+ 
++// Local patch 53: the volume at uvw like a trilinear read, but each of the 8 voxels is weighted by
++// how little geometry separates it from the point read. Per axis, the 4 voxel edges along it that
++// geometry cuts (bilinear weights over the other two axes) shut out the voxels on the far side of
++// the cut from the point; the rest are renormalised. A wall or a ceiling thinner than a voxel that
++// lies between two rows of voxel centres then blends no light from its other side into the room.
++// Where no voxel is left (a point between two close walls) it falls back to the trilinear value.
++float SkyVisRead(vec3 uvw)
++{
++    ivec3 dim = textureSize(uSkyVisTex, 0);
++    vec3 g = uvw * vec3(dim) - 0.5;
++    vec3 b = floor(g);
++    vec3 f = g - b;
++    ivec3 i0 = ivec3(b), top = dim - 1;
++
++    float val[8];
++    uint code[8];
++    for (int k = 0; k < 8; k++)
++    {
++        ivec3 c = clamp(i0 + ivec3(k & 1, (k >> 1) & 1, k >> 2), ivec3(0), top);
++        val[k] = texelFetch(uSkyVisTex, c, 0).r;
++        code[k] = (k == 7) ? 0u : texelFetch(uSkyEdgeTex, c, 0).r;   // (voxel 7 owns none of the 12 edges)
++    }
++
++    // shutLo[a] / shutHi[a]: how much of the low / high side along axis a the cuts hide from the point
++    vec3 shutLo = vec3(0.0), shutHi = vec3(0.0);
++    for (int k = 0; k < 8; k++)
++    {
++        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
++        for (int a = 0; a < 3; a++)
++        {
++            if (o[a] != 0) continue;    // the edge along a starts at the low voxel
++            uint q = (code[k] >> uint(5 * a)) & 31u;
++            if (q == 0u) continue;
++            float w = 1.0;
++            for (int e = 0; e < 3; e++)
++            {
++                if (e != a) w *= (o[e] != 0) ? f[e] : 1.0 - f[e];
++            }
++            float t = (float(q) - 0.5) / 31.0;
++            if (f[a] < t) shutHi[a] += w;
++            else shutLo[a] += w;
++        }
++    }
++
++    float sum = 0.0, acc = 0.0, tri = 0.0;
++    for (int k = 0; k < 8; k++)
++    {
++        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
++        float w = 1.0, open = 1.0;
++        for (int a = 0; a < 3; a++)
++        {
++            w *= (o[a] != 0) ? f[a] : 1.0 - f[a];
++            open *= 1.0 - clamp((o[a] != 0) ? shutHi[a] : shutLo[a], 0.0, 1.0);
++        }
++        tri += w * val[k];
++        sum += w * open;
++        acc += w * open * val[k];
++    }
++    return (acc + 1e-3 * tri) / (sum + 1e-3);
++}
++
+ // The ambient light that reaches P: the volume read one voxel out along the normal (so the voxel
+ // that decides is in front of the surface, not behind a thin wall), mapped from [0, full] to
+ // [floor, 1]. Static (world position and normal only); outside the volume and near its border 1.
+@@ -148,7 +212,7 @@
+     vec3 edge = min(uvw, 1.0 - uvw);
+     float inside = clamp(min(edge.x, min(edge.y, edge.z)) * 32.0, 0.0, 1.0);
+     if (inside <= 0.0) return 1.0;
+-    float v = texture(uSkyVisTex, uvw).r;
++    float v = uSkyEdgeEnabled ? SkyVisRead(uvw) : texture(uSkyVisTex, uvw).r;
+     float sky = mix(uSkyVisParams.y, 1.0, clamp(v * uSkyVisParams.z, 0.0, 1.0));
+     return mix(1.0, sky, inside);
+ }
+--- a/shaders/generic/es_prelude.glsl
++++ b/shaders/generic/es_prelude.glsl
+@@ -17,6 +17,7 @@
+ precision highp sampler2D;
+ precision highp usampler2D;
+ precision highp sampler3D;
++precision highp usampler3D;     // (local patch 53: the sky visibility's edge words)
+ precision highp samplerCube;
+ precision highp sampler2DArray;
+ precision highp sampler2DArrayShadow;
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -1553,6 +1553,7 @@
+ 
+     SET_SAMPLER(ambient, uWorldAoTex, R3D_SHADER_SAMPLER_WORLD_AO);
+     SET_SAMPLER(ambient, uSkyVisTex, R3D_SHADER_SAMPLER_SKY_VIS);    // local patch 52
++    SET_SAMPLER(ambient, uSkyEdgeTex, R3D_SHADER_SAMPLER_SKY_EDGE);  // local patch 53
+ 
+     // Local patch 25: the sun
+     SET_SAMPLER(ambient, uShadowDirTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
+@@ -1578,6 +1579,7 @@
+     GET_LOCATION(ambient, uSkyVisMin);
+     GET_LOCATION(ambient, uSkyVisInvExtent);
+     GET_LOCATION(ambient, uSkyVisParams);
++    GET_LOCATION(ambient, uSkyEdgeEnabled);     // local patch 53
+ 
+     return true;
+ }
+@@ -2225,6 +2227,8 @@
+     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = 1,
+     [R3D_SHADER_SAMPLER_WORLD_AO] = 2,
+     [R3D_SHADER_SAMPLER_SKY_VIS] = 4,      // (local patch 52: unit 4 is a material's ORM map, not in the ambient pass)
++    [R3D_SHADER_SAMPLER_SKY_EDGE] = 3,     // (local patch 53: unit 3 is a material's normal map and the cube capture's source,
++                                           //  neither in the ambient pass)
+     [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = 3,
+ };
+ 
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -311,6 +311,7 @@
+ 
+   // Baked sky-visibility volume (local patch 52, see patches.md)
+   R3D_SHADER_SAMPLER_SKY_VIS = 8,
++  R3D_SHADER_SAMPLER_SKY_EDGE = 9,     //< local patch 53: its edge words (R16UI)
+ 
+   // Shadow maps
+   R3D_SHADER_SAMPLER_SHADOW_DIR = 10,
+@@ -408,6 +409,7 @@
+     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_WORLD_AO] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_SKY_VIS] = GL_TEXTURE_3D,
++    [R3D_SHADER_SAMPLER_SKY_EDGE] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_BUFFER_SCENE] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_BUFFER_ALBEDO] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_BUFFER_NORMAL] = GL_TEXTURE_2D,
+@@ -1180,6 +1182,8 @@
+   r3d_shader_uniform_vec3_t uSkyVisMin;
+   r3d_shader_uniform_vec3_t uSkyVisInvExtent;
+   r3d_shader_uniform_vec3_t uSkyVisParams;
++  r3d_shader_uniform_sampler_t uSkyEdgeTex; //< local patch 53
++  r3d_shader_uniform_int_t uSkyEdgeEnabled;
+   r3d_shader_uniform_sampler_t uShadowDirTex; //< local patch 25: the sun
+   r3d_shader_uniform_sampler_t uShadowSpotTex;
+   r3d_shader_uniform_sampler_t uShadowOmniTex;
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -658,12 +658,13 @@
+ // Local patch 52: baked sky-visibility volume, see R3D_SetSkyVisibility()
+ static struct {
+     GLuint texture;
++    GLuint edges;           //< local patch 53: R16UI, 0 = none
+     Vector3 min, invExtent;
+     Vector3 params;         //< offset along the normal (m), floor, 1 / full
+ } skyVis;
+ 
+-void R3D_SetSkyVisibility(const unsigned char *visibility, int w, int h, int d, Vector3 min, float voxelSize,
+-                          float floor, float full)
++void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short *edges, int w, int h, int d,
++                          Vector3 min, float voxelSize, float floor, float full)
+ {
+     if (!visibility || w <= 0 || h <= 0 || d <= 0 || voxelSize <= 0.0f || !(full > 0.0f))
+     {
+@@ -692,6 +693,36 @@
+     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+     glBindTexture(GL_TEXTURE_3D, 0);
+ 
++    // Local patch 53: the edge words (integer texture: read with texelFetch only)
++    if (edges)
++    {
++        if (skyVis.edges == 0) glGenTextures(1, &skyVis.edges);
++        glBindTexture(GL_TEXTURE_3D, skyVis.edges);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
++        r3d_driver_clear_errors();
++        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, w, h, d, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, edges);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        if (r3d_driver_check_error("Sky visibility edges -> texture upload"))
++        {
++            glDeleteTextures(1, &skyVis.edges);
++            skyVis.edges = 0;
++        }
++        else
++        {
++            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
++        }
++        glBindTexture(GL_TEXTURE_3D, 0);
++    }
++    else if (skyVis.edges != 0)
++    {
++        glDeleteTextures(1, &skyVis.edges);
++        skyVis.edges = 0;
++    }
++
+     skyVis.min = min;
+     skyVis.invExtent = (Vector3){ 1.0f / (voxelSize * w), 1.0f / (voxelSize * h), 1.0f / (voxelSize * d) };
+     skyVis.params = (Vector3){ voxelSize, floor < 0.0f ? 0.0f : floor > 1.0f ? 1.0f : floor, 1.0f / full };
+@@ -700,6 +731,7 @@
+ void R3D_ClearSkyVisibility(void)
+ {
+     if (skyVis.texture != 0) glDeleteTextures(1, &skyVis.texture);
++    if (skyVis.edges != 0) glDeleteTextures(1, &skyVis.edges);     // local patch 53
+     memset(&skyVis, 0, sizeof(skyVis));
+ }
+ 
+@@ -3029,6 +3061,9 @@
+         R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisMin, skyVis.min);
+         R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisInvExtent, skyVis.invExtent);
+         R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisParams, skyVis.params);
++        // Local patch 53: the read that doesn't cross walls
++        R3D_SHADER_SET_INT(deferred.ambient, uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
++        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyEdgeTex, skyVis.edges);
+     }
+ 
+     // Local patch 25: the sun, see deferred_sun()
+```
+
+**Verification.** See patch 54 (one request, verified together).
+
+## Patch 54: the sun shadow looked up out along the normal in the ambient pass (2026-12-20)
+
+**Symptom.** liminal_voxel (the same request): with patch 53 the ceiling no longer glowed, but the top 25 cm of the room's sunward inner walls, right under the 0.25 m roof, stayed lit. It is the sun (gone with effect toggle 6), not the sky light.
+
+**Cause.** The sun's biases are fractions of the static tiles' depth window, about 400 m deep (2 x the fit radius of range 100 + `TILE_Z_EXTENSION`), so the map's (R3D's default) 0.0001 + 0.0015 x (1 - NoL) are 0.3-0.5 m on a wall the sun strikes at NoL 0.3-0.55. A receiver closer than that, along the light, to the occluder's stored (back) face is lit: the wall just under a thin roof. The slope bias can't simply be lowered: `sun.softness 8` (a 30 cm penumbra) makes the PCF disk so wide that a sloped receiver shadows itself across it (slope bias 0.0003 alone darkened the sunlit ground in 10 of 24 viewpoints by up to 37 levels).
+
+**Fix.** `R3D_SetSunNormalOffset(metres)` (`include/r3d/r3d_draw.h`, `src/r3d_draw.c`): the ambient pass's sun (patch 25) samples its shadow at P + N x metres (`uSunNormalOffset`, `shaders/deferred/ambient.frag`; the uniform in `src/modules/r3d_shader.h/.c`). An offset of o keeps a disk of radius r off the receiver's own plane when o >= r sin(theta), whatever the slope, so the biases can be small; a wall under a roof is offset into the room, still under the roof. 0 (the default, and what the app sets for every map without `sun.normalOffset`) samples at P: unchanged. Other callers (the fog march, forward shaders, the lights pass) are untouched.
+
+Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`, `shaders/deferred/ambient.frag`.
+
+```diff
+--- a/include/r3d/r3d_draw.h
++++ b/include/r3d/r3d_draw.h
+@@ -300,6 +300,16 @@
+ /** @brief Drops the sky-visibility volume (and frees its texture). */
+ R3DAPI void R3D_ClearSkyVisibility(void);
+ 
++/**
++ * @brief Sets how far out along the surface normal the deferred ambient pass looks up the sun's shadow.
++ *
++ * Local monolith patch 54 (see patches.md). The sun (lit in the ambient pass, local patch 25) samples
++ * its shadow at P + N * metres instead of at P. A soft shadow's wide PCF disk otherwise needs a large
++ * slope bias so a sloped receiver doesn't shadow itself, and that bias, in metres, lets the sun through
++ * roofs and walls thinner than it; the offset keeps the disk off the receiver's own surface with small
++ * biases instead. 0 (the default) samples at P, as R3D does. Kept until the next call.
++ */
++R3DAPI void R3D_SetSunNormalOffset(float metres);
+ 
+ /**
+  * @brief Queues a probe to be rendered for the current frame.
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -85,6 +85,7 @@
+ uniform mat4 uSunFarViewProj;                   //< local patch 50: the sun's far map (uSunFar.w >= 0)
+ uniform vec4 uSunFar;                           //< depth bias, slope bias, softness (uv), layer (-1: none)
+ uniform float uSunFarFogDist;                   //< local patch 51: no sun shadow past it (the fog hides it)
++uniform float uSunNormalOffset;                 //< local patch 54: the sun shadow is looked up this far out along N (m)
+ 
+ // Local patch 26: without SSR this pass also does compose.frag's work (scene = radiance +
+ // specular): it reads the two targets (emission and the lights pass) and writes the scene
+@@ -256,7 +257,8 @@
+     {
+         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
+         float eyeDist = length(P - uView.position);
+-        shadowOut = L_SampleShadowDir(uLight, P, eyeDist, eyeDist, NoL, diskRot);
++        // Local patch 54: looked up uSunNormalOffset out along the normal (0: at P, as R3D does)
++        shadowOut = L_SampleShadowDir(uLight, P + N * uSunNormalOffset, eyeDist, eyeDist, NoL, diskRot);
+         shadowValid = 1.0;
+     }
+ 
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -1565,6 +1565,7 @@
+     GET_LOCATION(ambient, uSunFarViewProj);     // local patch 50
+     GET_LOCATION(ambient, uSunFar);
+     GET_LOCATION(ambient, uSunFarFogDist);      // local patch 51
++    GET_LOCATION(ambient, uSunNormalOffset);    // local patch 54
+ 
+     // Local patch 26: compose fused
+     SET_SAMPLER(ambient, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_RADIANCE);
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -1193,6 +1193,7 @@
+   r3d_shader_uniform_mat4_t uSunFarViewProj; //< local patch 50: the sun's far map
+   r3d_shader_uniform_vec4_t uSunFar;
+   r3d_shader_uniform_float_t uSunFarFogDist; //< local patch 51
++  r3d_shader_uniform_float_t uSunNormalOffset; //< local patch 54
+   r3d_shader_uniform_sampler_t uRadianceTex; //< local patch 26: compose fused
+   r3d_shader_uniform_sampler_t uSpecularTex;
+   r3d_shader_uniform_int_t uCompose;
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -728,6 +728,14 @@
+     skyVis.params = (Vector3){ voxelSize, floor < 0.0f ? 0.0f : floor > 1.0f ? 1.0f : floor, 1.0f / full };
+ }
+ 
++// Local patch 54: the sun shadow's lookup offset along the normal, see R3D_SetSunNormalOffset()
++static float sunNormalOffset;
++
++void R3D_SetSunNormalOffset(float metres)
++{
++    sunNormalOffset = (metres > 0.0f) ? metres : 0.0f;
++}
++
+ void R3D_ClearSkyVisibility(void)
+ {
+     if (skyVis.texture != 0) glDeleteTextures(1, &skyVis.texture);
+@@ -3082,6 +3090,7 @@
+             : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
+         if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
+         if (far) R3D_SHADER_SET_FLOAT(deferred.ambient, uSunFarFogDist, sun_far_fog_dist());
++        R3D_SHADER_SET_FLOAT(deferred.ambient, uSunNormalOffset, sunNormalOffset);     // local patch 54
+     }
+ 
+     R3D_RENDER_SCREEN();
+```
+
+**Verification (patches 53 and 54).** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh`, `./build.sh --win`, `./build.sh examples` zero warnings; `./build.sh --web` not run (no Emscripten on this machine). Every map but liminal_voxel (the only one with `skyLight.enabled on` or `sun.normalOffset`): shots of its viewpoints old build against new are pixel-identical and box dumps identical. liminal_voxel with `sun.depthBias 0.00003`, `sun.slopeBias 0.0003`, `sun.normalOffset 0.15`: the request's view goes from lit ceiling edges, a lit corner and a lit wall top to an evenly dark closed room; 24 viewpoints old against new: interiors darker near walls, sunlit ground and shadow edges outdoors up to ~17 levels brighter on 0-3 % of the pixels (the old slope bias let the wide disk shadow flat ground a little), no acne. `--reload-test` into liminal_voxel equals a plain shot. `build/tools/leakcheck`: OK, zero leaks of ours.

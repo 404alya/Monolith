@@ -288,6 +288,7 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 | Ambient / reflection (IBL) | `R3D_GenAmbientMap`; R3D `r3d_env.c` | 32² irradiance + 128² prefiltered layers, < 1 MiB each; arrays grow by 8 | Per load; arrays never shrink |
 | Sun fog visibility volume | `R3D_BakeFogSunVisibility`; R3D `r3d_light.c` | R8 3D texture, capped by `FOG_CACHE_BUDGET` (64 MiB) | Rebuilt when its dimensions change; freed only at `R3D_Close` |
 | Baked AO volume | `BakeOcclusionVolume` → `R3D_SetWorldOcclusion` | R8 3D texture, capped by `AO_VOLUME_BUDGET` (32 MiB) | Per load and AO setting; freed on clear |
+| Sky-visibility volume (`env skyLight.*`) | `BakeSkyVisibility` → `R3D_SetSkyVisibility` (patch 52) | R8 3D texture, capped by `SKY_VOLUME_BUDGET` (32 MiB); CPU scratch while baking: 6 B per voxel + the box grid | Per load and box change, only with `skyLight.enabled on`; freed on clear |
 | Map textures | `GetTexture` → `R3D_LoadTextureEx` | the file's channels × w × h, + ⅓ for mips (trilinear) | Per load; cached within one load by (path, colour space, wrap) |
 | Model files | `LoadModelFiles` → `R3D_LoadModelEx` | 36 B per vertex, 4 B per index, plus **every** material texture in the file | Per load |
 | Merged box meshes | `BuildBoxMesh` | 168 B per visible face (4 vertices + 6 indices) | Per load |

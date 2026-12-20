@@ -275,6 +275,43 @@ R3DAPI void R3D_SetWorldOcclusion(const unsigned char *distance, int w, int h, i
 R3DAPI void R3D_ClearWorldOcclusion(void);
 
 /**
+ * @brief Sets a baked sky-visibility volume for the ambient light.
+ *
+ * Local monolith patch 52 (see patches.md). 'visibility' is a w x h x d grid (x fastest, then y,
+ * then z) of one byte per voxel: how much of the sky (directly or over one bounce) is seen from the
+ * voxel centre, 0 (none: a closed room) to 255 (open sky). Voxel (i, j, k) is centred at
+ * min + (i + 0.5, j + 0.5, k + 0.5) * voxelSize. The ambient pass reads it (trilinear) one voxel out
+ * along each pixel's normal and scales the ambient light (IBL diffuse and specular) by
+ * mix(floor, 1, clamp(v / full, 0, 1)): places that see no sky keep 'floor' of it, places that see
+ * at least 'full' of it keep all. Outside the volume, and near its border, the factor fades to 1.
+ *
+ * Local patch 53: 'edges' (may be NULL) is a grid of the same size of one 16-bit word per voxel:
+ * per axis a (x, y, z: 5 bits at bit 5 * a) where geometry cuts the segment from the voxel's centre
+ * to the centre of its +a neighbour, 0 = not cut, else k (1..31) for a cut around (k - 0.5) / 31
+ * of the way. With it the read leaves out the voxels that geometry separates from the point it
+ * reads (a wall or a ceiling thinner than a voxel blends no light from its other side); without it
+ * the read is the plain trilinear one.
+ * VRAM: one byte per voxel, three with 'edges'. The volume stays until the next call or
+ * R3D_ClearSkyVisibility().
+ */
+R3DAPI void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short *edges, int w, int h, int d,
+                                 Vector3 min, float voxelSize, float floor, float full);
+
+/** @brief Drops the sky-visibility volume (and frees its texture). */
+R3DAPI void R3D_ClearSkyVisibility(void);
+
+/**
+ * @brief Sets how far out along the surface normal the deferred ambient pass looks up the sun's shadow.
+ *
+ * Local monolith patch 54 (see patches.md). The sun (lit in the ambient pass, local patch 25) samples
+ * its shadow at P + N * metres instead of at P. A soft shadow's wide PCF disk otherwise needs a large
+ * slope bias so a sloped receiver doesn't shadow itself, and that bias, in metres, lets the sun through
+ * roofs and walls thinner than it; the offset keeps the disk off the receiver's own surface with small
+ * biases instead. 0 (the default) samples at P, as R3D does. Kept until the next call.
+ */
+R3DAPI void R3D_SetSunNormalOffset(float metres);
+
+/**
  * @brief Queues a probe to be rendered for the current frame.
  *
  * The probe is submitted for rendering during R3D_End(), and must be pushed

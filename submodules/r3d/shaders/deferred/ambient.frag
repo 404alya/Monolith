@@ -64,6 +64,16 @@ uniform vec3 uWorldAoInvExtent;     //< 1 / volume size
 uniform vec2 uWorldAoDecode;        //< distance (m) = value * x + y
 uniform float uWorldAoIntensity;
 
+// Local patch 52: baked sky visibility (R3D_SetSkyVisibility)
+uniform sampler3D uSkyVisTex;       //< how much sky a voxel sees, 0 (none) to 1 (open sky)
+uniform bool uSkyVisEnabled;
+uniform vec3 uSkyVisMin;            //< volume corner (world)
+uniform vec3 uSkyVisInvExtent;      //< 1 / volume size
+uniform vec3 uSkyVisParams;         //< offset along the normal (m: one voxel), floor, 1 / full
+uniform usampler3D uSkyEdgeTex;     //< local patch 53: per voxel where geometry cuts the segments to its
+                                    //  +x, +y, +z neighbours' centres (5 bits each, 0 = not cut)
+uniform bool uSkyEdgeEnabled;
+
 // Local patch 25: the sun (the first visible directional light, in uLight) is lit here, not
 // in the lights pass, which saves its G-buffer read and its blend into both targets
 uniform sampler2DArrayShadow uShadowDirTex;
@@ -75,6 +85,7 @@ uniform bool uSunMinMax;                        //< uShadowDirMinMaxTex is valid
 uniform mat4 uSunFarViewProj;                   //< local patch 50: the sun's far map (uSunFar.w >= 0)
 uniform vec4 uSunFar;                           //< depth bias, slope bias, softness (uv), layer (-1: none)
 uniform float uSunFarFogDist;                   //< local patch 51: no sun shadow past it (the fog hides it)
+uniform float uSunNormalOffset;                 //< local patch 54: the sun shadow is looked up this far out along N (m)
 
 // Local patch 26: without SSR this pass also does compose.frag's work (scene = radiance +
 // specular): it reads the two targets (emission and the lights pass) and writes the scene
@@ -129,6 +140,85 @@ float WorldOcclusion(vec3 P, vec3 N)
 }
 
 // ================================
+// Sky visibility (local patch 52)
+// ================================
+
+// Local patch 53: the volume at uvw like a trilinear read, but each of the 8 voxels is weighted by
+// how little geometry separates it from the point read. Per axis, the 4 voxel edges along it that
+// geometry cuts (bilinear weights over the other two axes) shut out the voxels on the far side of
+// the cut from the point; the rest are renormalised. A wall or a ceiling thinner than a voxel that
+// lies between two rows of voxel centres then blends no light from its other side into the room.
+// Where no voxel is left (a point between two close walls) it falls back to the trilinear value.
+float SkyVisRead(vec3 uvw)
+{
+    ivec3 dim = textureSize(uSkyVisTex, 0);
+    vec3 g = uvw * vec3(dim) - 0.5;
+    vec3 b = floor(g);
+    vec3 f = g - b;
+    ivec3 i0 = ivec3(b), top = dim - 1;
+
+    float val[8];
+    uint code[8];
+    for (int k = 0; k < 8; k++)
+    {
+        ivec3 c = clamp(i0 + ivec3(k & 1, (k >> 1) & 1, k >> 2), ivec3(0), top);
+        val[k] = texelFetch(uSkyVisTex, c, 0).r;
+        code[k] = (k == 7) ? 0u : texelFetch(uSkyEdgeTex, c, 0).r;   // (voxel 7 owns none of the 12 edges)
+    }
+
+    // shutLo[a] / shutHi[a]: how much of the low / high side along axis a the cuts hide from the point
+    vec3 shutLo = vec3(0.0), shutHi = vec3(0.0);
+    for (int k = 0; k < 8; k++)
+    {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        for (int a = 0; a < 3; a++)
+        {
+            if (o[a] != 0) continue;    // the edge along a starts at the low voxel
+            uint q = (code[k] >> uint(5 * a)) & 31u;
+            if (q == 0u) continue;
+            float w = 1.0;
+            for (int e = 0; e < 3; e++)
+            {
+                if (e != a) w *= (o[e] != 0) ? f[e] : 1.0 - f[e];
+            }
+            float t = (float(q) - 0.5) / 31.0;
+            if (f[a] < t) shutHi[a] += w;
+            else shutLo[a] += w;
+        }
+    }
+
+    float sum = 0.0, acc = 0.0, tri = 0.0;
+    for (int k = 0; k < 8; k++)
+    {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        float w = 1.0, open = 1.0;
+        for (int a = 0; a < 3; a++)
+        {
+            w *= (o[a] != 0) ? f[a] : 1.0 - f[a];
+            open *= 1.0 - clamp((o[a] != 0) ? shutHi[a] : shutLo[a], 0.0, 1.0);
+        }
+        tri += w * val[k];
+        sum += w * open;
+        acc += w * open * val[k];
+    }
+    return (acc + 1e-3 * tri) / (sum + 1e-3);
+}
+
+// The ambient light that reaches P: the volume read one voxel out along the normal (so the voxel
+// that decides is in front of the surface, not behind a thin wall), mapped from [0, full] to
+// [floor, 1]. Static (world position and normal only); outside the volume and near its border 1.
+float SkyVisibility(vec3 P, vec3 N)
+{
+    vec3 uvw = (P + N * uSkyVisParams.x - uSkyVisMin) * uSkyVisInvExtent;
+    vec3 edge = min(uvw, 1.0 - uvw);
+    float inside = clamp(min(edge.x, min(edge.y, edge.z)) * 32.0, 0.0, 1.0);
+    if (inside <= 0.0) return 1.0;
+    float v = uSkyEdgeEnabled ? SkyVisRead(uvw) : texture(uSkyVisTex, uvw).r;
+    float sky = mix(uSkyVisParams.y, 1.0, clamp(v * uSkyVisParams.z, 0.0, 1.0));
+    return mix(1.0, sky, inside);
+}
+
+// ================================
 // Sun (local patch 25)
 // ================================
 
@@ -167,7 +257,8 @@ void SunLight(vec3 P, vec3 N, vec3 albedo, vec4 orm, out vec3 diffOut, out vec3 
     {
         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
         float eyeDist = length(P - uView.position);
-        shadowOut = L_SampleShadowDir(uLight, P, eyeDist, eyeDist, NoL, diskRot);
+        // Local patch 54: looked up uSunNormalOffset out along the normal (0: at P, as R3D does)
+        shadowOut = L_SampleShadowDir(uLight, P + N * uSunNormalOffset, eyeDist, eyeDist, NoL, diskRot);
         shadowValid = 1.0;
     }
 
@@ -244,6 +335,11 @@ void main()
     if (uWorldAoEnabled)
     {
         orm.x *= WorldOcclusion(P, N);
+    }
+
+    if (uSkyVisEnabled)
+    {
+        orm.x *= SkyVisibility(P, N);
     }
 
     vec3 diff = vec3(0.0);

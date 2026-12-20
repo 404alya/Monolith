@@ -17,6 +17,7 @@ precision highp int;
 precision highp sampler2D;
 precision highp usampler2D;
 precision highp sampler3D;
+precision highp usampler3D;     // (local patch 53: the sky visibility's edge words)
 precision highp samplerCube;
 precision highp sampler2DArray;
 precision highp sampler2DArrayShadow;

@@ -655,6 +655,94 @@ void R3D_ClearWorldOcclusion(void)
     memset(&worldAo, 0, sizeof(worldAo));
 }
 
+// Local patch 52: baked sky-visibility volume, see R3D_SetSkyVisibility()
+static struct {
+    GLuint texture;
+    GLuint edges;           //< local patch 53: R16UI, 0 = none
+    Vector3 min, invExtent;
+    Vector3 params;         //< offset along the normal (m), floor, 1 / full
+} skyVis;
+
+void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short *edges, int w, int h, int d,
+                          Vector3 min, float voxelSize, float floor, float full)
+{
+    if (!visibility || w <= 0 || h <= 0 || d <= 0 || voxelSize <= 0.0f || !(full > 0.0f))
+    {
+        R3D_TRACELOG(LOG_WARNING, "R3D_SetSkyVisibility: invalid volume");
+        R3D_ClearSkyVisibility();
+        return;
+    }
+
+    if (skyVis.texture == 0) glGenTextures(1, &skyVis.texture);
+
+    glBindTexture(GL_TEXTURE_3D, skyVis.texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    r3d_driver_clear_errors();
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, w, h, d, 0, GL_RED, GL_UNSIGNED_BYTE, visibility);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    if (r3d_driver_check_error("Sky visibility -> texture upload"))
+    {
+        glBindTexture(GL_TEXTURE_3D, 0);
+        R3D_ClearSkyVisibility();
+        return;
+    }
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_3D, 0);
+
+    // Local patch 53: the edge words (integer texture: read with texelFetch only)
+    if (edges)
+    {
+        if (skyVis.edges == 0) glGenTextures(1, &skyVis.edges);
+        glBindTexture(GL_TEXTURE_3D, skyVis.edges);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+        r3d_driver_clear_errors();
+        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, w, h, d, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, edges);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (r3d_driver_check_error("Sky visibility edges -> texture upload"))
+        {
+            glDeleteTextures(1, &skyVis.edges);
+            skyVis.edges = 0;
+        }
+        else
+        {
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        }
+        glBindTexture(GL_TEXTURE_3D, 0);
+    }
+    else if (skyVis.edges != 0)
+    {
+        glDeleteTextures(1, &skyVis.edges);
+        skyVis.edges = 0;
+    }
+
+    skyVis.min = min;
+    skyVis.invExtent = (Vector3){ 1.0f / (voxelSize * w), 1.0f / (voxelSize * h), 1.0f / (voxelSize * d) };
+    skyVis.params = (Vector3){ voxelSize, floor < 0.0f ? 0.0f : floor > 1.0f ? 1.0f : floor, 1.0f / full };
+}
+
+// Local patch 54: the sun shadow's lookup offset along the normal, see R3D_SetSunNormalOffset()
+static float sunNormalOffset;
+
+void R3D_SetSunNormalOffset(float metres)
+{
+    sunNormalOffset = (metres > 0.0f) ? metres : 0.0f;
+}
+
+void R3D_ClearSkyVisibility(void)
+{
+    if (skyVis.texture != 0) glDeleteTextures(1, &skyVis.texture);
+    if (skyVis.edges != 0) glDeleteTextures(1, &skyVis.edges);     // local patch 53
+    memset(&skyVis, 0, sizeof(skyVis));
+}
+
 void R3D_BakeFogSunVisibility(R3D_ShadowMap map, Matrix lightViewProj, BoundingBox region, float voxelSize, int subsamples)
 {
     r3d_light_request_fog_sunvol(&map, lightViewProj, region, voxelSize, subsamples);
@@ -2973,6 +3061,19 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
         R3D_SHADER_SET_FLOAT(deferred.ambient, uWorldAoIntensity, worldAo.intensity);
     }
 
+    // Local patch 52: baked sky visibility
+    R3D_SHADER_SET_INT(deferred.ambient, uSkyVisEnabled, skyVis.texture != 0 ? 1 : 0);
+    if (skyVis.texture != 0)
+    {
+        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyVisTex, skyVis.texture);
+        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisMin, skyVis.min);
+        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisInvExtent, skyVis.invExtent);
+        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisParams, skyVis.params);
+        // Local patch 53: the read that doesn't cross walls
+        R3D_SHADER_SET_INT(deferred.ambient, uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
+        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyEdgeTex, skyVis.edges);
+    }
+
     // Local patch 25: the sun, see deferred_sun()
     const r3d_light_data_t* sun = deferred_sun();
     R3D_SHADER_SET_INT(deferred.ambient, uSunEnabled, sun != NULL ? 1 : 0);
@@ -2989,6 +3090,7 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
             : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
         if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
         if (far) R3D_SHADER_SET_FLOAT(deferred.ambient, uSunFarFogDist, sun_far_fog_dist());
+        R3D_SHADER_SET_FLOAT(deferred.ambient, uSunNormalOffset, sunNormalOffset);     // local patch 54
     }
 
     R3D_RENDER_SCREEN();

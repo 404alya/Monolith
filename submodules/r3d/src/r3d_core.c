@@ -233,6 +233,7 @@ bool R3D_Init(int resWidth, int resHeight)
 void R3D_Close(void)
 {
     R3D_ClearWorldOcclusion();  // local patch 11
+    R3D_ClearSkyVisibility();   // local patch 52
     r3d_stack_destroy(R3D.stack);
     r3d_texture_quit();
     r3d_target_quit();
