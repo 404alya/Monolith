@@ -183,7 +183,7 @@ REQUEST>>>
 
 **The limit marker: `requests/.coordinator/limit`.** It is append-only, one line per event, written by `request-queue limit` and by the editor (for the classifier):
 `<YYYY-MM-DDTHH:MM:SS> account=<label> reset=<YYYY-MM-DDTHH:MM:SS|unknown> error=<rate_limit|billing_error|subagent|manual|classifier>`.
-The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00am`, `resets 3pm`: the next such local time after the event). When there is none it is `unknown`, which counts as one hour after the event (`MONOLITH_LIMIT_RETRY`, in seconds, default 3600). The account comes from `MONOLITH_ACCOUNT` (`main` when unset).
+The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00am`, `resets 3pm`: the next such local time after the event; `resets Dec 22, 10am`, the weekly limit's text: that date, this year or the next). When there is none it is `unknown`, which counts as one hour after the event (`MONOLITH_LIMIT_RETRY`, in seconds, default 3600). The account comes from `MONOLITH_ACCOUNT` (`main` when unset).
 
 **`requests/.coordinator/account`** (written by the editor at each coordinator start): `<label> <YYYY-MM-DDTHH:MM:SS>`, the account the current coordinator runs on and when it started. With it, an editor restarted later still knows the account (HUD) and which limit lines are newer than the running coordinator.
 

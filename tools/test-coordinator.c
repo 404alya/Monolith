@@ -2151,6 +2151,29 @@ limit:
             if (strstr(h, " account=main reset=") && strstr(h, "T15:45:00 error=rate_limit")) Ok("hook text \"resets 3:45pm\": %s", h);
             else Bad("hook marker line: %s", h);
             free(h);
+
+            // the weekly limit names a date: "resets Dec 22, 10am" (it was read as unknown, so the account was
+            // retried after an hour and the queue stalled on it, 2026-12-21)
+            f = fopen(in, "wb");
+            if (f) {
+                fputs("{\"hook_event_name\":\"StopFailure\",\"error\":\"rate_limit\",\"last_assistant_message\":\"You've hit your weekly limit \\u00b7 resets Dec 22, 10am (Europe/Istanbul)\"}\n", f);
+                if (fclose(f) != 0) ToolErr("%s: %s", in, strerror(errno));
+            }
+            h1 = SetEnvFor("MONOLITH_REQUESTS_DIR", rq);
+            h2 = SetEnvFor("MONOLITH_ACCOUNT", "main");
+            cmd = (Nob_Cmd){0};
+            nob_cmd_append(&cmd, ToolProgram("request-queue"), "limit", "--hook");
+            ToolRun(&cmd, (ToolIo){.in = in, .out = "/dev/null"});
+            nob_cmd_free(cmd);
+            RestoreEnv(h2);
+            RestoreEnv(h1);
+            char *all = Slurp(nob_temp_sprintf("%s/.coordinator/limit", rq));
+            for (size_t n = strlen(all); n > 0 && all[n - 1] == '\n'; n--) all[n - 1] = '\0';
+            const char *last = strrchr(all, '\n') ? strrchr(all, '\n') + 1 : all;   // the marker's last line
+            if (strstr(last, " account=main reset=") && strstr(last, "-12-22T10:00:00 error=rate_limit"))
+                Ok("hook text \"resets Dec 22, 10am\": %s", last);
+            else Bad("weekly limit marker line: %s", last);
+            free(all);
         }
 
         // every account limited: main -> the fallback once, then it stays (no back-and-forth)

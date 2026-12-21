@@ -1466,7 +1466,7 @@ static char *JsonField(const char *json, const char *key)
 }
 
 // The reset time in Claude Code's limit text ("resets 3:45pm", "resets Mon 12:00am", "resets 3pm",
-// "resets 15:45"): the next such local time after `at`; 0 when the text has none. The same rules as
+// "resets 15:45", "resets Dec 22, 10am"): the next such local time after `at`; 0 when the text has none. The same rules as
 // ParseReset in src/launcher.c (the classifier's text): keep the two in step.
 static time_t ResetFromText(const char *text, time_t at)
 {
@@ -1484,6 +1484,24 @@ static time_t ResetFromText(const char *text, time_t at)
                 while (isalpha((unsigned char)*q)) q++;  // (Monday, Mon)
                 while (*q == ' ' || *q == ',') q++;
             }
+        }
+        // a date ("resets Dec 22, 10am": the weekly limit's text): the month's name and the day
+        static const char *const MONTHS[] = { "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec" };
+        int mon = -1, mday = 0;
+        for (int m = 0; m < 12 && mon < 0; m++) {
+            if (strncasecmp(q, MONTHS[m], 3) != 0) continue;
+            const char *r = q + 3;
+            while (isalpha((unsigned char)*r)) r++;         // (December, Dec)
+            while (*r == ' ' || *r == '.') r++;
+            int d = 0;
+            while (isdigit((unsigned char)*r) && d < 100) d = d * 10 + (*r++ - '0');
+            if (d < 1 || d > 31) break;
+            while (isalpha((unsigned char)*r)) r++;         // (22nd)
+            while (*r == ' ' || *r == ',') r++;
+            if (strncasecmp(r, "at ", 3) == 0) r += 3;
+            mon = m;
+            mday = d;
+            q = r;
         }
         if (!isdigit((unsigned char)*q)) continue;
         int hour = 0, minute = 0;
@@ -1504,6 +1522,18 @@ static time_t ResetFromText(const char *text, time_t at)
         tm.tm_hour = hour;
         tm.tm_min = minute;
         tm.tm_sec = 0;
+        if (mon >= 0) {                                     // that date, this year, else the next
+            for (int y = 0; y < 2; y++) {
+                struct tm c = tm;
+                c.tm_year += y;
+                c.tm_mon = mon;
+                c.tm_mday = mday;
+                c.tm_isdst = -1;
+                time_t t = mktime(&c);
+                if (t > at && c.tm_mon == mon) return t;
+            }
+            continue;
+        }
         for (int k = 0; k < 8; k++) {  // today, else the next day (that weekday) after `at`
             struct tm c = tm;
             c.tm_mday += k;
