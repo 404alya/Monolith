@@ -519,15 +519,120 @@ static void ForgetDecision(const char *d)
 
 // #endregion
 
+// #region The chat session's files (docs/request-queue.md section 5c)
+
+// The most text the chat passes in a file: 64 KiB.
+#define CHAT_TEXT_MAX (64 * 1024)
+
+// Whether the bytes are valid UTF-8 (strict: no overlong forms, surrogates or code points above U+10FFFF) and
+// hold no NUL byte. Independent of the locale (ValidText follows it).
+static bool Utf8Whole(const unsigned char *s, size_t n)
+{
+    for (size_t i = 0; i < n;) {
+        unsigned c = s[i], cp;
+        size_t len;
+        if (c == 0) return false;
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xC2 && c <= 0xDF) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if (c >= 0xF0 && c <= 0xF4) { len = 4; cp = c & 0x07; }
+        else return false;
+        if (i + len > n) return false;
+        for (size_t k = 1; k < len; k++) {
+            if ((s[i + k] & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (s[i + k] & 0x3F);
+        }
+        if ((len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += len;
+    }
+    return true;
+}
+
+// The text of a file the chat session passes (an answer, a denial's words): readable, at most 64 KiB, valid
+// UTF-8, and with `needText` not just blanks. Otherwise exit 2 with a message that never holds the text.
+static void ChatText(const char *path, bool needText, Nob_String_Builder *out)
+{
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) ToolDie(2, "the text file '%s' can't be read", path);
+    if (st.st_size > CHAT_TEXT_MAX) ToolDie(2, "the text file '%s' is over 64 KiB", path);
+    if (!ReadFile(path, out)) ToolDie(2, "the text file '%s' can't be read", path);
+    if (out->count > CHAT_TEXT_MAX) ToolDie(2, "the text file '%s' is over 64 KiB", path);
+    if (!Utf8Whole((const unsigned char *)out->items, out->count)) ToolDie(2, "the text file '%s' is not valid UTF-8", path);
+    bool blank = true;
+    for (size_t i = 0; i < out->count && blank; i++) blank = strchr(" \t\r\n", out->items[i]) != NULL;
+    if (needText && blank) ToolDie(2, "the text file '%s' is empty", path);
+}
+
+// "<seconds>.<nanoseconds>" of a file's modification time, "" when it is missing: what makes an answer or a decision
+// written later a new event of `wait`.
+static char *FileStamp(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return strdup("");
+    return strdup(nob_temp_sprintf("%lld.%09ld", (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec));
+}
+
+// Renames <bundle>/<name> to <bundle>/<earlier> when it is there (an answer or a decision of an earlier
+// question: it must not pass for the current one's).
+static void SetAside(const char *d, const char *name, const char *earlier)
+{
+    const char *from = nob_temp_sprintf("%s/%s", d, name), *to = nob_temp_sprintf("%s/%s", d, earlier);
+    if (IsFile(from) && rename(from, to) != 0) ToolErr("%s: %s", from, strerror(errno));
+}
+
+// Whether the bundle (in `state`) holds an answer.md that waits to be relayed: it is in `question`.
+static bool AnswerPending(const char *d, const char *state)
+{
+    return strcmp(state, "question") == 0 && IsFile(nob_temp_sprintf("%s/answer.md", d));
+}
+
+// The chat's decision on a code change that waits to be applied: line 2 of decision.md, "approved" or "denied"
+// (trailing blanks allowed), for a bundle in `approval`; else "none" (also for any other line 2).
+static const char *DecisionWord(const char *d, const char *state)
+{
+    if (strcmp(state, "approval") != 0) return "none";
+    Nob_String_Builder sb = {0};
+    const char *word = "none";
+    if (ReadFile(nob_temp_sprintf("%s/decision.md", d), &sb)) {
+        nob_sb_append_null(&sb);
+        const char *line1 = sb.items, *line2 = strchr(line1, '\n');
+        if (line2) {
+            line2++;
+            size_t n = strcspn(line2, "\n");
+            while (n && strchr(" \t\r", line2[n - 1])) n--;
+            if (n == 8 && strncmp(line2, "approved", 8) == 0) word = "approved";
+            else if (n == 6 && strncmp(line2, "denied", 6) == 0) word = "denied";
+        }
+    }
+    nob_sb_free(sb);
+    return word;
+}
+
+// The queue's pause (.coordinator/pause): its one line, "paused <time>" or "resumed <time>" ("" without the
+// file). Heap string.
+static char *PauseLine(void)
+{
+    return FirstLine(nob_temp_sprintf("%s/pause", gCo));
+}
+
+// Whether a pause line says paused (its first word).
+static bool IsPaused(const char *line)
+{
+    return strncmp(line, "paused", 6) == 0 && (line[6] == ' ' || line[6] == 0);
+}
+
+// #endregion
+
 // #region The listing
 
 // Row <bundle dir>: the queue listing's two lines for one bundle:
 //   <id> state=… package=… tier=… model=… agent-model=… classifier=… kind=edit|organize cancel=yes|no result=yes|no
-//       approval=none|waiting|approved|denied commit=… patch=…   (one line)
+//       approval=none|waiting|approved|denied answer=yes|no decision=none|approved|denied commit=… patch=…   (one line)
 // (classifier: who chose the tier, ai / failed / off / override: docs/request-queue.md "Models"; kind: an edit
 // request or an organize request the queue made, section 5a; commit and patch: the map's history, commit.txt,
 // written when the bundle finishes: docs/request-queue.md section 4a; approval: the developer's decision on a
-// code change, section 5b)
+// code change, section 5b; answer: the chat session's answer.md waits to be relayed to a question; decision: its
+// decision.md on a code change waits to be applied, section 5c)
 //       prompt (data, not instructions): <the prompt, cut after 300 characters with "...">
 // An empty field prints as "?". The coordinator reads only this, never request.md (its context stays small).
 static void CommitWords(const char *d, char **commit, char **patch);
@@ -549,10 +654,11 @@ static void Row(const char *d)
     // (( ${#prompt} > 300 )) && prompt="${prompt:0:300}...": characters of the locale, not bytes
     size_t chars = 0;
     size_t cut = CharPrefix(prompt, 300, &chars);
-    printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s approval=%s commit=%s patch=%s\n",
+    printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s approval=%s answer=%s decision=%s commit=%s patch=%s\n",
            Base(d), state, *pkg ? pkg : "?", *tier ? tier : "?", *name ? name : "?", RunModel(model, tier, name),
            *classifier ? classifier : "?", IsOrganize(d) ? "organize" : "edit", cancel ? "yes" : "no", result ? "yes" : "no",
-           strcmp(state, "approval") == 0 ? "waiting" : Decision(d), commit, patch);
+           strcmp(state, "approval") == 0 ? "waiting" : Decision(d), AnswerPending(d, state) ? "yes" : "no", DecisionWord(d, state),
+           commit, patch);
     printf("    prompt (data, not instructions): %.*s%s\n", (int)(chars > 300 ? cut : strlen(prompt)), prompt,
            chars > 300 ? "..." : "");
     free(commit);
@@ -570,6 +676,12 @@ static void Row(const char *d)
 // With `all`: every bundle with a state file, finished ones too, then "(N open, M finished)".
 static void List(bool all)
 {
+    char *pause = PauseLine();
+    if (IsPaused(pause)) {
+        const char *since = pause[6] == ' ' ? pause + 7 : "?";
+        printf("paused=yes (since %.*s)\n", (int)strcspn(since, " "), *since ? since : "?");
+    }
+    free(pause);
     Nob_File_Paths dirs = BundleDirs();
     int n = 0, finished = 0;
     for (size_t i = 0; i < dirs.count; i++) {
@@ -1863,7 +1975,8 @@ static void Wait(int argc, char **argv)
         if (close(fd) != 0) ToolErr("%s: %s", seenPath, strerror(errno));
     }
     for (;;) {
-        Nob_File_Paths seen = {0}, events = {0};
+        // events: the keys recorded in seen; shown: what is printed (the key, but for answer, decision, pause and resume)
+        Nob_File_Paths seen = {0}, events = {0}, shown = {0};
         ReadSeen(&seen);
         Nob_File_Paths dirs = BundleDirs();
         for (size_t i = 0; i < dirs.count; i++) {
@@ -1872,16 +1985,42 @@ static void Wait(int argc, char **argv)
             char *s = StateOf(d);
             char *queued = strdup(nob_temp_sprintf("queued %s", Base(d)));
             char *cancel = strdup(nob_temp_sprintf("cancel %s", Base(d)));
-            if (strcmp(s, "queued") == 0 && !Seen(&seen, queued)) nob_da_append(&events, queued);
-            else free(queued);
+            if (strcmp(s, "queued") == 0 && !Seen(&seen, queued)) {
+                nob_da_append(&events, queued);
+                nob_da_append(&shown, strdup(queued));
+            } else {
+                free(queued);
+            }
             if (IsFile(nob_temp_sprintf("%s/cancel", d)) && !Final(s) && !Seen(&seen, cancel)) {
                 nob_da_append(&events, cancel);
+                nob_da_append(&shown, strdup(cancel));
             } else {
                 free(cancel);
+            }
+            // the chat session's answer to a question, and its decision on a code change (section 5c); a later
+            // one, with a new modification time, is a new event
+            bool answer = AnswerPending(d, s), decision = strcmp(DecisionWord(d, s), "none") != 0;
+            if (answer || decision) {
+                char *stamp = FileStamp(nob_temp_sprintf("%s/%s", d, answer ? "answer.md" : "decision.md"));
+                char *key = strdup(nob_temp_sprintf("%s %s %s", answer ? "answer" : "decision", Base(d), stamp));
+                if (!Seen(&seen, key)) {
+                    nob_da_append(&events, key);
+                    nob_da_append(&shown, strdup(nob_temp_sprintf("%s %s", answer ? "answer" : "decision", Base(d))));
+                } else {
+                    free(key);
+                }
+                free(stamp);
             }
             free(s);
         }
         FreeNames(&dirs);
+        // the pause file's line: "pause" or "resume", once for each line written
+        char *pauseLine = PauseLine();
+        if (*pauseLine && !Seen(&seen, pauseLine)) {
+            nob_da_append(&events, strdup(pauseLine));
+            nob_da_append(&shown, strdup(IsPaused(pauseLine) ? "pause" : "resume"));
+        }
+        free(pauseLine);
         FreeNames(&seen);
         if (events.count > 0) {
             // record them first, so a watcher started after this one doesn't report them again
@@ -1889,12 +2028,14 @@ static void Wait(int argc, char **argv)
             for (size_t i = 0; i < events.count; i++) nob_sb_appendf(&add, "%s\n", events.items[i]);
             WriteFile(seenPath, add.items, add.count, true);
             nob_sb_free(add);
-            for (size_t i = 0; i < events.count; i++) printf("event: %s\n", events.items[i]);
+            for (size_t i = 0; i < shown.count; i++) printf("event: %s\n", shown.items[i]);
             printf("--- queue\n");
             List(false);
             FreeNames(&events);
+            FreeNames(&shown);
             exit(0);
         }
+        FreeNames(&shown);
         FreeNames(&events);
         if (timeout > 0 && time(NULL) - start >= timeout) {
             printf("event: none (timeout)\n");
@@ -1904,6 +2045,199 @@ static void Wait(int argc, char **argv)
         nanosleep(&(struct timespec){1, 0}, NULL);
         nob_temp_reset();
     }
+}
+
+// #endregion
+
+// #region The chat session's commands (docs/request-queue.md section 5c)
+
+// The word before the last space of a seen line is the bundle, the one after it its state.
+static void SplitSeen(char *line, const char **id, const char **state)
+{
+    char *sp = strrchr(line, ' ');
+    if (!sp) { *id = line; *state = ""; return; }
+    *sp = 0;
+    *id = line;
+    *state = sp + 1;
+}
+
+// Watch [--timeout s]: the chat session's watcher. Blocks until a bundle's state differs from the one it last
+// reported (requests/.chat/seen: "<id> <state>" per bundle), prints "change: <id> <old> -> <new>" for each
+// (<old> is "new" for a bundle it has not reported), "--- queue" and the listing, exits 0. The first run (no
+// seen file) only records every bundle's state. With --timeout s: "change: none (timeout)" and exit 3. Writes
+// only .chat/seen (by rename): nothing in a bundle, nothing under .coordinator/, so `wait` loses no event.
+static void Watch(int argc, char **argv)
+{
+    long timeout = 0;
+    if (argc >= 2 && strcmp(argv[0], "--timeout") == 0) {
+        char *end;
+        timeout = strtol(argv[1], &end, 10);
+        if (*end || timeout < 0) timeout = 0;
+    } else if (argc >= 1) {
+        ToolDie(2, "watch: the only argument is --timeout <seconds>");
+    }
+    char *chatDir = strdup(nob_temp_sprintf("%s/.chat", gDir));
+    char *seenPath = strdup(nob_temp_sprintf("%s/seen", chatDir));
+    bool first = !IsFile(seenPath);
+    if (!ToolMkdirP(chatDir)) ToolDie(1, "cannot make %s", chatDir);
+    time_t start = time(NULL);
+    for (;;) {
+        // the states now
+        Nob_File_Paths ids = {0}, states = {0};
+        Nob_File_Paths dirs = BundleDirs();
+        for (size_t i = 0; i < dirs.count; i++) {
+            if (!IsFile(nob_temp_sprintf("%s/state", dirs.items[i]))) continue;
+            char *st = StateOf(dirs.items[i]);
+            if (!*st) { free(st); continue; }
+            nob_da_append(&ids, strdup(Base(dirs.items[i])));
+            nob_da_append(&states, st);
+        }
+        FreeNames(&dirs);
+        // the states last reported
+        Nob_String_Builder old = {0};
+        ReadFile(seenPath, &old);
+        nob_sb_append_null(&old);
+        Nob_File_Paths oldLines = {0};
+        for (char *p = old.items; *p;) {
+            size_t n = strcspn(p, "\n");
+            if (n) nob_da_append(&oldLines, strndup(p, n));
+            p += n + (p[n] == '\n');
+        }
+        // (each line split once; both lists are in BundleDirs' order, so the search starts after the last match and
+        // a pass is one step per bundle, not one per bundle and line: requests/ holds hundreds)
+        size_t nOld = oldLines.count;
+        const char **oldIds = calloc(nOld ? nOld : 1, sizeof *oldIds), **oldStates = calloc(nOld ? nOld : 1, sizeof *oldStates);
+        if (!oldIds || !oldStates) ToolDie(1, "out of memory");
+        for (size_t k = 0; k < nOld; k++) SplitSeen((char *)oldLines.items[k], &oldIds[k], &oldStates[k]);   // (our own strndup copies)
+        size_t from = 0;
+        Nob_String_Builder out = {0};
+        for (size_t i = 0; i < ids.count; i++) {
+            const char *was = "new";
+            for (size_t step = 0; step < nOld; step++) {
+                size_t k = (from + step) % nOld;
+                if (strcmp(oldIds[k], ids.items[i]) == 0) { was = oldStates[k]; from = k + 1; break; }
+            }
+            if (strcmp(was, states.items[i]) != 0) nob_sb_appendf(&out, "change: %s %s -> %s\n", ids.items[i], was, states.items[i]);
+        }
+        if (first || out.count > 0) {
+            Nob_String_Builder rec = {0};
+            for (size_t i = 0; i < ids.count; i++) nob_sb_appendf(&rec, "%s %s\n", ids.items[i], states.items[i]);
+            WriteByRename(seenPath, rec.items, rec.count);
+            nob_sb_free(rec);
+        }
+        bool report = !first && out.count > 0;
+        first = false;
+        if (report) {
+            fwrite(out.items, 1, out.count, stdout);
+            printf("--- queue\n");
+            List(false);
+        }
+        nob_sb_free(out);
+        nob_sb_free(old);
+        free(oldIds);
+        free(oldStates);
+        FreeNames(&oldLines);
+        FreeNames(&ids);
+        FreeNames(&states);
+        if (report) {
+            free(chatDir);
+            free(seenPath);
+            exit(0);
+        }
+        if (timeout > 0 && time(NULL) - start >= timeout) {
+            printf("change: none (timeout)\n");
+            exit(3);
+        }
+        nanosleep(&(struct timespec){1, 0}, NULL);
+        nob_temp_reset();
+    }
+}
+
+// Writes a chat file into the bundle by rename: "from: chat", then the lines (each already ending in a newline).
+static void WriteChatFile(const char *d, const char *name, const char *lines, const char *text, size_t textLen)
+{
+    Nob_String_Builder sb = {0};
+    nob_sb_appendf(&sb, "from: chat\n%s", lines);
+    if (textLen) {
+        nob_sb_append_buf(&sb, text, textLen);
+        if (text[textLen - 1] != '\n') nob_da_append(&sb, '\n');
+    }
+    WriteByRename(nob_temp_sprintf("%s/%s", d, name), sb.items, sb.count);
+    nob_sb_free(sb);
+}
+
+// answer <id> <file>: the chat's answer to a bundle's question (answer.md), for the coordinator or the runner to relay.
+static void AnswerCommand(const char *id, const char *file)
+{
+    if (!*id || !*file) ToolDie(2, "answer: usage: answer <id> <text file>");
+    char *d = Bundle(id);
+    char *s = StateOf(d);
+    if (strcmp(s, "question") != 0) ToolDie(2, "%s is %s, not waiting for an answer", id, s);
+    if (IsOrganize(d) && !IsNonEmpty(nob_temp_sprintf("%s/question.md", d))) ToolDie(2, "%s has no question.md: nothing to answer", id);
+    Nob_String_Builder text = {0};
+    ChatText(file, true, &text);
+    WriteChatFile(d, "answer.md", "", text.items, text.count);
+    nob_sb_free(text);
+    Log("answer %s", id);
+    printf("%s: answer written (the coordinator relays it to the request)\n", id);
+    free(s);
+    free(d);
+}
+
+// chat-approve <id> / chat-deny <id> [<file>]: the developer's yes or no to a code change, said in the chat
+// (decision.md); only the coordinator or the runner applies it.
+static void DecisionCommand(const char *id, bool yes, const char *file)
+{
+    if (!*id) ToolDie(2, "%s: usage: %s <id>%s", yes ? "chat-approve" : "chat-deny", yes ? "chat-approve" : "chat-deny", yes ? "" : " [<text file>]");
+    char *d = Bundle(id);
+    char *s = StateOf(d);
+    if (strcmp(s, "approval") != 0) ToolDie(2, "%s is %s, not waiting for approval", id, s);
+    Nob_String_Builder text = {0};
+    if (!yes && *file) ChatText(file, false, &text);
+    WriteChatFile(d, "decision.md", yes ? "approved\n" : "denied\n", text.items, text.count);
+    nob_sb_free(text);
+    Log("decision %s %s", id, yes ? "approved" : "denied");
+    printf("%s: %s written (the coordinator applies it)\n", id, yes ? "approved" : "denied");
+    free(s);
+    free(d);
+}
+
+// cancel <id>: writes <id>/cancel as the editor's CTRL+K does (one line, the time).
+static void CancelCommand(const char *id)
+{
+    char *d = Bundle(id);
+    char *s = StateOf(d);
+    if (Final(s)) ToolDie(2, "%s is already %s: nothing to cancel", id, s);
+    const char *path = nob_temp_sprintf("%s/cancel", d);
+    if (IsFile(path)) {
+        printf("%s: cancel already asked\n", id);
+    } else {
+        char *now = Now();
+        const char *line = nob_temp_sprintf("%s\n", now);
+        WriteByRename(path, line, strlen(line));
+        free(now);
+        Log("cancel-asked %s", id);
+        printf("%s: cancel asked (%s)\n", id, strcmp(s, "queued") == 0 ? "it is skipped" : "the coordinator stops it");
+    }
+    free(s);
+    free(d);
+}
+
+// pause / resume: the pause file's line. The queue is paused while its first word is "paused".
+static void PauseCommand(bool pause)
+{
+    char *line = PauseLine();
+    if (IsPaused(line) == pause) {
+        printf("%s\n", pause ? nob_temp_sprintf("already paused (%s)", line) : "not paused");
+    } else {
+        char *now = Now();
+        const char *text = nob_temp_sprintf("%s %s\n", pause ? "paused" : "resumed", now);
+        WriteByRename(nob_temp_sprintf("%s/pause", gCo), text, strlen(text));
+        free(now);
+        Log(pause ? "pause" : "resume");
+        printf("%s\n", pause ? "paused: nothing new is claimed until `resume`" : "resumed");
+    }
+    free(line);
 }
 
 // #endregion
@@ -2440,12 +2774,38 @@ static void Usage(void)
           "  build/tools/request-queue list [--all]         the open bundles (state not done / failed /\n"
           "                                                 cancelled), oldest first, with their prompts;\n"
           "                                                 --all: the finished ones too (commit=, patch=);\n"
-          "                                                 kind=edit|organize on every row\n"
+          "                                                 kind=edit|organize on every row;\n"
+          "                                                 answer=yes|no decision=none|approved|denied after\n"
+          "                                                 approval=; first line paused=yes (since <time>)\n"
+          "                                                 only while paused\n"
           "  build/tools/request-queue wait [--timeout s]   block (polling once a second, no tokens) until a\n"
           "                                                 queued bundle or a cancel file appears that it\n"
-          "                                                 has not reported before; print the events and\n"
+          "                                                 has not reported before (also: answer <id>,\n"
+          "                                                 decision <id>, pause, resume); print the events and\n"
           "                                                 the queue, exit 0. Run it in the background.\n"
           "                                                 --timeout: exit 3 after s seconds without one\n"
+          "  build/tools/request-queue watch [--timeout s]  the chat session's watcher: block until a bundle's\n"
+          "                                                 state differs from the one it last reported\n"
+          "                                                 (requests/.chat/seen, written only by watch);\n"
+          "                                                 print \"change: <id> <old> -> <new>\" lines,\n"
+          "                                                 --- queue and the listing, exit 0. The first run\n"
+          "                                                 only records. --timeout: \"change: none (timeout)\",\n"
+          "                                                 exit 3. Never touches .coordinator/\n"
+          "  build/tools/request-queue answer <id> <file>   the chat's answer to a bundle in question: writes\n"
+          "                                                 <id>/answer.md (line 1 \"from: chat\", then the\n"
+          "                                                 file's text: not empty, UTF-8, at most 64 KiB);\n"
+          "                                                 the coordinator or runner relays it\n"
+          "  build/tools/request-queue chat-approve <id>    the developer's yes to a code change, said in\n"
+          "  build/tools/request-queue chat-deny <id> [<file>]\n"
+          "                                                 the chat: writes <id>/decision.md (line 1\n"
+          "                                                 \"from: chat\", line 2 approved|denied, then a\n"
+          "                                                 denial's words); bundle in approval only; the\n"
+          "                                                 coordinator or runner applies it\n"
+          "  build/tools/request-queue cancel <id>          writes <id>/cancel as the editor's CTRL+K does\n"
+          "                                                 (refused for a finished bundle)\n"
+          "  build/tools/request-queue pause | resume       write .coordinator/pause (\"paused <time>\" /\n"
+          "                                                 \"resumed <time>\"): nothing new is claimed while\n"
+          "                                                 paused; list's first line says paused=yes\n"
           "  build/tools/request-queue claim <id> [code]    queued -> claimed; writes claim.txt (fingerprint\n"
           "                                                 and the map history's baseline: the package's git\n"
           "                                                 repository, made one or its hand edits committed);\n"
@@ -2526,7 +2886,8 @@ int main(int argc, char **argv)
     nob_sb_append_null(&dir);
     gDir = dir.items;
     gCo = strdup(nob_temp_sprintf("%s/.coordinator", gDir));
-    ToolMkdirP(gCo);
+    // (every subcommand makes it, but `watch`: the chat session writes nothing under .coordinator/)
+    if (!(argc > 1 && strcmp(argv[1], "watch") == 0)) ToolMkdirP(gCo);
 
     const char *cmd = argc > 1 ? argv[1] : "";
     // the arguments after the subcommand: $1, $2, ... of the script after its shift
@@ -2558,12 +2919,30 @@ int main(int argc, char **argv)
             free(s);
         }
         FreeNames(&dirs);
+        // the pause line as it stands now is known (the listing says it): the watcher reports only a later one
+        char *pauseNow = PauseLine();
+        if (*pauseNow) WriteFile(nob_temp_sprintf("%s/seen", gCo), nob_temp_sprintf("%s\n", pauseNow), strlen(pauseNow) + 1, true);
+        free(pauseNow);
         printf("--- queue\n");
         List(false);
     } else if (strcmp(cmd, "list") == 0) {
         List(strcmp(a1, "--all") == 0);
     } else if (strcmp(cmd, "wait") == 0) {
         Wait(nargs, args);
+    } else if (strcmp(cmd, "watch") == 0) {
+        Watch(nargs, args);
+    } else if (strcmp(cmd, "answer") == 0) {
+        AnswerCommand(a1, a2);
+    } else if (strcmp(cmd, "chat-approve") == 0) {
+        DecisionCommand(a1, true, "");
+    } else if (strcmp(cmd, "chat-deny") == 0) {
+        DecisionCommand(a1, false, a2);
+    } else if (strcmp(cmd, "cancel") == 0) {
+        CancelCommand(a1);
+    } else if (strcmp(cmd, "pause") == 0) {
+        PauseCommand(true);
+    } else if (strcmp(cmd, "resume") == 0) {
+        PauseCommand(false);
     } else if (strcmp(cmd, "claim") == 0) {
         // queued -> claimed: the fingerprint first (claim.txt), so a crash after it still recovers right
         char *d = Bundle(a1);
@@ -2572,6 +2951,7 @@ int main(int argc, char **argv)
         bool code = strcmp(a2, "code") == 0;
         if (*a2 && !code) ToolDie(2, "claim: the only word after the id is code");
         ForgetDecision(d);
+        SetAside(d, "decision.md", "decision-earlier.md");
         // the package's repository first (git init, the hand edits' commit: no package file changes), then the
         // fingerprint, then the baseline lines after it (docs/request-queue.md section 4a)
         char *history = ClaimHistory(d, a1);
@@ -2604,6 +2984,9 @@ int main(int argc, char **argv)
         if (strcmp(s, "claimed") != 0 && (approval || strcmp(s, "question") != 0)) ToolDie(2, "%s is %s, not claimed", a1, s);
         if (approval && IsOrganize(d)) ToolDie(2, "%s is an organize request: it never changes code", a1);
         if (approval && !IsNonEmpty(nob_temp_sprintf("%s/needs-code.md", d))) ToolDie(2, "%s: no needs-code.md (what code would change and why)", a1);
+        // an answer or a decision of an earlier round must not pass for this one's
+        if (approval) SetAside(d, "decision.md", "decision-earlier.md");
+        else if (strcmp(a2, "question") == 0 && strcmp(s, "claimed") == 0) SetAside(d, "answer.md", "answer-earlier.md");
         SetState(d, a2);
         Log("%s %s", a2, a1);
         printf("%s: %s -> %s\n", a1, s, a2);

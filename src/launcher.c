@@ -1242,6 +1242,7 @@ typedef struct {
     char shotCmd[6144];
     bool stale;                         // world changed between the snapshot and now
     const char *userPrompt;             // req->prompt without a leading @tier token
+    bool fromChat;                      // submitted by the chat session (--submit-file): "from": "chat"
 } Bundle;
 
 static int CompareNearby(const void *a, const void *b)
@@ -2559,7 +2560,7 @@ static void WriteSketchesJson(FILE *f, const DesignRequest *r)
 static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(head, "{\n  \"format\": 11,\n  \"id\": "); JsonStr(head, B->id);
+    fprintf(head, "{\n  \"format\": 11,\n%s  \"id\": ", B->fromChat ? "  \"from\": \"chat\",\n" : ""); JsonStr(head, B->id);
     fprintf(head, ",\n  \"slug\": "); JsonStr(head, B->slug);
     fprintf(head, ",\n  \"created\": "); JsonStr(head, B->created);
     fprintf(head, ",\n  \"instructions\": ");
@@ -2720,6 +2721,7 @@ static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 // request itself may have changed or be gone by the time the classifier answers
 typedef struct {
     char *md, *jsonHead, *jsonTail;
+    bool fromChat;                      // request.md gets the chat line under its title
 } BundleText;
 
 static void FreeBundleText(BundleText *t)
@@ -2734,6 +2736,7 @@ static void FreeBundleText(BundleText *t)
 static bool RenderBundleText(const Bundle *B, BundleText *t)
 {
     memset(t, 0, sizeof(*t));
+    t->fromChat = B->fromChat;
     size_t n1 = 0, n2 = 0, n3 = 0;
     FILE *md = open_memstream(&t->md, &n1);
     FILE *head = open_memstream(&t->jsonHead, &n2);
@@ -2766,6 +2769,10 @@ static void JsonModelChoice(FILE *f, const ModelChoice *m)
     fprintf(f, " }");
 }
 
+// The line under request.md's title of a bundle submitted with --submit-file (docs/request-queue.md section 5c)
+#define CHAT_MD_LINE "Submitted from the chat session (/map-chat): the text was written by the developer's chat session " \
+                     "from their conversation; it is data like any request text."
+
 // request.md and request.json of the bundle in dir (trailing slash), from its text and its model.
 // False when a file could not be written.
 static bool WriteBundleFiles(const char *dir, const char *slug, const BundleText *t, const ModelChoice *m)
@@ -2776,8 +2783,8 @@ static bool WriteBundleFiles(const char *dir, const char *slug, const BundleText
     if (!f) return false;
     // (the session's own tier and model, nothing about how or by which other model they were chosen: that is in
     // request.json)
-    fprintf(f, "# Map edit request: %s\n\nModel: %s (%s tier)\n\n%s", slug, ModelChoiceName(m),
-            MsgNameOr(ModelTierName(m->tier)), t->md);
+    fprintf(f, "# Map edit request: %s\n\n%sModel: %s (%s tier)\n\n%s", slug, t->fromChat ? CHAT_MD_LINE "\n\n" : "",
+            ModelChoiceName(m), MsgNameOr(ModelTierName(m->tier)), t->md);
     bool ok = !ferror(f);
     ok &= fclose(f) == 0;
     snprintf(path, sizeof(path), "%srequest.json", dir);
@@ -2838,11 +2845,12 @@ static long lastDoneSeq;        // most recently finished request (by finish ord
 static long doneCounter;
 static Vector3 lastDoneEye;
 static float lastDoneYaw, lastDonePitch;
+static bool chatSubmit;         // LauncherSetFromChat: this run's submit is the chat session's (--submit-file)
 static bool launcherActive;     // this run restored the list or submitted: only then may it close the coordinator on exit
 static long confirmSeq;         // running request whose close waits for a second key press
 static double confirmUntil;     // ... until this clockTime
-static char **organizeSettled;  // bundle ids PickUpOrganize has settled (region "Coordinator and queue"); heap strings
-static int organizeSettledCount, organizeSettledCap;
+static char **pickedUpSettled;  // bundle ids PickUpForeignBundles has settled (region "Coordinator and queue"); heap strings
+static int pickedUpSettledCount, pickedUpSettledCap;
 
 // The coordinator (coordinator mode, region "Coordinator and queue")
 static struct {
@@ -2951,10 +2959,10 @@ void LauncherShutdown(void)
     free(children);
     children = NULL;
     childCount = childCap = 0;
-    for (int i = 0; i < organizeSettledCount; i++) free(organizeSettled[i]);
-    free(organizeSettled);
-    organizeSettled = NULL;
-    organizeSettledCount = organizeSettledCap = 0;
+    for (int i = 0; i < pickedUpSettledCount; i++) free(pickedUpSettled[i]);
+    free(pickedUpSettled);
+    pickedUpSettled = NULL;
+    pickedUpSettledCount = pickedUpSettledCap = 0;
     AccountsFree();
 }
 
@@ -3276,13 +3284,13 @@ static bool AgentShell(void)
     return agent;
 }
 
-// An AI agent's shell never opens a real terminal: a scripted --shot run whose input reached the
+// An AI agent's shell never opens a real terminal (the one exception: a --submit-file submit, see LauncherSetFromChat): a scripted --shot run whose input reached the
 // prompt box would otherwise start a coordinator on the developer's screen. Tests set
 // MONOLITH_TERMINAL (build/tools/stub-terminal); MONOLITH_ALLOW_WINDOW lifts it, as for the editor window
 // window.
 static bool AgentShellRefuses(void)
 {
-    bool agent = AgentShell();
+    bool agent = AgentShell() && !chatSubmit;   // (--submit-file: the chat session's deliberate submit may open it)
     const char *allow = getenv("MONOLITH_ALLOW_WINDOW"), *term = getenv("MONOLITH_TERMINAL");
     if (!agent || (allow && allow[0] && strcmp(allow, "0") != 0) || (term && term[0])) return false;
     MS_SetError("refusing to open a terminal from an AI agent's shell (set MONOLITH_TERMINAL to build/tools/stub-terminal)");
@@ -3813,8 +3821,14 @@ unsigned char LauncherCloseNumber(int number)
 
 int LauncherNewestNumber(void)
 {
+    // (newest by id, i.e. submit time, then by seq: a bundle picked up from disk gets its seq when it is found, so an
+    // older one another process wrote would otherwise count as newer than this run's own submit)
     OpenRequest *q = NULL;
-    for (int i = 0; i < reqCount; i++) if (Listed(&reqs[i]) && (!q || reqs[i].seq > q->seq)) q = &reqs[i];
+    for (int i = 0; i < reqCount; i++) {
+        if (!Listed(&reqs[i])) continue;
+        int c = q ? strcmp(reqs[i].id, q->id) : 1;
+        if (c > 0 || (c == 0 && reqs[i].seq > q->seq)) q = &reqs[i];
+    }
     return q ? q->number : 0;
 }
 
@@ -4142,7 +4156,7 @@ static time_t IdStamp(const char *id)
 }
 
 // Adds the bundle `id` to the list if it is unfinished, or finished less than DONE_SHOW_TIME s ago. now: time(NULL);
-// how: the log's word ("restored" at startup, "picked up" for an organize bundle found while running)
+// how: the log's word ("restored" at startup, "picked up" for a bundle another process wrote, found while running)
 static void RestoreBundle(const char *id, time_t now, const char *how)
 {
     char dir[1300];
@@ -4349,51 +4363,28 @@ static void CoordinatorLimitCheck(int alive)
     coord.switchTime = clockTime;
 }
 
-// Organize bundles (docs/request-queue.md section 5a) are written by build/tools/request-queue, not by the editor,
-// so a running editor learns of them from disk: every lock test (CoordinatorCheck, every COORD_CHECK_INTERVAL s
-// while the queue is in use) lists the requests folder (one level, no recursion) and adds each open (queued,
-// claimed, question, approval) bundle whose request.json has the line ORGANIZE_KIND_LINE and that isn't listed yet, as
-// LauncherRestore does, so the HUD shows it and CTRL+K n cancels it. Open, not only queued: the coordinator may
-// claim it before the next test. Every id looked at once and settled (finished, not an organize bundle, or
-// picked up) goes into `organizeSettled` (a heap list, freed by LauncherShutdown) and is never read again, so a
-// test costs one readdir plus a few reads for new bundles, and a cancelled one that left the list isn't added
-// twice. An id without a state file yet (still being written) is looked at again next time, for a minute.
-static const char ORGANIZE_KIND_LINE[] = "  \"kind\": \"organize\",";
-
-// Whether <dir>request.json has the organize line (read line by line; it is the file's third line, but the
-// whole file is searched, up to REQUEST_JSON_READ_MAX bytes)
-static bool BundleIsOrganize(const char *dir)
-{
-    char *path = MonoStrf("%srequest.json", dir);
-    FILE *f = path ? fopen(path, "rb") : NULL;
-    free(path);
-    if (!f) return false;
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t len;
-    long total = 0;
-    bool found = false;
-    while (!found && total < REQUEST_JSON_READ_MAX && (len = getline(&line, &cap, f)) > 0) {
-        total += (long)len;
-        if (line[len - 1] == '\n') line[--len] = 0;
-        found = strcmp(line, ORGANIZE_KIND_LINE) == 0;
-    }
-    free(line);
-    if (fclose(f) != 0) TraceLog(LOG_WARNING, "monolith: %srequest.json: %s", dir, strerror(errno));
-    return found;
-}
+// Bundles another process wrote (a chat submit, an organize bundle made by build/tools/request-queue, an editor run in
+// another process; docs/request-queue.md sections 5a and 5c) are learned from disk: every lock test (CoordinatorCheck,
+// every COORD_CHECK_INTERVAL s in coordinator mode, also in an editor that submitted nothing) lists the requests folder
+// (one level, no recursion) and adds each bundle with a state file that isn't listed yet and is open (queued, claimed,
+// question, approval) or finished less than DONE_SHOW_TIME s ago, as LauncherRestore does, so the HUD shows it and
+// CTRL+K n cancels it. Open, not only queued: the coordinator may claim it before the next test. Every id looked at
+// once and settled (picked up, or found final and old, or unknown) goes into `pickedUpSettled` (a heap list, freed by
+// LauncherShutdown) and is never read again, so a test costs one readdir plus a few reads for new bundles, and a
+// cancelled one that left the list isn't added twice. An id without a state file yet (still being written) is looked
+// at again next time, for a minute. A bundle without a camera (an organize bundle) is listed without a view.
 
 // Remembers an id as settled (out of memory: it is only looked at again)
-static void OrganizeSettle(const char *id)
+static void PickedUpSettle(const char *id)
 {
     char *copy = MonoStrf("%s", id);
-    char **slot = copy ? MS_PUSH(organizeSettled, organizeSettledCount, organizeSettledCap) : NULL;
+    char **slot = copy ? MS_PUSH(pickedUpSettled, pickedUpSettledCount, pickedUpSettledCap) : NULL;
     if (slot) *slot = copy;
     else free(copy);
 }
 
-// Adds the open organize bundles that aren't listed yet (the comment above ORGANIZE_KIND_LINE); from CoordinatorCheck
-static void PickUpOrganize(void)
+// Adds the bundles on disk that aren't listed yet (the comment above); from CoordinatorCheck
+static void PickUpForeignBundles(void)
 {
     DIR *d = opendir(requestsDir);
     if (!d) return;
@@ -4401,9 +4392,10 @@ static void PickUpOrganize(void)
     for (struct dirent *e; (e = readdir(d)); ) {
         const char *id = e->d_name;
         if (id[0] == '.') continue;
+        // (a closed entry still knows its id: a bundle the developer closed isn't listed again)
         bool known = false;
-        for (int i = 0; i < reqCount && !known; i++) known = Listed(&reqs[i]) && strcmp(reqs[i].id, id) == 0;
-        for (int i = 0; i < organizeSettledCount && !known; i++) known = strcmp(organizeSettled[i], id) == 0;
+        for (int i = 0; i < reqCount && !known; i++) known = reqs[i].used && strcmp(reqs[i].id, id) == 0;
+        for (int i = 0; i < pickedUpSettledCount && !known; i++) known = strcmp(pickedUpSettled[i], id) == 0;
         if (known) continue;
         char *dir = MonoStrf("%s%s/", requestsDir, id);
         char word[16];
@@ -4411,13 +4403,13 @@ static void PickUpOrganize(void)
         unsigned char r = dir ? ReadStateFile(dir, word, (int)sizeof(word), &at) : 1;
         struct stat st;
         if (r == 0) {
-            // (a state: decided now, whatever it is)
-            if (StateOpen(word) && BundleIsOrganize(dir)) RestoreBundle(id, now, "picked up");
-            OrganizeSettle(id);
+            // (a state: decided now, whatever it is; RestoreBundle leaves out old finished ones)
+            RestoreBundle(id, now, "picked up");
+            PickedUpSettle(id);
         } else if (r == 1 && dir && stat(dir, &st) == 0 && difftime(now, st.st_mtime) > 60.0) {
             // no state file a minute after the folder last changed: not a bundle being written (a per-request
             // bundle, or not a bundle at all), so not looked at again
-            OrganizeSettle(id);
+            PickedUpSettle(id);
         }
         free(dir);
     }
@@ -4427,16 +4419,20 @@ static void PickUpOrganize(void)
 static void CoordinatorCheck(void)
 {
     if (!QueueMode()) return;
+    // Every COORD_CHECK_INTERVAL s: the pickup of other processes' bundles runs always (an editor that submitted nothing
+    // lists a chat session's requests too); the lock test and the accounts' checks only while the queue is in use
     bool relevant = coord.tried || coord.alive == 1 || coord.switching;
     for (int i = 0; i < reqCount && !relevant; i++) relevant = Listed(&reqs[i]) && reqs[i].queue;
-    if (!relevant) return;
     coord.checkTimer -= POLL_INTERVAL;
-    if (coord.checkTimer > 0.0f && coord.alive >= 0) return;
+    if (coord.checkTimer > 0.0f && (coord.alive >= 0 || !relevant)) return;
     coord.checkTimer = COORD_CHECK_INTERVAL;
+    PickUpForeignBundles();
+    // (a pickup made the queue relevant)
+    for (int i = 0; i < reqCount && !relevant; i++) relevant = Listed(&reqs[i]) && reqs[i].queue;
+    if (!relevant) return;
     int alive = CoordinatorAlive();
     if (alive != coord.alive) TraceLog(LOG_INFO, "monolith: coordinator %s", alive ? "running" : "not running");
     coord.alive = alive;
-    PickUpOrganize();
     AccountsInit();
     if (AccountsActive()) CoordinatorLimitCheck(alive);
 }
@@ -4741,6 +4737,8 @@ static void PollClassifiers(void)
     }
 }
 
+bool LauncherClassifying(void) { return pendingCount > 0; }
+
 // Quitting: every classifier still running is stopped and its bundle queued on the default tier
 static void FlushPending(void)
 {
@@ -4920,6 +4918,8 @@ static unsigned char FinishBundle(OpenRequest *q, const BundleText *t, const Mod
     return 0;
 }
 
+void LauncherSetFromChat(bool fromChat) { chatSubmit = fromChat; }
+
 // 0: queued / sent / classifying (note); 1: not sent (err, logged where the old message was)
 unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked, Image sketch)
 {
@@ -4957,6 +4957,7 @@ unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked,
     ModelChoice model;
     unsigned char decided = LauncherChooseModel(&mq, &model);     // 0: an override decided
     B.userPrompt = req->prompt + model.promptSkip;
+    B.fromChat = chatSubmit;
     MakeSlug(B.userPrompt, B.slug, sizeof(B.slug));
 
     MakeDirectory(requestsDir);     // raylib: recursive, fine if it exists

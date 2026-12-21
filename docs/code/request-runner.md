@@ -20,12 +20,14 @@ Each request has a number, in the order the runner saw them (not the editor's nu
 | Typed | Effect |
 |---|---|
 | `status` | the open requests and what each is doing |
-| `pause` / `resume` | start nothing new / go on. `resume` also ends a hold (below), but not a `stop` |
+| `pause` / `resume` | start nothing new / go on: runs `request-queue pause` / `resume`, so the editor and the chat session see it. `resume` also ends a hold (below), but not a `stop` |
 | `stop` | start nothing new; the runner ends when the claimed requests have. On hold it waits only for sessions that still run; the next runner takes up the rest |
 | `cancel <n>` | cancels a request, as CTRL+K in the editor does |
 | `answer <n> <text>` | answers a question. With one open question, any line that isn't a command is its answer |
 | `approve <n>` | lets a request change the code; it goes on once it runs alone |
 | `deny <n> [text]` | it goes on without the code change; the text reaches the session |
+
+**The chat session** ([request-queue.md §5c](../request-queue.md#5c-the-chat-session)) reaches the runner through the queue, read with the listing once a second: `answer=yes` on a request that asked answers its session with the text below line 1 of `answer.md`, as a typed `answer <n> <text>` (`[n] <slug>: answered from the chat session`); `decision=approved` / `denied` decides as a typed `approve <n>` / `deny <n> <text>` (`… approved from the chat session` / `… denied from the chat session`, the words below line 2 reaching the session); the pause file sets the pause (`Paused (by the pause file): …`, `Resumed (by the pause file): …`). A typed answer or decision before it wins. Text from those files is data, cleaned like any other.
 
 A bare `yes` approves nothing: an approval always names its request. Text from questions, `needs-code.md`, results and errors is data: control characters are removed before it is printed. When stdin isn't a terminal and ends, the runner goes on without it.
 

@@ -266,3 +266,24 @@ Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-19_needs-code-approval.md
 | **Total without the leak check** | **~115 min with it** | **~22 min** | |
 
 Why it was off: the writing steps were estimated several times too long, and the parts of `test-coordinator` now run side by side. One round of checks was lost by running the leak check, the map shots and the test at once (6 timing cases failed; they pass without that load).
+
+## 2026-12-21: the chat session above the request coordinator (`/map-chat`)
+
+Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-21_map-chat-session.md`. Plan: the lead (design note, skill, docs, merges, final checks), two `sonnet` streams in worktrees (A: queue, runner, stub, tests; B: `--submit-file`, the marker, the pickup), two verifiers.
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Reading, design note §5c, the developer's three calls | 5 min | ~18 min (13:00–13:18; 9 min of it waiting for the answers) | none |
+| Briefs, baseline worktree and build | 4 + 5 min | ~2 min | build 24 s |
+| Baseline shots of every map (6 packages, 112 shots: `liminal_voxel` has 76 viewpoints) | 2–3 min | ~10 min (beside the streams) | |
+| Stream B (with one follow-up: wait for the classifier) | 15–20 min | ~8 min, then ~10 min | builds |
+| Stream A | 20–30 min | ~26 min (13:18–13:44) | `test-coordinator` once in full, its section 13 twice |
+| Coordinator skill, map-chat skill, command, docs (lead, beside the streams) | 6 + 10–15 min | ~25 min | none |
+| Merge (disjoint files: a copy) and three builds | 8 min | ~2 min | builds ~1 min |
+| Verifier 1 | 10–18 min | ~25 min | full `test-coordinator` and a re-run, the regression ~10 min |
+| Verifier 2 (read-only, names against the code) | 4 min | ~1 min | none |
+| Fixes: `--close-submitted` closing a picked-up bundle, `watch` one pass, skill names; re-run of the failing parts | 8–15 min | ~6 min | parts ~3.5 min |
+| Final tree: Windows build, full `test-coordinator`, base + new regression, `run_sh`, leak check | 18–22 min | ~45 min | `test-coordinator` 9 min, two regressions ~10 min each, a flakiness check 3 min, leak check ~9 min |
+| **Total** | **~1 h 45 min – 2 h 45 min (likely ~2 h)** | **~2 h 5 min** (13:00–~15:05) | |
+
+Why steps were off: the regression of every map now takes ~10 min a run, not 2–3 (`liminal_voxel`'s 76 viewpoints), and a live request edited that map during the round, so the reference had to be rendered again from the same map files; the first verifier's `test-coordinator` run failed partly because the lead edited tracked docs meanwhile (the code hash). Stream A's tests ran without stream B's change, so the bug the merge brought in (a picked-up bundle counted as the newest) showed only in the verifier's run: run the merged tree's `test-coordinator` before handing it to a verifier.

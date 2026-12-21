@@ -1430,7 +1430,7 @@ static void ExpectQueue(const char *what, int status, const char *id, const char
 static void ExpectApproval(const char *id, const char *word)
 {
     char *out = QueueOut("list", "--all", NULL), *row = LastLineWith(out, id);
-    const char *want = nob_temp_sprintf(" approval=%s commit=", word);
+    const char *want = nob_temp_sprintf(" approval=%s answer=", word);
     if (strstr(row, want)) Ok("list: approval=%s", word);
     else Bad("list: \"%s\" (want approval=%s)", row, word);
     free(row);
@@ -1642,13 +1642,746 @@ static void ApprovalCases(void)
 
 // #endregion
 
+// #region The chat session (docs/request-queue.md section 5c): watch, answer, chat-approve / chat-deny, cancel,
+// pause and resume, with the stub coordinator and the request runner
+
+// "  ok: <text>" or "  FAIL: <text>" by the condition.
+NOB_PRINTF_FORMAT(2, 3) static void Expect(bool good, const char *fmt, ...)
+{
+    va_list arg_ptr;
+    char *text = NULL;
+    va_start(arg_ptr, fmt);
+    if (vasprintf(&text, fmt, arg_ptr) < 0) text = NULL;
+    va_end(arg_ptr);
+    if (good) Ok("%s", text ? text : "");
+    else Bad("%s", text ? text : "");
+    free(text);
+}
+
+// request-queue with the words (NULL-terminated): its stdout and stderr as a heap string, its exit status in
+// *status. The text is appended to <scratch>/queue-direct.out too.
+static char *QueueRun(int *status, const char *first, ...)
+{
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, ToolProgram("request-queue"));
+    va_list ap;
+    va_start(ap, first);
+    for (const char *a = first; a; a = va_arg(ap, const char *)) nob_cmd_append(&cmd, a);
+    va_end(ap);
+    Nob_String_Builder out = {0};
+    int st = ToolCapture(&cmd, &out, (ToolIo){.errToOut = true});
+    nob_cmd_free(cmd);
+    nob_sb_append_null(&out);
+    AppendLine(nob_temp_sprintf("%s/queue-direct.out", gT), out.items);
+    if (status) *status = st;
+    return out.items;
+}
+
+// request-queue in the background with the words; its output goes to the file `out`. Returns its pid.
+static pid_t QueueBg(const char *out, const char *first, ...)
+{
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, ToolProgram("request-queue"));
+    va_list ap;
+    va_start(ap, first);
+    for (const char *a = first; a; a = va_arg(ap, const char *)) nob_cmd_append(&cmd, a);
+    va_end(ap);
+    nob_cmd_append(&cmd, NULL);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        execv(cmd.items[0], (char *const *)cmd.items);
+        _exit(127);
+    }
+    nob_cmd_free(cmd);
+    return pid;
+}
+
+// Waits for a background run; its exit status
+static int EndBg(pid_t pid)
+{
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return ToolStatus(status);
+}
+
+// The stub coordinator, started by the test itself (no editor): its output appended to `out`; own process group
+static pid_t StartStub(const char *out)
+{
+    const char *stub = ToolProgram("stub-coordinator");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(out, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        setpgid(0, 0);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        execl(stub, stub, (char *)NULL);
+        _exit(127);
+    }
+    setpgid(pid, pid);
+    return pid;
+}
+
+// Ends it and its workers
+static void StopStub(pid_t pid)
+{
+    kill(-pid, SIGTERM);
+    waitpid(pid, NULL, 0);
+}
+
+// A queued bundle as the chat session's submit leaves one (`fromChat`: with the top-level line `  "from": "chat",`
+// after "format") or the editor's, with this prompt (the stub's markers) on this package. `state`: the state file.
+static void ChatBundle(const char *id, const char *pkg, const char *prompt, bool fromChat, const char *extraLine)
+{
+    const char *dir = nob_temp_sprintf("%s/%s", gR, id);
+    ToolMkdirP(dir);
+    AppendLine(nob_temp_sprintf("%s/request.json", dir),
+               nob_temp_sprintf("{\n  \"format\": 11,\n%s%s  \"prompt\": \"%s\",\n  \"package\": \"%s\",\n}", fromChat ? "  \"from\": \"chat\",\n" : "",
+                                extraLine ? extraLine : "", prompt, pkg));
+    AppendLine(nob_temp_sprintf("%s/state", dir), "queued 2026-01-01T00:00:00 game");
+}
+
+// A file of bytes in the scratch folder for the chat's text files. Heap string (its path).
+static char *ChatFile(const char *name, const char *bytes, size_t len)
+{
+    char *dir = strdup(nob_temp_sprintf("%s/chat-files", gT)), *path = strdup(nob_temp_sprintf("%s/%s", dir, name));
+    ToolMkdirP(dir);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        if (fwrite(bytes, 1, len, f) != len || fclose(f) != 0) ToolErr("%s: %s", path, strerror(errno));
+    }
+    free(dir);
+    return path;
+}
+
+static bool Exists(const char *id, const char *name)
+{
+    struct stat st;
+    return stat(nob_temp_sprintf("%s/%s/%s", gR, id, name), &st) == 0;
+}
+
+// Polls until the bundle has this state
+static bool WaitState(const char *id, const char *state, int seconds)
+{
+    for (time_t t0 = time(NULL); time(NULL) - t0 < seconds; Sleep(0.1)) if (StateIs(id, state)) return true;
+    return StateIs(id, state);
+}
+
+// The listing's row of the bundle contains the words
+static bool RowHas(const char *id, const char *words)
+{
+    char *out = QueueRun(NULL, "list", "--all", NULL), *row = LastLineWith(out, id);
+    bool has = strstr(row, words) != NULL;
+    free(row);
+    free(out);
+    return has;
+}
+
+// A bundle in `question` (a question.md of its own), `approval` (a needs-code.md), or any final state
+static void BundleIn(const char *id, const char *pkg, const char *state)
+{
+    ChatBundle(id, pkg, "test", false, NULL);
+    if (strcmp(state, "queued") == 0) return;
+    QueueT("claim", id, NULL);
+    if (strcmp(state, "claimed") == 0) return;
+    if (strcmp(state, "question") == 0) {
+        AppendLine(nob_temp_sprintf("%s/%s/question.md", gR, id), "Which one?");
+        QueueT("set", id, "question", NULL);
+    } else if (strcmp(state, "approval") == 0) {
+        AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, id), "The engine has to change");
+        QueueT("set", id, "approval", NULL);
+    } else {
+        if (strcmp(state, "done") == 0) AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, id), "Stub result");
+        QueueT("finish", id, state, NULL);
+    }
+}
+
+static void ChatWatch(const char *A, const char *B)
+{
+    Echo("13.1 `watch` beside the coordinator's `wait`: neither loses an event");
+    RunnerFolder("chat", "watch");
+    const char *W1 = "2026-01-01_000001_w1", *W2 = "2026-01-01_000002_w2", *W3 = "2026-01-01_000003_w3", *W4 = "2026-01-01_000004_w4";
+    const char *outWatch = nob_temp_sprintf("%s/bg-watch.out", gT), *outWait = nob_temp_sprintf("%s/bg-wait.out", gT);
+    int status;
+    ChatBundle(W1, A, "test w1", true, NULL);
+    free(QueueRun(NULL, "start", NULL));
+    // the first run only records the states, then blocks
+    char *out = QueueRun(&status, "watch", "--timeout", "1", NULL);
+    char *seenText = Slurp(nob_temp_sprintf("%s/.chat/seen", gR));
+    Expect(status == 3 && strcmp(out, "change: none (timeout)\n") == 0 && strcmp(seenText, nob_temp_sprintf("%s queued\n", W1)) == 0,
+           "watch, first run: records \"%s queued\" without reporting, then --timeout: exit %d \"change: none (timeout)\"", W1, status);
+    free(out);
+    free(seenText);
+
+    // both running; a new bundle: each reports it, and watch leaves .coordinator/seen alone
+    char *before = Slurp(nob_temp_sprintf("%s/.coordinator/seen", gR));
+    pid_t pw = QueueBg(outWatch, "watch", "--timeout", "20", NULL), pq = QueueBg(outWait, "wait", "--timeout", "20", NULL);
+    Sleep(1.5);
+    ChatBundle(W2, B, "test w2", true, NULL);
+    int sw = EndBg(pw), sq = EndBg(pq);
+    char *gotW = Slurp(outWatch), *gotQ = Slurp(outWait), *after = Slurp(nob_temp_sprintf("%s/.coordinator/seen", gR));
+    const char *wantW = nob_temp_sprintf("change: %s new -> queued\n--- queue\n", W2), *wantQ = nob_temp_sprintf("event: queued %s\n--- queue\n", W2);
+    Expect(sw == 0 && strncmp(gotW, wantW, strlen(wantW)) == 0, "both running, a new request: watch says \"change: <id> new -> queued\", then the queue");
+    Expect(sq == 0 && strncmp(gotQ, wantQ, strlen(wantQ)) == 0, "... and wait reports \"event: queued <id>\" as well");
+    Expect(strcmp(after, nob_temp_sprintf("%squeued %s\n", before, W2)) == 0, ".coordinator/seen holds only wait's own line: watch never writes it");
+    free(gotW);
+    free(gotQ);
+    free(before);
+    free(after);
+
+    // each consumes its own record: one's report takes nothing from the other, in either order
+    ChatBundle(W3, A, "test w3", true, NULL);
+    out = QueueRun(&status, "wait", "--timeout", "10", NULL);
+    bool first = status == 0 && strstr(out, nob_temp_sprintf("event: queued %s\n", W3));
+    free(out);
+    out = QueueRun(&status, "watch", "--timeout", "10", NULL);
+    Expect(first && status == 0 && strstr(out, nob_temp_sprintf("change: %s new -> queued\n", W3)),
+           "wait reported a new request first: watch still reports it");
+    free(out);
+    ChatBundle(W4, B, "test w4", true, NULL);
+    out = QueueRun(&status, "watch", "--timeout", "10", NULL);
+    first = status == 0 && strstr(out, nob_temp_sprintf("change: %s new -> queued\n", W4));
+    free(out);
+    out = QueueRun(&status, "wait", "--timeout", "10", NULL);
+    Expect(first && status == 0 && strstr(out, nob_temp_sprintf("event: queued %s\n", W4)), "watch reported a new request first: wait still reports it");
+    free(out);
+
+    // only state changes: a cancel file is wait's, a claim is watch's
+    QueueT("cancel", W3, NULL);
+    out = QueueRun(&status, "wait", "--timeout", "10", NULL);
+    bool cancelSeen = status == 0 && strstr(out, nob_temp_sprintf("event: cancel %s\n", W3));
+    free(out);
+    out = QueueRun(&status, "watch", "--timeout", "2", NULL);
+    Expect(cancelSeen && status == 3, "a cancel file is a `wait` event and no state change: watch stays silent (exit %d)", status);
+    free(out);
+    QueueT("claim", W3, NULL);
+    out = QueueRun(&status, "watch", "--timeout", "10", NULL);
+    Expect(status == 0 && strstr(out, nob_temp_sprintf("change: %s queued -> claimed\n", W3)) && strstr(out, "--- queue\n"),
+           "claimed: \"change: <id> queued -> claimed\"");
+    free(out);
+    out = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3, "the claim is no event of wait (exit %d)", status);
+    free(out);
+
+    // a bundle folder without `state` isn't reported, until it has one
+    const char *half = nob_temp_sprintf("%s/2026-01-01_000005_half", gR);
+    ToolMkdirP(half);
+    AppendLine(nob_temp_sprintf("%s/request.json", half), "{}");
+    out = QueueRun(&status, "watch", "--timeout", "2", NULL);
+    Expect(status == 3, "a bundle without state isn't reported (exit %d)", status);
+    free(out);
+    AppendLine(nob_temp_sprintf("%s/state", half), "queued 2026-01-01T00:00:00 game");
+    out = QueueRun(&status, "watch", "--timeout", "10", NULL);
+    Expect(status == 0 && strstr(out, "change: 2026-01-01_000005_half new -> queued\n"), "... once it has one: new -> queued");
+    free(out);
+
+    // watch writes nothing under .coordinator/ (not even the folder), and no .tmp is left in .chat
+    free((char *)gR);
+    gR = strdup(nob_temp_sprintf("%s/requests-chat-nocoord", gT));
+    ToolMkdirP(gR);
+    setenv("MONOLITH_REQUESTS_DIR", gR, 1);
+    struct stat st;
+    ChatBundle("2026-01-01_000001_x", A, "test", true, NULL);
+    out = QueueRun(&status, "watch", "--timeout", "1", NULL);
+    Expect(status == 3 && stat(nob_temp_sprintf("%s/.coordinator", gR), &st) != 0 && stat(nob_temp_sprintf("%s/.chat/seen", gR), &st) == 0 &&
+               stat(nob_temp_sprintf("%s/.chat/seen.tmp", gR), &st) != 0,
+           "watch makes no .coordinator folder; only .chat/seen is written");
+    free(out);
+}
+
+static void ChatAnswer(const char *A, const char *B)
+{
+    Echo("13.2 `answer`: refused unless the bundle is in question; valid text only; the event and the renames");
+    RunnerFolder("chat", "answer");
+    int status;
+    free(QueueRun(&status, "start", NULL));
+    const char *states[] = {"queued", "claimed", "approval", "done", "failed", "cancelled"};
+    char *ok = ChatFile("answer-ok.txt", "left\nright \xc3\xbc\n", 14);
+    for (size_t i = 0; i < NOB_ARRAY_LEN(states); i++) {
+        const char *id = nob_temp_sprintf("2026-01-01_0000%02zu_%s", i + 1, states[i]);
+        BundleIn(id, A, states[i]);
+        char *out = QueueRun(&status, "answer", id, ok, NULL);
+        Expect(status == 2 && !Exists(id, "answer.md") && strstr(out, "not waiting for an answer"), "answer on a bundle in %s: refused (exit %d), nothing written", states[i], status);
+        free(out);
+    }
+    const char *Q = "2026-01-01_000010_q";
+    BundleIn(Q, B, "question");
+    free(QueueRun(&status, "wait", "--timeout", "3", NULL));     // (the events of the bundles made so far)
+    // the text: empty, blank, not UTF-8, over 64 KiB, missing: refused, and never printed
+    char *big = malloc(65537);
+    memset(big, 'a', 65537);
+    char *empty = ChatFile("a-empty.txt", "", 0), *blank = ChatFile("a-blank.txt", " \t\n \n", 5);
+    char *bad1 = ChatFile("a-bad1.txt", "SECRETTEXT\xff", 11), *bad2 = ChatFile("a-bad2.txt", "SECRETTEXT\xc0\x80", 12);
+    char *bad3 = ChatFile("a-bad3.txt", "SECRETTEXT\xed\xa0\x80", 13), *huge = ChatFile("a-huge.txt", big, 65537);
+    const char *refused[] = {"empty", "only blanks", "not UTF-8 (a stray byte)", "not UTF-8 (an overlong form)", "not UTF-8 (a surrogate)", "over 64 KiB", "a missing file"};
+    const char *paths[] = {empty, blank, bad1, bad2, bad3, huge, "/no/such/file"};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(paths); i++) {
+        char *out = QueueRun(&status, "answer", Q, paths[i], NULL);
+        Expect(status == 2 && !Exists(Q, "answer.md") && !strstr(out, "SECRETTEXT") && !strstr(out, "aaaa"), "answer with a text that is %s: refused (exit %d), nothing written, the text not printed",
+               refused[i], status);
+        free(out);
+    }
+    char *none = QueueRun(&status, "answer", Q, NULL);
+    Expect(status == 2, "answer without a file: exit %d", status);
+    free(none);
+    // a good one, then exactly 64 KiB, then a replacement
+    char *out = QueueRun(&status, "answer", Q, ok, NULL);
+    char *written = Slurp(nob_temp_sprintf("%s/%s/answer.md", gR, Q));
+    Expect(status == 0 && strcmp(written, "from: chat\nleft\nright \xc3\xbc\n") == 0 && StateIs(Q, "question"), "answer: answer.md is \"from: chat\", then the text; the state is still question");
+    free(written);
+    free(out);
+    Expect(RowHas(Q, " approval=none answer=yes decision=none commit="), "list: answer=yes (after approval=)");
+    char *event = QueueRun(&status, "wait", "--timeout", "5", NULL);
+    Expect(status == 0 && strstr(event, nob_temp_sprintf("event: answer %s\n--- queue\n", Q)), "wait: \"event: answer <id>\"");
+    free(event);
+    event = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3, "... once (the second wait runs out: exit %d)", status);
+    free(event);
+    Sleep(0.1);
+    char *exact = ChatFile("a-exact.txt", big, 65536);
+    free(QueueRun(&status, "answer", Q, exact, NULL));
+    written = Slurp(nob_temp_sprintf("%s/%s/answer.md", gR, Q));
+    Expect(status == 0 && strlen(written) == 11 + 65536 + 1, "exactly 64 KiB is accepted, and a second answer replaces the first");
+    free(written);
+    event = QueueRun(&status, "wait", "--timeout", "5", NULL);
+    Expect(status == 0 && strstr(event, nob_temp_sprintf("event: answer %s\n", Q)), "the replacement is an event of its own");
+    free(event);
+    // the renames: set claimed leaves it, the next question sets it aside
+    QueueT("set", Q, "claimed", NULL);
+    Expect(Exists(Q, "answer.md") && RowHas(Q, " answer=no "), "back in claimed: answer.md is still there, list says answer=no (only a question has an answer)");
+    QueueT("set", Q, "question", NULL);
+    Expect(!Exists(Q, "answer.md") && Exists(Q, "answer-earlier.md"), "the next `set question` renames it to answer-earlier.md");
+    event = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3, "... and it is no event (exit %d)", status);
+    free(event);
+    // an organize bundle with no question.md has nothing to answer
+    const char *O = "2026-01-01_000011_org";
+    ChatBundle(O, A, "test", false, "  \"kind\": \"organize\",\n");
+    QueueT("claim", O, NULL);
+    QueueT("set", O, "question", NULL);
+    free(QueueRun(&status, "answer", O, ok, NULL));
+    bool refusedOrg = status == 2 && !Exists(O, "answer.md");
+    AppendLine(nob_temp_sprintf("%s/%s/question.md", gR, O), "May I split it?");
+    free(QueueRun(&status, "answer", O, ok, NULL));
+    Expect(refusedOrg && status == 0 && Exists(O, "answer.md"), "an organize bundle: refused without a question.md, answered with one");
+    free(big);
+    free(ok);
+    free(empty);
+    free(blank);
+    free(bad1);
+    free(bad2);
+    free(bad3);
+    free(huge);
+    free(exact);
+}
+
+static void ChatDecision(const char *A)
+{
+    Echo("13.3 `chat-approve` / `chat-deny`: refused unless the bundle is in approval; decision.md, the event and the renames");
+    RunnerFolder("chat", "decision");
+    int status;
+    free(QueueRun(&status, "start", NULL));
+    const char *states[] = {"queued", "claimed", "question", "done", "failed", "cancelled"};
+    char *words = ChatFile("d-words.txt", "not now \xc3\xbc\nsecond line\n", 23);
+    for (size_t i = 0; i < NOB_ARRAY_LEN(states); i++) {
+        const char *id = nob_temp_sprintf("2026-01-01_0000%02zu_%s", i + 1, states[i]);
+        BundleIn(id, A, states[i]);
+        char *yes = QueueRun(&status, "chat-approve", id, NULL);
+        int s1 = status;
+        char *no = QueueRun(&status, "chat-deny", id, words, NULL);
+        Expect(s1 == 2 && status == 2 && !Exists(id, "decision.md") && strstr(yes, "not waiting for approval") && strstr(no, "not waiting for approval"),
+               "chat-approve and chat-deny on a bundle in %s: refused (exit %d, %d), nothing written", states[i], s1, status);
+        free(yes);
+        free(no);
+    }
+    const char *D = "2026-01-01_000010_d";
+    BundleIn(D, A, "approval");
+    free(QueueRun(&status, "wait", "--timeout", "3", NULL));     // (the events of the bundles made so far)
+    char *bad = ChatFile("d-bad.txt", "SECRETTEXT\xff", 11);
+    char *out = QueueRun(&status, "chat-deny", D, bad, NULL);
+    Expect(status == 2 && !Exists(D, "decision.md") && !strstr(out, "SECRETTEXT"), "chat-deny with text that is not UTF-8: refused (exit %d), not printed", status);
+    free(out);
+    free(QueueRun(&status, "chat-deny", D, "/no/such/file", NULL));
+    Expect(status == 2 && !Exists(D, "decision.md"), "chat-deny with a missing file: refused (exit %d)", status);
+    free(QueueRun(&status, "chat-approve", D, NULL));
+    char *text = Slurp(nob_temp_sprintf("%s/%s/decision.md", gR, D));
+    Expect(status == 0 && strcmp(text, "from: chat\napproved\n") == 0 && StateIs(D, "approval"), "chat-approve: decision.md = \"from: chat\", \"approved\"; the state is still approval");
+    free(text);
+    Expect(RowHas(D, " approval=waiting answer=no decision=approved commit="), "list: decision=approved (after answer=)");
+    out = QueueRun(&status, "wait", "--timeout", "5", NULL);
+    Expect(status == 0 && strstr(out, nob_temp_sprintf("event: decision %s\n--- queue\n", D)), "wait: \"event: decision <id>\"");
+    free(out);
+    out = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3, "... once (exit %d)", status);
+    free(out);
+    Sleep(0.1);
+    free(QueueRun(&status, "chat-deny", D, words, NULL));
+    text = Slurp(nob_temp_sprintf("%s/%s/decision.md", gR, D));
+    Expect(status == 0 && strcmp(text, "from: chat\ndenied\nnot now \xc3\xbc\nsecond line\n") == 0 && RowHas(D, " decision=denied commit="),
+           "chat-deny with words: line 2 denied, the words below it; a later one replaces the earlier; list: decision=denied");
+    free(text);
+    out = QueueRun(&status, "wait", "--timeout", "5", NULL);
+    Expect(status == 0 && strstr(out, nob_temp_sprintf("event: decision %s\n", D)), "... the replacement is an event of its own");
+    free(out);
+    free(QueueRun(&status, "chat-deny", D, NULL));
+    text = Slurp(nob_temp_sprintf("%s/%s/decision.md", gR, D));
+    Expect(status == 0 && strcmp(text, "from: chat\ndenied\n") == 0, "chat-deny without a file: just the word");
+    free(text);
+    // any other line 2 is no decision
+    FILE *f = fopen(nob_temp_sprintf("%s/%s/decision.md", gR, D), "wb");
+    if (f) {
+        fputs("from: chat\nmaybe\n", f);
+        fclose(f);
+    }
+    out = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3 && RowHas(D, " decision=none commit="), "a decision.md whose line 2 is neither word: decision=none, no event");
+    free(out);
+    // applied by the coordinator (approve): the file stays but means nothing; the next approval sets it aside
+    free(QueueRun(&status, "chat-approve", D, NULL));
+    QueueT("approve", D, NULL);
+    Expect(StateIs(D, "claimed") && Exists(D, "decision.md") && RowHas(D, " decision=none commit="), "after `approve`: claimed; decision.md stays, list says decision=none");
+    AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, D), "Again");
+    QueueT("set", D, "approval", NULL);
+    Expect(StateIs(D, "approval") && !Exists(D, "decision.md") && Exists(D, "decision-earlier.md"), "`set approval` renames the old decision.md to decision-earlier.md");
+    // a claim does too
+    free(QueueRun(&status, "chat-approve", D, NULL));
+    QueueT("requeue", D, NULL);
+    QueueT("claim", D, NULL);
+    Expect(StateIs(D, "claimed") && !Exists(D, "decision.md") && Exists(D, "decision-earlier.md"), "`claim` renames an old decision.md to decision-earlier.md too");
+    free(words);
+    free(bad);
+}
+
+static void ChatEndToEnd(const char *A, const char *B, const char *C)
+{
+    Echo("13.4 an answer and a decision, end to end with the stub coordinator");
+    RunnerFolder("chat", "e2e");
+    const char *outS = nob_temp_sprintf("%s/stub-chat-e2e.out", gT);
+    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "1.5");
+    int status;
+    const char *E1 = "2026-01-01_000001_e1", *E2 = "2026-01-01_000002_e2", *E3 = "2026-01-01_000003_e3";
+    ChatBundle(E1, A, "[question] which one", true, NULL);
+    ChatBundle(E2, B, "[needs-code] engine change", true, NULL);
+    ChatBundle(E3, C, "[needs-code] another engine change", true, NULL);
+    pid_t stub = StartStub(outS);
+    Expect(WaitState(E1, "question", 30) && WaitState(E2, "approval", 30) && WaitState(E3, "approval", 30), "a question and two code changes wait");
+    // refused in every other state
+    char *a = ChatFile("e-answer.txt", "B, please", 9), *w = ChatFile("e-words.txt", "not this one", 12);
+    free(QueueRun(&status, "answer", E2, a, NULL));
+    int s1 = status;
+    free(QueueRun(&status, "chat-approve", E1, NULL));
+    Expect(s1 == 2 && status == 2 && !Exists(E2, "answer.md") && !Exists(E1, "decision.md"), "answer on an approval bundle and chat-approve on a question bundle: refused");
+    free(QueueRun(&status, "answer", E1, a, NULL));
+    bool relayed = WaitState(E1, "done", 30);
+    Expect(status == 0 && relayed && WaitText(outS, nob_temp_sprintf("answered %s", E1), 5), "answer: the stub coordinator sets it claimed, the worker goes on: done");
+    free(QueueRun(&status, "answer", E1, a, NULL));
+    Expect(status == 2, "answer on the finished bundle: refused (exit %d)", status);
+    free(QueueRun(&status, "chat-deny", E3, w, NULL));
+    bool denied = WaitState(E3, "done", 30);
+    char *result = Head1(nob_temp_sprintf("%s/%s/result.md", gR, E3));
+    Expect(status == 0 && denied && strstr(result, "Not done:") && WaitText(outS, nob_temp_sprintf("denied %s", E3), 5) &&
+               FileHas(nob_temp_sprintf("%s/%s/approval", gR, E3), StartsWith, "denied "),
+           "chat-deny: the coordinator denies it (approval file: denied), the worker ends \"%s\"", result);
+    free(result);
+    free(QueueRun(&status, "chat-approve", E2, NULL));
+    bool approved = WaitState(E2, "done", 40);
+    struct stat st;
+    Expect(status == 0 && approved && WaitText(outS, nob_temp_sprintf("approved %s", E2), 5) && WaitText(outS, nob_temp_sprintf("resume %s [code]", E2), 5) &&
+               FileHas(nob_temp_sprintf("%s/%s/approval", gR, E2), StartsWith, "approved ") && stat(nob_temp_sprintf("%s/%s/code.patch", gR, E2), &st) == 0,
+           "chat-approve: approved by the coordinator, it went on alone and is done, code.patch is there");
+    StopStub(stub);
+    free(a);
+    free(w);
+    RestoreEnv(work);
+}
+
+static void ChatCancel(const char *A, const char *B)
+{
+    Echo("13.5 `cancel` is the editor's cancel file: queued and claimed bundles");
+    RunnerFolder("chat", "cancel");
+    const char *outS = nob_temp_sprintf("%s/stub-chat-cancel.out", gT);
+    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "20");
+    int status;
+    const char *K1 = "2026-01-01_000001_k1", *K2 = "2026-01-01_000002_k2", *K3 = "2026-01-01_000003_k3", *K4 = "2026-01-01_000004_k4";
+    const char *K5 = "2026-01-01_000005_k5";
+    // (K2 waits for K1 on map A, K4 for K3 on map B)
+    ChatBundle(K1, A, "test k1", true, NULL);
+    ChatBundle(K2, A, "test k2", true, NULL);
+    ChatBundle(K3, B, "test k3", false, NULL);
+    ChatBundle(K4, B, "test k4", false, NULL);
+    ChatBundle(K5, B, "test k5", true, NULL);
+    char *out = QueueRun(&status, "cancel", K5, NULL);
+    char *line = Slurp(nob_temp_sprintf("%s/%s/cancel", gR, K5));
+    char *stamp = strdup(line);
+    Expect(status == 0 && strlen(line) == 20 && line[10] == 'T' && line[19] == '\n', "cancel: <id>/cancel is one line, the time (\"%.19s\"), as the editor's CTRL+K writes it", line);
+    free(out);
+    Sleep(1.1);
+    out = QueueRun(&status, "cancel", K5, NULL);
+    free(line);
+    line = Slurp(nob_temp_sprintf("%s/%s/cancel", gR, K5));
+    Expect(status == 0 && strcmp(line, stamp) == 0 && strstr(out, "already asked"), "a second cancel changes nothing (exit %d)", status);
+    free(out);
+    free(line);
+    free(stamp);
+    pid_t stub = StartStub(outS);
+    const char *run[] = {K1, K3};
+    Expect(WaitFor(30, AllClaimed, run, 2) && StateIs(K2, "queued") && StateIs(K4, "queued"), "two claimed, the other two queued behind them on their packages");
+    free(QueueRun(&status, "cancel", K2, NULL));     // the queue tool: a queued bundle
+    int s2 = status;
+    AppendLine(nob_temp_sprintf("%s/%s/cancel", gR, K4), "2026-01-01T00:00:00");   // the editor's file
+    free(QueueRun(&status, "cancel", K1, NULL));     // a claimed bundle
+    int s1 = status;
+    AppendLine(nob_temp_sprintf("%s/%s/cancel", gR, K3), "2026-01-01T00:00:00");
+    const char *all[] = {K1, K2, K3, K4, K5};
+    Expect(WaitFor(40, AllFinal, all, 5) && s1 == 0 && s2 == 0, "every cancelled bundle is finished");
+    const char *pairs[][2] = {{K1, K3}, {K2, K4}};
+    const char *what[] = {"claimed (the queue tool's cancel, the editor's file)", "queued (the queue tool's cancel, the editor's file)"};
+    for (int i = 0; i < 2; i++) {
+        char *r1 = Head1(nob_temp_sprintf("%s/%s/result.md", gR, pairs[i][0])), *r2 = Head1(nob_temp_sprintf("%s/%s/result.md", gR, pairs[i][1]));
+        char *s1w = StateOf(pairs[i][0]), *s2w = StateOf(pairs[i][1]);
+        Expect(strcmp(r1, r2) == 0 && strcmp(s1w, "cancelled") == 0 && strcmp(s2w, "cancelled") == 0, "%s: both \"%s\", the same result \"%s\"", what[i], s1w, r1);
+        free(r1);
+        free(r2);
+        free(s1w);
+        free(s2w);
+    }
+    Expect(WaitText(outS, nob_temp_sprintf("cancelled %s (queued)", K2), 5) && WaitText(outS, nob_temp_sprintf("cancelled %s", K1), 5), "the coordinator's own lines are the same for both kinds");
+    free(QueueRun(&status, "cancel", K1, NULL));
+    Expect(status == 2, "cancel on a finished bundle: refused (exit %d)", status);
+    StopStub(stub);
+    RestoreEnv(work);
+}
+
+// The first number of a bundle's run interval in the queue log (its claim, seconds of the day), -1 when it never ran
+static double ClaimTime(const char *id)
+{
+    char *in = Interval(id);
+    double t = in[0] == '?' ? -1 : strtod(in, NULL);
+    free(in);
+    return t;
+}
+
+static void ChatPause(const char *A, const char *B)
+{
+    Echo("13.6 `pause` and `resume`: the file, the listing, wait's events, the stub coordinator");
+    RunnerFolder("chat", "pause-direct");
+    int status;
+    free(QueueRun(&status, "start", NULL));
+    char *out = QueueRun(&status, "list", NULL);
+    Expect(strncmp(out, "paused=yes", 10) != 0, "list has no paused= line while the queue isn't paused");
+    free(out);
+    free(QueueRun(&status, "pause", NULL));
+    char *file = Slurp(nob_temp_sprintf("%s/.coordinator/pause", gR));
+    out = QueueRun(&status, "list", NULL);
+    const char *since = strchr(file, ' ');
+    const char *wantLine = nob_temp_sprintf("paused=yes (since %.19s)\n", since ? since + 1 : "?");
+    Expect(strncmp(file, "paused ", 7) == 0 && strncmp(out, wantLine, strlen(wantLine)) == 0,
+           "pause: .coordinator/pause says \"paused <time>\"; list's first line is \"paused=yes (since <time>)\"");
+    free(out);
+    out = QueueRun(&status, "wait", "--timeout", "5", NULL);
+    Expect(status == 0 && strstr(out, "event: pause\n--- queue\npaused=yes (since "), "wait: \"event: pause\", and the listing says paused");
+    free(out);
+    out = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3, "... once (exit %d)", status);
+    free(out);
+    free(QueueRun(&status, "pause", NULL));
+    char *again = Slurp(nob_temp_sprintf("%s/.coordinator/pause", gR));
+    Expect(strcmp(again, file) == 0, "a second pause changes nothing");
+    free(again);
+    free(file);
+    free(QueueRun(&status, "resume", NULL));
+    file = Slurp(nob_temp_sprintf("%s/.coordinator/pause", gR));
+    out = QueueRun(&status, "wait", "--timeout", "5", NULL);
+    Expect(strncmp(file, "resumed ", 8) == 0 && status == 0 && strstr(out, "event: resume\n--- queue\n") && !strstr(out, "paused=yes"), "resume: \"resumed <time>\", \"event: resume\", no paused= line any more");
+    free(out);
+    free(file);
+    free(QueueRun(&status, "pause", NULL));
+    free(QueueRun(&status, "start", NULL));
+    out = QueueRun(&status, "wait", "--timeout", "2", NULL);
+    Expect(status == 3, "a new coordinator's `start` knows the pause line: no event for it (exit %d)", status);
+    free(out);
+    free(QueueRun(&status, "resume", NULL));
+
+    // the stub coordinator: a running request goes on, a new one waits for `resume`
+    RunnerFolder("chat", "pause-stub");
+    const char *outS = nob_temp_sprintf("%s/stub-chat-pause.out", gT);
+    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "3");
+    const char *P1 = "2026-01-01_000001_p1", *P2 = "2026-01-01_000002_p2", *P3 = "2026-01-01_000003_p3";
+    ChatBundle(P1, A, "test p1", false, NULL);
+    pid_t stub = StartStub(outS);
+    Expect(WaitState(P1, "claimed", 30), "the stub coordinator claims the first request");
+    free(QueueRun(&status, "pause", NULL));
+    ChatBundle(P2, B, "test p2", true, NULL);
+    ChatBundle(P3, A, "test p3", false, NULL);
+    const char *first[] = {P1};
+    bool p1 = WaitFor(30, AllFinal, first, 1);
+    Sleep(4);
+    Expect(p1 && StateIs(P1, "done") && StateIs(P2, "queued") && StateIs(P3, "queued"), "paused: the running request finished, two new ones (other package, same package) stay queued");
+    free(QueueRun(&status, "resume", NULL));
+    const char *rest[] = {P2, P3};
+    Expect(WaitFor(40, AllFinal, rest, 2) && StateIs(P2, "done") && StateIs(P3, "done"), "resume: both go on and are done");
+    StopStub(stub);
+    RestoreEnv(work);
+}
+
+static void ChatSubmitted(const char *A, const char *B)
+{
+    Echo("13.7 a bundle submitted by the chat is scheduled like the editor's");
+    RunnerFolder("chat", "from");
+    const char *outS = nob_temp_sprintf("%s/stub-chat-from.out", gT);
+    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "2");
+    const char *S1 = "2026-01-01_000001_s1", *S2 = "2026-01-01_000002_s2", *S3 = "2026-01-01_000003_s3", *S4 = "2026-01-01_000004_s4";
+    ChatBundle(S1, A, "test s1", true, NULL);
+    ChatBundle(S2, A, "test s2", false, NULL);      // the editor's
+    ChatBundle(S3, A, "test s3", true, NULL);
+    ChatBundle(S4, B, "test s4", true, NULL);
+    char *json = Slurp(nob_temp_sprintf("%s/%s/request.json", gR, S1));
+    Expect(strstr(json, "\n  \"format\": 11,\n  \"from\": \"chat\",\n") != NULL, "the bundle has the top-level line `  \"from\": \"chat\",` right after \"format\"");
+    free(json);
+    pid_t stub = StartStub(outS);
+    const char *all[] = {S1, S2, S3, S4};
+    Expect(WaitFor(60, AllFinal, all, 4), "all four finished");
+    Show(all, 4);
+    Expect(Overlap(S1, S2) == 1 && Overlap(S2, S3) == 1 && Overlap(S1, S3) == 1, "same package: one at a time, chat and editor bundles alike");
+    Expect(ClaimTime(S1) < ClaimTime(S2) && ClaimTime(S2) < ClaimTime(S3), "... in the order of their ids");
+    Expect(Overlap(S1, S4) == 0, "another package ran in parallel with the chat's first one");
+    char *out = QueueRun(NULL, "list", "--all", NULL), *row = LastLineWith(out, S1);
+    Expect(strstr(row, " kind=edit ") != NULL, "list: a chat bundle is an edit request (kind=edit)");
+    free(row);
+    free(out);
+    StopStub(stub);
+    RestoreEnv(work);
+}
+
+// The request runner follows the chat's answer, decision and the pause file. A request runner with build/tools/stub-agent
+// as its AI program, as section 12 has one
+static void ChatRunner(void)
+{
+    Echo("13.8 the request runner follows the pause file, answer=yes and decision=");
+    const char *program = "opencode";
+    const char *agentLog = strdup(nob_temp_sprintf("%s/agent-chat.log", gT));
+    SavedEnv env[] = {
+        SetEnvFor("MONOLITH_AI", program), SetEnvFor("MONOLITH_AI_PROGRAM", ToolProgram("stub-agent")), SetEnvFor("MONOLITH_STUB_AGENT_LOG", agentLog),
+        SetEnvFor("MONOLITH_STUB_WORK", "1.5"), SetEnvFor("MONOLITH_MODEL_HEAVY", "other/heavy"), SetEnvFor("MONOLITH_NOTIFY", ""),
+        SetEnvFor("MONOLITH_AI_PARALLEL", "3"), SetEnvFor("MONOLITH_AI_TIMEOUT", "60"), SetEnvFor("MONOLITH_AI_IDLE", "10"), SetEnvFor("MONOLITH_MODEL", ""),
+        SetEnvFor("MONOLITH_CODE_REPO", ""),
+    };
+    const char *code = strdup(nob_temp_sprintf("%s/runner-code-chat", gT));
+    ToolMkdirP(nob_temp_sprintf("%s/src", code));
+    AppendLine(nob_temp_sprintf("%s/src/engine.c", code), "int x;");
+    AppendLine(nob_temp_sprintf("%s/build.sh", code), "#!/bin/sh\nexit 0");
+    chmod(nob_temp_sprintf("%s/build.sh", code), 0755);
+    GitT(NULL, code, "init", "-q", NULL);
+    GitT(NULL, code, "add", "-A", NULL);
+    GitT(NULL, code, "commit", "-q", "-m", "code", NULL);
+    setenv("MONOLITH_CODE_REPO", code, 1);
+    char *A = RunnerPackage("chat_runner_a"), *B = RunnerPackage("chat_runner_b");
+    RunnerFolder("chat", "runner");
+    int status;
+    // paused before the runner starts: it reads the pause file
+    free(QueueRun(&status, "pause", NULL));
+    char *r1 = RunnerBundle(1, "r1", A, "[edit] first", NULL);
+    Runner run = StartRunner();
+    bool said = WaitText(run.out, "Paused (by the pause file)", 10);
+    Sleep(3.5);
+    Expect(said && StateIs(r1, "queued"), "the pause file, written before it started: the runner says so and starts nothing");
+    free(QueueRun(&status, "resume", NULL));
+    Expect(WaitText(run.out, "Resumed (by the pause file)", 10), "resume (from outside): the runner says so");
+    ExpectEnd(r1, "done", "Stub agent:", "... and goes on");
+    // typed pause and resume run the commands: the file is the one place the pause lives
+    Type(&run, "pause");
+    bool filePaused = false;
+    for (time_t t0 = time(NULL); !filePaused && time(NULL) - t0 < 10; Sleep(0.1)) filePaused = FileHas(nob_temp_sprintf("%s/.coordinator/pause", gR), StartsWith, "paused ");
+    char *list = QueueRun(&status, "list", NULL);
+    char *r2 = RunnerBundle(2, "r2", B, "[edit] second", NULL);
+    Sleep(3.5);
+    Expect(filePaused && strncmp(list, "paused=yes (since ", 18) == 0 && StateIs(r2, "queued"), "typed `pause`: the file says paused, list's first line says paused=yes, nothing starts");
+    free(list);
+    Type(&run, "resume");
+    bool fileResumed = false;
+    for (time_t t0 = time(NULL); !fileResumed && time(NULL) - t0 < 10; Sleep(0.1)) fileResumed = FileHas(nob_temp_sprintf("%s/.coordinator/pause", gR), StartsWith, "resumed ");
+    ExpectEnd(r2, "done", "Stub agent:", fileResumed ? "typed `resume`: the file says resumed, it goes on" : "typed `resume` did not write the file");
+
+    // a question answered from the chat: the text reaches the session, cleaned on the terminal
+    char *q1 = RunnerBundle(3, "q1", A, "[ask] which", NULL);
+    Expect(WaitText(run.out, "Question for", 20) && WaitState(q1, "question", 10), "a question waits");
+    char *file = ChatFile("r-answer.txt", "left; $(reboot) \x1b[31m red\n", 26);
+    char *out = QueueRun(&status, "answer", q1, file, NULL);
+    free(out);
+    ExpectEnd(q1, "done", "Stub agent:", "answered from the chat");
+    char *terminal = Slurp(run.out);
+    Expect(status == 0 && strstr(terminal, "] q1: answered from the chat session") && !strchr(terminal, '\033') &&
+               FileHas(nob_temp_sprintf("%s/%s/result.md", gR, q1), Contains, "The developer answered: \"left; $(reboot) "),
+           "answer: \"[n] q1: answered from the chat session\", the text reached the session, no control character on the terminal");
+    free(terminal);
+    free(file);
+
+    // a code change approved and one denied, from the chat
+    char *c1 = RunnerBundle(4, "c1", A, "[code] approved in the chat", NULL), *c2 = RunnerBundle(5, "c2", B, "[code] denied in the chat", NULL);
+    Expect(WaitState(c1, "approval", 30) && WaitState(c2, "approval", 30), "two code changes wait for approval");
+    file = ChatFile("r-words.txt", "not $(now)\n", 11);
+    free(QueueRun(&status, "chat-deny", c2, file, NULL));
+    ExpectEnd(c2, "done", "Not done: the change of src/engine.c", "chat-deny");
+    free(QueueRun(&status, "chat-approve", c1, NULL));
+    ExpectEnd(c1, "done", "", "chat-approve");
+    terminal = Slurp(run.out);
+    Expect(strstr(terminal, "] c2: denied from the chat session") && strstr(terminal, "] c1: approved from the chat session") &&
+               FileHas(nob_temp_sprintf("%s/%s/result.md", gR, c2), Contains, "did not approve the code change: \"not $(now)\"") &&
+               FileHas(nob_temp_sprintf("%s/%s/approval", gR, c1), StartsWith, "approved "),
+           "\"denied from the chat session\" / \"approved from the chat session\"; the developer's words reached the session");
+    free(terminal);
+    free(file);
+    int ended = EndRunner(&run, 0);
+    Expect(ended == 0, "`stop`: the runner ended (exit %d)", ended);
+    free(r1);
+    free(r2);
+    free(q1);
+    free(c1);
+    free(c2);
+    free(A);
+    free(B);
+    for (size_t i = NOB_ARRAY_LEN(env); i > 0; i--) RestoreEnv(env[i - 1]);
+}
+
+static void ChatCases(void)
+{
+    const char *R = gR, *L = gLog;
+    char *A = RunnerPackage("chat_a"), *B = RunnerPackage("chat_b"), *C = RunnerPackage("chat_c"), *code = CodeRepository("chat-code");
+    SavedEnv env[] = {
+        SetEnvFor("MONOLITH_REQUESTS_DIR", gR), SetEnvFor("MONOLITH_CODE_REPO", code), SetEnvFor("MONOLITH_STUB_WORK", "3"),
+        SetEnvFor("MONOLITH_CLOSE_METHOD", "signal"),
+    };
+    Echo("13. the chat session: watch, answer, chat-approve / chat-deny, cancel, pause and resume");
+    ChatWatch(A, B);
+    ChatAnswer(A, B);
+    ChatDecision(A);
+    ChatEndToEnd(A, B, C);
+    ChatCancel(A, B);
+    ChatPause(A, B);
+    ChatSubmitted(A, B);
+    ChatRunner();
+    for (size_t i = NOB_ARRAY_LEN(env); i > 0; i--) RestoreEnv(env[i - 1]);
+    free(A);
+    free(B);
+    free(C);
+    free(code);
+    gR = R;
+    gLog = L;
+}
+
+// #endregion
+
 int main(int argc, char **argv)
 {
     ToolInit(argv, "test-coordinator", "test-coordinator");
     // cd "$ROOT": monolith, the bundles' paths and the messages are relative to the repo root
     if (chdir(gToolRoot) != 0) ToolDie(1, "cd %s: %s", gToolRoot, strerror(errno));
     // the parts don't depend on each other and may run at the same time; none named: all of them
-    bool keep = false, mainPart = false, limitPart = false, historyPart = false, approvalPart = false;
+    bool keep = false, mainPart = false, limitPart = false, historyPart = false, approvalPart = false, chatPart = false;
     bool opencodePart = false, opencodeFaults = false, codexPart = false, codexFaults = false;
     for (int i = 1; i < argc; i++) {
         keep = keep || strcmp(argv[i], "--keep") == 0;
@@ -1657,14 +2390,15 @@ int main(int argc, char **argv)
         limitPart = limitPart || strcmp(argv[i], "--limit") == 0;
         historyPart = historyPart || strcmp(argv[i], "--history") == 0;
         approvalPart = approvalPart || strcmp(argv[i], "--approval") == 0;
+        chatPart = chatPart || strcmp(argv[i], "--chat") == 0;
         opencodePart = opencodePart || runner || strcmp(argv[i], "--opencode") == 0;
         opencodeFaults = opencodeFaults || runner || strcmp(argv[i], "--opencode-faults") == 0;
         codexPart = codexPart || runner || strcmp(argv[i], "--codex") == 0;
         codexFaults = codexFaults || runner || strcmp(argv[i], "--codex-faults") == 0;
     }
 
-    if (!mainPart && !limitPart && !historyPart && !approvalPart && !opencodePart && !opencodeFaults && !codexPart && !codexFaults)
-        mainPart = limitPart = historyPart = approvalPart = opencodePart = opencodeFaults = codexPart = codexFaults = true;
+    if (!mainPart && !limitPart && !historyPart && !approvalPart && !chatPart && !opencodePart && !opencodeFaults && !codexPart && !codexFaults)
+        mainPart = limitPart = historyPart = approvalPart = chatPart = opencodePart = opencodeFaults = codexPart = codexFaults = true;
 
     // what the test needs: monolith, flock (the editor's lock wrapper uses it), gio (the scratch folder goes to
     // the trash at the end, and the editor refuses to start a coordinator without it), the three programs
@@ -2894,6 +3628,9 @@ history:
 parts:
     // 9b and 10b. a code change that waits for the developer's approval
     if (approvalPart) ApprovalCases();
+
+    // 13. the chat session: watch, answer, chat-approve / chat-deny, cancel, pause and resume
+    if (chatPart) ChatCases();
 
     // 12. the request runner, which takes the coordinator's place for every other AI program
     if (opencodePart || opencodeFaults) RunnerCases("opencode", opencodePart, opencodeFaults);

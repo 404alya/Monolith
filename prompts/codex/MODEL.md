@@ -17,7 +17,7 @@ How a Codex session does what `AGENTS.md` and the skills ask for.
 | run the `time-estimator` | `build/tools/agent-run start <brief file> --agent time-estimator`, then `wait` |
 
   Don't call `spawn_agent`.
-- **Commands:** when the developer's message starts with `/task-prompt`, `/simple-task-prompt` or `/finish-task`, read `.claude/commands/<name>.md` and do what it says; the rest of their line is its `$ARGUMENTS`.
+- **Commands:** when the developer's message starts with `/task-prompt`, `/simple-task-prompt`, `/finish-task` or `/map-chat`, read `.claude/commands/<name>.md` and do what it says; the rest of their line is its `$ARGUMENTS`.
 - **Images:** look at a picture with `view_image`.
 - **Files:** change them with `apply_patch`, but never delete or move a file with it: use `gio trash <path>` or `mv` in the shell.
 - **Commands** run without a terminal, so nothing can be typed into one after it has started: pass all input on the command line or from a file.

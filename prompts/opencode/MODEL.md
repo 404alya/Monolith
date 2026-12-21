@@ -16,7 +16,7 @@ How an OpenCode session does what `AGENTS.md` and the skills ask for.
 | run the `time-estimator` | `build/tools/agent-run start <brief file> --agent time-estimator`, then `wait` |
 
   Don't call `subagent`.
-- **Commands:** when the developer's message starts with `/task-prompt`, `/simple-task-prompt` or `/finish-task`, read `.claude/commands/<name>.md` and do what it says; the rest of their line is its `$ARGUMENTS`.
+- **Commands:** when the developer's message starts with `/task-prompt`, `/simple-task-prompt`, `/finish-task` or `/map-chat`, read `.claude/commands/<name>.md` and do what it says; the rest of their line is its `$ARGUMENTS`.
 - **Images:** look at a picture with `read`.
 - **Questions:** ask the developer with the `question` tool; without it, in your reply, and end your turn. If your prompt names another way, use that.
 - **A one-line final reply:** when your prompt asks for one, your last message is that line and nothing else: no summary, no formatting. What you would add belongs in the file the prompt names.

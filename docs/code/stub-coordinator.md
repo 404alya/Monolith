@@ -22,6 +22,8 @@ It applies the scheduling rules of the coordinator skill (`.claude/skills/coordi
 - A code request runs alone: it starts only when nothing else runs, and while it waits or runs nothing newer starts.
 - A request that replied `NEEDS-CODE` (`[needs-code]`) goes into `approval` and waits for an answer, with its package taken and nothing else held back. Approved, it is a waiting code request and goes on once no other bundle is open but ones that wait for the same (the oldest first); denied, it goes on at once.
 - At most 3 run at once.
+- Nothing new is claimed while the listing's first line is `paused=yes` ([request-queue.md §5c](../request-queue.md#5c-the-chat-session)); running ones go on.
+- A `question` bundle with `answer=yes` (the chat session's `answer`) is set `claimed` and its worker resumed (`answered <id>`). An `approval` bundle with `decision=approved` / `denied` is approved or denied by that word, as for the `stub-approve` / `stub-deny` files.
 - After every `finish <id> done` (a worker's `result.md`), the organize step ([request-queue.md §5a](../request-queue.md#5a-organize-requests-map-files-that-grow-too-large)): `request-queue organize <id>`, which makes an organize bundle when a map-text file of the package grew over the limit and checks on its own that the bundle is done and not itself an organize bundle. Never after a cancel. The organize bundle is then scheduled like any bundle of its package (it is queued, its `package=` is the package's); its "work" is the same as an edit bundle's (its prompt has no marker).
 
 These rules are kept in step with the skill (the `large-engine-work` skill, §5): when the skill's rules change, this program changes with them.
@@ -34,6 +36,7 @@ A "subagent" is a child process that sleeps `$MONOLITH_STUB_WORK` seconds and wr
 |---|---|
 | `[code]` | A request that asks for code from the start: claimed with `claim <id> code`, no approval. |
 | `[needs-code]` | The worker writes `needs-code.md` instead of a result. The answer is a file a test makes in the bundle: `stub-approve` (the next worker adds a line to `<MONOLITH_CODE_REPO>/src/engine.c` when that variable is set, then `result.md`) or `stub-deny` (`result.md` with `Not done:`, no code). Without one it waits. |
+| `[question]` | The worker writes `question.md` and the bundle goes to `question` (`question <id>`); an answer (`answer=yes`) resumes it and the next worker writes `result.md`. |
 | `[edit]` | The worker appends to `<package>/stub-edit.txt` right after the claim (for the recovery test). |
 
 A cancel file stops the worker and finishes the bundle as cancelled.
@@ -50,6 +53,7 @@ HH:MM:SS.mmm stub-coordinator: --settings <json>          (only when it was give
 HH:MM:SS.mmm start <id> <package>[ [code]]
 HH:MM:SS.mmm approval <id> (needs a code change)
 HH:MM:SS.mmm approved <id> | denied <id>
+HH:MM:SS.mmm question <id> | answered <id>
 HH:MM:SS.mmm resume <id> [code]                            (approved, now alone)
 HH:MM:SS.mmm end <id>
 HH:MM:SS.mmm organize <id>: organize: <new-id> <package> | organize: not needed (<why>)   (after every end)

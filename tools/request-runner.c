@@ -318,6 +318,52 @@ static Request *AddRequest(const char *id, const char *row)
     return r;
 }
 
+// The text below the first `skip` lines of a bundle file (the chat session's answer.md: line 1 `from: chat`;
+// decision.md: lines 1 and 2). Heap string, "" when there is none; trailing blank lines removed.
+static char *BelowLines(const Request *r, const char *name, int skip)
+{
+    char *all = Text(InBundle(r, name)), *at = all;
+    for (int i = 0; i < skip && *at; i++) at += strcspn(at, "\n") + (at[strcspn(at, "\n")] == '\n');
+    char *text = strdup(at);
+    free(all);
+    for (size_t n = strlen(text); n && strchr(" \t\r\n", text[n - 1]); ) text[--n] = 0;
+    return text;
+}
+
+static void Answer(Request *r, const char *text);
+static void Decide(Request *r, bool yes, const char *text);
+
+// `answer=yes` in the listing: the chat session answered this request's question. The text below line 1 of
+// answer.md goes to the session as a typed answer would (data: only Say() shows it, cleaned)
+static void AnswerFromChat(Request *r)
+{
+    char *text = BelowLines(r, "answer.md", 1);
+    if (!*text) {
+        SayOf(r, "the chat session's answer.md has no text; waiting for another answer");
+    } else {
+        SayOf(r, "answered from the chat session");
+        Answer(r, text);
+    }
+    free(text);
+}
+
+// `decision=approved|denied`: the developer's yes or no, said in the chat, as a typed `approve <n>` / `deny <n> [text]`
+static void DecisionFromChat(Request *r, bool yes)
+{
+    char *text = yes ? strdup("") : BelowLines(r, "decision.md", 2);
+    SayOf(r, "%s from the chat session", yes ? "approved" : "denied");
+    Decide(r, yes, text);
+    free(text);
+}
+
+// The pause file (`paused=yes` first in the listing) is where the pause lives: gPaused follows it
+static void FollowPause(bool paused)
+{
+    if (paused == gPaused) return;
+    gPaused = paused;
+    Say(paused ? "Paused (by the pause file): nothing new starts until `resume`." : "Resumed (by the pause file): going on.");
+}
+
 // Reads the listing: new requests are added (oldest first, as it lists them), cancels noted
 static void ReadQueue(void)
 {
@@ -326,9 +372,11 @@ static void ReadQueue(void)
     for (char *line = list, *next; status == 0 && *line; line = next) {
         next = line + strcspn(line, "\n");
         if (*next) *next++ = 0;
+        if (status == 0 && line == list) FollowPause(strncmp(line, "paused=yes", 10) == 0);
         char *state = line[0] != ' ' ? strstr(line, " state=") : NULL;
         if (!state) continue;
         char *id = strndup(line, (size_t)(state - line)), *word = Field(state, "state"), *cancel = Field(state, "cancel");
+        char *answer = Field(state, "answer"), *decision = Field(state, "decision");
         Request *r = Find(id);
         // only queued ones: what a runner before this one had claimed, `start` has settled
         if (!r && strcmp(word, "queued") == 0) r = AddRequest(id, state);
@@ -336,7 +384,12 @@ static void ReadQueue(void)
             r->cancelled = r->cancelled || strcmp(cancel, "yes") == 0;
             free(r->model);
             r->model = Field(state, "agent-model");
+            // the chat session's answer and decision (docs/request-queue.md section 5c), as if typed here
+            if (r->phase == ASKED && strcmp(answer, "yes") == 0) AnswerFromChat(r);
+            else if (r->phase == APPROVAL && (strcmp(decision, "approved") == 0 || strcmp(decision, "denied") == 0)) DecisionFromChat(r, *decision == 'a');
         }
+        free(answer);
+        free(decision);
         free(cancel);
         free(word);
         free(id);
@@ -997,9 +1050,14 @@ static void Typed(char *line)
     const char *rest = line + strcspn(line, " ");
     rest += strspn(rest, " ");
     if (strcmp(line, "status") == 0) Status();
-    else if (strcmp(line, "pause") == 0) { gPaused = true; Say("Paused: nothing new starts until you type `resume`."); }
+    else if (strcmp(line, "pause") == 0) {
+        // the pause file is the one place the pause lives (the chat session writes it too); gPaused follows it
+        if (Queue("pause", NULL, NULL, NULL)) gPaused = true;
+        else Say("The pause could not be written (the lines above); nothing was paused.");
+    }
     else if (strcmp(line, "stop") == 0) { gLeaving = true; Say("Stopping: nothing new starts; the runner ends when the claimed requests have."); }
     else if (strcmp(line, "resume") == 0) {
+        if (!Queue("resume", NULL, NULL, NULL)) Say("The pause file could not be changed (the lines above); the queue may still be paused.");
         gPaused = false;
         free(gHeld);
         gHeld = NULL;

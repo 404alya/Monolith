@@ -19,6 +19,7 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--variation <n\|name>` | with `--shot`, the dumps or `--bench`: the map in that [variation](variations.md) (the editor starts in it too) |
 | | `--flatten-variation <n\|name> --out <file.map>` | write the `--map` text with that variation written into its lines (to check it) |
 | | `--dump-collision <file>` | collision and ray probes over the map, as text (compare two variations or builds) |
+| Request, no window | `--shot <file> --submit-file <text file>` | send a request from a script or the chat session: the text from a file, the view from `--view` or `--pos`/`--look` ([how it works](how-it-works.md)) |
 | Edit, no window | `--apply-edits <script>` | run an edit script on the `--map` file (it rewrites the map) |
 | Export, compile | `--export <dir>` | write a self-contained folder ([export](export.md)); with `--export-only <parts>` and `--export-overwrite` |
 | | `--compile <out.mapb>` | compile the `--map` text into a compiled map |

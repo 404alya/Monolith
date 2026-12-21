@@ -24,6 +24,8 @@ Terms used across these pages, in alphabetical order.
 
 **Compiled map** (`<name>.mapb`): a map's text compiled by `monolith --compile` (and by `--export`) into fixed-size binary records. Games and the game-style examples load it; their runtime has no text parser. The `.map` text stays the source: edit it and compile again ([compiled-map.md](compiled-map.md)).
 
+**Chat session:** the developer's own interactive AI session, opened with `/map-chat` in the repo root (the `map-chat` skill). It turns a conversation about a map into requests (`monolith --shot … --submit-file`), follows them (`request-queue watch`, `list`), shows the results and passes on the developer's answers, yes or no to a code change, cancels and pauses through the queue. It never edits a map itself ([request-queue.md](request-queue.md) §5c).
+
 **Coordinator:** the one Claude Code session the editor opens in its own terminal. It takes requests from the queue and hands each to a subagent ([request-queue.md](request-queue.md)).
 
 **Draw mode:** key B in spectator mode: paint on boxes and models with a brush, the colour picker and the draw panel. The first stroke on a face or model part gives it a rectangle in its material's paint atlas; strokes are undoable with the edits and saved with Ctrl+S ([painting.md](painting.md), [user-guide.md](user-guide.md)).

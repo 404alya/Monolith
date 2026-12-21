@@ -82,6 +82,14 @@ const char *LauncherNote(void);
 //      developer can run it by hand)
 unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked, Image sketch);
 
+// Marks this run's submits as the chat session's (main's --submit-file): the bundle gets `  "from": "chat",` in
+// request.json and the chat line in request.md, and the coordinator's terminal may open from an AI agent's shell.
+// Call before LauncherSubmit.
+void LauncherSetFromChat(bool fromChat);
+
+// Is a submitted request still being classified (its classifier running, its bundle not queued yet)?
+bool LauncherClassifying(void);
+
 // The HUD text of a classified request that LauncherUpdate has just queued or sent (or failed to:
 // *warning true), once: NULL until the next one. Valid until the next launcher call.
 const char *LauncherEventNote(bool *warning);
@@ -165,6 +173,8 @@ static inline void LauncherClassify(const ModelQuery *q, ModelChoice *out)
 }
 static inline void ModelChoiceFree(ModelChoice *c) { MsgFree(&c->reason); }
 static inline const char *LauncherNote(void) { return MSG_VIEW_ONLY; }
+static inline void LauncherSetFromChat(bool fromChat) { (void)fromChat; }
+static inline bool LauncherClassifying(void) { return false; }
 static inline unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked, Image sketch)
 {
     (void)req; (void)view; (void)marked; (void)sketch;

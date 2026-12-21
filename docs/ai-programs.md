@@ -128,7 +128,8 @@ The address above is Ollama's; LM Studio's is `http://localhost:1234/v1`. Then u
 - The runner checks a result before it counts as done: the map must load and have no new flickering faces, a code change must build without warnings. The model gets one try to fix a fault.
 - A session ends after 60 minutes, or 10 without any output.
 - Helper agents (rounds with several agents, the `time-estimator`) run through `build/tools/agent-run` ([code/agent-run.md](code/agent-run.md)) instead of Claude Code's Agent tool. Each program's prompt has the table of its commands.
-- The commands `/task-prompt`, `/simple-task-prompt` and `/finish-task` stay in `.claude/commands/` (`.opencode/commands` is a link to it). When the developer types one, the session reads its file; it isn't confirmed that OpenCode's own interface expands them.
+- The commands `/task-prompt`, `/simple-task-prompt`, `/finish-task` and `/map-chat` stay in `.claude/commands/` (`.opencode/commands` is a link to it). When the developer types one, the session reads its file; it isn't confirmed that OpenCode's own interface expands them.
+- The chat session (`/map-chat`, [request-queue.md](request-queue.md) §5c) is the same: the request runner takes its answers, yes / no and pause from the queue as if typed. A program that can't be woken by a background job follows the queue with `request-queue watch --timeout 30` at the end of each turn.
 - No switch to a second account at a usage limit: the queue stops, says why, and goes on after `resume`.
 
 ## 6. Models tried

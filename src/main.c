@@ -515,6 +515,53 @@ static char *Unescape(const char *in)
     return out;
 }
 
+// --submit-file: the text the chat session wrote (heap; a global so that an early exit leaves nothing unreachable;
+// handed over and freed by the submit block)
+#define SUBMIT_FILE_MAX (64 * 1024)
+static char *submitFileText;
+
+// Whether s[0..n) is valid UTF-8 (no overlong forms, surrogates, values above U+10FFFF or NUL bytes)
+static bool ValidUtf8(const unsigned char *s, size_t n)
+{
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = s[i];
+        int len = c == 0 ? 0 : c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        if (!len || i + (size_t)len > n) return false;
+        for (int k = 1; k < len; k++) if ((s[i + k] & 0xC0) != 0x80) return false;
+        if (c == 0xE0 && s[i + 1] < 0xA0) return false;                 // overlong
+        if (c == 0xED && s[i + 1] >= 0xA0) return false;                // surrogate
+        if (c == 0xF0 && s[i + 1] < 0x90) return false;                 // overlong
+        if (c == 0xF4 && s[i + 1] >= 0x90) return false;                // above U+10FFFF
+        i += (size_t)len;
+    }
+    return true;
+}
+
+// Reads --submit-file's text as it is into submitFileText. false: refused, the reason printed as "submit: failed: ..."
+static bool ReadSubmitFile(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("submit: failed: %s: %s\n", path, strerror(errno)); return false; }
+    char *buf = malloc(SUBMIT_FILE_MAX + 1);
+    size_t n = buf ? fread(buf, 1, SUBMIT_FILE_MAX + 1, f) : 0;
+    bool readErr = ferror(f) != 0;
+    fclose(f);
+    const char *why = NULL;
+    if (!buf) why = "out of memory";
+    else if (readErr) why = "cannot read the file";
+    else if (n > SUBMIT_FILE_MAX) why = "the file is larger than 64 KiB";
+    else if (!ValidUtf8((const unsigned char *)buf, n)) why = "the file is not valid UTF-8";
+    else {
+        size_t k = 0;
+        while (k < n && (buf[k] == ' ' || buf[k] == '\t' || buf[k] == '\n' || buf[k] == '\r')) k++;
+        if (k == n) why = "the file is empty";
+    }
+    if (why) { printf("submit: failed: %s: %s\n", path, why); free(buf); return false; }
+    buf[n] = 0;
+    submitFileText = buf;
+    return true;
+}
+
 // One --sketch: its kind, colour (0-based) and points (sketchPoints[first .. first + count))
 typedef struct { SketchKind kind; int color, first, count; } SketchArg;
 
@@ -899,7 +946,7 @@ static int Run(int argc, char **argv)
     const char *modelPickerFilter = NULL;
     int modelPickerKey = 0;             // --model-picker-key: 1 enter, 2 close
     int frameReuseFlag = -1;    // --no-frame-reuse 0, --frame-reuse 1, default -1 (see below)
-    const char *submitText = NULL, *typeText = NULL;
+    const char *submitText = NULL, *typeText = NULL, *submitFile = NULL;
     float submitWait = -1.0f;       // --submit-wait: keep polling the request this long
     bool closeSubmitted = false;    // --close-submitted
     const char *classifyText = NULL;
@@ -1245,6 +1292,7 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--no-frame-reuse") == 0) frameReuseFlag = 0;
         else if (strcmp(a, "--frame-reuse") == 0) frameReuseFlag = 1;
         else if (strcmp(a, "--submit") == 0) { NEED(1); submitText = argv[++i]; }
+        else if (strcmp(a, "--submit-file") == 0) { NEED(1); submitFile = argv[++i]; }
         else if (strcmp(a, "--submit-wait") == 0) { NEED(1); NUM(1, 0.0, 86400.0, submitWait); i++; }
         else if (strcmp(a, "--close-submitted") == 0) closeSubmitted = true;
         else if (strcmp(a, "--type") == 0) { NEED(1); typeText = argv[++i]; }
@@ -1387,7 +1435,7 @@ static int Run(int argc, char **argv)
     // here, before any file is written (no value starts with "--": NEED refuses that)
     if (!MONOLITH_EDITING) {
         static const char *const REFUSED[] = {
-            "--apply-edits", "--edit-script", "--paint-script", "--new-map", "--submit", "--submit-wait",
+            "--apply-edits", "--edit-script", "--paint-script", "--new-map", "--submit", "--submit-file", "--submit-wait",
             "--close-submitted", "--type", "--classify", "--edit-mode", "--edit-id", "--edit-modal",
             "--edit-save", "--runtime-paint", "--runtime-paint-script", "--runtime-paint-budget", "--runtime-paint-atlas", "--model-picker", "--model-picker-key", "--draw-mode", "--draw-panel", "--draw-state", "--cursor", "--region",
             "--volume", "--sketch", "--work-plane", "--bake-surface", "--bake-face", "--bake-size", "--bake-texels", "--bake-levels", "--export",
@@ -1401,6 +1449,13 @@ static int Run(int argc, char **argv)
                 }
     }
     if (inspectPath) return InspectModel(inspectPath);
+
+    // --submit-file: the text is read and checked now, before a window or a file exists (nothing is written when refused)
+    if (submitFile && submitText) {
+        printf("submit: failed: --submit and --submit-file together\n");
+        return 1;
+    }
+    if (submitFile && !ReadSubmitFile(submitFile)) return 1;
 
     // --ao / --bloom / --fx / --quality / --settings-set: reject unknown names before a window opens
     MS_AoMode aoArg = MS_AO_FULL;
@@ -3017,9 +3072,13 @@ static int Run(int argc, char **argv)
                 fflush(stdout);
             }
             if (reuse.enabled) TraceLog(LOG_INFO, "monolith: frame reuse: %d of %d frames composited from the cache", reusedFrames, frame);
-            if (submitText) {
+            if (submitText || submitFileText) {
                 float yaw = spec.active ? spec.yaw : player.yaw, pitch = spec.active ? spec.pitch : player.pitch;
-                char *text = Unescape(submitText);
+                // (--submit-file: the text as it is, new lines kept; the chat session's submit)
+                char *text = submitFileText ? submitFileText : Unescape(submitText);
+                const bool fromFile = submitFileText != NULL;
+                if (fromFile) LauncherSetFromChat(true);
+                submitFileText = NULL;
                 if (text) DesignerOpenPrompt(&designer, text);
                 free(text);
                 // (as ENTER in the prompt box: a request needs the file to be what the scene shows)
@@ -3034,6 +3093,22 @@ static int Run(int argc, char **argv)
                     printf("submit: %s: %s\n", ok ? "ok" : "failed", ok ? LauncherNote() : MS_LastError());
                 }
                 fflush(stdout);
+                // --submit-file without --submit-wait: wait until the classifier has queued the bundle (or there was none
+                // to wait for), so the request keeps its tier. The classifier ends itself after its own timeout
+                // (MONOLITH_CLASSIFIER_TIMEOUT, 30 s, per attempt, a fallback account runs again); the 180 s cap is
+                // the safety net behind it
+                if (ok && fromFile && submitWait <= 0.0f && !closeSubmitted) {
+                    const double cap = 180.0;
+                    double t0 = GetTime();
+                    while (LauncherClassifying() && GetTime() - t0 < cap) {
+                        WaitTime(0.1);
+                        LauncherUpdate(0.1f);
+                        bool failed = false;
+                        const char *event = LauncherEventNote(&failed);
+                        if (event) { printf("submit: classified: %s: %s\n", failed ? "failed" : "ok", event); fflush(stdout); }
+                    }
+                    if (LauncherClassifying()) { printf("submit: classified: failed: no answer after %.0f s\n", cap); fflush(stdout); }
+                }
                 // --submit-wait / --close-submitted: poll the request (result.md, the
                 // terminal process) for a while, then close it the way CTRL+K n does
                 if (ok && (submitWait > 0.0f || closeSubmitted)) {

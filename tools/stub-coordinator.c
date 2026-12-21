@@ -79,11 +79,21 @@ static void Organize(const char *id)
     nob_sb_free(out);
 }
 
-// One worker: the bundle id and the pid of the child doing its "work" (0 = none).
+// What a worker does in its turn. WORK_ASK, WORK_APPROVED and WORK_DENIED are a [needs-code] request's: it finds
+// out that the engine has to change (needs-code.md, no result), then goes on with the developer's yes or no.
+// WORK_QUESTION and WORK_ANSWERED are a [question] request's: it asks something (question.md, no result), then
+// goes on with the answer (typed in the coordinator's terminal, or the chat session's answer.md).
+typedef enum { WORK_EDIT, WORK_ASK, WORK_APPROVED, WORK_DENIED, WORK_QUESTION, WORK_ANSWERED } Work;
+
+// One worker: the bundle id, the pid of the child doing its "work" (0 = none) and what its turn is.
 typedef struct {
     char *id;
     pid_t pid;
+    Work kind;
 } Worker;
+
+// Whether the listing's first line said the queue is paused (the pause file): nothing new is claimed.
+static bool gPaused = false;
 
 // The workers started and not yet finished or cancelled (the script's `worker` array), and every child
 // pid not yet reaped (a bash background job is reaped by bash; here the loop reaps them, so none stays a
@@ -177,7 +187,9 @@ static void ReadList(Row **rows, size_t *count, char ***prompts, size_t *promptC
         size_t end = i;
         while (end < out.count && out.items[end] != '\n') end++;
         char *line = strndup(out.items + i, end - i);
+        bool first = i == 0;
         i = end + 1;
+        if (first) gPaused = strncmp(line, "paused=yes", 10) == 0;
         if (strncmp(line, "    prompt ", 11) == 0) {
             const char *colon = strstr(line, ": ");
             *prompts = realloc(*prompts, (*promptCount + 1) * sizeof **prompts);
@@ -218,10 +230,6 @@ static bool Has(Names *set, const char *name)
     return false;
 }
 
-// What a worker does in its turn. The last three are a [needs-code] request's: it finds out that the engine has
-// to change (needs-code.md, no result), then goes on with the developer's yes or no.
-typedef enum { WORK_EDIT, WORK_ASK, WORK_APPROVED, WORK_DENIED } Work;
-
 // Starts the "subagent" of a claimed bundle: a child that (with [edit], but not before it asks) appends a line
 // to the package's stub-edit.txt, sleeps MONOLITH_STUB_WORK seconds and writes the bundle's result.md (or its
 // needs-code.md), then exits. An approved one changes <MONOLITH_CODE_REPO>/src/engine.c (never the real
@@ -231,14 +239,14 @@ static pid_t StartWorker(const char *id, const char *pkg, bool edit, Work kind, 
     // abs: the package as an absolute path (relative ones are relative to the repo root)
     char *abs = pkg[0] == '/' ? strdup(pkg) : strdup(nob_temp_sprintf("%s/%s", gToolRoot, pkg));
     const char *requests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
-    char *result = strdup(nob_temp_sprintf("%s/%s/%s", requests, id, kind == WORK_ASK ? "needs-code.md" : "result.md"));
+    char *result = strdup(nob_temp_sprintf("%s/%s/%s", requests, id, kind == WORK_ASK ? "needs-code.md" : kind == WORK_QUESTION ? "question.md" : "result.md"));
     const char *code = ToolEnv("MONOLITH_CODE_REPO", "");
     fflush(stdout);
     fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
         // the child: no stdio buffers of the parent are flushed again (_exit), nothing else is touched
-        if (edit && kind != WORK_ASK) {
+        if (edit && kind != WORK_ASK && kind != WORK_QUESTION) {
             const char *editPath = nob_temp_sprintf("%s/stub-edit.txt", abs);
             FILE *f = fopen(editPath, "ab");
             if (f) {
@@ -259,6 +267,8 @@ static pid_t StartWorker(const char *id, const char *pkg, bool edit, Work kind, 
         FILE *f = fopen(result, "wb");
         if (f) {
             if (kind == WORK_ASK) fprintf(f, "Stub: the engine has to change for this\n\nFiles: src/engine.c\n");
+            else if (kind == WORK_QUESTION) fprintf(f, "Stub: which one do you want?\n\nA or B.\n");
+            else if (kind == WORK_ANSWERED) fprintf(f, "Stub coordinator: %s done (answered)\n\nNothing was changed (test double).\n", id);
             else if (kind == WORK_DENIED) fprintf(f, "Not done: the change of src/engine.c, not approved (%s)\n", id);
             else fprintf(f, "Stub coordinator: %s done\n\nNothing was changed (test double).\n", id);
             if (fclose(f) != 0) {
@@ -279,7 +289,7 @@ static void StartTurn(const char *id, const char *pkg, const char *prompt, Work 
     pid_t pid = StartWorker(id, pkg, strstr(prompt, "[edit]") != NULL, kind, work);
     if (pid > 0) nob_da_append(&gChildren, pid);
     ForgetWorker(id);
-    nob_da_append(&gWorkers, ((Worker){strdup(id), pid}));
+    nob_da_append(&gWorkers, ((Worker){strdup(id), pid, kind}));
 }
 
 // The developer's answer to a code change: a test makes the file stub-approve or stub-deny in the bundle.
@@ -404,15 +414,31 @@ int main(int argc, char **argv)
                     if (strstr(prompt, "[code]")) code = true;
                     char *decision = Field(rows[i].rest, "approval");
                     Worker *w = FindWorker(id);
+                    char *chat = Field(rows[i].rest, "decision"), *answer = Field(rows[i].rest, "answer");
                     if (strcmp(state, "approval") == 0) {
-                        // waits for the developer, like a question: holds nothing back but its package
-                        if (Answered(id, "stub-approve")) {
+                        // waits for the developer, like a question: holds nothing back but its package. The word comes
+                        // from the chat session's decision.md (the listing's decision=; the coordinator reads that
+                        // fixed word and nothing else) or from a file a test makes (stub-approve, stub-deny)
+                        if (Answered(id, "stub-approve") || strcmp(chat, "approved") == 0) {
                             if (Queue(true, "approve", id, NULL, NULL) == 0) printf("%s approved %s\n", T(t), id);
-                        } else if (Answered(id, "stub-deny") && Queue(true, "deny", id, NULL, NULL) == 0) {
+                        } else if ((Answered(id, "stub-deny") || strcmp(chat, "denied") == 0) && Queue(true, "deny", id, NULL, NULL) == 0) {
                             printf("%s denied %s\n", T(t), id);
                             StartTurn(id, pkg, prompt, WORK_DENIED, work);
                             running++;
                         }
+                    } else if (strcmp(state, "question") == 0) {
+                        // waits for the developer: holds its package only. The chat session's answer (answer=yes) is
+                        // relayed: claimed again, and the worker goes on (its text is below line 1 of answer.md; the
+                        // stub doesn't read it, as the coordinator doesn't)
+                        if (strcmp(answer, "yes") == 0 && Queue(true, "set", id, "claimed", NULL) == 0) {
+                            printf("%s answered %s\n", T(t), id);
+                            StartTurn(id, pkg, prompt, WORK_ANSWERED, work);
+                            running++;
+                        }
+                    } else if (w && w->kind == WORK_QUESTION && !Alive(w->pid)) {
+                        // its worker has ended without a result: it asked something
+                        ForgetWorker(id);
+                        if (Queue(true, "set", id, "question", NULL) == 0) printf("%s question %s\n", T(t), id);
                     } else if (strcmp(decision, "approved") == 0) {
                         code = true;
                         if (w) running++;
@@ -425,6 +451,8 @@ int main(int argc, char **argv)
                         running++;
                     }
                     free(decision);
+                    free(chat);
+                    free(answer);
                 }
             }
             free(state);
@@ -453,6 +481,8 @@ int main(int argc, char **argv)
                     if (Queue(true, "finish", id, "cancelled", "Cancelled by the developer before it started") == 0) {
                         printf("%s cancelled %s (queued)\n", T(t), id);
                     }
+                } else if (gPaused) {
+                    // the queue is paused (the pause file): nothing new is claimed; running ones go on
                 } else if (code) {
                     stop = true;  // a code request runs or waits: nothing newer starts
                 } else if (isCode && open > 0) {
@@ -465,7 +495,7 @@ int main(int argc, char **argv)
                     stop = true;
                 } else if (Queue(true, "claim", id, isCode ? "code" : NULL, NULL) == 0) {
                     printf("%s start %s %s%s\n", T(t), id, pkg, isCode ? " [code]" : "");
-                    StartTurn(id, pkg, prompt, strstr(prompt, "[needs-code]") ? WORK_ASK : WORK_EDIT, work);
+                    StartTurn(id, pkg, prompt, strstr(prompt, "[needs-code]") ? WORK_ASK : strstr(prompt, "[question]") ? WORK_QUESTION : WORK_EDIT, work);
                     running++;
                     open++;
                     nob_da_append(&busy, strdup(pkg));
