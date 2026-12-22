@@ -483,6 +483,16 @@ A game on the runtime (`hysteria-fight`) faked blood on walls with geometry floa
 - **Variation sets share from the base under the option:** the first version built every set in full (+300 MiB, duplicate shadow maps, +1.4 s first frames on monolith); found by the opted-in bench before it shipped.
 - **Defaults chosen:** large faces refused (`MS_PAINT_TOO_LARGE`, paging later), each paint its face's own region, a variation switch, live edit or reload clears runtime paint, nothing persists (a game records its calls), draw mode refused while a scene has the option (runtime paint never reaches a saved atlas), a movable unit's boxes refused (drawn as a plain cube), blends on the CPU in straight-alpha bytes as draw mode composites.
 
+## Flashlight and night vision: aids of the viewer, not the map (2026-12-21)
+
+Night maps and unlit rooms were hard to look at and select in, and changing a map's lighting just to see it would change the map. Two viewing aids (`src/vision.c`, `docs/code/vision.md`), **L** and **SHIFT+L**, belong to the viewer the way the 1–6 toggles and F4 do.
+- **Nothing when off, nothing anywhere else:** no map line, settings key, bundle field, runtime or export code; the R3D objects (a spot shadow map, a screen shader) load the first time an aid is turned on, so a session that never uses them renders and allocates exactly as before (every map pixel-identical, proven on a copy with `TIME` frozen).
+- **The flashlight has a shadow** (otherwise it lights the room behind every wall); its map is drawn again only when the camera or the scene changed, and frame reuse covers still frames. No fog beam (`fogEnergy` 0).
+- **Night vision is an R3D screen shader in the POST stage** (HDR, before the tonemapper: amplifying 8-bit display values would band), with a depth / normal fill so unlit places show their shapes, and **no grain or flicker** (it would break frame reuse and make shots differ). It is in R3D's chain only during the main view's render, so request images, snips, thumbnails and draw mode's renders never see it; it steps aside in F4's buffer views.
+- **Request images show the map as it is**, without either aid.
+- **Keys:** `N` (edit mode's snap step) and digits (typed values in grab mode) were the other candidates. `L` turned out to be edit mode's gizmo-axes key too (with SHIFT as well), so neither aid's key works in edit mode, nor in draw mode or the snip pen.
+- **Found on the way:** R3D's screen-shader `ASPECT` doesn't compile (`r3d-pitfalls.md`), and a screen shader that fails to compile still "loads"; the shader checker gained `--screen`.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

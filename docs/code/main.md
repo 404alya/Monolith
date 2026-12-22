@@ -15,7 +15,7 @@ The editor edits and reaches the AI only on Linux (+ i3 / sway). Built for any o
 **Works:**
 
 - walking / flying, the spectator camera (TAB, viewpoints, P, G);
-- 1..6, F1, F2 (without the Editor row; the settings file is saved), F3 / SHIFT+F3, F4 / SHIFT+F4;
+- 1..6, L / SHIFT+L (flashlight, night vision), F1, F2 (without the Editor row; the settings file is saved), F3 / SHIFT+F3, F4 / SHIFT+F4;
 - F5 and F6 read-only (filter; ENTER flies there and selects);
 - F12;
 - selecting with the mouse (the HUD shows the object's line);
@@ -43,6 +43,7 @@ Every key, in the words people read, is one table: `src/keytable.c` ([keyhints.m
 | SPACE | jump |
 | F | toggle fly (noclip) |
 | 1..6 | toggle effects (volumetric fog, fog, SSAO, SSIL, bloom, sun): each key flips that effect relative to the map's setting; flips survive hot reloads |
+| L / SHIFT+L | flashlight / night vision ([vision.md](vision.md)): viewing aids for dark places, not part of the map, off at start, kept across hot reloads and renderer restarts; the HUD's top line shows `light` and `night` like the toggles. Walking and spectator mode; not while typing, in a panel, in edit mode (its L), draw mode (its L), snip mode's pen (its L) or a grab / rotate / scale. Request images and snips are rendered without them |
 | F1 | steps through the HUD: with the key hints → without them (saves `key_hints`) → hidden (also hides the crosshair and selection overlay) → all of it again; in a `--shot` the hints' state is the run's own (`--key-hints`) |
 | F2 | graphics settings panel (see below) |
 | F3 | render inspector (see below) |
@@ -280,6 +281,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--window-msaa` | 4x multisampled window (the default before 2026-10-11): smoother designer overlay lines for ~0.1 ms GPU per frame; the scene image is the same |
 | `--no-prepass` | no depth pre-pass before the G-buffer pass (R3D patch 6; same image, for A/B tests: a material's surface shader then runs for every overdrawn fragment) |
 | `--no-frame-reuse` | always render with R3D. By default the interactive window reuses the last R3D image while nothing that affects it changed (camera, effect toggles, sun, map version, window size): the frame is then only the cached image + HUD/overlay, and the HUD fps line says "(cached)". See the region "Frame reuse" in `src/main.c` |
+| `--flashlight` / `--night-vision` | start with the flashlight (**L**) / night vision (**SHIFT+L**) on ([vision.md](vision.md)); for `--shot` and `--bench --headless` (and the editor). An `--input-script` can press `L` and `SHIFT+L` instead: the same image |
 | `--frame-reuse` | turn frame reuse on where it is off by default: `--shot` (to check that a reused frame equals a fresh one; logs how many frames were reused) and `--bench-still` (times a reused frame; report suffix `_reuse`, no GPU profile) |
 
 The two camera-fitted modes use one map: with `shadow.cascades` 2 or more it has the cascade layer size (a quarter of the area at 4), so it is coarser than the cascaded tiles.

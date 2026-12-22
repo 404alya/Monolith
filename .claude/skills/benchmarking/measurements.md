@@ -723,3 +723,15 @@ The cost left after the variation fix was the paint stage itself (a vertex `texe
 Before the two fixes of the last step: cold bursts 160–200 ms at every N (R3D compiling the paint aliases' variants at their first draw, ~140 ms; a 1024² atlas uploaded as a zeroed image with mips, 4–13 ms each), warm paint calls ~3.5 µs per disc (16 anti-aliasing samples on every texel). The fixes: a hidden warm-up frame at load under the option, atlases cleared on the GPU, exact coverage only on edge texels (output bit-identical).
 
 **Mip levels**: the CPU's 2 × 2 box filter over the dirty region against `rlGenTextureMipmaps` on a 1024² atlas with 40 marks: level 1 309 of 1705 painted texels differ (36 by more than 1/255, at most 3/255); rendered at 4–56 m the images differ by less than one level. The developer approved the CPU levels. Growth of a 2048 × 1024 atlas to 2048²: 35 ms (231 ms before carrying the CPU levels over).
+
+## Flashlight and night vision (2026-12-21, machine A)
+
+Setup: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, Linux 7.2.5-1-cachyos, 1920 × 1006 headless. One binary with and without `--flashlight --night-vision`, `maps/liminal_voxel/` (dark), `--bench-views 5,52,60`, camera spinning (the worst case: the flashlight's shadow map is drawn every frame). Still frames cost nothing more (frame reuse).
+
+| Run | Off | On | Change |
+|---|---:|---:|---:|
+| screening, 150 frames | 5.509 ms | 6.082 ms | +0.57 ms (+10.4 %) |
+| full pair, 600 frames | 5.545 ms | 6.296 ms | +0.75 ms (+13.5 %) |
+
+Per pass (full pair, on vs off): flashlight shadow map 0.22 ms, lights +0.07 ms, bloom +0.04 ms (its composite is no longer fused into the tonemap pass while a POST screen shader runs, patch 10), untimed rest +0.09 ms (the night-vision pass). One pair only: a screening-level result.
+

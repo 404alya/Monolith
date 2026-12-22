@@ -81,6 +81,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--bench-window <samples>` | With `--bench --headless`: offscreen stand-in for the window (`windowemu.c`; 0–16 samples, 4 = `--window-msaa`, 0 = the default single-sampled window) with HUD and overlay, resolved like the swap |
 | `--no-profile` | No per-pass GPU table (the profiler is on only under `--bench`) |
 | `--note "text"` | Note at the top of the bench report |
+| `--flashlight` / `--night-vision` | Start with the flashlight (**L**: a small spot light from the camera, with its own shadow) / night vision (**SHIFT+L**: a green view that amplifies the light and gives unlit places a faint fill) on: the editor's viewing aids for dark maps ([code/vision.md](code/vision.md)), never part of the map, the settings file, a request bundle or an export. For `--shot` and `--bench --headless` (the cost of either: an A/B pair with and without the flag) and the editor. Request images (`--submit`) are rendered without them |
 | `--no-frame-reuse` / `--frame-reuse` | Turn the interactive frame reuse off ([architecture.md](architecture.md), "Frame reuse") / on where it is off by default (`--shot`, to prove a reused frame equals a fresh one; `--bench-still`, suffix `_reuse`) |
 
 ## Designer test flags

@@ -38,6 +38,8 @@ Terms used across these pages, in alphabetical order.
 
 **Fog cache** (`--fog-cache`): the volumetric fog's sun visibility baked once per load into a 3D texture, so the fog doesn't sample the shadow map every frame. A quality trade-off used by the high, medium and low presets.
 
+**Flashlight** (**L**, `--flashlight`): the editor's small spot light from the camera, with its own shadow, for looking around dark places. A viewing aid like night vision: never part of the map, the settings, a request or an export ([code/vision.md](code/vision.md)).
+
 **Frame reuse:** when the camera and everything else that affects the image stand still, the editor shows the last rendered frame again instead of rendering a new one.
 
 **Group:** a named set of boxes, models, lights and barriers in a map (`group "clearing: camp"`). Requests and the HUD refer to things by group; Ctrl+click selects one.
@@ -57,6 +59,8 @@ Terms used across these pages, in alphabetical order.
 **Map package:** a folder `maps/<name>/` with the `.map` file, `MAP.md`, `ASSETS.md` and the map's shaders, models and textures. Paths inside it are relative, so it can be copied or exported as a whole.
 
 **Movable object, movable line, movable unit:** objects game code moves and turns at run time about their pivot (`MS_SetMovablePose`, `MS_SetGroupPose`): each copy of a line marked `movable`, and any group once a game turns it. They stay out of the merged box meshes and the static caches and cast their shadows dynamically ([movable-objects.md](movable-objects.md)).
+
+**Night vision** (**Shift+L**, `--night-vision`): the editor's green, monochrome view that amplifies the light there is and gives unlit surfaces a faint fill, so a dark place shows its shapes; an R3D screen shader. A viewing aid like the flashlight: never part of the map ([code/vision.md](code/vision.md)).
 
 **Note:** a `note "text" x y z` line: text for whoever edits the map at a point in the world, drawn only by the editor (**U** shows or hides them; **Shift+U** in edit mode adds or retexts one). No object and never part of a game: the compiled map and an export's program hold no notes ([map-format.md](map-format.md) §2.11, [user-guide.md](user-guide.md#notes-u-shiftu)).
 

@@ -37,6 +37,7 @@
 #include "varview.h"
 #include "ui.h"
 #include "png.h"
+#include "vision.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -73,6 +74,7 @@ char benchmarkDir[1024];
 static char mapsDir[1024];  // only main() needs it (default map, --new-map)
 static char screenshotsDir[1024];   // F12's screenshots (created on the first one)
 MS_Scene *scene;
+static Vision vision;    // the flashlight and night vision (vision.c): the viewer's, never the map's
 
 static void InitDataPaths(void)
 {
@@ -119,20 +121,26 @@ static bool SaveScreenshot(char *path, size_t size)
 // re-rendered. Extra renders (Submit) go through the same cache check with their own
 // target's aspect, so the cached map always matches what R3D last rendered. `depth`: the
 // scene depth goes into the target too, for overlays depth-tested against it (R3D patch 24:
-// the copy costs ~1.9 ms per frame on an integrated GPU).
+// the copy costs ~1.9 ms per frame on an integrated GPU). `aids`: the flashlight and night vision
+// (vision.c) to draw with, NULL for none (request images: the map as it is). Night vision's screen
+// shader is in R3D's chain only during this render, so no other R3D render (snips, thumbnails, draw
+// mode's reads) ever sees it.
 static double lastR3DEndTime;   // seconds, set by DrawScene
 
-static bool DrawScene(Camera3D camera, RenderTexture target, bool depth)
+static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision *aids)
 {
     float aspect = target.id ? (float)target.texture.width / target.texture.height
                              : (float)GetRenderWidth() / GetRenderHeight();
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
         bool update = MS_PushLights(scene, camera, aspect);
+        if (aids) VisionPushLights(aids, camera, scene->version);
         MS_DrawGeometry(scene);     // (also bakes the --fog-cache volume once per map load)
+    if (aids) VisionApply(aids, true, R3D_GetOutputMode() != R3D_OUTPUT_SCENE);  // (F4: the buffers stay exact)
     double r3dEndStart = GetTime();
     R3D_SetOutputDepth(depth);
     R3D_End();
     lastR3DEndTime = GetTime() - r3dEndStart;   // CPU side of R3D_End, for the bench report
+    if (aids) VisionApply(aids, false, false);
     return update;
 }
 
@@ -170,6 +178,7 @@ static void ApplyEnvironment(const EffectState *fx)
     rs.sunOn = !fx->flip[5];
     MS_SetRenderSettings(scene, rs);
     MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
+    VisionSceneChanged(&vision);    // (every load and reload runs this: the flashlight's shadow is drawn anew)
 }
 
 // The sun's shadow map size, cascades and wide-edge taps are R3D init hints: a new value closes and
@@ -188,6 +197,7 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
     if (!peek) return 1;
     MS_Unload(scene);
     scene = NULL;
+    VisionUnload(&vision);      // (its shadow map and shader are R3D's: loaded again below)
     R3D_Close();
     MS_SetInitHints(peek);
     MS_Unload(peek);
@@ -198,6 +208,7 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
     opt->noGpu = false;
     scene = MS_Load(path, opt);
     if (!scene) return 2;
+    VisionLoad(&vision);
     return 0;
 }
 
@@ -249,6 +260,7 @@ typedef struct {
     unsigned int textureGeneration; // painted texels (MS_TextureUpdate: no new scene version)
     int variation;                  // the map's variation on screen (MS_GetVariation; varview.c)
     unsigned int variationGeneration;   // +1 on every map or group variation switch that took (VarView)
+    VisionKey vision;               // the flashlight and night vision, their parameters (zero while off)
 } FrameKey;
 
 typedef struct {
@@ -278,6 +290,7 @@ static void MakeFrameKey(FrameKey *k, Camera3D camera, const GfxSettings *gfx, c
     k->textureGeneration = MS_TextureGeneration(scene);
     k->variation = MS_GetVariation(scene);
     k->variationGeneration = vv->generation;
+    VisionKeyFill(&vision, &k->vision);
 }
 
 // --pick / --pick-at: where on the surface the ray hits (MS_RaycastSurface: the face or the model
@@ -394,7 +407,7 @@ static bool ScreenRead(void *user, int x, int y, Color *out)
         if (!c->target.id) return false;
         c->own = true;
     }
-    DrawScene(c->camera, c->target, false);
+    DrawScene(c->camera, c->target, false, NULL);
     return ReadScenePixel(c->target.id, c->target.texture.width, c->target.texture.height, x, y, out);
 }
 
@@ -465,7 +478,7 @@ static unsigned char Submit(Designer *d, Camera3D cam, float yaw, float pitch, R
     }
     bool own = rt.id == 0;
     if (own) rt = LoadRenderTexture(GetScreenWidth(), GetScreenHeight());
-    DrawScene(cam, rt, true);
+    DrawScene(cam, rt, true, NULL);     // (no flashlight or night vision: the map as it is)
     Image view = ReadTarget(rt);
     BeginTextureMode(rt);
         DesignerDrawOverlay(d, cam, false);
@@ -873,6 +886,7 @@ static int Run(int argc, char **argv)
     const char *shotPath = NULL;
     int shotW = 1600, shotH = 900;  // --shot-size
     const char *offKeys = "";
+    VisionInit(&vision);        // (both aids off; --flashlight / --night-vision turn them on)
     int startView = 0;
     int shadowSize = 0;         // --shadow; 0 = not given (the map's env shadow.size / sun.range)
     float shadowRange = 0.0f;
@@ -1291,6 +1305,8 @@ static int Run(int argc, char **argv)
         }
         else if (strcmp(a, "--no-frame-reuse") == 0) frameReuseFlag = 0;
         else if (strcmp(a, "--frame-reuse") == 0) frameReuseFlag = 1;
+        else if (strcmp(a, "--flashlight") == 0) vision.flashlight = true;     // (L)
+        else if (strcmp(a, "--night-vision") == 0) vision.nightVision = true;  // (SHIFT+L)
         else if (strcmp(a, "--submit") == 0) { NEED(1); submitText = argv[++i]; }
         else if (strcmp(a, "--submit-file") == 0) { NEED(1); submitFile = argv[++i]; }
         else if (strcmp(a, "--submit-wait") == 0) { NEED(1); NUM(1, 0.0, 86400.0, submitWait); i++; }
@@ -1968,6 +1984,7 @@ static int Run(int argc, char **argv)
     // scale; --ao / --bloom / --render-scale / ... are part of them), --fx, the 1-6 toggles
     EffectState effects = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount };
     ApplyEnvironment(&effects);
+    VisionLoad(&vision);        // (--flashlight / --night-vision: their R3D objects; nothing while both are off)
     // The renderer restarts when the panel changes one of these (R3D init hints)
     int appliedShadowSize = gfx.q.shadowSize;
     int appliedShadowCascades = gfx.q.shadowCascades, appliedShadowTaps = gfx.q.shadowTaps;
@@ -2423,6 +2440,18 @@ static int Run(int argc, char **argv)
         }
         if (toggled) ApplyEnvironment(&effects);
         offApplied = true;
+        // The flashlight (L) and night vision (SHIFT+L; vision.c), walking and in spectator mode. Not while
+        // typing or in a panel (typing), nor where L is another mode's key: draw mode (the line tool),
+        // edit mode (the gizmo's axes, with SHIFT too), the snip pen (the line pen), barrier placement
+        // (edit mode's). Their R3D objects load the first time each is turned on (vision.c)
+        {
+            bool lOwned = spec.active && (drawMode.active || edit.active || designer.barrierPlace || (designer.snipping && designer.pen));
+            bool ctrlAlt = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL) || IsKeyDown(KEY_LEFT_ALT) || IsKeyDown(KEY_RIGHT_ALT);
+            if (!typing && !picking && !lOwned && !ctrlAlt && IsKeyPressed(KEY_L)) {
+                if (IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT)) vision.nightVision = !vision.nightVision;
+                else vision.flashlight = !vision.flashlight;
+            }
+        }
         R3D_Environment *env = R3D_GetEnvironment();
         // F1 steps through the HUD: with the key hints, without them, hidden, and back to all of it. The
         // hints' state is kept in the settings file (key_hints); a --shot's is its own (--key-hints)
@@ -2866,7 +2895,7 @@ static int Run(int argc, char **argv)
                         if (reuse.rt.id) UnloadRenderTexture(reuse.rt);
                         reuse.rt = LoadSceneCache(GetScreenWidth(), GetScreenHeight());
                     }
-                    shadowUpdated = DrawScene(camera, reuse.rt, true);   // the cache keeps its depth for later frames
+                    shadowUpdated = DrawScene(camera, reuse.rt, true, &vision);   // the cache keeps its depth for later frames
                     reuse.cacheValid = true;
                 } else {
                     reused = true;
@@ -2877,7 +2906,7 @@ static int Run(int argc, char **argv)
                 DrawSceneCache(&reuse);
                 if (shotTarget.id) EndTextureMode();
             } else {
-                shadowUpdated = DrawScene(camera, shotTarget, (drawUi && designerUi) || inspectUi || barriersShown || varShown);   // overlays depth-test
+                shadowUpdated = DrawScene(camera, shotTarget, (drawUi && designerUi) || inspectUi || barriersShown || varShown, &vision);   // overlays depth-test
             }
             if (bench && shadowUpdated && benchFrame >= 0 && benchFrame < benchFrames) benchShadowUpdates[benchView]++;
             // The screen eyedropper (docs/painting.md 18.8): the scene is in its target and nothing is
@@ -2942,13 +2971,15 @@ static int Run(int argc, char **argv)
                 // The status line: fps | mode | effect toggles (on / off by colour) | preset
 #define TOGGLE_TEXT(on, name) ((on) ? "^" name "^" : "~" name "~")
                 // (draw mode: 1..5 are the pens, so the toggles show without their keys)
-                UiHudHints(TextFormat(drawing ? "%d fps%s|%s|%s  %s  %s  %s  %s  %s|{F2} settings: %s"
-                                              : "%d fps%s|%s|{1} %s  {2} %s  {3} %s  {4} %s  {5} %s  {6} %s|{F2} settings: %s",
+                // (then the flashlight and night vision, vision.c: L / SHIFT+L, also not in draw mode)
+                UiHudHints(TextFormat(drawing ? "%d fps%s|%s|%s  %s  %s  %s  %s  %s|%s  %s|{F2} settings: %s"
+                                              : "%d fps%s|%s|{1} %s  {2} %s  {3} %s  {4} %s  {5} %s  {6} %s|{L} %s  {SHIFT+L} %s|{F2} settings: %s",
                            GetFPS(), reused ? " (cached)" : "",
                            spec.active ? TextFormat("SPECTATOR  %.1f m/s", spec.speed) : player.fly ? "FLY" : "WALK",
                            TOGGLE_TEXT(env->volumetricFog.enabled, "volFog"), TOGGLE_TEXT(env->fog.mode, "fog"),
                            TOGGLE_TEXT(env->ssao.enabled, "ssao"), TOGGLE_TEXT(env->ssil.enabled, "ssil"),
                            TOGGLE_TEXT(env->bloom.mode, "bloom"), TOGGLE_TEXT(MS_GetRenderSettings(scene).sunOn, "sun"),
+                           TOGGLE_TEXT(vision.flashlight, "light"), TOGGLE_TEXT(vision.nightVision, "night"),
                            MsgNameOr(MS_QualityName(GfxPreset(&gfx)))),
                            12, 10, UI_HUD_LINE, UI_S, UI_TEXT);
 #undef TOGGLE_TEXT
@@ -3189,6 +3220,7 @@ static int Run(int argc, char **argv)
     if (reuse.rt.id) UnloadRenderTexture(reuse.rt);
     if (reuse.composite.id) UnloadShader(reuse.composite);
     MS_Unload(scene);
+    VisionUnload(&vision);
     R3D_Close();
     UiClose();
     CloseWindow();

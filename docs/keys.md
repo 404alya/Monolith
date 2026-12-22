@@ -284,6 +284,8 @@ test fails while it is out of step. Sections marked *editing build* are not in t
 - `F1`: Step through the HUD: with the key hints, without them, hidden, and back.
 - `ESC`: Open the keybindings, when there is nothing else to close.
 - `1` .. `6`: Turn an effect on or off: 1 volumetric fog, 2 distance fog, 3 SSAO, 4 SSIL, 5 bloom, 6 sun. Each starts as the map sets it.
+- `L`: Turn the flashlight on or off: a small light from the camera, where it looks, for dark places. Not part of the map; not in edit or draw mode.
+- `SHIFT+L`: Turn night vision on or off: a green view that amplifies the light there is and shows the shapes of unlit places. Not part of the map; not in edit or draw mode.
 - `F2`: Open the graphics settings.
 - `F9`: Export the map as a stand-alone C program, into export/<map>-<time>/ (not while the map has an error). *(editing build)*
 - `F12`: Save a screenshot in screenshots/.

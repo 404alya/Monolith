@@ -420,6 +420,12 @@ static const KeyRow ROWS[] = {
     { S_PANELS, "Anywhere", "{1} .. {6}", 0, KM_WALK | VIEWS, 0, 0, 0, 0, "effects",
       "Turn an effect on or off: 1 volumetric fog, 2 distance fog, 3 SSAO, 4 SSIL, 5 bloom, 6 sun. Each starts "
       "as the map sets it.", NULL, 0, "toggle" },
+    { S_PANELS, "Anywhere", "{L}", 0, KM_WALK | KM_SPECTATOR | KM_SNIP | KM_VOLUME, 0, 0, 0, 0, "flashlight",
+      "Turn the flashlight on or off: a small light from the camera, where it looks, for dark places. Not part "
+      "of the map; not in edit or draw mode.", NULL, 0, "torch lamp dark light" },
+    { S_PANELS, "Anywhere", "{SHIFT+L}", SH, KM_WALK | KM_SPECTATOR | KM_SNIP | KM_VOLUME, 0, 0, 0, 0, "night vision",
+      "Turn night vision on or off: a green view that amplifies the light there is and shows the shapes of "
+      "unlit places. Not part of the map; not in edit or draw mode.", NULL, 0, "dark green" },
     { S_PANELS, "Anywhere", "{F2}", 0, ANYWHERE | KM_DRAW, 0, 0, 0, 0, "settings",
       "Open the graphics settings." },
     { S_PANELS, "Anywhere", "{F9}", 0, ANYWHERE | KM_DRAW, 0, 0, KB_EDITING, 0, "export",

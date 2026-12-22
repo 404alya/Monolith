@@ -13,7 +13,7 @@ description: Any GLSL in monolith — which kinds of shader exist (R3D's engine 
 | **Surface shaders** (a material's `shader` key) | `maps/<name>/shaders/*.glsl`, also `tests/models/shaders/`, `examples/*/scene/shaders/` | R3D's parser (`src/common/r3d_rshade.h`) moves the uniforms into a block, turns `varying` into `out`/`in`, and puts the shared code plus `vertex()` / `fragment()` into the templates `include/user/scene.vert` / `scene.frag` of each program (geometry, pre-pass, shadow, forward, probe). The runtime compiles each file once and gives every material an alias of it. Hot-reloaded | the `surface-shaders` skill (rules and the per-pixel cost budget) |
 | **Editor shader** | `COMPOSITE_FS` in `src/main.c` (frame reuse: the cached colour and depth composited under the HUD) | a C string loaded with raylib's `LoadShaderFromMemory` | the `engine-code` skill |
 
-R3D's sky and screen shaders (`R3D_LoadSkyShader`, `R3D_LoadScreenShader`) aren't used by monolith. The SMAA and FXAA headers in `shaders/external/` are third-party code: don't edit them.
+R3D's sky shaders (`R3D_LoadSkyShader`) aren't used by monolith. One **screen shader** is: night vision (`NV_SHADER` in `src/vision.c`, loaded with `R3D_LoadScreenShaderFromMemory`, POST stage, in the chain only during the main view's render; [docs/code/vision.md](../../../docs/code/vision.md)). R3D puts a screen shader's code where `post/screen.frag` says `#define fragment()`; check one with `check_r3d_shaders.py --screen src/vision.c:NV_SHADER` (and `--es`). Don't use the built-in `ASPECT` there: R3D's template defines it as `uFrame.aspect`, which its frame block doesn't have, so any shader that uses it fails to compile (write `RESOLUTION.x / RESOLUTION.y`). The SMAA and FXAA headers in `shaders/external/` are third-party code: don't edit them.
 
 ## 2. Validate every changed shader
 
@@ -22,6 +22,7 @@ R3D's sky and screen shaders (`R3D_LoadSkyShader`, `R3D_LoadScreenShader`) aren'
 ```bash
 python3 -I .claude/skills/shaders/check_surface_shader.py maps/<name>/shaders/*.glsl   # surface shaders
 python3 -I .claude/skills/shaders/check_r3d_shaders.py                                  # all of R3D (or: deferred/lighting.frag …)
+python3 -I .claude/skills/shaders/check_r3d_shaders.py --screen src/vision.c:NV_SHADER   # a screen shader's code (.glsl, or a C string array)
 # both again with --es: GLSL ES 3.00, what a web export compiles (§5)
 ```
 

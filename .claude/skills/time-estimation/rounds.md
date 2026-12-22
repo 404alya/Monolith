@@ -287,3 +287,21 @@ Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-21_map-chat-session.md`. 
 | **Total** | **~1 h 45 min – 2 h 45 min (likely ~2 h)** | **~2 h 5 min** (13:00–~15:05) | |
 
 Why steps were off: the regression of every map now takes ~10 min a run, not 2–3 (`liminal_voxel`'s 76 viewpoints), and a live request edited that map during the round, so the reference had to be rendered again from the same map files; the first verifier's `test-coordinator` run failed partly because the lead edited tracked docs meanwhile (the code hash). Stream A's tests ran without stream B's change, so the bug the merge brought in (a picked-up bundle counted as the newest) showed only in the verifier's run: run the merged tree's `test-coordinator` before handing it to a verifier.
+
+## 2026-12-21: flashlight and night vision (editor viewing aids)
+
+Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-21_flashlight-night-vision.md`. Plan: the lead alone (phases 0–5), one `sonnet` verifier at the end, beside the leak check (the prompt's faster plan).
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| 0 Baseline worktree, build, reference render, scripts | 12 min | ~5 min of work (17:44–17:49), render ~5 min in the background | build 13 s; 113 shots ~4 min 46 s (4 at a time) |
+| 1 Design note, `vision.h` | 5 min | ~3 min (beside the render) | none |
+| 2 Flashlight: module, `main.c`, shots, wall test | 10 min | ~8 min | builds < 5 s; shots ~1 min |
+| 3 Night vision: shader, `ASPECT` bug, fill tuning, checker `--screen` | 10 min | ~10 min | shots ~2 min |
+| 4 Keys, flags, HUD, keytable, docs, skills | 20 min | ~12 min | keytable test 1 s |
+| 5 Builds, regression (twice: `TIME` flakes, then a frozen copy), reload / restart, bench, records | 30 min | ~30 min (to 18:22) | Windows build ~2 min; regressions ~10 min each (base + new); bench ~2 min |
+| Verifier (`sonnet`) and leak check side by side | 20–25 min | ~17 min (18:22–18:39) | leak check 17 min with the verifier's shots beside it |
+| Fixes of the verifier's findings | 5–15 min | 0 (none) | an extra LSan shot with both aids, 1 min |
+| **Total** | **~1 h 45 min – 2 h 15 min** | **~1 h** (17:44–18:42) | |
+
+Why it was off: the writing steps were shorter than estimated again (one module, one file of wiring), the verifier found nothing to fix, and the leak check ran beside it. What cost time was not on the plan: the regression flaked on `liminal_voxel` and `hysteria-whitespace` because R3D's `TIME` is the wall clock; the cure was a scratch copy of the maps with `TIME` frozen in their two shaders, which every later regression should use from the start.

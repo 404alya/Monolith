@@ -2,6 +2,10 @@
 """Validate R3D's own shaders (submodules/r3d/shaders) with glslangValidator.
 
 Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [--wide-taps 0|16|32] [shader path relative to shaders/ ...]
+       python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] --screen <file.glsl | file.c:ARRAY>
+       --screen: a screen shader's user code (R3D_LoadScreenShader*), compiled inside post/screen.frag
+       where R3D puts it (its "#define fragment()" line); from a .glsl file, or from a C string array
+       (`static const char ARRAY[] = "..." "...";`, as src/vision.c embeds night vision's)
        --wide-taps: R3D_SUN_WIDE_TAPS, the define R3D puts into every shader from the hint
        R3D_HINT_SHADOW_DIR_WIDE_TAPS (R3D patch 44; 0 = the 8-tap filter); not given: undefined,
        which light.glsl reads as 32. Check all three after a change to the sun's shadow lookup.
@@ -64,9 +68,30 @@ def processed(rel):
     return pre.stdout, (pre.stdout + pre.stderr).strip()[:300] if bad else None
 
 
+def screen_user_code(spec):
+    """A screen shader's source: a .glsl file, or `file.c:ARRAY` (the concatenated string literals of
+    `ARRAY[] = ... ;` in a C file, escapes \\n \\" \\\\ resolved)"""
+    path, _, name = spec.partition(':')
+    text = open(path).read()
+    if not name:
+        return text
+    m = re.search(r'\b' + re.escape(name) + r'\s*\[\s*\]\s*=((?:\s+|"(?:[^"\\]|\\.)*"|//[^\n]*)*);', text)
+    if not m:
+        sys.exit('check_r3d_shaders: no array %s[] in %s' % (name, path))
+    body = re.sub(r'//[^\n]*', '', m.group(1))
+    lits = re.findall(r'"((?:[^"\\]|\\.)*)"', body)
+    return ''.join(l.encode().decode('unicode_escape') for l in lits)
+
+
 def main(args):
     es = '--es' in args
     args = [a for a in args if a != '--es']
+    screen = None
+    if '--screen' in args:
+        k = args.index('--screen')
+        screen = screen_user_code(args[k + 1])
+        del args[k:k + 2]
+        args = ['post/screen.frag']
     hint = []
     if '--wide-taps' in args:
         k = args.index('--wide-taps')
@@ -87,6 +112,11 @@ def main(args):
     with tempfile.TemporaryDirectory() as tmp:
         for rel in rels:
             code, error = processed(rel)
+            if screen is not None and not error:
+                if '#define fragment()' not in code:
+                    error = 'no "#define fragment()" marker in post/screen.frag'
+                else:
+                    code = code.replace('#define fragment()', screen, 1)
             if error:
                 print('FAIL  %s\n      includes: %s' % (rel, error))
                 status = 1

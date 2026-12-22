@@ -16,6 +16,7 @@ The HUD at the top shows what is going on (the mode, the effects, the selection,
 | F | fly (no collision): Space up, Ctrl down, Shift ×4 |
 | TAB | switch to spectator mode and back |
 | 1–6 | toggle volumetric fog, distance fog, SSAO, SSIL, bloom, sun (relative to what the map sets; they survive reloads). The HUD's top line shows each one white when on and faint when off |
+| L / Shift+L | flashlight / night vision, for looking around dark places: a small light from the camera where it looks (it doesn't shine through walls), and a green view that amplifies the light there is and shows the shapes of unlit places. Not part of the map (nothing is saved, a request's images don't show them), off at start, kept across reloads; the HUD's top line shows `light` and `night` like the toggles. Not in edit mode, draw mode or snip mode's pen (L is theirs there); night vision steps aside while F4 shows a buffer |
 | F1 | the HUD with the key hints → without them → hidden → back |
 | F2 | graphics settings panel |
 | F3 / Shift+F3 / F4 | render inspector (spectator mode): outlines, its panel, buffer views (*Render inspector* below) |
@@ -331,7 +332,7 @@ Every preset renders at full resolution: **Render scale** is a row you lower by 
 
 ## The view-only build
 
-On any system but Linux (the Windows build `build/win/monolith.exe`, also under wine: `./build.sh --win run --map maps/<name>`) monolith only opens a map to benchmark, look at and debug it. Walking and flying, the spectator camera and its viewpoints, 1–6, F1, F2 (its settings are saved; no Editor row), F3 / Shift+F3, F4, F5 (filter and fly to an id; no edits), F6 (filter and fly to a group; no edits), F12, selecting with the mouse, hot reload of a map edited elsewhere (say over a shared folder) and the keybindings panel work. M, B, Enter, C, V / Shift+V, I, Ctrl+S, Ctrl+Z / Ctrl+Y, F9, K / Shift+K / Ctrl+K / Ctrl+Shift+K, R, Delete / Shift+Delete / Ctrl+I in the id panel and Ctrl+R / Delete / Ctrl+D / Ctrl+N / Ctrl+G in the groups panel only show "view-only build: editing and requests need the Linux editor". The keybindings panel lists only the keys that work; the refused flags: [command-line.md](command-line.md#view-only-build).
+On any system but Linux (the Windows build `build/win/monolith.exe`, also under wine: `./build.sh --win run --map maps/<name>`) monolith only opens a map to benchmark, look at and debug it. Walking and flying, the spectator camera and its viewpoints, 1–6, L / Shift+L, F1, F2 (its settings are saved; no Editor row), F3 / Shift+F3, F4, F5 (filter and fly to an id; no edits), F6 (filter and fly to a group; no edits), F12, selecting with the mouse, hot reload of a map edited elsewhere (say over a shared folder) and the keybindings panel work. M, B, Enter, C, V / Shift+V, I, Ctrl+S, Ctrl+Z / Ctrl+Y, F9, K / Shift+K / Ctrl+K / Ctrl+Shift+K, R, Delete / Shift+Delete / Ctrl+I in the id panel and Ctrl+R / Delete / Ctrl+D / Ctrl+N / Ctrl+G in the groups panel only show "view-only build: editing and requests need the Linux editor". The keybindings panel lists only the keys that work; the refused flags: [command-line.md](command-line.md#view-only-build).
 
 ## Making maps
 

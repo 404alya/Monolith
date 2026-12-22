@@ -18,6 +18,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [idpanel.md](idpanel.md) | `src/idpanel.c`: the id panel (F5) |
 | [groupspanel.md](groupspanel.md) | `src/groupspanel.c`: the groups panel (F6) |
 | [keyhints.md](keyhints.md) | `src/keytable.c`, `src/keyhints.c`: the one key table (panel, strip, [../keys.md](../keys.md)), the context, the HUD's key-hint strip |
+| [vision.md](vision.md) | `src/vision.c`: the viewing aids, flashlight (L) and night vision (SHIFT+L): state, R3D objects, the screen shader |
 | [varview.md](varview.md) | `src/varview.c`: the editor's view of a map's variations (Y, ALT+Y, SHIFT+O, the HUD line, the overlay) |
 | [aiprogram.md](aiprogram.md) | `src/aiprogram.c`: the table of AI programs (`MONOLITH_AI`): argument lists, reading their output, prompt files |
 | [classifier.md](classifier.md) | `src/classifier.c`: the AI classifier that picks a request's model |

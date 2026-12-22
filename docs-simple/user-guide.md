@@ -14,6 +14,7 @@ The editor starts in **walk mode** at the map's spawn point. The HUD shows state
 | **F** | fly with no collision: Space up, Ctrl down, Shift ×4 |
 | **Tab** | spectator mode and back |
 | **1**–**6** | toggle volumetric fog, distance fog, SSAO, SSIL, bloom, sun (relative to what the map sets) |
+| **L** / **Shift+L** | flashlight / night vision for dark places (not part of the map; not in edit or draw mode) |
 | **F1** | the HUD with key hints → without them → hidden → back |
 | **F2** | graphics settings |
 | **F3**, **Shift+F3**, **F4** | render inspector (below) |
@@ -98,7 +99,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 
 ## The view-only build
 
-On any system but Linux (`build/win/monolith.exe`, built with `./build.sh --win`) monolith only opens a map to benchmark, look at and debug it: walking, flying, viewpoints, 1–6, F1–F6 (read-only), F12, selecting and hot reload work. Editing, painting, requests and export say "view-only build: editing and requests need the Linux editor".
+On any system but Linux (`build/win/monolith.exe`, built with `./build.sh --win`) monolith only opens a map to benchmark, look at and debug it: walking, flying, viewpoints, 1–6, L / Shift+L, F1–F6 (read-only), F12, selecting and hot reload work. Editing, painting, requests and export say "view-only build: editing and requests need the Linux editor".
 
 ## Making maps
 

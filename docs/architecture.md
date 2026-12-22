@@ -104,6 +104,7 @@ monolith/
 │   ├── drawtools.c, drawkeys.c, drawsettings.c  # the draw tools' rasterisers and selection masks (pure), the tool / key table, the per-map draw.ini
 │   ├── paintunwrap.c            # a model file's paint unwrap (docs/painting.md 4.5) with the vendored xatlas (vendor/xatlas/, C++, MIT)
 │   ├── atmosphere.c             # --ao / --bloom / --fx overrides on top of the map's environment
+│   ├── vision.c                 # the viewing aids: flashlight (L) and night vision (SHIFT+L, an R3D screen shader); never the map's
 │   ├── newmap.c, export.c, dirscan.c   # --new-map, --export / F9, safe folder walk
 │   ├── inspect.c, dumpscene.c, trireport.c, runtimepaint.c   # --inspect-model, --dump-scene, --dump-entities, --tri-report, --runtime-paint-script
 │   ├── bake.c                   # --bake-surface: a material's surface shader baked into a tile (R3D's G-buffer)
@@ -162,13 +163,15 @@ The scene (loading, drawing, collision, picking, hot reload) is the **scene runt
     - settings (file, then `--quality` and single flags, then `--settings-set`); `RestartRenderer()` for a new shadow map size (`MS_Unload`, `R3D_Close`, hint, `R3D_Init`, `MS_Load`);
     - main loop: toggles, TAB, settings panel, `MS_Poll`, designer, camera, draw, overlay, HUD, `--shot` / `--bench`;
     - **depth pre-pass** (patch 6): materials with `alpha_cutoff 0` (never discard), and plain opaque ones without shader or albedo map (which can't discard, `MaterialDrawMode`), get depth laid first, so their surface shader runs once per visible pixel;
-    - **frame reuse** (comment block "Frame reuse"): a `FrameKey` (camera, the whole `R3D_Environment`, `MS_RenderSettings` incl. toggle 6, graphics settings, AA mode, `scene->version`, `MS_TextureGeneration` (painted texels), window size, the render inspector's buffer view and filter generation) is compared bytewise each frame. While it changes, R3D renders into the window; on the first unchanged frame it renders once more into a cache target (colour + depth *texture*); later unchanged frames composite that with a shader writing `gl_FragDepth` (a blit into a multisampled window would be an error), overlay and HUD on top (~0.2 ms), and the loop sleeps to the refresh rate. Interactive only. **Anything new that changes the image (a uniform, a light, a setting) must go into `FrameKey`**, or a still camera keeps showing the old image;
-    - `Submit()` renders the request images through the same `DrawScene()` as the main view.
+    - **frame reuse** (comment block "Frame reuse"): a `FrameKey` (camera, the whole `R3D_Environment`, `MS_RenderSettings` incl. toggle 6, graphics settings, AA mode, `scene->version`, `MS_TextureGeneration` (painted texels), window size, the render inspector's buffer view and filter generation, the flashlight and night vision with their parameters (`VisionKey`, `vision.c`)) is compared bytewise each frame. While it changes, R3D renders into the window; on the first unchanged frame it renders once more into a cache target (colour + depth *texture*); later unchanged frames composite that with a shader writing `gl_FragDepth` (a blit into a multisampled window would be an error), overlay and HUD on top (~0.2 ms), and the loop sleeps to the refresh rate. Interactive only. **Anything new that changes the image (a uniform, a light, a setting) must go into `FrameKey`**, or a still camera keeps showing the old image;
+    - `Submit()` renders the request images through the same `DrawScene()` as the main view (without the flashlight and night vision: `DrawScene`'s `aids` is NULL);
+    - **viewing aids** (`vision.c`, [code/vision.md](code/vision.md)): `DrawScene` pushes the flashlight after `MS_PushLights` and puts night vision's screen shader into R3D's POST stage for that render only (cleared after `R3D_End`, so snips, thumbnails and draw mode's renders never see it); `RestartRenderer` unloads and reloads their R3D objects around `R3D_Close`.
 
 Rendering per frame (`DrawScene()`, the same as `MS_Draw`; shots and request images render into a `RenderTexture`):
 ```c
 R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
     MS_PushLights(scene, camera, aspect);
+    VisionPushLights(aids, camera, scene->version);     // the flashlight (L), if on: a spot light with its own shadow
         // sun, per cascade k (env shadow.cascades, default 4): tile = SunShadowTileSelect(..., k, camera.position, scene->version, &update);
         //      R3D_SetPushCascade(k, end_k); R3D_PushLightFixedShadow(sun, sunShadow[tile], tiles.tile[tile].viewProj, update);
         //      (cascade 0 pushes the light, k >= 1 adds a tile to it; each tile is drawn once per map load)
@@ -180,7 +183,9 @@ R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target })
                                // its draw distance (the material's `draw_distance`, else 400 x the size of its
                                // largest object) x detailDistance goes in as SHADOW_CAST_ONLY: the camera skips
                                // it (R3D patch 30), the shadow maps keep it
+VisionApply(aids, true, bufferView);   // night vision (SHIFT+L), if on: its screen shader in R3D's POST stage for this render
 R3D_End();
+VisionApply(aids, false, false);       // (the chain empty again: no other render sees it)
 // then on the same target: DesignerDrawOverlay (depth-tested), DesignerDrawVolumes, crosshair, HUD, regions, prompt box, settings panel
 ```
 
