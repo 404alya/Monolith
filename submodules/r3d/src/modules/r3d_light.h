@@ -64,6 +64,7 @@ typedef struct {
     int shadowTier;             // Omni: size tier of the cube array the layer is in (local patch 34)
     R3D_LightType type;
     Vector3 clipMin, clipMax;   // World-space clip box, +-R3D_LIGHT_NO_CLIP without one (local patch 16)
+    float fill;                 // R3D_SetLightFill's value for a clipped spot or omni light, else 0 (local patch 55)
     BoundingBox bounds;         // Volume inside the clip box, if hasBounds (local patch 22)
     bool hasBounds;
     // Local patch 41: sun cascades (R3D_SetPushCascade). cascadeCount 0 = a light pushed without

@@ -31,6 +31,7 @@ struct Light {
     int type;
     int shadowTier;         //< omni cube tier, 0 = full size (local patch 34)
     int shadowCascades;     //< cascades of a sun, 0 or 1 = not cascaded (local patch 41)
+    float fill;             //< diffuse fill on what the light doesn't hit directly (local patch 55)
     vec3 clipMin;           //< world-space clip box (local patch 16); +-1e30 without one
     vec3 clipMax;
     mat4 cascadeViewProj[3]; //< cascade k (1..3) = [k-1]; cascade 0 is viewProj

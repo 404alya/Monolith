@@ -142,7 +142,21 @@ void main()
         vec3 L = (light.type == LIGHT_DIR) ? -light.direction : Ldelta / max(Ldist, 1e-4);
         float NoL = dot(N, L);
 
-        if (NoL <= 0.0) continue;
+        /* Local patch 55: a light with a fill also reaches what it doesn't hit directly */
+
+        if (NoL <= 0.0)
+        {
+            if (light.fill <= 0.0) continue;
+            float reachAway = pow(1.0 - clamp(Ldist / light.range, 0.0, 1.0), light.falloff);
+            if (light.type == LIGHT_SPOT)
+            {
+                float theta = dot(L, -light.direction);
+                float epsilon = (light.innerCutOff - light.outerCutOff);
+                reachAway *= smoothstep(0.0, 1.0, (theta - light.outerCutOff) / epsilon);
+            }
+            diff += light.color * light.energy * dielectric * (light.fill * reachAway);
+            continue;
+        }
 
         /* Compute the halfway vector between the view and light directions */
 
@@ -182,6 +196,8 @@ void main()
             shadow *= smoothstep(0.0, 1.0, (theta - light.outerCutOff) / epsilon);
         }
 
+        float reach = shadow; // attenuation and cone, without the shadow map (local patch 55)
+
         if (light.shadowLayer >= 0 && light.shadowOpacity != 0.0 && shadow > 1e-4)
         {
             switch (light.type)
@@ -196,6 +212,8 @@ void main()
 
         diff += diffLight * shadow;
         spec += specLight * shadow;
+
+        if (light.fill > 0.0) diff += lightColE * dielectric * (light.fill * (reach - NoL * shadow));
     }
 
     /* Compute ambient */

@@ -158,6 +158,18 @@ R3DAPI bool R3D_IsShadowMapValid(R3D_ShadowMap shadowMap);
  */
 R3DAPI void R3D_DrawLightDebug(R3D_Light light);
 
+/**
+ * @brief Gives every clipped spot and omni light a dim diffuse fill.
+ *
+ * Local monolith patch 55 (see patches.md). Direct light alone leaves a face turned away from its lamp,
+ * or one in the lamp's shadow, black. With a fill such a surface gets albedo x light colour x energy x
+ * the light's distance (and cone) falloff x strength, fading to nothing where the light strikes head on;
+ * only inside the light's clip box and range, and without specular. A light without a clip box gets none
+ * (nothing would stop its fill at a wall), and neither does a directional light. 0 (the default) lights
+ * as R3D does. Applies to the lights pushed after the call, kept until the next call.
+ */
+R3DAPI void R3D_SetLightFill(float strength);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

@@ -6515,3 +6515,224 @@ Files: `include/r3d/r3d_draw.h`, `src/r3d_draw.c`, `src/modules/r3d_shader.h`, `
 ```
 
 **Verification (patches 53 and 54).** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh`, `./build.sh --win`, `./build.sh examples` zero warnings; `./build.sh --web` not run (no Emscripten on this machine). Every map but liminal_voxel (the only one with `skyLight.enabled on` or `sun.normalOffset`): shots of its viewpoints old build against new are pixel-identical and box dumps identical. liminal_voxel with `sun.depthBias 0.00003`, `sun.slopeBias 0.0003`, `sun.normalOffset 0.15`: the request's view goes from lit ceiling edges, a lit corner and a lit wall top to an evenly dark closed room; 24 viewpoints old against new: interiors darker near walls, sunlit ground and shadow edges outdoors up to ~17 levels brighter on 0-3 % of the pixels (the old slope bias let the wide disk shadow flat ground a little), no acne. `--reload-test` into liminal_voxel equals a plain shot. `build/tools/leakcheck`: OK, zero leaks of ours.
+
+## Patch 55: a dim fill from clipped lamps on what they don't hit directly (2026-12-23)
+
+**Symptom.** In lit rooms of liminal_voxel the sides of furniture, counters, bench legs and pillars turned away from the lamp were flat black while the floor beside them was lit: props read as black boxes.
+
+**Cause.** A spot or omni light adds nothing where N.L <= 0 or in its shadow, and there is no indirect light from lamps (SSIL adds little). What is left is the ambient IBL, which the sky-visibility volume (patch 52) takes to a few percent in a closed room; the ACES toe turns that into black.
+
+**Fix.** `R3D_SetLightFill(strength)` (`include/r3d/r3d_lighting.h`, `src/modules/r3d_light.c`): a light pushed with a clip box (patch 16), spot or omni, carries `fill`; the lights pass and the forward shader add albedo x colour x energy x (1 - metalness) x distance and cone falloff x fill x (1 - N.L x shadow) to the diffuse light (N.L x shadow taken as 0 where turned away). Faces lit head on get nothing extra; outside the clip box and beyond the range the light still adds exactly 0, so the stencil, scissor and discard optimisations (patches 22, 23, 31) hold. A light without a clip box gets no fill (nothing would stop it at a wall). The member sits in the free 4 bytes before `clipMin`, so the uniform block's size and layout are unchanged. 0 (the default) lights as before.
+
+Files: `include/r3d/r3d_lighting.h`, `src/modules/r3d_light.h`, `src/modules/r3d_light.c`, `src/modules/r3d_shader.h`, `src/r3d_draw.c`, `shaders/include/ubo/light.glsl`, `shaders/deferred/lighting.frag`, `shaders/scene/forward.frag`.
+
+```diff
+diff --git a/include/r3d/r3d_lighting.h b/include/r3d/r3d_lighting.h
+index 1532aa0..a35e5ab 100644
+--- a/include/r3d/r3d_lighting.h
++++ b/include/r3d/r3d_lighting.h
+@@ -158,6 +158,18 @@ R3DAPI bool R3D_IsShadowMapValid(R3D_ShadowMap shadowMap);
+  */
+ R3DAPI void R3D_DrawLightDebug(R3D_Light light);
+ 
++/**
++ * @brief Gives every clipped spot and omni light a dim diffuse fill.
++ *
++ * Local monolith patch 55 (see patches.md). Direct light alone leaves a face turned away from its lamp,
++ * or one in the lamp's shadow, black. With a fill such a surface gets albedo x light colour x energy x
++ * the light's distance (and cone) falloff x strength, fading to nothing where the light strikes head on;
++ * only inside the light's clip box and range, and without specular. A light without a clip box gets none
++ * (nothing would stop its fill at a wall), and neither does a directional light. 0 (the default) lights
++ * as R3D does. Applies to the lights pushed after the call, kept until the next call.
++ */
++R3DAPI void R3D_SetLightFill(float strength);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif
+diff --git a/shaders/deferred/lighting.frag b/shaders/deferred/lighting.frag
+index 5c3016e..da9af35 100644
+--- a/shaders/deferred/lighting.frag
++++ b/shaders/deferred/lighting.frag
+@@ -110,13 +110,29 @@ void main()
+ 
+     float NoL = dot(N, L);
+ 
+-    if (NoL <= 0.0) UNLIT();
++    /* Local patch 55: a light with a fill also reaches what it doesn't hit directly */
++
++    if (NoL <= 0.0 && uLight.fill <= 0.0) UNLIT();
+ 
+     /* Sample albedo and ORM buffers */
+ 
+     vec3 albedo = texelFetch(uAlbedoTex, pixCoord, 0).rgb;
+     vec4 orm = texelFetch(uOrmTex, pixCoord, 0);
+ 
++    if (NoL <= 0.0) // only with a fill (local patch 55)
++    {
++        float reach = pow(1.0 - clamp(Ldist / uLight.range, 0.0, 1.0), uLight.falloff);
++        if (uLight.type == LIGHT_SPOT)
++        {
++            float theta = dot(L, -uLight.direction);
++            float epsilon = (uLight.innerCutOff - uLight.outerCutOff);
++            reach *= smoothstep(0.0, 1.0, (theta - uLight.outerCutOff) / epsilon);
++        }
++        FragRadiance = vec4(albedo * (uLight.color * uLight.energy) * (1.0 - orm.b) * (uLight.fill * reach), 1.0);
++        FragSpecular = vec4(0.0);
++        return;
++    }
++
+     /* Compute view direction and the dot product of the normal and view direction */
+ 
+     vec3 V = normalize(uView.position - P);
+@@ -161,6 +177,8 @@ void main()
+         shadow *= smoothstep(0.0, 1.0, (theta - uLight.outerCutOff) / epsilon);
+     }
+ 
++    float reach = shadow; // attenuation and cone, without the shadow map (local patch 55)
++
+     if (uLight.shadowLayer >= 0 && uLight.shadowOpacity != 0.0 && shadow > 1e-4)
+     {
+         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
+@@ -178,5 +196,11 @@ void main()
+     /* Compute final lighting contribution */
+ 
+     FragRadiance = vec4(diff * shadow, 1.0);
++
++    /* Local patch 55: the fill, strongest where the light strikes least (at a grazing angle or in shadow);
++       it joins the value of the faces turned away above at NoL = 0 */
++
++    if (uLight.fill > 0.0)
++        FragRadiance.rgb += albedo * lightColE * (1.0 - orm.b) * (uLight.fill * (reach - NoL * shadow));
+     FragSpecular = vec4(spec * shadow, 1.0);
+ }
+diff --git a/shaders/include/ubo/light.glsl b/shaders/include/ubo/light.glsl
+index c19bc85..f41a605 100644
+--- a/shaders/include/ubo/light.glsl
++++ b/shaders/include/ubo/light.glsl
+@@ -31,6 +31,7 @@ struct Light {
+     int type;
+     int shadowTier;         //< omni cube tier, 0 = full size (local patch 34)
+     int shadowCascades;     //< cascades of a sun, 0 or 1 = not cascaded (local patch 41)
++    float fill;             //< diffuse fill on what the light doesn't hit directly (local patch 55)
+     vec3 clipMin;           //< world-space clip box (local patch 16); +-1e30 without one
+     vec3 clipMax;
+     mat4 cascadeViewProj[3]; //< cascade k (1..3) = [k-1]; cascade 0 is viewProj
+diff --git a/shaders/scene/forward.frag b/shaders/scene/forward.frag
+index cb2a273..9ed83dd 100644
+--- a/shaders/scene/forward.frag
++++ b/shaders/scene/forward.frag
+@@ -142,7 +142,21 @@ void main()
+         vec3 L = (light.type == LIGHT_DIR) ? -light.direction : Ldelta / max(Ldist, 1e-4);
+         float NoL = dot(N, L);
+ 
+-        if (NoL <= 0.0) continue;
++        /* Local patch 55: a light with a fill also reaches what it doesn't hit directly */
++
++        if (NoL <= 0.0)
++        {
++            if (light.fill <= 0.0) continue;
++            float reachAway = pow(1.0 - clamp(Ldist / light.range, 0.0, 1.0), light.falloff);
++            if (light.type == LIGHT_SPOT)
++            {
++                float theta = dot(L, -light.direction);
++                float epsilon = (light.innerCutOff - light.outerCutOff);
++                reachAway *= smoothstep(0.0, 1.0, (theta - light.outerCutOff) / epsilon);
++            }
++            diff += light.color * light.energy * dielectric * (light.fill * reachAway);
++            continue;
++        }
+ 
+         /* Compute the halfway vector between the view and light directions */
+ 
+@@ -182,6 +196,8 @@ void main()
+             shadow *= smoothstep(0.0, 1.0, (theta - light.outerCutOff) / epsilon);
+         }
+ 
++        float reach = shadow; // attenuation and cone, without the shadow map (local patch 55)
++
+         if (light.shadowLayer >= 0 && light.shadowOpacity != 0.0 && shadow > 1e-4)
+         {
+             switch (light.type)
+@@ -196,6 +212,8 @@ void main()
+ 
+         diff += diffLight * shadow;
+         spec += specLight * shadow;
++
++        if (light.fill > 0.0) diff += lightColE * dielectric * (light.fill * (reach - NoL * shadow));
+     }
+ 
+     /* Compute ambient */
+diff --git a/src/modules/r3d_light.c b/src/modules/r3d_light.c
+index 62f20e0..28cbabe 100644
+--- a/src/modules/r3d_light.c
++++ b/src/modules/r3d_light.c
+@@ -926,6 +926,13 @@ static bool light_clip_bounds(r3d_light_data_t *data) {
+   return data->minNdc.x < data->maxNdc.x && data->minNdc.y < data->maxNdc.y;
+ }
+ 
++// Local patch 55: see R3D_SetLightFill()
++static float lightFill;
++
++void R3D_SetLightFill(float strength) {
++  lightFill = (strength > 0.0f) ? strength : 0.0f;
++}
++
+ void r3d_light_push(const R3D_Light *light, const R3D_ShadowMap *map,
+                     bool updateShadow, const Matrix *fixedViewProj) {
+   if (map && !light_check_shadow_validity(light, map)) {
+@@ -957,6 +964,7 @@ void r3d_light_push(const R3D_Light *light, const R3D_ShadowMap *map,
+   if (R3D_MOD_LIGHT.listLightData->elemCount > before) {
+     r3d_light_data_t *data = r3d_light_get((int)before);
+     bool clip = light->clip;
++    data->fill = (clip && light->type != R3D_LIGHT_DIR) ? lightFill : 0.0f;
+     data->clipMin = clip ? light->clipMin
+                          : (Vector3){-R3D_LIGHT_NO_CLIP, -R3D_LIGHT_NO_CLIP,
+                                      -R3D_LIGHT_NO_CLIP};
+diff --git a/src/modules/r3d_light.h b/src/modules/r3d_light.h
+index 3607877..ff0710c 100644
+--- a/src/modules/r3d_light.h
++++ b/src/modules/r3d_light.h
+@@ -64,6 +64,7 @@ typedef struct {
+     int shadowTier;             // Omni: size tier of the cube array the layer is in (local patch 34)
+     R3D_LightType type;
+     Vector3 clipMin, clipMax;   // World-space clip box, +-R3D_LIGHT_NO_CLIP without one (local patch 16)
++    float fill;                 // R3D_SetLightFill's value for a clipped spot or omni light, else 0 (local patch 55)
+     BoundingBox bounds;         // Volume inside the clip box, if hasBounds (local patch 22)
+     bool hasBounds;
+     // Local patch 41: sun cascades (R3D_SetPushCascade). cascadeCount 0 = a light pushed without
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index b551bd8..e30d391 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -690,6 +690,7 @@ typedef struct {
+   alignas(4) int32_t
+       shadowTier;              // local patch 34: omni cube tier (0 = full size)
+   alignas(4) int32_t shadowCascades; // local patch 41: cascades of a sun (0 = not cascaded)
++  alignas(4) float fill; // local patch 55 (the free slot before clipMin)
+   alignas(16) Vector3 clipMin; // local patch 16
+   alignas(16) Vector3 clipMax;
+   // Local patch 41: cascade k (1..3) = [k - 1] of the matrices; cascade 0 is viewProj. The
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index 6f09368..33ee88b 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -1212,6 +1212,7 @@ void upload_light_array_block_for_mesh(const r3d_render_call_t* call, bool shado
+         data->shadowLayer     = shadow ? light->shadowLayer : -1;
+         data->type            = light->type;
+         data->shadowTier      = light->shadowTier;
++        data->fill            = light->fill;
+         data->clipMin         = light->clipMin;
+         data->clipMax         = light->clipMax;
+         light_block_cascades(data, light);
+@@ -2891,6 +2892,7 @@ static void upload_light_block(const r3d_light_data_t* light)
+         .shadowLayer     = light->shadowLayer,
+         .type            = light->type,
+         .shadowTier      = light->shadowTier,
++        .fill            = light->fill,
+         .clipMin         = light->clipMin,
+         .clipMax         = light->clipMax,
+     };
+```
+
+**Verification.** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh`, `./build.sh --win`, `./build.sh examples` zero warnings; `./build.sh --web` not run (no Emscripten on this machine). With no fill set, old build against new: every map in `maps/` and `tests/models` has identical box dumps and pixel-identical shots (viewpoints and yaw sweeps, every third viewpoint of liminal_voxel; the views with animated water or TV shaders compared with `TIME` frozen, as they differ between two runs of one build). liminal_voxel with `env light.fill 0.08`: compiled map and `--reload-test` shots equal the text's, an export's runtime renders it as monolith does, unlit places stay black. `build/tools/leakcheck`: OK, zero leaks of ours.

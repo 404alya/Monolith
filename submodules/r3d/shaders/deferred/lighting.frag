@@ -110,12 +110,28 @@ void main()
 
     float NoL = dot(N, L);
 
-    if (NoL <= 0.0) UNLIT();
+    /* Local patch 55: a light with a fill also reaches what it doesn't hit directly */
+
+    if (NoL <= 0.0 && uLight.fill <= 0.0) UNLIT();
 
     /* Sample albedo and ORM buffers */
 
     vec3 albedo = texelFetch(uAlbedoTex, pixCoord, 0).rgb;
     vec4 orm = texelFetch(uOrmTex, pixCoord, 0);
+
+    if (NoL <= 0.0) // only with a fill (local patch 55)
+    {
+        float reach = pow(1.0 - clamp(Ldist / uLight.range, 0.0, 1.0), uLight.falloff);
+        if (uLight.type == LIGHT_SPOT)
+        {
+            float theta = dot(L, -uLight.direction);
+            float epsilon = (uLight.innerCutOff - uLight.outerCutOff);
+            reach *= smoothstep(0.0, 1.0, (theta - uLight.outerCutOff) / epsilon);
+        }
+        FragRadiance = vec4(albedo * (uLight.color * uLight.energy) * (1.0 - orm.b) * (uLight.fill * reach), 1.0);
+        FragSpecular = vec4(0.0);
+        return;
+    }
 
     /* Compute view direction and the dot product of the normal and view direction */
 
@@ -161,6 +177,8 @@ void main()
         shadow *= smoothstep(0.0, 1.0, (theta - uLight.outerCutOff) / epsilon);
     }
 
+    float reach = shadow; // attenuation and cone, without the shadow map (local patch 55)
+
     if (uLight.shadowLayer >= 0 && uLight.shadowOpacity != 0.0 && shadow > 1e-4)
     {
         mat2 diskRot = L_ShadowDebandingMatrix(gl_FragCoord.xy);
@@ -178,5 +196,11 @@ void main()
     /* Compute final lighting contribution */
 
     FragRadiance = vec4(diff * shadow, 1.0);
+
+    /* Local patch 55: the fill, strongest where the light strikes least (at a grazing angle or in shadow);
+       it joins the value of the faces turned away above at NoL = 0 */
+
+    if (uLight.fill > 0.0)
+        FragRadiance.rgb += albedo * lightColE * (1.0 - orm.b) * (uLight.fill * (reach - NoL * shadow));
     FragSpecular = vec4(spec * shadow, 1.0);
 }

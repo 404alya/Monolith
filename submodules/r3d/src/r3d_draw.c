@@ -1212,6 +1212,7 @@ void upload_light_array_block_for_mesh(const r3d_render_call_t* call, bool shado
         data->shadowLayer     = shadow ? light->shadowLayer : -1;
         data->type            = light->type;
         data->shadowTier      = light->shadowTier;
+        data->fill            = light->fill;
         data->clipMin         = light->clipMin;
         data->clipMax         = light->clipMax;
         light_block_cascades(data, light);
@@ -2891,6 +2892,7 @@ static void upload_light_block(const r3d_light_data_t* light)
         .shadowLayer     = light->shadowLayer,
         .type            = light->type,
         .shadowTier      = light->shadowTier,
+        .fill            = light->fill,
         .clipMin         = light->clipMin,
         .clipMax         = light->clipMax,
     };

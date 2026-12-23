@@ -238,6 +238,8 @@ typedef struct {
     bool skyLightEnabled, skyLightRegionSet;
     float skyLightVoxel, skyLightFloor, skyLightFull;
     BoundingBox skyLightRegion;
+    float lightFill;                    // `light.fill`: the dim fill of clipped spot and point lights on what
+                                        // they don't hit directly (R3D patch 55); 0 = none
 } EnvDef;
 
 // A loaded texture. premul: a paint atlas, uploaded with its colour premultiplied by its alpha (in
@@ -1539,6 +1541,7 @@ static const KeyDef DEF_KEYS[] = {
     KD("skyLight.floor", T_F, skyLightFloor),
     KD("skyLight.full", T_F, skyLightFull),
     KD("skyLight.region", T_BOX, skyLightRegion),
+    KD("light.fill", T_F, lightFill),
 };
 
 // R3D_ProceduralSky fields, as sky.<name> and ambientSky.<name>
@@ -1797,6 +1800,7 @@ static const EnvRange ENV_RANGES[] = {
     { "volumetricFog.fadeNear", 0, 10000, false },
     { "paint.grid", 0, 1024, false },
     { "skyLight.voxel", 0.25f, 2, false }, { "skyLight.floor", 0, 1, false }, { "skyLight.full", 0, 1, true },
+    { "light.fill", 0, 1, false },
 };
 
 #ifdef MONOLITH_EDITOR
@@ -9093,6 +9097,7 @@ static void CmPutEnvironment(CmWriter *W, const EnvDef *e)
         if ((strcmp(k, "shadow.home") == 0 && !e->homeSet) ||
             (strcmp(k, "fogCache.region") == 0 && !e->fogRegionSet) ||
             (strcmp(k, "skyLight.region") == 0 && !e->skyLightRegionSet) ||
+            (strcmp(k, "light.fill") == 0 && !(e->lightFill > 0.0f)) ||
             (DEF_KEYS[i].type == T_PATH && !((const char *)e + DEF_KEYS[i].off)[0]))
             continue;       // optional and not set by the map (the reader keeps the built-in value)
         CmPutEnv(W, k, DEF_KEYS[i].type, (const char *)e + DEF_KEYS[i].off);
@@ -20159,6 +20164,8 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 #ifdef MS_PATCHED_R3D
     // R3D patch 54: where the ambient pass looks the sun shadow up (the map's sun.normalOffset, 0 without one)
     R3D_SetSunNormalOffset(d->env.sun.normalOffset);
+    // R3D patch 55: the lamps' dim fill (the map's light.fill, 0 without one), for the lights pushed below
+    R3D_SetLightFill(d->env.lightFill);
 #endif
     if (SunOn(p)) {
         R3D_Light sun = d->sunLight;
@@ -24963,6 +24970,7 @@ static void WriteDefKeys(FILE *f, const EnvDef *e, const char *prefix)
         if (strcmp(k->key, "fogCache.region") == 0 && !e->fogRegionSet) continue;
         if (strcmp(k->key, "skyLight.region") == 0 && !e->skyLightRegionSet) continue;
         if (strncmp(k->key, "skyLight.", 9) == 0 && !e->skyLightEnabled) continue;   // (only a map that uses it)
+        if (strcmp(k->key, "light.fill") == 0 && !(e->lightFill > 0.0f)) continue;
         if (strcmp(k->key, "volumetricFog.fadeNear") == 0) { if (!(e->vfogFadeNear > 0.0f)) continue; }
         else if (strncmp(k->key, "volumetricFog.fade", 18) == 0 && !(e->vfogFadeEnd > 0.0f)) continue;
         WriteKey(f, "", k->key, k->type, (const char *)e + k->off);
@@ -24998,6 +25006,8 @@ bool MS_WriteEnvironment(const MS_Scene *s, FILE *f)
     WriteDefKeys(f, e, "volumetricFog.");   // the density fade, only when the map sets one
     if (e->skyLightEnabled) fprintf(f, "# Sky light: the ambient light dimmed where little sky is seen (a baked volume)\n");
     WriteDefKeys(f, e, "skyLight.");        // only when the map turns it on
+    if (e->lightFill > 0.0f) fprintf(f, "# Lamps: the dim fill on what a clipped light doesn't hit directly\n");
+    WriteDefKeys(f, e, "light.");           // only when the map sets it
     fprintf(f, "# Quality presets: exposure factor when a preset turns bloom off (keeps the mean brightness)\n");
     WriteDefKeys(f, e, "bloom.");
     fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid, 0 none; whether materials without\n"

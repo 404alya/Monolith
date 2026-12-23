@@ -690,6 +690,7 @@ typedef struct {
   alignas(4) int32_t
       shadowTier;              // local patch 34: omni cube tier (0 = full size)
   alignas(4) int32_t shadowCascades; // local patch 41: cascades of a sun (0 = not cascaded)
+  alignas(4) float fill; // local patch 55 (the free slot before clipMin)
   alignas(16) Vector3 clipMin; // local patch 16
   alignas(16) Vector3 clipMax;
   // Local patch 41: cascade k (1..3) = [k - 1] of the matrices; cascade 0 is viewProj. The

@@ -926,6 +926,13 @@ static bool light_clip_bounds(r3d_light_data_t *data) {
   return data->minNdc.x < data->maxNdc.x && data->minNdc.y < data->maxNdc.y;
 }
 
+// Local patch 55: see R3D_SetLightFill()
+static float lightFill;
+
+void R3D_SetLightFill(float strength) {
+  lightFill = (strength > 0.0f) ? strength : 0.0f;
+}
+
 void r3d_light_push(const R3D_Light *light, const R3D_ShadowMap *map,
                     bool updateShadow, const Matrix *fixedViewProj) {
   if (map && !light_check_shadow_validity(light, map)) {
@@ -957,6 +964,7 @@ void r3d_light_push(const R3D_Light *light, const R3D_ShadowMap *map,
   if (R3D_MOD_LIGHT.listLightData->elemCount > before) {
     r3d_light_data_t *data = r3d_light_get((int)before);
     bool clip = light->clip;
+    data->fill = (clip && light->type != R3D_LIGHT_DIR) ? lightFill : 0.0f;
     data->clipMin = clip ? light->clipMin
                          : (Vector3){-R3D_LIGHT_NO_CLIP, -R3D_LIGHT_NO_CLIP,
                                      -R3D_LIGHT_NO_CLIP};
