@@ -10,6 +10,9 @@ The inputs are `--dump-scene` files (not `--dump-scene-diff`: those have no map 
 only pairs with a new, moved or re-materialed object are reported; without it the whole map (minutes
 on a map of 100 000 boxes). --gap: the largest distance between two surfaces that counts (default
 0.02 m). --package: the map's folder, when the path in the dump doesn't lead there from here.
+--jobs: worker processes (default: the CPU count), never more than 4 nor more than the available
+memory holds (said on stderr when --jobs is lowered); at least one process always works. A run whose
+dumps are large (over 20 MB together) waits until no other such run of this user is going.
 
 One depth step is about z^2 / 168 km at z metres (24-bit depth, 1 cm near plane), so a gap starts to
 fight at about sqrt(gap * 168000) m: printed per pair. Pairs are grouped by their two map lines (a
@@ -28,7 +31,12 @@ The geometry repeats the runtime's (RotationYpr, TurnedBoxMake, ShapeBuild, Shap
 runtime/monolith_scene.c): each object is compared with the bounds in the dump, and one that differs,
 or a model file this can't read, is listed as NOT CHECKED.
 """
-import argparse, base64, json, math, multiprocessing, os, re, struct, sys, urllib.parse
+import argparse, base64, gc, itertools, json, math, multiprocessing, os, re, struct, sys, urllib.parse
+
+try:
+    import fcntl
+except ImportError:                 # (not on Windows: runs don't wait for each other there)
+    fcntl = None
 
 CELL = 4.0              # m: the grid objects are looked up in
 BIG = 2048              # an object in more cells is tested against everything
@@ -39,6 +47,12 @@ MIN_WIDTH = 0.001       # m: a thinner overlap is rounding
 MIN_AREA = 1e-4         # m2 per pair of objects
 SELF_GAP = 0.001        # m: within one model
 FRONT = 0.001           # m: how far in front of the surfaces "is it buried" is asked
+CACHE_FACES = 100000    # faces of boxes and shapes a process keeps (about 1 KB each)
+JOBS_MAX = 4            # worker processes, however many are asked for
+JOBS_UNKNOWN = 2        # ... where the available memory can't be read
+RESERVE_MB = 2048       # memory left to the rest of the system
+WORKER_MB = 200         # a worker's own memory, on top of its copy of the scene
+LARGE_BYTES = 20e6      # dumps above this together: one such run at a time
 HEX3 = r'((?: \S+){3})'
 TAIL = re.compile(r' line (.+?) group (-?\d+) material (-?\d+)')
 
@@ -369,6 +383,8 @@ class Obj:
                     points = [place(self.axes, self.center, (p[0] * s[0], p[1] * s[1], p[2] * s[2])) for p in points]
                     look = self.data['slots'].get(slot, self.data['all'] or look)
                     polygon(out, points[::-1] if flip else points, look)
+                self.cache = out            # (kept: few, and dear to make again)
+                return out
             elif self.kind == 'box' and self.axes is WORLD:
                 lo, hi = self.box
                 for f in CUBE:
@@ -376,8 +392,24 @@ class Obj:
             else:
                 for f in shape_faces('cube' if self.kind == 'box' else self.kind, self.size):
                     polygon(out, [place(self.axes, self.center, p) for p in f], self.look)
-            self.cache = out
+            keep(self, out)
         return self.cache
+
+
+# Boxes and shapes whose faces are cached. All of them together would take several GB on a large map
+# (in every process), and they are quick to make again: past the budget the cache is emptied.
+CACHED, CACHED_FACES = [], [0]
+
+
+def keep(o, faces):
+    if CACHED_FACES[0] + len(faces) > CACHE_FACES:
+        for x in CACHED:
+            x.cache = None
+        CACHED.clear()
+        CACHED_FACES[0] = 0
+    o.cache = faces
+    CACHED.append(o)
+    CACHED_FACES[0] += len(faces)
 
 
 def polygon(out, points, look):
@@ -655,11 +687,12 @@ class Check:
             for k, B in enumerate(fb):
                 for at in self.cells(B[6], cell, 0.0):
                     index.setdefault(at, []).append(k)
+            used = [(min(at[x] for at in index), max(at[x] for at in index)) for x in range(3)] if index else None
         for i, A in enumerate(fa):
             if index is None:
                 near = range(len(fb))
             else:
-                near = {k for at in self.cells(A[6], cell, gap) for k in index.get(at, ())}
+                near = {k for at in self.cells(A[6], cell, gap, used) for k in index.get(at, ())}
             for k in near:
                 B = fb[k]
                 if (within and k <= i) or not touch(A[6], B[6], gap):
@@ -683,9 +716,12 @@ class Check:
         return {k: r for k, r in found.items() if r[1] >= MIN_AREA}
 
     @staticmethod
-    def cells(box, cell, grow):
-        r = [range(math.floor((box[0][a] - grow) / cell), math.floor((box[1][a] + grow) / cell) + 1) for a in range(3)]
-        return [(x, y, z) for x in r[0] for y in r[1] for z in r[2]]
+    def cells(box, cell, grow, within=None):
+        """The cells a box touches, one by one; within: only those in these (first, last) per axis."""
+        r = [(math.floor((box[0][a] - grow) / cell), math.floor((box[1][a] + grow) / cell)) for a in range(3)]
+        if within:          # (a large face over a finely divided model touches millions of empty cells)
+            r = [(max(r[a][0], within[a][0]), min(r[a][1], within[a][1])) for a in range(3)]
+        return itertools.product(*(range(first, last + 1) for first, last in r))
 
 
 # --- Work, in processes when there is much of it (they share the scene: fork)
@@ -712,6 +748,54 @@ def work_within(i):
             for names, row in STATE['check'].pair(a, a, min(SELF_GAP, STATE['check'].gap), True).items()]
 
 
+def meminfo_mb(path, field):
+    """A "Field:  n kB" line of a /proc file in MB, or None."""
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith(field + ':'):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def workers(asked):
+    """How many worker processes to start now, with the scene loaded. A forked worker can end up with
+    a copy of all of it (Python writes to every object it reads: the reference counts)."""
+    jobs = min(asked or os.cpu_count() or 1, JOBS_MAX)
+    free, scene = meminfo_mb('/proc/meminfo', 'MemAvailable'), meminfo_mb('/proc/self/status', 'VmRSS')
+    if free is None or scene is None:
+        jobs = min(jobs, JOBS_UNKNOWN)
+    else:
+        jobs = min(jobs, (free - RESERVE_MB) // (scene + WORKER_MB))
+    jobs = max(jobs, 1)
+    if asked > jobs:
+        why = f'at most {JOBS_MAX}' if jobs == JOBS_MAX else 'the available memory'
+        print(f'check_zfight: --jobs {asked} lowered to {jobs} ({why})', file=sys.stderr)
+    return jobs
+
+
+def wait_turn(paths):
+    """One large run at a time: each takes GB. Returns the locked file, which must stay open; the
+    kernel releases the lock when the process ends, however it ends."""
+    if not fcntl or sum(os.path.getsize(p) for p in paths if p and os.path.exists(p)) <= LARGE_BYTES:
+        return None
+    # (a fixed path: TMPDIR and XDG_RUNTIME_DIR differ between sessions)
+    name = f'/tmp/monolith-check_zfight-{os.getuid()}.lock'
+    try:
+        lock = os.fdopen(os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('check_zfight: waiting for another large run to end', file=sys.stderr, flush=True)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError as e:
+        print(f'check_zfight: no lock ({e}): running beside other runs', file=sys.stderr)
+        return None
+    return lock
+
+
 def direction(n):
     k = max(range(3), key=lambda i: abs(n[i]))
     if abs(n[k]) > 0.9999:
@@ -730,9 +814,11 @@ def main():
     if not (0 <= o.gap <= 1):
         raise Bad('--gap: 0 to 1 m')
 
+    turn = wait_turn((o.after, o.before))       # (held until this returns)
     objects, root = load(o.after, o.package)
     old = {x.key for x in load(o.before, looks_needed=False)[0]} if o.before else set()
     new = [i for i, x in enumerate(objects) if x.key not in old]
+    del old                                     # (hundreds of MB on a large map)
     check = Check(objects, o.gap)
 
     # Only what the new objects touch is read and compared with the dump
@@ -755,8 +841,9 @@ def main():
             once.setdefault((objects[i].key[0], tuple(round(abs(v), 4) for v in objects[i].size), objects[i].key[2:]), i)
     STATE.update(check=check, new=set(new), skip=skip)
     todo = [i for i in new if i not in skip]
-    jobs = o.jobs or min(os.cpu_count() or 1, 8)
+    jobs = workers(o.jobs)
     if len(todo) + 200 * len(once) > 2000 and jobs > 1 and 'fork' in multiprocessing.get_all_start_methods():
+        gc.freeze()         # (the workers' garbage collector would write to, and so copy, every object)
         with multiprocessing.get_context('fork').Pool(jobs) as pool:
             inside = pool.map_async(work_within, once.values(), 1)
             rows = [r for part in pool.imap_unordered(work, [todo[k:k + 200] for k in range(0, len(todo), 200)]) for r in part]
