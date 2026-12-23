@@ -38,6 +38,7 @@
 #include "ui.h"
 #include "png.h"
 #include "vision.h"
+#include "shotcheck.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -1533,6 +1534,7 @@ static int Run(int argc, char **argv)
     if (flattenArg)
         return FlattenVariation(mapPath, flattenArg, flattenOut, flattenGroup, flattenGroupVar, flattenEntity, flattenEntityVar) == 0 ? 0 : 1;
     bool editDump = editScriptPath && (dumpPath || dumpScenePath || dumpEntitiesPath);
+    if (shotPath) ShotCheckBegin();     // (every error logged from here on fails the shot)
     if (editScriptPath && !shotPath && !editDump) {
         fprintf(stderr, "monolith: --edit-script runs before --shot or --dump-boxes / --dump-scene(-diff) / --dump-entities: give one of them\n");
         return 1;
@@ -1846,6 +1848,12 @@ static int Run(int argc, char **argv)
     // Headless benches use the size the tiled bench window gets on a 1080p screen, so
     // their numbers line up with the visible runs.
     bool headlessBench = bench && headless;
+    // Hidden runs take turns on the GPU (src/shotcheck.h; a benchmark is run alone anyway)
+    if (hidden && !bench && ShotSlotAcquire() != 0) {
+        fprintf(stderr, "monolith: %s\n", MS_LastError());
+        MS_Unload(peek);
+        return 1;
+    }
     InitWindow(headlessBench ? 1920 : shotPath ? shotW : 1600, headlessBench ? 1006 : shotPath ? shotH : 900,
                bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath)
                      ? "monolith-shot" : "monolith");
@@ -1877,6 +1885,7 @@ static int Run(int argc, char **argv)
     // geometry closer than the 1 cm near plane is clamped rather than cut away.
     // (glEnable(GL_DEPTH_CLAMP), in the runtime so every program that draws a scene gets it.)
     MS_InitRenderer();
+    if (shotPath) ShotCheckGL();
 
     // --- The scene (runtime/monolith_scene.c): boxes as one instanced draw per material,
     // materials and their shaders, sky + ambient map, lights, sun shadow tiles
@@ -3114,13 +3123,25 @@ static int Run(int argc, char **argv)
         // A hidden window presents nothing, so swaps don't pace the frames; wait for the
         // GPU instead, or the bench would time how fast commands are queued.
         if (headlessBench) glFinish();
+        if (shotPath) ShotCheckPoll();
 
         // (--model-picker: the shot waits for every listed thumbnail and for --model-picker-key)
         if (shotPath && ++frame >= pickerShotFrame && !(picker.open && ModelPickerPending(&picker) > 0) &&
             !(modelPickerKey && !pickerKeyDone && picker.open)) {
+            // A picture that isn't complete is not written: exit 1 (src/shotcheck.h)
+            if (ShotCheckResult(shotTarget.id) != 0) {
+                fprintf(stderr, "monolith: %s not saved: the picture could not be drawn completely: %s\n",
+                        shotPath, MS_LastError());
+                exitStatus = 1;
+                break;
+            }
             Image img = ReadTarget(shotTarget);
-            if (!PngWrite(img, shotPath)) TraceLog(LOG_ERROR, "monolith: failed to save %s", shotPath);
+            if (!PngWrite(img, shotPath)) {
+                TraceLog(LOG_ERROR, "monolith: failed to save %s", shotPath);
+                exitStatus = 1;
+            }
             UnloadImage(img);
+            ShotSlotRelease();      // (what follows, a submit, may take long and draws nothing more)
             if (pickFlag) {
                 DesignerPrintHit(designer.hit);
                 Camera3D cam = spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player);

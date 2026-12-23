@@ -6736,3 +6736,91 @@ index 6f09368..33ee88b 100644
 ```
 
 **Verification.** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh`, `./build.sh --win`, `./build.sh examples` zero warnings; `./build.sh --web` not run (no Emscripten on this machine). With no fill set, old build against new: every map in `maps/` and `tests/models` has identical box dumps and pixel-identical shots (viewpoints and yaw sweeps, every third viewpoint of liminal_voxel; the views with animated water or TV shaders compared with `TIME` frozen, as they differ between two runs of one build). liminal_voxel with `env light.fill 0.08`: compiled map and `--reload-test` shots equal the text's, an export's runtime renders it as monolith does, unlit places stay black. `build/tools/leakcheck`: OK, zero leaks of ours.
+
+## Patch 56: model textures failed to load at random; a failed one is an error (2026-12-23)
+
+**Symptom.** Now and then a model texture was missing: `FILEIO: [/textures/x.jpg] Failed to open file` (the model's folder gone from the path), `[] Failed to open file`, `IMAGE: Invalid file data`. 9 of 150 shots of liminal_voxel under load, exit 0.
+
+**Cause.** `r3d_importer_load_texture_cache` loads images on several threads, and `load_image_base` called raylib's `GetDirectoryPath`, which clears and fills a static buffer, and `LoadImage`, whose `IsFileExtension` splits and lowers into static buffers.
+
+**Fix.** The model's folder is cut from its name in the caller's own buffer, and the file is read with `LoadFileData` + `LoadImageFromMemory` (no static buffers). The three "failed to load / compose" messages are `LOG_ERROR` now, so that a shot with a missing texture fails.
+
+**Verification.** 150 shots at 4 parallel afterwards: no such message.
+
+Files: `src/importer/r3d_importer_texture.c`.
+
+```diff
+diff --git a/src/importer/r3d_importer_texture.c b/src/importer/r3d_importer_texture.c
+index c817d80..c96f0ac 100644
+--- a/src/importer/r3d_importer_texture.c
++++ b/src/importer/r3d_importer_texture.c
+@@ -273,19 +273,33 @@ static bool load_image_base(Image* outImage, bool* outOwned, const R3D_Importer*
+             if (*p == '\\') *p = '/';
+         }
+ 
+-        // Prepend base directory if path is relative
++        // Prepend base directory if path is relative. This runs on the loader threads, so no
++        // raylib helper that answers from a static buffer (GetDirectoryPath): another thread
++        // clears it meanwhile, and the texture was then looked for at "/textures/..."
+         if (!r3d_is_absolute_path(fullPath))
+         {
+-            const char* baseDir = GetDirectoryPath(importer->name);
+-            // Shift the relative path to the right to make room for baseDir
+-            size_t baseDirLen = strlen(baseDir);
++            const char* slash = strrchr(importer->name, '/');
++            const char* backslash = strrchr(importer->name, '\\');
++            if (!slash || (backslash && backslash > slash)) slash = backslash;
++            size_t baseDirLen = slash ? (size_t)(slash - importer->name) : 0;
+             size_t pathLen = strlen(fullPath);
+-            memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
+-            memcpy(fullPath, baseDir, baseDirLen);
+-            fullPath[baseDirLen] = '/';
++            if (slash && baseDirLen + 1 + pathLen < sizeof(fullPath))
++            {
++                memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
++                memcpy(fullPath, importer->name, baseDirLen);
++                fullPath[baseDirLen] = '/';
++            }
+         }
+ 
+-        *outImage = LoadImage(fullPath);
++        // Not LoadImage: its IsFileExtension() splits and lowers into static buffers as well
++        int dataSize = 0;
++        unsigned char* fileData = LoadFileData(fullPath, &dataSize);
++        *outImage = (Image){0};
++        if (fileData != NULL)
++        {
++            *outImage = LoadImageFromMemory(GetFileExtension(fullPath), fileData, dataSize);
++            UnloadFileData(fileData);
++        }
+         *outOwned = (outImage->data != NULL);
+     }
+ 
+@@ -298,7 +312,7 @@ static bool load_image_simple(texture_slot_t* slot, const R3D_Importer* importer
+     bool success = load_image_base(&slot->image, &slot->ownsImageData, importer, job->paths[0]);
+     if (!success)
+     {
+-        R3D_TRACELOG(LOG_WARNING, "Failed to load texture: %s", job->paths[0]);
++        R3D_TRACELOG(LOG_ERROR, "Failed to load texture: %s", job->paths[0]);
+     }
+     return success;
+ }
+@@ -317,7 +331,7 @@ static bool load_image_orm(texture_slot_t* slot, const R3D_Importer* importer, c
+         {
+             if (!load_image_base(&sources[i], &owned[i], importer, job->paths[i]))
+             {
+-                R3D_TRACELOG(LOG_WARNING, "Failed to load ORM component %d: %s", i, job->paths[i]);
++                R3D_TRACELOG(LOG_ERROR, "Failed to load ORM component %d: %s", i, job->paths[i]);
+             }
+             if (i == ROUGHNESS_IDX && job->isShininessORM && sources[i].data)
+             {
+@@ -351,7 +365,7 @@ static bool load_image_orm(texture_slot_t* slot, const R3D_Importer* importer, c
+     bool success = (slot->image.data != NULL);
+     if (!success)
+     {
+-        R3D_TRACELOG(LOG_WARNING, "Failed to compose ORM texture");
++        R3D_TRACELOG(LOG_ERROR, "Failed to compose ORM texture");
+     }
+ 
+     return success;
+```

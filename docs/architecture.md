@@ -109,6 +109,7 @@ monolith/
 │   ├── inspect.c, dumpscene.c, trireport.c, runtimepaint.c   # --inspect-model, --dump-scene, --dump-entities, --tri-report, --runtime-paint-script
 │   ├── bake.c                   # --bake-surface: a material's surface shader baked into a tile (R3D's G-buffer)
 │   ├── bench.c, windowemu.c     # --bench report; --bench-window stand-in
+│   ├── shotcheck.c              # hidden runs: GPU slots, what fails a --shot
 │   ├── settings.c, settingspanel.c   # graphics settings + file; F2 panel
 │   ├── ui.c, font_*.h           # editor UI: embedded fonts, type scale, colour tokens, text / panel / key-hint helpers (look: ui-design.md)
 │   ├── png.c                    # PNG writer for --shot and request images (zlib level 1, ~4x faster than ExportImage)

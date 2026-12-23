@@ -273,19 +273,33 @@ static bool load_image_base(Image* outImage, bool* outOwned, const R3D_Importer*
             if (*p == '\\') *p = '/';
         }
 
-        // Prepend base directory if path is relative
+        // Prepend base directory if path is relative. This runs on the loader threads, so no
+        // raylib helper that answers from a static buffer (GetDirectoryPath): another thread
+        // clears it meanwhile, and the texture was then looked for at "/textures/..."
         if (!r3d_is_absolute_path(fullPath))
         {
-            const char* baseDir = GetDirectoryPath(importer->name);
-            // Shift the relative path to the right to make room for baseDir
-            size_t baseDirLen = strlen(baseDir);
+            const char* slash = strrchr(importer->name, '/');
+            const char* backslash = strrchr(importer->name, '\\');
+            if (!slash || (backslash && backslash > slash)) slash = backslash;
+            size_t baseDirLen = slash ? (size_t)(slash - importer->name) : 0;
             size_t pathLen = strlen(fullPath);
-            memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
-            memcpy(fullPath, baseDir, baseDirLen);
-            fullPath[baseDirLen] = '/';
+            if (slash && baseDirLen + 1 + pathLen < sizeof(fullPath))
+            {
+                memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
+                memcpy(fullPath, importer->name, baseDirLen);
+                fullPath[baseDirLen] = '/';
+            }
         }
 
-        *outImage = LoadImage(fullPath);
+        // Not LoadImage: its IsFileExtension() splits and lowers into static buffers as well
+        int dataSize = 0;
+        unsigned char* fileData = LoadFileData(fullPath, &dataSize);
+        *outImage = (Image){0};
+        if (fileData != NULL)
+        {
+            *outImage = LoadImageFromMemory(GetFileExtension(fullPath), fileData, dataSize);
+            UnloadFileData(fileData);
+        }
         *outOwned = (outImage->data != NULL);
     }
 
@@ -298,7 +312,7 @@ static bool load_image_simple(texture_slot_t* slot, const R3D_Importer* importer
     bool success = load_image_base(&slot->image, &slot->ownsImageData, importer, job->paths[0]);
     if (!success)
     {
-        R3D_TRACELOG(LOG_WARNING, "Failed to load texture: %s", job->paths[0]);
+        R3D_TRACELOG(LOG_ERROR, "Failed to load texture: %s", job->paths[0]);
     }
     return success;
 }
@@ -317,7 +331,7 @@ static bool load_image_orm(texture_slot_t* slot, const R3D_Importer* importer, c
         {
             if (!load_image_base(&sources[i], &owned[i], importer, job->paths[i]))
             {
-                R3D_TRACELOG(LOG_WARNING, "Failed to load ORM component %d: %s", i, job->paths[i]);
+                R3D_TRACELOG(LOG_ERROR, "Failed to load ORM component %d: %s", i, job->paths[i]);
             }
             if (i == ROUGHNESS_IDX && job->isShininessORM && sources[i].data)
             {
@@ -351,7 +365,7 @@ static bool load_image_orm(texture_slot_t* slot, const R3D_Importer* importer, c
     bool success = (slot->image.data != NULL);
     if (!success)
     {
-        R3D_TRACELOG(LOG_WARNING, "Failed to compose ORM texture");
+        R3D_TRACELOG(LOG_ERROR, "Failed to compose ORM texture");
     }
 
     return success;
