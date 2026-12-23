@@ -15,7 +15,7 @@ maps/<name>/
 ├── shaders/       surface shaders the map's materials use (e.g. maps/monolith/shaders/concrete.glsl)
 ├── models/        model files (+ the .bin / textures a .gltf names), each with a <file>.asset.md sidecar
 ├── textures/      textures (PNG, JPG; HDR panoramas for the sky)
-├── parts/         imported map-text files (§2.10), map text only
+├── parts/         imported map-text files (§2.10), map text only, subfolders too
 ├── gen/           the package's scripts and their data files (generators, plans); not map content
 ├── brief/         the design brief's topic files, brief/<topic>.md (§1.2)
 ├── ASSETS.md      every external file: source URL, author, licence (+ URL), date, sha256, changes
@@ -373,7 +373,7 @@ box -40 -0.5 -40 40 0 40
 
 The rules:
 
-- **The path** is in double quotes and relative to the package folder, like a model's path (not to the importing file), must end in `.map`, stay inside the package and exist. Parts can live anywhere in the package; `parts/` is the suggested folder.
+- **The path** is in double quotes and relative to the package folder, like a model's path (not to the importing file), must end in `.map`, stay inside the package and exist. Parts can live anywhere in the package; `parts/` and its subfolders are the suggested place.
 - **Each part starts with its own format line**, `monolith N`, with the same number as the main file. A part read alone says its format, and a migration (§1.3) rewrites every file of the map.
 - **A file is read once per map.** Importing it a second time, or a cycle (a file that imports itself, directly or through other parts), is an error. Parts may import other parts (nesting, at most 256 files deep).
 - **Materials are one list for the whole map,** in the order of the text with every import pasted in: a material is defined before a `use` names it, and a `material` line in any file defines that material or adds keys to it.
@@ -384,7 +384,17 @@ The rules:
 
 Splitting a map changes nothing it shows: the same lines in one file and split over parts give the same boxes, models, lights and image. Every tool knows which file a line is in: the editor writes each edit into the file that holds the line (only the files it changes are written), dumps print `line parts/lake.map:41` for a line in a part (`line 41` in the main file, as before), and request bundles list every map-text file with its own hash. The compiled form stays **one `<name>.mapb` for the whole map**, every part flattened into it, so a game loads one file as before; it counts as out of date when any of the files it was compiled from has changed (§1.4, `docs/compiled-map.md`).
 
-**The line limit:** every map-text file has at most 1 500 lines (`MONOLITH_ORGANIZE_LINES`), a rule for editing that the loader does not enforce: `build/tools/map-lines <package>` lists what is over. One group may go on in another file (`group "<name>"` again: the same group). `parts/` holds only map text; a package's scripts and their data go into `gen/`, and a script that writes map text keeps to the limit itself.
+**The line limit:** every map-text file has at most 1 500 lines (`MONOLITH_ORGANIZE_LINES`), a rule for editing that the loader does not enforce: `build/tools/map-lines <package>` lists what is over. One group may go on in another file (`group "<name>"` again: the same group). `parts/` and its subfolders hold only map text; a package's scripts and their data go into `gen/`, and a script that writes map text keeps to the limit itself.
+
+**Subfolders of `parts/`:** parts may lie in subfolders, and should when an area or a kind of part has more than a few files (balconies, interiors, grass blades, details, landmarks). Such files go into `parts/<area>/`, named after what is inside without repeating the folder's name (`parts/balconies/north-1.map`, not `parts/balconies/balconies-north-1.map`), one level deep as a rule. Where it helps, one file `parts/<area>.map` imports the folder's files in order and the main file imports only that one:
+
+```
+monolith 3                              # parts/balconies.map
+import "parts/balconies/north.map"      # relative to the package folder, as every import is
+import "parts/balconies/south.map"
+```
+
+`move-to-file "parts/balconies/north.map"` creates the folder, the file and the `import` line. Moving an existing part into a subfolder (move the file, change the path in the `import` line that names it) changes nothing the map shows: the box, scene and entity dumps stay identical but for `line` fields. A generator that writes the part, and `MAP.md`, name the new path.
 
 **Splitting a map:** the AI splits a map with the edit-script command `move-to-file` ([code/mapedit.md](code/mapedit.md), "move-to-file"), by the procedure in `.claude/skills/organize-map/SKILL.md`: one part per area of `MAP.md`, the box dump, the scene and entity dumps and every viewpoint shot proven unchanged. The request queue starts that by itself when a map-text file grows over 1 500 lines (an *organize request*, [request-queue.md](request-queue.md) §5a; `MONOLITH_ORGANIZE_LINES`, a package opts out with a `.organize-off` file). When a whole group moves, its comments move with it: the block directly above its `group` line, and the comments and blank lines inside the group, each in front of the line it sat above, and the end-of-line comments of the `group` / `use` lines that go; a move that would lose a comment is refused.
 

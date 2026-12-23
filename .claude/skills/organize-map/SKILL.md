@@ -15,7 +15,7 @@ Read first: `AGENTS.md`, `.claude/skills/map-editing/SKILL.md` (§2 "Splitting a
 - Change the map text **only with an edit script** (`select …` / `also …` lines plus `move-to-file`) run by `--apply-edits`, or, for a generated file, by running the package's own generator after changing how it writes (§5). Never hand-edit a `.map` file, and never move lines with `sed`, Python or a text editor.
 - Rename nothing, change no number, and add or remove no object. If anything would need that, stop and reply `FAILED:` (or `QUESTION`).
 - Don't commit. `request-queue finish` lands the whole split in the package's own repository as one commit. Never change code, skills or docs outside the package.
-- `parts/` holds **only map text**. Scripts and their data files (`.py`, `.c`, `.txt` plans) live in `gen/` in the package (§5).
+- `parts/` and its subfolders hold **only map text**. Scripts and their data files (`.py`, `.c`, `.txt` plans) live in `gen/` in the package (§5).
 
 ## 1. Plan the parts by area
 
@@ -24,12 +24,15 @@ Read first: `AGENTS.md`, `.claude/skills/map-editing/SKILL.md` (§2 "Splitting a
 3. **Read `MAP.md`**: *Groups and landmarks* (which areas the map has), the generators' notes (which script prints which groups, "paste over the groups …"), and *Engine verification* (extra views to check).
 4. **Make one part per area**, under `parts/`, named after the area in lowercase with hyphens (`parts/house.map`, `parts/wings.map`, `parts/roof-pavilions.map`, `parts/doors.map`, `parts/props.map`). An area is the text before `": "` in a group name (`docs/map-format.md` §2.3), or a set of groups that `MAP.md` describes together. Each file stays **at most at the limit** in lines, the file that holds the `import` lines included.
    - **A part is a contiguous run of the file's text.** The groups of one part must sit next to each other in the file, with nothing that stays behind between them. `move-to-file` puts the `import` line where the first moved line was, so a run moves as one block and the order of objects and materials in the map stays the same. When an area's groups are spread over the file, make two parts (`parts/house.map` and `parts/house-2.map`, or names by sub-area), never one part from two places.
+   - **More than a few files of one area or kind go into a subfolder**, `parts/<area>/` (balconies, interiors, grass blades, details, landmarks; subfolders work and the developer asks for them). Name each file after what is inside, without repeating the folder's name (`parts/balconies/north-1.map`, not `parts/balconies/balconies-north-1.map`), one level deep as a rule. `move-to-file` makes the folder.
+   - **An area file, where it helps:** `parts/<area>.map` imports the folder's files in order and the main file imports only that one. To make it, move the whole run to `parts/<area>.map` first, then move every sub-run from there into `parts/<area>/`, the last one first (`select line parts/<area>.map:<a>-<b>`); the `import` lines stay where the lines were, so the order is kept.
+   - **Moving an existing part into a subfolder** is no `move-to-file` (it would leave the old file behind with an import): move the file as it is (`mkdir -p`, `mv`) and change the path in the one `import` line that names it (import paths are package-relative, so nothing inside the file changes). This is the one hand edit of a `.map` allowed here. Prove it like a split (§4), and name the new path in its generator, `MAP.md` and `brief/`.
    - **Keep in the main file** the format line, `material` lines, `env`, `fogzone`, `spawn`, `viewpoint`, `variation` and `in …` lines, `paint` lines, notes and the `import` lines. `move-to-file` never moves any of them (it moves only object lines), so they stay on their own.
    - Lines outside every group (before the first `group` line) stay in the main file.
    - **A group whose block holds `note` lines stays in the main file**, together with the groups around it that the run would have to cross. `move-to-file` moves no notes, so they would stay behind and fall into the group above them: the scene dump shows it. Say in `result.md` which groups stayed for that reason.
 5. **A group over the limit** is split over several files that together stay **one group**: every file says `group "<name>"` with the same name, the id and pivot stay on the first statement, and the order of the lines stays. (`move-to-file` writes those statements.)
-   - **By sub-area first:** its floors, rooms, sides or quarters, recognisable from its comment headings, `MAP.md`, `brief/` or a generator's sections. Files: `parts/<area>-<sub-area>.map`.
-   - **Where there are none** (grass, balconies, windows of a whole district), numbered runs of lines in file order: `parts/<area>-2.map`, `-3.map`, … Leave some room below the limit (about 1 400 lines a run): the part also gets the format line and `group` / `use` lines.
+   - **By sub-area first:** its floors, rooms, sides or quarters, recognisable from its comment headings, `MAP.md`, `brief/` or a generator's sections. Files: `parts/<area>-<sub-area>.map`, or `parts/<area>/<sub-area>.map` when there are more than a few (item 4).
+   - **Where there are none** (grass, balconies, windows of a whole district), numbered runs of lines in file order: `parts/<area>-2.map`, `-3.map`, … (more than a few: `parts/<area>/<what>-1.map`, `-2.map`, …). Leave some room below the limit (about 1 400 lines a run): the part also gets the format line and `group` / `use` lines.
    - Each part is one contiguous run of lines, selected with `select line <file>:<a>-<b>` (every object on lines a to b) and moved with `move-to-file "<part>.map" with-comments`, which takes the headings above moved lines along.
    - **The first run stays where it is**, with the `group` line, its comments, id and pivot. Move the others **from the last run to the second**, so that the line numbers of the runs still to move stay valid. A `note` line stays in the source file, in the same group.
    - Never rename or renumber a group to split it.
@@ -88,12 +91,12 @@ Comments above a `note` or another line that stays, and comments in a group that
 5. **No comment lost:** the comment texts (from a `#` outside double quotes to the end of the line, full-line and end-of-line) of all files after the split equal those of the file before it, as a multiset. `move-to-file` refuses a move that loses one, but check anyway: the dumps can't see comments.
 6. **The map hash of each new file** (the FNV-1a command in the map-editing skill §3, step 1), written into `result.md` with its path.
 
-A difference anywhere means the split is wrong: put the real package back (`git -C <package> checkout -- .` and `gio trash` for the new `parts/` files you made; nothing else was changed), and reply `FAILED:` with the first difference.
+A difference anywhere means the split is wrong: put the real package back (`git -C <package> checkout -- .` and `gio trash` for the new `parts/` files and subfolders you made, a moved part back at its old path; nothing else was changed), and reply `FAILED:` with the first difference.
 
 ## 5. Generated files, `gen/`, `MAP.md`
 
 **Generated files.** A file a script writes must be split **by the script**, or its next run undoes the split. So change the generator (only how it lays out its output, never what it generates):
-- it writes at most the limit per file itself: `<name>-1.map`, `<name>-2.map` …, each with the format line, its `group` and `use` lines (the same group name; id and pivot on the first only), and the `import` lines in the file it wrote before (or the one that imports it);
+- it writes at most the limit per file itself: `<name>-1.map`, `<name>-2.map` …, each with the format line, its `group` and `use` lines (the same group name; id and pivot on the first only; more than a few go into `parts/<area>/`, item 4 of §1, a folder the script makes itself), and the `import` lines in the file it wrote before (or the one that imports it);
 - files left over from a longer earlier run go to the trash (`gio trash`), and their `import` lines with them;
 - then run it on the copy and pass every check of §4, and run it a **second time**: the files must be byte-identical (`git -C <package> diff --stat` unchanged; `cmp` against a saved copy).
 
