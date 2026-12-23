@@ -17,6 +17,20 @@ static const char *MAP_MD =
     "Read this file first on every request for this map. It decides how new content looks and\n"
     "how it is built. A first request on an empty map writes this brief before building anything.\n"
     "\n"
+    "Keep it short (at most 400 lines or 40 KB), as every request reads all of it: style, rules,\n"
+    "coordinates and the index of topic files below. The details live in brief/<topic>.md.\n"
+    "\n"
+    "## Topic files\n"
+    "\n"
+    "| File | Read it for |\n"
+    "|---|---|\n"
+    "| (none yet: brief/<topic>.md) | (which work needs it) |\n"
+    "\n"
+    "## Coordinates\n"
+    "\n"
+    "(Which way is north, the extent of the map, the origin, the heights of the ground and of the\n"
+    "main levels.)\n"
+    "\n"
     "## Style and mood\n"
     "\n"
     "(What kind of place is this? Era, culture, genre, the feeling it should give.)\n"
@@ -47,6 +61,9 @@ static const char *MAP_MD =
     "- How downloaded models are restyled (material overrides in the map file).\n"
     "- Polygon budget (project default: <= 50k triangles per model) and texture size limit\n"
     "  (project default: <= 2K).\n"
+    "- A map-text file (%s.map and every file it imports) has at most 1500 lines: split what grows\n"
+    "  longer into parts/. parts/ holds only map text; scripts and their data files go into gen/, and\n"
+    "  a script that writes map text keeps to the limit itself.\n"
     "\n"
     "## Groups and landmarks\n"
     "\n"
@@ -63,11 +80,11 @@ static const char *ASSETS_MD =
     "| File | Source URL | Author | Licence (+ URL) | Downloaded | sha256 of the original | Changes |\n"
     "|---|---|---|---|---|---|---|\n";
 
-static bool WriteText(const char *path, const char *fmt, const char *a, const char *b)
+static bool WriteText(const char *path, const char *fmt, const char *a, const char *b, const char *c)
 {
     FILE *f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "monolith: cannot write %s\n", path); return false; }
-    fprintf(f, fmt, a, b);
+    fprintf(f, fmt, a, b, c);
     return fclose(f) == 0;
 }
 
@@ -240,8 +257,8 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
         return false;
     }
     char *path = NULL, *mapFile = NULL;
-    static const char *const SUBDIRS[] = { "", "/shaders", "/models", "/textures" };
-    for (int i = 0; i < 4; i++) {
+    static const char *const SUBDIRS[] = { "", "/shaders", "/models", "/textures", "/gen", "/brief" };
+    for (int i = 0; i < 6; i++) {
         free(path);
         path = Join(dir, SUBDIRS[i]);
         if (!path || MakeDirectory(path) != 0 || !DirectoryExists(path)) {
@@ -285,15 +302,15 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
     free(path);
 
     path = Join(dir, "/MAP.md");
-    ok = path && WriteText(path, MAP_MD, name, name);
+    ok = path && WriteText(path, MAP_MD, name, name, name);
     free(path);
     if (!ok) return false;
     path = Join(dir, "/ASSETS.md");
-    ok = path && WriteText(path, ASSETS_MD, name, "");
+    ok = path && WriteText(path, ASSETS_MD, name, "", "");
     free(path);
     if (!ok) return false;
     path = Join(dir, "/.gitignore");
-    ok = path && WriteText(path, "%s%s", GITIGNORE, "");
+    ok = path && WriteText(path, "%s%s%s", GITIGNORE, "", "");
     free(path);
     if (!ok) return false;
 
@@ -307,7 +324,7 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
     static const char *const REPO[] = { "a git repository with its first commit", "not a git repository",
                                         "a git repository, nothing committed yet" };
     unsigned char git = NewMapGit(dir, name);
-    printf("monolith: created %s/ (%s.map, MAP.md, ASSETS.md, .gitignore, shaders/, models/, textures/; %s)\n", dir,
+    printf("monolith: created %s/ (%s.map, MAP.md, ASSETS.md, .gitignore, shaders/, models/, textures/, gen/, brief/; %s)\n", dir,
            name, REPO[git]);
     return true;
 }

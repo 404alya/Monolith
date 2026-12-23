@@ -4544,16 +4544,50 @@ history:
             free(l8);
             free(o8);
         }
-        // a file over the limit holding one group: none
-        char *S = OrganizePackage("org_one_group", 2000, 1, 0, 0);
+        // a file over the limit holding one group counts too: one bundle, naming every file over the limit and
+        // no other
+        char *S = OrganizePackage("org_one_group", 2000, 1, 100, 1);
         FinishedBundle("2026-01-01_000009_org-x9", S, "done");
-        OrganizeExpect("2026-01-01_000009_org-x9", "organize: not needed (no file over 1500 lines)",
-                       "size org_one_group.map lines=2000 groups=1 over=no\n", 2, "2000 lines in a single group");
+        {
+            char *o9 = QueueOut("organize", "2026-01-01_000009_org-x9", NULL);
+            char *l9 = LastLineWith(o9, "organize: ");
+            char id9[256] = "";
+            sscanf(l9, "organize: %255s", id9);
+            const char *md9 = nob_temp_sprintf("%s/%s/request.md", gR, id9);
+            if (strstr(o9, "size org_one_group.map lines=2000 groups=1 over=yes\nsize parts/part.map lines=100 groups=1 over=no\n") &&
+                strstr(l9, "_organize-org_one_group ") && CountOrganize() == 3 &&
+                FileHas(md9, Contains, "org_one_group.map  lines=2000 groups=1") && !FileHas(md9, Contains, "parts/part.map"))
+                Ok("2000 lines in a single group: \"%s\", request.md names the file over the limit only", l9);
+            else Bad("a single group over the limit: \"%s\", %d organize bundle(s), see %s", l9, CountOrganize(), md9);
+            free(l9);
+            free(o9);
+        }
+        // map-lines, the check a request session runs: the files over the limit, exit 1; the limit raised: exit 0
+        {
+            Nob_Cmd cmd = {0};
+            Nob_String_Builder out = {0};
+            nob_cmd_append(&cmd, ToolProgram("map-lines"), S);
+            int over = ToolCapture(&cmd, &out, (ToolIo){.errToOut = true});
+            nob_sb_append_null(&out);
+            SavedEnv big = SetEnvFor("MONOLITH_ORGANIZE_LINES", "5000");
+            Nob_String_Builder out2 = {0};
+            nob_cmd_append(&cmd, ToolProgram("map-lines"), S);
+            int under = ToolCapture(&cmd, &out2, (ToolIo){.errToOut = true});
+            nob_sb_append_null(&out2);
+            RestoreEnv(big);
+            if (over == 1 && strstr(out.items, "over org_one_group.map lines=2000 groups=1\n") && !strstr(out.items, "parts/part.map") &&
+                under == 0 && strstr(out2.items, "ok, no file over 5000 lines (2 files)"))
+                Ok("map-lines: the file over the limit, exit 1; a higher limit: exit 0");
+            else Bad("map-lines: exit %d \"%s\", at 5000 lines exit %d \"%s\"", over, out.items, under, out2.items);
+            nob_cmd_free(cmd);
+            nob_sb_free(out);
+            nob_sb_free(out2);
+        }
         // the package's opt-out file: none
         char *F = OrganizePackage("org_off", 1600, 2, 0, 0);
         AppendLine(nob_temp_sprintf("%s/.organize-off", F), "test: this package is never organized");
         FinishedBundle("2026-01-01_000010_org-x10", F, "done");
-        OrganizeExpect("2026-01-01_000010_org-x10", nob_temp_sprintf("organize: not needed (%s/.organize-off)", F + rootLen), NULL, 2,
+        OrganizeExpect("2026-01-01_000010_org-x10", nob_temp_sprintf("organize: not needed (%s/.organize-off)", F + rootLen), NULL, 3,
                        ".organize-off in the package");
         free(F);
         free(S);

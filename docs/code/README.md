@@ -46,6 +46,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [leakcheck.md](leakcheck.md) | `tools/leakcheck.c`: the leak check: what it runs, how leaks are classified |
 | [tool.md](tool.md) | `tools/tool.h`: what every tool shares |
 | [request-queue.md](request-queue.md) | `tools/request-queue.c`: the request queue on disk |
+| [request-queue.md §5a](../request-queue.md#5a-organize-requests-map-files-that-grow-too-large) | `tools/map-lines.c`, `tools/mapsize.h`: the line limit of map-text files |
 | [request-runner.md](request-runner.md) | `tools/request-runner.c`: runs the queue for every AI program but Claude Code |
 | [agent-run.md](agent-run.md) | `tools/agent-run.c`: helper agents for OpenCode and Codex sessions: start, wait, resume, stop; and its test `tools/test-agent-run.c` |
 | [agentproc.md](agentproc.md) | `tools/agentproc.h`: one session of an AI program: start, read, resume, stop |

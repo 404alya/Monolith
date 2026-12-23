@@ -41,3 +41,4 @@
 10807522929558278216 - bug: --reload-test shot changes when the machine is loaded hysteria --view 1 --reload-test: 36716 px differ in 1 of 2 parallel runs at 3ae2a5b; alone always equal
 9751637041892785119 - bug: liminal_voxel shots differ between runs of one build views 2, 12, 15, 40, 43 differ by up to ~50 px between two --shot runs (2026-12-21)
 14026818955668129015 - bug: shader TIME is wall clock: animated maps vary per shot R3D sets TIME = GetTime() (r3d_draw.c:1235); water.glsl, tvglitch.glsl views differ run to run. A fixed shot clock?
+5396969656189081958 - Bundles grow with file count src/launcher.c lists every map-text file in request.md (~230 B a file); list near ones only

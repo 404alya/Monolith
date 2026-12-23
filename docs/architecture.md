@@ -67,6 +67,7 @@ monolith/
 ├── tools/                       # fetch_asset.py, normalize_model.py, record_asset.py (models and licences);
 │                                #   embed_font.py (resources/fonts -> src/font_outfit.h, src/font_pixelify.h);
 │                                #   leakcheck.c + lsan.supp + lsan_report.py (build and run); request-queue.c (the coordinator's queue);
+│                                #   map-lines.c + mapsize.h (the line limit of map-text files);
 │                                #   profile.c (CPU profiles with perf of ./build.sh profile, which builds it: build/linux-profile/profile);
 │                                #   stub-terminal.c, stub-coordinator.c, test-coordinator.c (launcher tests);
 │                                #   bench-export-ab.c (A/B bench pairs of two exports, through the harness's bench mode);
@@ -351,6 +352,7 @@ The repo's small programs are C11 on the vendored nob.h, one file each, like the
 | `tools/todo.sh`, `tools/ai-todo.sh` | `tools/todo.c`, `tools/ai-todo.c` | `build/tools/todo`, `build/tools/ai-todo` | the developer; `task-tracker` |
 | `tools/stub-terminal.sh` | `tools/stub-terminal.c` | `build/tools/stub-terminal` | `MONOLITH_TERMINAL` in launcher tests; `test-coordinator`; the leak check |
 | `tools/request-queue.sh` | `tools/request-queue.c` | `build/tools/request-queue` | the coordinator session (`coordinator` skill), `src/launcher.c`'s start prompt, `stub-coordinator` |
+| — | `tools/map-lines.c` (with `tools/mapsize.h`) | `build/tools/map-lines` | request sessions (`map-request`, `map-editing`, `organize-map`), `test-coordinator` |
 | `tools/stub-coordinator.sh` | `tools/stub-coordinator.c` | `build/tools/stub-coordinator` | `MONOLITH_CLAUDE` in `test-coordinator` |
 | (new) | `tools/stub-classifier.c` | `build/tools/stub-classifier` | `MONOLITH_CLASSIFIER` in launcher tests and the leak check |
 | `tools/test-coordinator.sh` | `tools/test-coordinator.c` | `build/tools/test-coordinator` | `engine-code`, `large-engine-work`, `CONTRIBUTING.md` |
