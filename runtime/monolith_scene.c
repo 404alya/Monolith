@@ -238,6 +238,9 @@ typedef struct {
     bool skyLightEnabled, skyLightRegionSet;
     float skyLightVoxel, skyLightFloor, skyLightFull;
     BoundingBox skyLightRegion;
+    // `rain.*`: strength of the falling rain (0..1), its lean from the vertical (degrees), the way the
+    // drops drift (degrees, as a yaw) and how wet open surfaces are (0..1). All 0: no rain
+    float rainStrength, rainSlant, rainHeading, rainWetness;
     float lightFill;                    // `light.fill`: the dim fill of clipped spot and point lights on what
                                         // they don't hit directly (R3D patch 55); 0 = none
 } EnvDef;
@@ -263,6 +266,7 @@ typedef struct {
     const char *rel;                    // the materials' shader path (not owned)
     R3D_SurfaceShader *shader;          // never drawn with: aliases copy its default uniform values
     bool scanned, needsCube, cutout;    // ScanShader of its source (unreadable: both true)
+    bool rain;                          // it declares u_ms_rain (region "Rain")
     R3D_SurfaceShader *paint;           // its paint version (PaintShaderSource), NULL = not compiled
     bool paintTried;                    //   a compile was tried (paint NULL then: it failed)
 } ShaderFile;
@@ -985,6 +989,17 @@ struct MS_Private {
     unsigned int aoVersion;                     // scene version the occlusion volume was baked for, 0 = none
     unsigned int skyVersion;                    // scene version the sky-visibility volume was baked for, 0 = none
     bool skyLoaded;                             //   R3D holds one (R3D_ClearSkyVisibility to drop it)
+    // Rain (region "Rain"): the screen shader, the cover texture and what it was baked for
+    R3D_ScreenShader *rainShader;
+    Texture2D rainCover;
+    Vector4 rainMap;                            // the cover's corner (sheared x, z) and cells along x, z
+    float rainCell;
+    unsigned int rainVersion;                   // scene version the cover was baked for, 0 = none
+    bool rainBaked, rainFailed;                 // the cover is there; the shader didn't load
+    bool rainArmed;                             // the pass is in R3D's chain
+    bool rainWater;                             // water shaders were given a strength above 0
+    double rainTime;                            // MS_SetRainTime, when rainTimeSet
+    bool rainTimeSet;
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
     unsigned int frameVersion;                  // scene version MS_PushLights last saw
@@ -1008,6 +1023,10 @@ static void RtFree(struct MS_Private *p);
 static bool RtHasEntry(const SceneData *d, int material, int own);
 static bool ShaderAliasOf(SceneData *d, int i, R3D_SurfaceShader **out);
 static inline R3D_SurfaceShader *MatDrawShader(const SceneData *d, int m);
+
+// Rain (region "Rain"), used by the drawing and MS_Unload
+static void RainApply(MS_Scene *s);
+static void RainFree(MS_Scene *s);
 
 // The movable units (region "Movable units"), used by the load and the caches before it
 #ifdef MS_PATCHED_R3D
@@ -1542,6 +1561,10 @@ static const KeyDef DEF_KEYS[] = {
     KD("skyLight.full", T_F, skyLightFull),
     KD("skyLight.region", T_BOX, skyLightRegion),
     KD("light.fill", T_F, lightFill),
+    KD("rain.strength", T_F, rainStrength),
+    KD("rain.slant", T_F, rainSlant),
+    KD("rain.heading", T_F, rainHeading),
+    KD("rain.wetness", T_F, rainWetness),
 };
 
 // R3D_ProceduralSky fields, as sky.<name> and ambientSky.<name>
@@ -1801,6 +1824,8 @@ static const EnvRange ENV_RANGES[] = {
     { "paint.grid", 0, 1024, false },
     { "skyLight.voxel", 0.25f, 2, false }, { "skyLight.floor", 0, 1, false }, { "skyLight.full", 0, 1, true },
     { "light.fill", 0, 1, false },
+    { "rain.strength", 0, 1, false }, { "rain.slant", 0, 30, false }, { "rain.heading", -360, 360, false },
+    { "rain.wetness", 0, 1, false },
 };
 
 #ifdef MONOLITH_EDITOR
@@ -9098,6 +9123,7 @@ static void CmPutEnvironment(CmWriter *W, const EnvDef *e)
             (strcmp(k, "fogCache.region") == 0 && !e->fogRegionSet) ||
             (strcmp(k, "skyLight.region") == 0 && !e->skyLightRegionSet) ||
             (strcmp(k, "light.fill") == 0 && !(e->lightFill > 0.0f)) ||
+            (strncmp(k, "rain.", 5) == 0 && *(const float *)((const char *)e + DEF_KEYS[i].off) == 0.0f) ||
             (DEF_KEYS[i].type == T_PATH && !((const char *)e + DEF_KEYS[i].off)[0]))
             continue;       // optional and not set by the map (the reader keeps the built-in value)
         CmPutEnv(W, k, DEF_KEYS[i].type, (const char *)e + DEF_KEYS[i].off);
@@ -12994,6 +13020,7 @@ static ShaderFile *ShaderFileOf(SceneData *d, const char *rel, int file, int lin
     f->scanned = src != NULL;
     if (src) ScanShader(src, &f->needsCube, &f->cutout);
     else f->needsCube = f->cutout = true;
+    f->rain = src && strstr(src, "uniform vec2 u_ms_rain;") != NULL;
     UnloadFileText(src);
     return f;
 }
@@ -15219,11 +15246,11 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f };
+                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f, .rainDetail = 3 };
 #else
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f };
+                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f, .rainDetail = 3 };
 #endif
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
@@ -15303,6 +15330,7 @@ void MS_Unload(MS_Scene *s)
         if (p->gpu && p->fogCacheVersion) R3D_ClearFogSunVisibility();
 #endif
         if (p->gpu) {
+            RainFree(s);
 #ifdef MS_PATCHED_R3D
             if (p->aoVersion) R3D_ClearWorldOcclusion();
             if (p->skyLoaded) R3D_ClearSkyVisibility();
@@ -19484,6 +19512,420 @@ void MS_PaintUnwrapFree(MS_PaintUnwrap *u)
 
 
 // ======================================================================================
+// #region Rain (env rain.*): the cover height map and the screen pass (monolith's docs/map-format.md)
+// ======================================================================================
+// A map with rain.strength or rain.wetness above 0 gets one screen shader in R3D's SCENE stage
+// (falling streaks, wet surfaces, rings, splashes, drips) and one texture: per cell, the top of the
+// highest thing on it, in coordinates sheared along the rain (q = xz + shear x y is the same for every
+// point of one drop's path), so "is this point rained on" is one lookup: y >= top. A map without rain
+// has neither, and is drawn as if this region didn't exist.
+
+#define RAIN_CELL       0.25f       // m; larger when the map is wider than RAIN_CELLS_MAX cells
+#define RAIN_CELLS_MAX  4096
+#define RAIN_MARGIN     2.0f        // m around the content bounds
+#define RAIN_NONE       (-1000.0f)  // a cell with nothing on it
+
+// The pass. Positions on surfaces are snapped to 1/16 m, so wet edges, puddles and rings keep the texel
+// look. Coordinates "q" are sheared (above); in them every drop falls straight down.
+static const char RAIN_SHADER[] =
+    "uniform sampler2D u_cover;\n"
+    "uniform vec4 u_a;\n"       // time (s), strength, wetness, detail (1..3)
+    "uniform vec4 u_b;\n"       // shear x, shear z, -, cell (m)
+    "uniform vec4 u_map;\n"     // q of the first cell's corner, cells along x, along z
+    "uniform vec4 u_col;\n"     // the rain's colour (linear)
+    "uniform vec4 u_mist;\n"    // the distance fog's colour (linear), its mode
+    "uniform vec4 u_fogp;\n"    // fog start, end, density
+    "float Hash(vec2 p) {\n"
+    "    vec3 q = fract(vec3(p.xyx) * 0.1031);\n"
+    "    q += dot(q, q.yzx + 33.33);\n"
+    "    return fract((q.x + q.y) * q.z);\n"
+    "}\n"
+    "float Noise(vec2 p) {\n"
+    "    vec2 i = floor(p);\n"
+    "    vec2 f = fract(p);\n"
+    "    f = f * f * (3.0 - 2.0 * f);\n"
+    "    return mix(mix(Hash(i), Hash(i + vec2(1.0, 0.0)), f.x), mix(Hash(i + vec2(0.0, 1.0)), Hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+    "}\n"
+    // The top of what stands on q's cell
+    "float Top(vec2 q) {\n"
+    "    ivec2 c = ivec2(floor((q - u_map.xy) / u_b.w));\n"
+    "    if (c.x < 0 || c.y < 0 || c.x >= int(u_map.z) || c.y >= int(u_map.w)) return -1000.0;\n"
+    "    return texelFetch(u_cover, c, 0).r;\n"
+    "}\n"
+    // 0..1: how much of the four cells around q is open at height y (the soft dry edge)
+    "float OpenSoft(vec2 q, float y) {\n"
+    "    vec2 g = (q - u_map.xy) / u_b.w - 0.5;\n"
+    "    vec2 f = fract(g);\n"
+    "    vec2 b = (floor(g) + 0.5) * u_b.w + u_map.xy;\n"
+    "    float a = step(Top(b), y + 0.3);\n"
+    "    float bx = step(Top(b + vec2(u_b.w, 0.0)), y + 0.3);\n"
+    "    float bz = step(Top(b + vec2(0.0, u_b.w)), y + 0.3);\n"
+    "    float bxz = step(Top(b + vec2(u_b.w)), y + 0.3);\n"
+    "    return mix(mix(a, bx, f.x), mix(bz, bxz, f.x), f.y);\n"
+    "}\n"
+    "float FogAt(float d) {\n"
+    "    int m = int(u_mist.w);\n"
+    "    if (m == 1) return clamp((d - u_fogp.x) / max(u_fogp.y - u_fogp.x, 0.001), 0.0, 1.0);\n"
+    "    if (m == 2) { float e = u_fogp.z * d; return 1.0 - exp2(-1.442695 * e * e); }\n"
+    "    if (m == 3) return 1.0 - exp(-u_fogp.z * d);\n"
+    "    return 0.0;\n"
+    "}\n"
+    // Falling drops of one distance band: a grid of vertical columns in q space, walked along the view
+    // ray; each cell holds one column of drops. Returns the coverage (0..1) they add.
+    "float Band(vec3 o, vec3 r, float len, float depth, float near, float far, float cell, float period,\n"
+    "           float dash, float width, float seed, bool drips) {\n"
+    "    float ta = near / len;\n"
+    "    float tb = min(far / len, depth);\n"
+    "    float rr = dot(r.xz, r.xz);\n"
+    "    if (tb <= ta || rr < 1e-6) return 0.0;\n"
+    "    vec2 p = (o.xz + r.xz * ta) / cell;\n"
+    "    vec2 c = floor(p);\n"
+    "    vec2 s = vec2(r.x < 0.0 ? -1.0 : 1.0, r.z < 0.0 ? -1.0 : 1.0);\n"
+    "    vec2 inv = cell / max(abs(r.xz), vec2(1e-6));\n"
+    "    vec2 next = ta + (s * (c - p) + 0.5 * s + 0.5) * inv;\n"
+    "    float clear = 1.0;\n"
+    "    float last = ta;\n"
+    "    for (int i = 0; i < 12; i++) {\n"
+    "        float h = Hash(c + seed);\n"
+    "        vec2 at = (c + 0.2 + 0.6 * vec2(h, Hash(c + seed + 17.3))) * cell;\n"
+    "        float t = dot(at - o.xz, r.xz) / rr;\n"
+    "        if (t > ta && t < tb) {\n"
+    "            float px = t * len * 2.0 / (MATRIX_PROJECTION[1][1] * RESOLUTION.y);\n"
+    "            float d = length(o.xz + r.xz * t - at);\n"
+    "            float line = clamp(1.0 - d / max(width, px), 0.0, 1.0) * clamp(1.5 * width / px, 0.2, 1.0);\n"
+    "            if (line > 0.0) {\n"
+    "                float y = o.y + r.y * t;\n"
+    "                float f = fract((y + u_a.x * (6.0 + h) ) / period + h * 7.0) * period / dash;\n"
+    "                float top = Top(at);\n"
+    "                if (f < 1.0 && y > top - 0.05) clear *= 1.0 - line * sin(f * 3.14159);\n"
+    "                if (drips && h < 0.8 && y > top - 0.05 && y < 40.0) {\n"
+    "                    float e = max(max(Top(at + vec2(0.6, 0.0)), Top(at - vec2(0.6, 0.0))),\n"
+    "                                  max(Top(at + vec2(0.0, 0.6)), Top(at - vec2(0.0, 0.6))));\n"
+    "                    if (e > top + 1.5 && y < e && e - y < 8.0) {\n"
+    "                        float g = fract((y + u_a.x * 5.0) / 1.1 + h * 13.0) * 8.0;\n"
+    "                        if (g < 1.0) clear *= 1.0 - min(3.0 * line, 1.0) * sin(g * 3.14159);\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n"
+    "        float e = min(next.x, next.y);\n"
+    "        if (e > tb || e < last) break;\n"
+    "        last = e;\n"
+    "        if (next.x < next.y) { c.x += s.x; next.x += inv.x; }\n"
+    "        else { c.y += s.y; next.y += inv.y; }\n"
+    "    }\n"
+    "    return 1.0 - clear;\n"
+    "}\n"
+    // Rings of single drops on a plane: a grid of cells, one drop at a time each
+    "float Rings(vec2 p, float cell, float rate, float radius, float width) {\n"
+    "    vec2 c = floor(p / cell);\n"
+    "    float h = Hash(c + 3.7);\n"
+    "    float n = u_a.x * rate + h;\n"
+    "    float f = fract(n);\n"
+    "    vec2 at = (c + 0.25 + 0.5 * vec2(Hash(c + floor(n) * 0.37), Hash(c - floor(n) * 0.53))) * cell;\n"
+    "    float d = abs(length(p - at) - radius * f);\n"
+    "    return clamp(1.0 - d / width, 0.0, 1.0) * (1.0 - f) * (1.0 - f);\n"
+    "}\n"
+    "void fragment() {\n"
+    "    vec4 col = FetchColor(PIXCOORD);\n"
+    "    float depth = FetchDepth(PIXCOORD);\n"
+    "    vec3 vray = V_GetViewPosition(TEXCOORD, 1.0);\n"
+    "    vec3 ray = mat3(MATRIX_INV_VIEW) * vray;\n"
+    "    vec3 eye = CAMERA_POSITION;\n"
+    "    float len = length(ray);\n"
+    "    bool sky = depth > FAR_PLANE * 0.99;\n"
+    "    vec3 o = vec3(eye.x + u_b.x * eye.y, eye.y, eye.z + u_b.y * eye.y);\n"
+    "    vec3 r = vec3(ray.x + u_b.x * ray.y, ray.y, ray.z + u_b.y * ray.y);\n"
+    "    int detail = int(u_a.w);\n"
+    "    vec3 c = col.rgb;\n"
+    "    if (!sky) {\n"
+    "        vec3 P = eye + ray * depth;\n"
+    "        vec3 N = normalize(mat3(MATRIX_INV_VIEW) * FetchNormal(PIXCOORD));\n"
+    "        float dist = depth * len;\n"
+    "        vec3 S = (floor((P - N * 0.02) * 16.0) + 0.5) / 16.0;\n"
+    "        S = mix(S, P, step(0.9, abs(N)));\n"
+    "        float up = smoothstep(0.5, 0.9, N.y);\n"
+    "        float side = 1.0 - smoothstep(0.2, 0.5, abs(N.y));\n"
+    "        vec3 T = S + N * mix(0.3, 0.02, up);\n"
+    "        float open = OpenSoft(vec2(T.x + u_b.x * T.y, T.z + u_b.y * T.y), S.y);\n"
+    "        float wet = u_a.z * open;\n"
+    "        if (wet > 0.001) {\n"
+    "            float fog = FogAt(dist);\n"
+    "            vec3 haze = u_mist.rgb * fog;\n"
+    "            vec3 surf = max(c - haze, 0.0);\n"
+    // (blood and other strong red: less darkening, no pale sheen over it)
+    "            float red = smoothstep(0.35, 0.65, (surf.r - max(surf.g, surf.b)) / max(surf.r, 0.001));\n"
+    "            vec3 V = -ray / len;\n"
+    "            float fres = pow(1.0 - clamp(dot(normalize(mix(N, vec3(0.0, 1.0, 0.0), up)), V), 0.0, 1.0), 4.0);\n"
+    "            float puddle = 0.0;\n"
+    "            if (N.y > 0.98) puddle = smoothstep(0.58, 0.64, Noise(S.xz * 0.22) * 0.7 + Noise(S.xz * 0.9 + 31.0) * 0.3);\n"
+    "            float streak = 0.0;\n"
+    "            if (side > 0.0) {\n"
+    "                float u = floor((S.x * abs(N.z) + S.z * abs(N.x)) * 8.0);\n"
+    "                streak = smoothstep(0.55, 0.85, Noise(vec2(u * 0.37, S.y * 0.18 + Hash(vec2(u, 5.0)) * 9.0))) * side;\n"
+    "            }\n"
+    "            float dark = up * (0.4 + 0.18 * puddle) + 0.07 * side + 0.2 * streak;\n"
+    "            vec3 out_ = c - surf * dark * wet * mix(1.0, 0.4, red);\n"
+    "            float sheen = up * (0.012 + fres * (0.2 + 0.22 * puddle) + 0.035 * puddle) * wet * (1.0 - red) * (1.0 - fog);\n"
+    "            out_ = mix(out_, u_col.rgb, clamp(sheen, 0.0, 0.6));\n"
+    "            if (detail >= 2 && up > 0.5 && dist < 24.0) {\n"
+    "                float fade = 1.0 - smoothstep(12.0, 24.0, dist);\n"
+    "                if (puddle > 0.5) out_ += u_col.rgb * 0.11 * Rings(P.xz, 0.45, 1.1, 0.19, 0.03) * fade * u_a.y;\n"
+    "                if (dist < 12.0) out_ = mix(out_, u_col.rgb, 0.22 * Rings(P.xz + 7.1, 0.5, 2.3, 0.05, 0.018) * (1.0 - red) * u_a.y * open * fade);\n"
+    "            }\n"
+    "            c = out_;\n"
+    "        }\n"
+    "        float far = 1.0 - exp(-max(dist - 25.0, 0.0) / 90.0);\n"
+    "        if (far > 0.0) c = mix(c, u_mist.rgb, far * 0.2 * u_a.y * OpenSoft(vec2(T.x + u_b.x * T.y, T.z + u_b.y * T.y), P.y));\n"
+    "    }\n"
+    "    if (u_a.y > 0.001) {\n"
+    "        float stop = sky ? 1e6 : depth;\n"
+    "        float a = 0.38 * Band(o, r, len, stop, 0.6, 5.0, 0.6, 1.9, 0.42, 0.0035, 0.0, detail >= 3);\n"
+    "        a += 0.3 * Band(o, r, len, stop, 5.0, 16.0, 1.6, 2.6, 0.7, 0.007, 41.0, detail >= 3);\n"
+    "        if (detail >= 2) a += 0.22 * Band(o, r, len, stop, 16.0, 45.0, 4.5, 4.0, 1.4, 0.02, 83.0, false);\n"
+    "        c = mix(c, u_col.rgb, clamp(a * u_a.y, 0.0, 0.75));\n"
+    "    }\n"
+    "    COLOR = vec4(c, col.a);\n"
+    "}\n";
+
+static bool RainOn(const SceneData *d)
+{
+    return d && (d->env.rainStrength > 0.0f || d->env.rainWetness > 0.0f);
+}
+
+bool MS_RainActive(const MS_Scene *s)
+{
+    return s->priv->gpu && RainOn(s->priv->d);
+}
+
+void MS_SetRainTime(MS_Scene *s, double seconds)
+{
+    s->priv->rainTime = seconds;
+    s->priv->rainTimeSet = seconds >= 0.0 && isfinite(seconds);
+}
+
+void MS_RainEnd(MS_Scene *s)
+{
+    if (!s->priv->rainArmed) return;
+    R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_SCENE, NULL, 0);
+    s->priv->rainArmed = false;
+}
+
+// The horizontal shift per metre of height along the rain's path: xz + shear * y is constant on it
+static Vector2 RainShear(const EnvDef *e)
+{
+    float t = tanf(e->rainSlant * DEG2RAD), h = e->rainHeading * DEG2RAD;
+    return (Vector2){ t * sinf(h), t * cosf(h) };
+}
+
+// One map cell grid being filled: top[z * nx + x]
+typedef struct {
+    float *top;
+    int nx, nz;
+    float x0, z0, cell;
+    Vector2 shear;
+} RainGrid;
+
+// The cells whose centres lie in q's rectangle [lo, hi]; a range of none has first > last
+static void RainCells(float lo, float hi, float origin, float cell, int n, int *first, int *last)
+{
+    float a = ceilf((lo - origin) / cell - 0.5f), b = floorf((hi - origin) / cell - 0.5f);
+    *first = a > 0.0f ? (a < (float)n ? (int)a : n) : 0;
+    *last = b < (float)(n - 1) ? (b >= 0.0f ? (int)b : -1) : n - 1;
+}
+
+// Raises the cells a solid covers. t NULL: the axis-aligned box. Else the turned box t (box: its
+// bounds): per cell, the highest point of the drop path through it that is inside t.
+static void RainSplat(RainGrid *G, const BoundingBox *box, const MS_TurnedBox *t)
+{
+    float k[2] = { G->shear.x, G->shear.y };
+    float lo[2] = { box->min.x, box->min.z }, hi[2] = { box->max.x, box->max.z };
+    for (int a = 0; a < 2; a++) {
+        lo[a] += fminf(k[a] * box->min.y, k[a] * box->max.y);
+        hi[a] += fmaxf(k[a] * box->min.y, k[a] * box->max.y);
+    }
+    int x0, x1, z0, z1;
+    RainCells(lo[0], hi[0], G->x0, G->cell, G->nx, &x0, &x1);
+    RainCells(lo[1], hi[1], G->z0, G->cell, G->nz, &z0, &z1);
+
+    for (int z = z0; z <= z1; z++)
+        for (int x = x0; x <= x1; x++) {
+            float *top = &G->top[(size_t)z * G->nx + x];
+            float y = box->max.y;
+            if (y <= *top) continue;
+            if (t) {
+                // the path (u - kx y, y, v - kz y): clipped against the box's three slabs
+                Vector3 o = { G->x0 + ((float)x + 0.5f) * G->cell, 0.0f, G->z0 + ((float)z + 0.5f) * G->cell };
+                Vector3 dir = { -k[0], 1.0f, -k[1] };
+                Vector3 rel = Vector3Subtract(o, t->center);
+                const float half[3] = { t->size.x * 0.5f, t->size.y * 0.5f, t->size.z * 0.5f };
+                float in = -INFINITY, out = INFINITY;
+                for (int a = 0; a < 3; a++) {
+                    float p = Vector3DotProduct(rel, t->axis[a]), v = Vector3DotProduct(dir, t->axis[a]);
+                    if (fabsf(v) < 1e-6f) {
+                        if (fabsf(p) > half[a]) out = -INFINITY;
+                        continue;
+                    }
+                    float ta = (-half[a] - p) / v, tb = (half[a] - p) / v;
+                    in = fmaxf(in, fminf(ta, tb));
+                    out = fminf(out, fmaxf(ta, tb));
+                }
+                if (!(out >= in) || out <= *top) continue;
+                y = out;
+            }
+            *top = y;
+        }
+}
+
+static unsigned short RainHalf(float f)
+{
+    union { float f; unsigned int u; } v = { f };
+    unsigned int sign = (v.u >> 16) & 0x8000u, m = v.u & 0x7FFFFFu;
+    int e = (int)((v.u >> 23) & 0xFFu) - 127 + 15;
+    if (e <= 0) return (unsigned short)sign;
+    if (e >= 31) return (unsigned short)(sign | 0x7BFFu);
+    return (unsigned short)(sign | (unsigned int)(e << 10) | (m >> 13));
+}
+
+// The cover texture of the scene as it is now (boxes, turned boxes and shapes; not models, movable
+// units or what a variation leaves out). False when out of memory (logged).
+static bool BakeRainCover(MS_Private *p)
+{
+    const SceneData *d = p->d;
+    double t0 = GetTime();
+    // (the sky light's region is where the map is played: past it nothing covers, so the far skyline costs nothing)
+#ifdef MS_PATCHED_R3D
+    BoundingBox b = d->env.skyLightRegionSet ? d->env.skyLightRegion : ContentBounds(d);
+#else
+    BoundingBox b = d->env.skyLightRegionSet ? d->env.skyLightRegion : d->bounds;
+#endif
+    RainGrid G = { .shear = RainShear(&d->env) };
+    float margin[2] = { RAIN_MARGIN + fabsf(G.shear.x) * Clamp(b.max.y, 0.0f, 128.0f), RAIN_MARGIN + fabsf(G.shear.y) * Clamp(b.max.y, 0.0f, 128.0f) };
+    G.x0 = b.min.x - margin[0];
+    G.z0 = b.min.z - margin[1];
+    float wx = b.max.x + margin[0] - G.x0, wz = b.max.z + margin[1] - G.z0;
+    G.cell = fmaxf(RAIN_CELL, fmaxf(wx, wz) / RAIN_CELLS_MAX);
+    G.nx = (int)Clamp(ceilf(wx / G.cell), 1.0f, RAIN_CELLS_MAX);
+    G.nz = (int)Clamp(ceilf(wz / G.cell), 1.0f, RAIN_CELLS_MAX);
+
+    size_t count = (size_t)G.nx * G.nz;
+    G.top = malloc(count * sizeof(float));
+    unsigned short *half = malloc(count * sizeof(unsigned short));
+    if (!G.top || !half) {
+        free(G.top);
+        free(half);
+        TraceLog(LOG_WARNING, "monolith_scene: rain: out of memory (%d x %d cells)", G.nx, G.nz);
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) G.top[i] = RAIN_NONE;
+
+    for (int i = 0; i < d->boxCount; i++) {
+        if ((d->boxOut && d->boxOut[i]) || Gone(d->boxGone, i)) continue;
+        RainSplat(&G, &d->boxes[i], TurnedOf(d, i));
+    }
+    for (int i = 0; i < d->shapeCount; i++) {
+        int e = d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + i];
+        if (Gone(d->shapeGone, i) || (d->units && d->entityMovables[e] >= 0)) continue;
+        RainSplat(&G, &d->shapes[i].box, d->shapes[i].turned ? &d->shapeHull[i] : NULL);
+    }
+    for (size_t i = 0; i < count; i++) half[i] = RainHalf(G.top[i]);
+
+    if (p->rainCover.id) UnloadTexture(p->rainCover);
+    Image img = { .data = half, .width = G.nx, .height = G.nz, .mipmaps = 1, .format = PIXELFORMAT_UNCOMPRESSED_R16 };
+    p->rainCover = LoadTextureFromImage(img);
+    SetTextureFilter(p->rainCover, TEXTURE_FILTER_POINT);
+    p->rainMap = (Vector4){ G.x0, G.z0, (float)G.nx, (float)G.nz };
+    p->rainCell = G.cell;
+    free(G.top);
+    free(half);
+    TraceLog(LOG_INFO, "monolith_scene: rain cover %d x %d (%.1f MB, %.2f m cells) baked in %.0f ms",
+             G.nx, G.nz, 2.0 * (double)count / (1024.0 * 1024.0), G.cell, (GetTime() - t0) * 1000.0);
+    return p->rainCover.id != 0;
+}
+
+static Vector3 RainLinear(Color c)
+{
+    return (Vector3){ powf(c.r / 255.0f, 2.2f), powf(c.g / 255.0f, 2.2f), powf(c.b / 255.0f, 2.2f) };
+}
+
+// Tells the map's water shaders (they declare `uniform vec2 u_ms_rain`) the strength and the rain's time
+static void RainWater(const SceneData *d, float strength, float time)
+{
+    Vector2 v = { strength, time };
+    for (int m = 0; m < d->materialCount; m++) {
+        const char *rel = d->materials[m].shader;
+        if (!rel || !rel[0]) continue;
+        for (int i = 0; i < d->shaderFileCount; i++) {
+            const ShaderFile *f = &d->shaderFiles[i];
+            if (!f->rain || !f->rel || strcmp(f->rel, rel) != 0) continue;
+            R3D_SurfaceShader *sh = MatDrawShader(d, m);
+            if (sh) R3D_SetSurfaceShaderUniform(sh, "u_ms_rain", &v);
+            break;
+        }
+    }
+}
+
+// Before R3D_End: the cover baked when the scene changed, the pass in the chain (or out of it)
+static void RainApply(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    const SceneData *d = p->d;
+    bool on = p->gpu && RainOn(d);
+#ifdef MONOLITH_EDITOR
+    if (p->clip && p->clipOn) on = false;       // (3D snip images)
+#endif
+    if (on && !p->rainShader && !p->rainFailed) {
+        p->rainShader = R3D_LoadScreenShaderFromMemory(RAIN_SHADER);
+        p->rainFailed = p->rainShader == NULL;
+        if (p->rainFailed) TraceLog(LOG_WARNING, "monolith_scene: rain: its screen shader doesn't load (see above)");
+    }
+    if (on && p->rainVersion != s->version) {
+        p->rainBaked = BakeRainCover(p);
+        p->rainVersion = s->version;
+    }
+    if (!on || !p->rainShader || !p->rainBaked) {
+        MS_RainEnd(s);
+        if (d && !RainOn(d) && p->rainWater) { RainWater(d, 0.0f, 0.0f); p->rainWater = false; }
+        return;
+    }
+
+    const EnvDef *e = &d->env;
+    // (periodic: the shader's floats stay fine after days of play)
+    float time = (float)fmod(p->rainTimeSet ? p->rainTime : GetTime(), 3600.0);
+    Vector2 shear = RainShear(e);
+    Vector3 fog = RainLinear(e->env.fog.color);
+    Vector4 a = { time, e->rainStrength, e->rainWetness, (float)p->rs.rainDetail };
+    Vector4 b = { shear.x, shear.y, 0.0f, p->rainCell };
+    // the drops and the sheen take the sky's pale light: the fog's colour, lifted
+    Vector4 col = { fog.x * 1.25f + 0.015f, fog.y * 1.25f + 0.015f, fog.z * 1.25f + 0.015f, 1.0f };
+    Vector4 mist = { fog.x, fog.y, fog.z, (float)e->env.fog.mode };
+    Vector4 fogp = { e->env.fog.start, e->env.fog.end, e->env.fog.density, 0.0f };
+    R3D_SetScreenShaderUniform(p->rainShader, "u_a", &a);
+    R3D_SetScreenShaderUniform(p->rainShader, "u_b", &b);
+    R3D_SetScreenShaderUniform(p->rainShader, "u_map", &p->rainMap);
+    R3D_SetScreenShaderUniform(p->rainShader, "u_col", &col);
+    R3D_SetScreenShaderUniform(p->rainShader, "u_mist", &mist);
+    R3D_SetScreenShaderUniform(p->rainShader, "u_fogp", &fogp);
+    R3D_SetScreenShaderSampler(p->rainShader, "u_cover", p->rainCover);
+    R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_SCENE, &p->rainShader, 1);
+    p->rainArmed = true;
+    RainWater(d, e->rainStrength, time);
+    p->rainWater = true;
+}
+
+static void RainFree(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    MS_RainEnd(s);
+    if (p->rainShader) R3D_UnloadScreenShader(p->rainShader);
+    if (p->rainCover.id) UnloadTexture(p->rainCover);
+    p->rainShader = NULL;
+    p->rainCover = (Texture2D){ 0 };
+}
+
+// #endregion
+
+// ======================================================================================
 // #region Public API: environment and drawing
 // ======================================================================================
 
@@ -19526,6 +19968,7 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
     rs.shadowRange = rs.shadowRange > 0.0f ? Clamp(rs.shadowRange, 10.0f, 2000.0f) : 0.0f;
     rs.shadowSoftness = rs.shadowSoftness > 0.0f ? rs.shadowSoftness : 0.0f;
     rs.detailDistance = rs.detailDistance > 0.0f ? Clamp(rs.detailDistance, 0.1f, 100.0f) : 0.0f;  // (NaN: off)
+    if (rs.rainDetail < 1 || rs.rainDetail > 3) rs.rainDetail = 3;
     if ((int)rs.upscale < (int)R3D_UPSCALE_NEAREST || (int)rs.upscale > (int)R3D_UPSCALE_LANCZOS) rs.upscale = R3D_UPSCALE_BICUBIC;
     MS_RenderSettings old = p->rs;
     p->rs = rs;
@@ -19584,6 +20027,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         .exposure = 1.0f, .brightness = 1.0f, .contrast = 1.0f, .saturation = 1.0f,
         .depthPrepass = true,
         .detailDistance = 1.0f,     // (on in every preset, ultra too: the developer's choice, 2026-11-08)
+        .rainDetail = 3,
     };
     switch (level) {
     case MS_QUALITY_LOW:
@@ -19596,6 +20040,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.shadowTaps = 8;
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
+        q.rainDetail = 1;
         break;
     case MS_QUALITY_MEDIUM:
         q.ao = MS_AO_BAKED;
@@ -19606,6 +20051,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.shadowTaps = 16;
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
+        q.rainDetail = 2;
         break;
     case MS_QUALITY_HIGH:
         q.ao = MS_AO_BAKED;
@@ -19650,7 +20096,7 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
            EQ(aoVolumeIntensity) && EQ(ssaoSamples) && EQ(ssilSamples) && EQ(ssaoRadius) && EQ(ssaoIntensity) &&
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
-           EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(detailDistance);
+           EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(detailDistance) && EQ(rainDetail);
 #undef EQ
 }
 
@@ -19722,6 +20168,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.fogCacheSub = q->fogCacheSub;
     rs.depthPrepass = q->depthPrepass;
     rs.detailDistance = q->detailDistance;
+    rs.rainDetail = q->rainDetail;
     if (q->ao == MS_AO_BAKED) {
         // 0.6 matched the mean brightness of full SSAO + SSIL in views 1-3 within 1.3/255
         rs.aoVolumeVoxel = q->aoVolumeVoxel > 0.0f ? q->aoVolumeVoxel : 0.5f;
@@ -20738,6 +21185,7 @@ void MS_DrawGeometry(MS_Scene *s)
         p->stats.fogCacheBakes++;
     }
 #endif
+    RainApply(s);
 }
 
 bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
@@ -20748,6 +21196,7 @@ bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
         bool update = MS_PushLights(s, camera, aspect);
         MS_DrawGeometry(s);
     R3D_End();
+    MS_RainEnd(s);
     return update;
 }
 
@@ -20767,6 +21216,7 @@ static void UnitsStamp(MS_Scene *s)
     if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
     if (p->skyVersion && p->skyVersion == old) p->skyVersion = s->version;
+    if (p->rainVersion && p->rainVersion == old) p->rainVersion = s->version;
 #ifdef MONOLITH_EDITOR
     if (p->clip && p->clip->version == old) p->clip->version = s->version;
 #endif
@@ -24971,6 +25421,7 @@ static void WriteDefKeys(FILE *f, const EnvDef *e, const char *prefix)
         if (strcmp(k->key, "skyLight.region") == 0 && !e->skyLightRegionSet) continue;
         if (strncmp(k->key, "skyLight.", 9) == 0 && !e->skyLightEnabled) continue;   // (only a map that uses it)
         if (strcmp(k->key, "light.fill") == 0 && !(e->lightFill > 0.0f)) continue;
+        if (strncmp(k->key, "rain.", 5) == 0 && *(const float *)((const char *)e + k->off) == 0.0f) continue;
         if (strcmp(k->key, "volumetricFog.fadeNear") == 0) { if (!(e->vfogFadeNear > 0.0f)) continue; }
         else if (strncmp(k->key, "volumetricFog.fade", 18) == 0 && !(e->vfogFadeEnd > 0.0f)) continue;
         WriteKey(f, "", k->key, k->type, (const char *)e + k->off);
@@ -25008,6 +25459,9 @@ bool MS_WriteEnvironment(const MS_Scene *s, FILE *f)
     WriteDefKeys(f, e, "skyLight.");        // only when the map turns it on
     if (e->lightFill > 0.0f) fprintf(f, "# Lamps: the dim fill on what a clipped light doesn't hit directly\n");
     WriteDefKeys(f, e, "light.");           // only when the map sets it
+    if (e->rainStrength > 0.0f || e->rainWetness > 0.0f)
+        fprintf(f, "# Rain: strength of the falling rain, its lean and heading (degrees), how wet open surfaces are\n");
+    WriteDefKeys(f, e, "rain.");            // only when the map sets it
     fprintf(f, "# Quality presets: exposure factor when a preset turns bloom off (keeps the mean brightness)\n");
     WriteDefKeys(f, e, "bloom.");
     fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid, 0 none; whether materials without\n"

@@ -321,6 +321,8 @@ The panel has a preset selector, rows for display, shadows, ambient occlusion, f
 
 **The map is the source of the look.** Every setting is relative to the map: **ultra** shows exactly what the map describes, and an effect the map turns off stays off. The one exception is **Detail distance** (display rows, x1 in every preset): small objects far from the camera, whose boxes would cover a pixel or two, are not drawn (their shadows stay). x2 keeps them twice as far, x0.5 drops them earlier, off draws everything. A map can keep a material always drawn, or give it its own distance (`draw_distance`, [map-format.md](map-format.md)).
 
+**Rain detail** (display rows, 1 to 3) sets how much of a raining map's weather is drawn: 1 the two near layers of drops and the wet surfaces (preset low), 2 adds the far layer, splashes and rings (medium), 3 adds drips from edges (high and ultra). A map without rain is not affected.
+
 | Preset | What it trades |
 |---|---|
 | ultra | nothing: the map exactly (its sun cascades, 16 shadow taps) |

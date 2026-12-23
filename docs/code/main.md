@@ -253,6 +253,7 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 |---|---|
 | `--shot <file>` | render 30 frames offscreen (1600x900) in a hidden window (never mapped, so the window manager doesn't show it), save the image to `<file>` and exit. No hot reload or request polling during shots |
 | `--shot-size <w> <h>` | size of the `--shot` image (default 1600 900); request bundles pass their window size so the reproduction matches `view.png` exactly |
+| `--rain-time <t>` | the rain's time in seconds (`MS_SetRainTime`); without it `--shot` uses 0 and the window runs on the clock. While the map rains the editor doesn't reuse the last R3D image |
 | `--show-barriers` | with `--shot`: the barrier overlay in the shot (and barriers pickable); without it no shot shows barriers |
 | `--show-variations` | with `--shot`: the variation overlay (SHIFT+O; `varview.c`) in the shot, and absent objects pickable; its label and legend with `--shot-hud`. SHIFT+O in an `--input-script` toggles it. Nothing on a map without variations |
 | `--show-notes` | with `--shot`: the notes overlay in the shot (and notes clickable in edit mode); without it no shot shows notes |

@@ -97,6 +97,8 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 
 **Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
+**Rain detail** (1 to 3) trades splashes, drips and the far drops of a raining map for speed.
+
 ## The view-only build
 
 On any system but Linux (`build/win/monolith.exe`, built with `./build.sh --win`) monolith only opens a map to benchmark, look at and debug it: walking, flying, viewpoints, 1–6, L / Shift+L, F1–F6 (read-only), F12, selecting and hot reload work. Editing, painting, requests and export say "view-only build: editing and requests need the Linux editor".

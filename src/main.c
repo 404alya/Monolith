@@ -141,6 +141,7 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
     R3D_SetOutputDepth(depth);
     R3D_End();
     lastR3DEndTime = GetTime() - r3dEndStart;   // CPU side of R3D_End, for the bench report
+    MS_RainEnd(scene);      // (R3D's other renders, thumbnails and reads, have no rain)
     if (aids) VisionApply(aids, false, false);
     return update;
 }
@@ -894,6 +895,7 @@ static int Run(int argc, char **argv)
     const char *shotPath = NULL;
     int shotW = 1600, shotH = 900;  // --shot-size
     const char *offKeys = "";
+    double rainTime = -1.0;     // --rain-time; below 0: the wall clock (a --shot: 0)
     VisionInit(&vision);        // (both aids off; --flashlight / --night-vision turn them on)
     int startView = 0;
     int shadowSize = 0;         // --shadow; 0 = not given (the map's env shadow.size / sun.range)
@@ -1038,6 +1040,7 @@ static int Run(int argc, char **argv)
             i += 2;
         }
         else if (strcmp(a, "--off") == 0) { NEED(1); offKeys = argv[++i]; }
+        else if (strcmp(a, "--rain-time") == 0) { NEED(1); rainTime = atof(argv[++i]); }
         else if (strcmp(a, "--view") == 0) { NEED(1); INT(1, startView); i++; }
         else if (strcmp(a, "--ao") == 0) { NEED(1); aoMode = argv[++i]; }
         else if (strcmp(a, "--bloom") == 0) { NEED(1); bloomMode = argv[++i]; }
@@ -1898,6 +1901,8 @@ static int Run(int argc, char **argv)
             CloseWindow();
             return 1;
         }
+        // (a shot is repeatable: the rain stands at one time; the editor runs on the wall clock)
+        MS_SetRainTime(scene, rainTime >= 0.0 || !shotPath ? rainTime : 0.0);
         if (!ApplyPoses(scene, poseArgs, poseArgCount) || !ApplyVariationArgs(scene, varArgs, varArgCount, -1)) {
             MS_Unload(scene);
             R3D_Close();
@@ -2902,7 +2907,8 @@ static int Run(int argc, char **argv)
         // Frame reuse (see its region): same key as the last frame -> composite the cache
         bool reused = false;
         bool unchanged = false;
-        if (reuse.enabled) {
+        if (reuse.enabled && MS_RainActive(scene)) reuse.keyValid = reuse.cacheValid = false;  // (rain moves)
+        else if (reuse.enabled) {
             FrameKey key;
             MakeFrameKey(&key, camera, &gfx, &inspector, &varView);
             unchanged = reuse.keyValid && memcmp(&key, &reuse.key, sizeof(key)) == 0;

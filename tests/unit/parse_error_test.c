@@ -263,6 +263,15 @@ int main(int argc, char **argv)
                 "shadow.cascades must be 1..4");
     ExpectExact("env-shadow-cascades-five", "monolith 3\nenv shadow.cascades 5\nbox 0 0 0 1 1 1\n", 2,
                 "shadow.cascades must be 1..4");
+    // The weather (env rain.*): each key within its range
+    ExpectExact("env-rain-strength", "monolith 3\nenv rain.strength 1.5\nbox 0 0 0 1 1 1\n", 2,
+                "rain.strength must be >= 0 and <= 1");
+    ExpectExact("env-rain-slant", "monolith 3\nenv rain.slant 31\nbox 0 0 0 1 1 1\n", 2,
+                "rain.slant must be >= 0 and <= 30");
+    ExpectExact("env-rain-heading", "monolith 3\nenv rain.heading 400\nbox 0 0 0 1 1 1\n", 2,
+                "rain.heading must be >= -360 and <= 360");
+    ExpectExact("env-rain-wetness", "monolith 3\nenv rain.wetness -0.5\nbox 0 0 0 1 1 1\n", 2,
+                "rain.wetness must be >= 0 and <= 1");
     // A light's shadow biases: one number each, not negative
     ExpectExact("light-depth-bias-negative", "monolith 3\nlight point 0 1 0 shadow on depthBias -0.1\nbox 0 0 0 1 1 1\n", 2,
                 "light key 'depthBias' must not be negative");
