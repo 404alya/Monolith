@@ -39,7 +39,8 @@ typedef struct {
     char classifierAccount[64]; // the account the classifier ran on (its label) while a fallback is configured, else ""
     double seconds;         // the classifier's time from start to answer; < 0: none
     bool addFlag;           // false: MONOLITH_CLAUDE_ARGS already has --model, don't add one
-    int promptSkip;         // bytes at the start of the prompt taken by the @token (+ blanks)
+    int promptSkip;         // bytes at the start of the prompt taken by the @ words (+ blanks)
+    bool afterOlder;        // @after: the request waits for every older open one on its package
     bool droppedModelArg;   // MONOLITH_CLAUDE_ARGS had a --model without a name (ignored)
 } ModelChoice;
 
@@ -103,8 +104,14 @@ void LauncherScrubEnv(void);
 // result.md (cheap; call every frame, it rate-limits itself)
 void LauncherUpdate(float dt);
 
-// Draws the open/finished request list at (x, y); returns the height used in pixels
-int LauncherDrawHud(int x, int y);
+// Draws the coordinator's lines and the list of open and finished requests at (x, y), inside x .. right and
+// y .. bottom (window pixels; what doesn't fit is counted in the last row, long rows are cut). crosshair: its
+// position, which rows level with it stop short of ((0, 0): none shown). Reads no file and, once its row
+// buffer has grown, allocates nothing. Returns the height used in pixels
+int LauncherDrawHud(int x, int y, int right, int bottom, Vector2 crosshair);
+
+// Does a listed request have a longer number that starts with prefix (> 0)? Then CTRL+K waits for more digits
+bool LauncherNumberContinues(int prefix);
 
 // Closing request terminals (launcher.c, region "Closing request windows"). Each sets a
 // one-line HUD text ("closed <slug>", "<slug>: window already gone", ...) in LauncherNote(),
@@ -184,7 +191,12 @@ static inline unsigned char LauncherSubmit(const DesignRequest *req, Image view,
 static inline const char *LauncherEventNote(bool *warning) { (void)warning; return NULL; }
 static inline void LauncherScrubEnv(void) { }
 static inline void LauncherUpdate(float dt) { (void)dt; }
-static inline int LauncherDrawHud(int x, int y) { (void)x; (void)y; return 0; }
+static inline int LauncherDrawHud(int x, int y, int right, int bottom, Vector2 crosshair)
+{
+    (void)x; (void)y; (void)right; (void)bottom; (void)crosshair;
+    return 0;
+}
+static inline bool LauncherNumberContinues(int prefix) { (void)prefix; return false; }
 static inline unsigned char LauncherCloseLatestDone(void) { return 1; }
 static inline int LauncherCloseAllDone(void) { return 0; }
 static inline unsigned char LauncherCloseNumber(int number) { (void)number; MS_SetError(MSG_VIEW_ONLY); return 2; }

@@ -13,7 +13,10 @@ It finds the bundle in the prompt on stdin, has one harmless command allowed by 
 
 | Marker | Effect |
 |---|---|
-| `[edit]` | adds a line to `<package>/stub-edit.txt` |
+| `[edit]` | adds a line to `stub-edit.txt` in the request's work copy (the `work` line of `claim.txt`; the package when there is none). Two at the same time on one package conflict there |
+| `[parts:<k>]` | `k` turns, each with a file `stub-part-<i>.txt`; all but the last write a line to `parts.md` and reply `PART:` |
+| `[merge-ask]`, `[merge-fail]` | how the merge session of this request ends: `QUESTION` until its prompt holds the answer, or `FAILED` |
+| `[give-up]` | writes `result.md` as usual, but replies `FAILED:` |
 | `[ask]` | a question first (with an escape sequence in it) |
 | `[code]` | writes `needs-code.md` (with an escape sequence in line 1) and replies `NEEDS-CODE`; approved, it changes `src/engine.c` in `MONOLITH_CODE_REPO`; denied, it changes no code and its `result.md` starts with `Not done:` |
 | `[nofile]`, `[again]` | with `[code]`: no `needs-code.md`; `NEEDS-CODE` again after a denial |
@@ -29,6 +32,8 @@ It finds the bundle in the prompt on stdin, has one harmless command allowed by 
 | `[hang]` | never ends; its children ignore SIGTERM, and one leaves its session. Their pids: `<bundle>/stub-pids` |
 | `[unproved]` | reports a command the guard never saw (it doesn't run it) |
 | `[delete]`, `[outside]` | reports a file deleted, or changed outside the repo (it touches none) |
+
+**A merge session** (a prompt that asks for `MERGED`): it keeps both sides of every file in `landing.txt`, writes `merge.md` and replies `MERGED:`.
 
 **A helper's brief** (a prompt that names no bundle, from `agent-run`): its markers are in the brief or the message, its files go into the folder it runs in, and it replies `Stub helper brief-<pid> done: <first line of the prompt>` (`resumed:` on a later turn) with an escape sequence in it. `[die]`, `[hang]`, `[quiet]`, `[unproved]` work as above; `[fail]` ends with the program's own error; `[start]` runs `agent-run start` itself and adds its status and output to the reply.
 

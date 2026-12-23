@@ -7,12 +7,14 @@ description: Carry out an organize request — split a monolith map package's la
 
 An **organize request** is a bundle the request queue made by itself (`docs/request-queue.md` §5a). A request on the package finished, and one of the package's map-text files is over the limit: more than **1 500 lines** (or `MONOLITH_ORGANIZE_LINES`) and more than one `group` statement. Your job is to split the map into parts by area, so that later requests read and rewrite only the area they touch, and to **prove that the map is exactly the same**. The look, the box list, the groups and their names, ids and pivots all stay as they are. The same procedure serves when the developer asks for a split by hand.
 
+**Your copy.** Your prompt names a copy of the package (`docs/request-queue.md` §4b): it is `<package>` in every command below, and "the real package" there means this copy. `request.md` names the original: replace its path. An organize request runs alone on its package, so nothing lands meanwhile but the developer's hand edits. When the developer asks for a split by hand there is no copy, and `<package>` is the package itself.
+
 Read first: `AGENTS.md`, `.claude/skills/map-editing/SKILL.md` (§2 "Splitting a map into parts", §3 verification), `docs/map-format.md` §2.10 (imports) and §2.3 (groups), `docs/code/mapedit.md` "move-to-file" (what moves, what is refused, the self-check), then the bundle's `request.md` and `request.json` (`organize.files`: each file's lines, groups and whether it is over), and the package's `MAP.md`.
 
 **Hard limits of this job:**
 - Change the map text **only with an edit script** (`select …` / `also …` lines plus `move-to-file`) run by `--apply-edits`. Never hand-edit a `.map` file, and never move lines with `sed`, Python or a text editor.
 - Rename nothing, change no number, and add or remove no object. If anything would need that, stop and reply `FAILED:` (or `QUESTION`).
-- Don't commit. `request-queue finish` commits the whole split in the package's own repository as one commit. Never change code, skills or docs outside the package.
+- Don't commit. `request-queue finish` lands the whole split in the package's own repository as one commit. Never change code, skills or docs outside the package.
 
 ## 1. Plan the parts by area
 

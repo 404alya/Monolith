@@ -117,6 +117,42 @@ static void Work(void)
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 
+// The merge session's turn: keeps both sides of every file in landing.txt (git's marker lines go). [merge-fail] fails,
+// [merge-ask] asks until the prompt has the answer.
+static int MergeTurn(const char *copy, const char *prompt, bool answered)
+{
+    Work();
+    if (strstr(prompt, "[merge-fail]")) { SayReply("FAILED: the stub can't merge this"); return 0; }
+    if (strstr(prompt, "[merge-ask]") && !answered) {
+        Write(nob_temp_sprintf("%s/question.md", gBundle), "The two requests contradict each other, which one?\n");
+        SayReply("QUESTION");
+        return 0;
+    }
+    char *record = ReadAll(nob_temp_sprintf("%s/landing.txt", gBundle));
+    for (char *line = record; copy && *line; line += strcspn(line, "\n"), line += *line == '\n') {
+        if (strncmp(line, "file ", 5) != 0) continue;
+        const char *path = nob_temp_sprintf("%s/%.*s", copy, (int)strcspn(line + 5, "\n"), line + 5);
+        char *text = ReadAll(path);
+        Nob_String_Builder out = {0};
+        bool base = false;
+        for (char *p = text; *p; ) {
+            size_t n = strcspn(p, "\n") + (p[strcspn(p, "\n")] == '\n');
+            if (strncmp(p, "||||||| ", 8) == 0) base = true;
+            else if (strncmp(p, "=======\n", 8) == 0) base = false;
+            else if (strncmp(p, "<<<<<<< ", 8) != 0 && strncmp(p, ">>>>>>> ", 8) != 0 && !base) nob_sb_append_buf(&out, p, n);
+            p += n;
+        }
+        nob_sb_append_null(&out);
+        Write(path, out.items);
+        nob_sb_free(out);
+        free(text);
+    }
+    free(record);
+    Write(nob_temp_sprintf("%s/merge.md", gBundle), "Stub agent: kept both sides\n");
+    SayReply("MERGED: Stub agent: kept both sides");
+    return 0;
+}
+
 // `codex app-server`: the answer to hooks/list; untrusted while <requests>/stub-untrusted exists. Like the
 // real one it only lives as long as its stdin.
 static int AppServer(void)
@@ -171,15 +207,17 @@ int main(int argc, char **argv)
         nob_sb_free(sb);
     }
 
-    // the start prompt: "Your bundle is <requests folder>/<id>/ (request.md, ..."; else a helper's brief (agent-run)
+    // the start prompt: "Your bundle is <requests folder>/<id>/ (request.md, ...", a merge session's names
+    // <requests folder>/<id>/landing.md; else a helper's brief (agent-run)
     char *end = session ? NULL : strstr(in.items, "/ (request.md");
+    if (!session && !end) end = strstr(in.items, "/landing.md");
     if (session) gId = strdup(session + strlen("stub-"));
     else if (end) {
         *end = 0;
         gId = strdup(strrchr(in.items, '/') + 1);
         *end = '/';
     } else gId = strdup(nob_temp_sprintf("brief-%ld", (long)getpid()));
-    bool brief = strncmp(gId, "brief-", 6) == 0;
+    bool brief = strncmp(gId, "brief-", 6) == 0, merge = false;
     char *json = NULL, *prompt = NULL, *map = NULL, *package = NULL;
     if (brief) {
         // a helper: its markers are in the brief or the message, its files go into the folder it runs in
@@ -192,6 +230,17 @@ int main(int argc, char **argv)
         prompt = AiJsonString(AiJsonMember(json, "prompt"));
         map = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "path"));
         package = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "package"));
+        // the request's work copy: everything it edits is there
+        char *claim = ReadAll(nob_temp_sprintf("%s/claim.txt", gBundle)), *at = strstr(claim, "\nwork ");
+        if (at) {
+            char *copy = strndup(at + 6, strcspn(at + 6, "\n"));
+            size_t n = package ? strlen(package) : 0;
+            if (map && n && strncmp(map, package, n) == 0) map = strdup(nob_temp_sprintf("%s%s", copy, map + n));
+            package = copy;
+        }
+        free(claim);
+        // which prompt it got: the merge one's reply is MERGED
+        merge = !session && strstr(in.items, "MERGED") != NULL;
     }
     if (!prompt) prompt = strdup("");
     const char *result = strdup(nob_temp_sprintf("%s/result.md", gBundle));
@@ -208,6 +257,22 @@ int main(int argc, char **argv)
     }
     Command(nob_temp_sprintf("echo \"stub\\\\agent\" %s", session ? "goes on" : "starts"));
 
+    if (merge) return MergeTurn(package, prompt, strstr(in.items, "The developer has answered a question") != NULL);
+    // [parts:<k>]: every turn but the last is a part
+    const char *partsAt = strstr(prompt, "[parts:");
+    int parts = partsAt ? atoi(partsAt + 7) : 0, part = 1;
+    if (parts) {
+        char *landed = ReadAll(nob_temp_sprintf("%s/parts.txt", gBundle));
+        for (const char *p = landed; *p; p++) part += *p == '\n';
+        free(landed);
+        if (package) Append(nob_temp_sprintf("%s/stub-part-%d.txt", package, part), nob_temp_sprintf("part %d for %s\n", part, gId));
+        if (part < parts) {
+            Work();
+            if (!HAS("[nofile]")) Append(nob_temp_sprintf("%s/parts.md", gBundle), nob_temp_sprintf("Stub part %d of %d\n", part, parts));
+            SayReply(nob_temp_sprintf("PART: Stub part %d of %d", part, parts));
+            return 0;
+        }
+    }
     if (HAS("[edit]") && package && !session) Append(nob_temp_sprintf("%s/stub-edit.txt", package), nob_temp_sprintf("stub edit for %s\n", gId));
     if (HAS("[hang]")) {
         // children of every kind: in the group, and one that left it for a session of its own
@@ -325,7 +390,8 @@ int main(int argc, char **argv)
     nob_sb_appendf(&text, "Stub agent: %s done\n\nIts last prompt: %s\n", gId, session ? in.items : "the start");
     nob_sb_append_null(&text);
     Write(result, text.items);
-    if (HAS("[chatty]")) SayReply("All finished!\nAnything else I can do?");
+    if (HAS("[give-up]")) SayReply("FAILED: the stub gives up");
+    else if (HAS("[chatty]")) SayReply("All finished!\nAnything else I can do?");
     else SayReply(nob_temp_sprintf("The change is in.\n\n**DONE: Stub agent: %s done**", gId));
     return 0;
 }

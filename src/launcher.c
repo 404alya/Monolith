@@ -42,6 +42,7 @@ extern char **environ;
 #define POLL_INTERVAL       0.5f    // seconds between result.md checks
 #define DONE_SHOW_TIME      20.0f   // finished requests stay in the HUD this long
 #define DONE_FADE_TIME      3.0f    // ... fading out over the last seconds
+#define HUD_ROW_STEP        24      // height of one line of the request list
 #define NEARBY_RADIUS       30.0f   // "nearby context" radius around the hit point, metres
 #define SLUG_MAX            40
 
@@ -968,20 +969,34 @@ unsigned char LauncherChooseModel(const ModelQuery *q, ModelChoice *out)
         return 0;
     }
 
-    // Leading @token: only when some text follows it
+    // Leading @ words: a tier and @after, each at most once, in either order. Only when some text follows
+    // them: a prompt of prefixes alone stays as typed
+    static const char *const TOKENS[] = { "fast", "default", "heavy", "haiku", "sonnet", "opus", "after" };
+    const int afterToken = 6;
+    int tier = -1, tierToken = -1;
+    bool after = false;
     const char *p = prompt;
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-    int tier = -1;
-    if (*p == '@') {
-        static const char *const TOKENS[] = { "fast", "default", "heavy", "haiku", "sonnet", "opus" };
-        for (int t = 0; t < 6 && tier < 0; t++) {
-            size_t n = strlen(TOKENS[t]), i = 0;
-            while (i < n && tolower((unsigned char)p[1 + i]) == TOKENS[t][i]) i++;
-            if (i == n && (p[1 + n] == 0 || isspace((unsigned char)p[1 + n]))) {
-                const char *rest = p + 1 + n;
-                while (*rest && isspace((unsigned char)*rest)) rest++;
-                if (*rest) { tier = t % 3; out->promptSkip = (int)(rest - prompt); MsgSetf(&out->reason, "@%s in the prompt", TOKENS[t]); }
-            }
+    while (isspace((unsigned char)*p)) p++;
+    while (*p == '@') {
+        int token = -1;
+        size_t n = 0;
+        for (int t = 0; t <= afterToken && token < 0; t++) {
+            size_t len = strlen(TOKENS[t]), i = 0;
+            while (i < len && tolower((unsigned char)p[1 + i]) == TOKENS[t][i]) i++;
+            if (i == len && (p[1 + len] == 0 || isspace((unsigned char)p[1 + len]))) { token = t; n = len; }
+        }
+        if (token < 0 || (token == afterToken ? after : tierToken >= 0)) break;
+        if (token == afterToken) after = true;
+        else tierToken = token;
+        p += 1 + n;
+        while (isspace((unsigned char)*p)) p++;
+    }
+    if (*p && (after || tierToken >= 0)) {
+        out->promptSkip = (int)(p - prompt);
+        out->afterOlder = after;
+        if (tierToken >= 0) {
+            tier = tierToken % 3;
+            MsgSetf(&out->reason, "@%s in the prompt", TOKENS[tierToken]);
         }
     }
     SetTier(out, tier >= 0 ? (ModelTier)tier : MODEL_TIER_DEFAULT);
@@ -1243,6 +1258,7 @@ typedef struct {
     bool stale;                         // world changed between the snapshot and now
     const char *userPrompt;             // req->prompt without a leading @tier token
     bool fromChat;                      // submitted by the chat session (--submit-file): "from": "chat"
+    bool afterOlder;                    // @after in the prompt: "afterOlder": true
 } Bundle;
 
 static int CompareNearby(const void *a, const void *b)
@@ -2560,7 +2576,8 @@ static void WriteSketchesJson(FILE *f, const DesignRequest *r)
 static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(head, "{\n  \"format\": 11,\n%s  \"id\": ", B->fromChat ? "  \"from\": \"chat\",\n" : ""); JsonStr(head, B->id);
+    fprintf(head, "{\n  \"format\": 11,\n%s%s  \"id\": ", B->fromChat ? "  \"from\": \"chat\",\n" : "",
+            B->afterOlder ? "  \"afterOlder\": true,\n" : ""); JsonStr(head, B->id);
     fprintf(head, ",\n  \"slug\": "); JsonStr(head, B->slug);
     fprintf(head, ",\n  \"created\": "); JsonStr(head, B->created);
     fprintf(head, ",\n  \"instructions\": ");
@@ -2834,7 +2851,14 @@ typedef struct {
     bool hasView;               // eye / yaw / pitch are the request's view (R flies there when it is done); false for a
                                 // bundle without a camera, such as an organize request the queue made
     TermWindow term;            // per-request mode: its terminal
+    // What a claimed request is doing (ReadProgress; docs/request-queue.md section 4b)
+    unsigned char landing;      // LANDING_*: from landing.txt
+    int partNumber;             // the last landed part, 0: none
+    char *partText;             // ... and its line of parts.txt (heap, no control characters)
+    long long partSize, partTime;   // parts.txt's size and mtime (ns) when partText was read
 } OpenRequest;
+
+enum { LANDING_NONE, LANDING_MERGING, LANDING_WAITING };
 
 static OpenRequest *reqs;       // heap; a retired entry (Retired) is reused by the next request
 static int reqCount, reqCap;
@@ -2919,6 +2943,7 @@ static OpenRequest *NewSlot(void)
     OpenRequest *pick = NULL;
     for (int i = 0; i < reqCount && !pick; i++) if (Retired(&reqs[i])) pick = &reqs[i];
     if (!pick && !(pick = MS_PUSH(reqs, reqCount, reqCap))) return NULL;
+    free(pick->partText);
     memset(pick, 0, sizeof(*pick));
     pick->used = true;
     pick->seq = nextSeq++;
@@ -2938,6 +2963,10 @@ static MonoMsg note;
 // (region "Classifying"), handed out once
 static MonoMsg eventNote;
 static bool eventFresh, eventWarn;
+// The HUD row being built (LauncherDrawHud): one heap buffer, grown to the longest row and reused,
+// so drawing allocates nothing from frame to frame
+static char *rowText;
+static int rowCap;
 
 static void FlushPending(void);
 static void AccountsFree(void);
@@ -2953,9 +2982,13 @@ void LauncherShutdown(void)
     MsgFree(&coord.failedLine);
     MsgFree(&note);
     MsgFree(&eventNote);
+    for (int i = 0; i < reqCount; i++) free(reqs[i].partText);
     free(reqs);
     reqs = NULL;
     reqCount = reqCap = 0;
+    free(rowText);
+    rowText = NULL;
+    rowCap = 0;
     free(children);
     children = NULL;
     childCount = childCap = 0;
@@ -2995,8 +3028,8 @@ static bool ChildAlive(pid_t pid)
 static void CloseEscalate(void);
 
 // Reads the first non-empty line of a bundle file (result.md, question.md, needs-code.md) into out, without
-// leading '#'s and blanks. *lastSize: the file's size at the previous call (NULL: accept only
-// a complete line)
+// leading '#'s and blanks. *lastSize: the file's size at the previous call, so a line without its '\n' waits
+// until the size holds still (NULL: the file is finished, its last line counts as it is)
 static bool ReadFirstLine(const OpenRequest *q, const char *name, long *lastSize, char *out, int outSize)
 {
     char path[1400];
@@ -3011,7 +3044,7 @@ static bool ReadFirstLine(const OpenRequest *q, const char *name, long *lastSize
     buf[n] = 0;
     // Still being written? Accept once it has a complete line or its size held still
     // for one poll interval.
-    bool settled = lastSize && size == *lastSize;
+    bool settled = !lastSize || size == *lastSize;
     if (lastSize) *lastSize = size;
     if (size <= 0) return false;
     char *p = buf;
@@ -3052,6 +3085,78 @@ static void ReadAsked(OpenRequest *q)
         snprintf(q->summary, sizeof(q->summary), "see the coordinator terminal");
 }
 
+// A byte string from a bundle file made safe for one HUD line: control characters (also the C1 ones,
+// U+0080..U+009F) become blanks
+static void StripControls(char *s)
+{
+    for (unsigned char *c = (unsigned char *)s; *c; c++) {
+        if (*c < 0x20 || *c == 0x7f) *c = ' ';
+        else if (*c == 0xc2 && c[1] >= 0x80 && c[1] < 0xa0) { c[0] = ' '; c[1] = ' '; }
+    }
+}
+
+// The last landed part: the last line of parts.txt, "<n> <short sha> <text>". Read again only when the
+// file changed
+static void ReadParts(OpenRequest *q)
+{
+    char path[1400];
+    snprintf(path, sizeof(path), "%sparts.txt", q->dir);
+    struct stat st;
+    long long size = 0, mtime = 0;
+    if (stat(path, &st) == 0) {
+        size = (long long)st.st_size;
+        mtime = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    }
+    if (size == q->partSize && mtime == q->partTime) return;
+    q->partSize = size;
+    q->partTime = mtime;
+    free(q->partText);
+    q->partText = NULL;
+    q->partNumber = 0;
+    FILE *f = size ? fopen(path, "rb") : NULL;
+    if (!f) return;
+    char *line = NULL, *last = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
+        if (line[0] == '\n' || line[0] == '\r') continue;
+        free(last);
+        last = MS_StrDup(line);
+    }
+    free(line);
+    if (fclose(f) != 0) TraceLog(LOG_WARNING, "monolith: %s: %s", path, strerror(errno));
+    if (!last) return;
+    int number = 0, at = 0;
+    // (the sha is skipped; %n is where the text starts)
+    if (sscanf(last, "%d %*s %n", &number, &at) == 1 && number > 0 && at > 0 && last[at]) {
+        size_t len = strlen(last + at);
+        while (len && (last[at + len - 1] == '\n' || last[at + len - 1] == '\r' || last[at + len - 1] == ' ')) len--;
+        q->partText = MS_StrNDup(last + at, len);
+        if (q->partText) {
+            StripControls(q->partText);
+            q->partNumber = number;
+        }
+    }
+    free(last);
+}
+
+// What a claimed request is doing: the first word of landing.txt's line 1 (the queue puts its change into the
+// package) and its last landed part. From the poll and the restore, never from drawing
+static void ReadProgress(OpenRequest *q)
+{
+    q->landing = LANDING_NONE;
+    if (strcmp(q->state, "claimed") != 0) return;
+    char path[1400], word[16] = "";     // (a status word)
+    snprintf(path, sizeof(path), "%slanding.txt", q->dir);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        if (fscanf(f, "%15s", word) != 1) word[0] = 0;
+        if (fclose(f) != 0) TraceLog(LOG_WARNING, "monolith: %s: %s", path, strerror(errno));
+    }
+    if (strcmp(word, "merging") == 0 || strcmp(word, "conflict") == 0 || strcmp(word, "load-failed") == 0) q->landing = LANDING_MERGING;
+    else if (strcmp(word, "waiting") == 0) q->landing = LANDING_WAITING;
+    ReadParts(q);
+}
+
 static bool StateFinal(const char *s)
 {
     return strcmp(s, "done") == 0 || strcmp(s, "failed") == 0 || strcmp(s, "cancelled") == 0;
@@ -3076,11 +3181,6 @@ void LauncherUpdate(float dt)
 
     CoordinatorCheck();
 
-    // The request runner checks a result after result.md is there, and may send it back or fail it: with it
-    // a queued request has ended only when its state says so
-    const AiProgram *ai = AiCurrent();
-    bool checked = ai && ai->runner;
-
     for (int i = 0; i < reqCount; i++) {
         OpenRequest *q = &reqs[i];
         if (!q->used || q->done || q->classifying) continue;
@@ -3089,9 +3189,13 @@ void LauncherUpdate(float dt)
             ReadState(q);
             final = StateFinal(q->state);
             ReadAsked(q);
+            ReadProgress(q);
+            // In the queue only the state ends a request, with every AI program: result.md is written before
+            // the queue has landed the change (and the runner may still send the request back)
+            if (!final) continue;
         }
-        if (checked && q->queue && !final) continue;
-        bool result = ReadResult(q);
+        // (once the state is final, result.md is complete)
+        bool result = q->queue ? ReadFirstLine(q, "result.md", NULL, q->summary, (int)sizeof(q->summary)) : ReadResult(q);
         if (!result && !final) continue;
         if (!result) snprintf(q->summary, sizeof(q->summary), "%s (no result.md)", q->state);
         q->done = true;
@@ -3111,14 +3215,150 @@ void LauncherUpdate(float dt)
 static const char *CoordinatorLine(Color *c);
 static const char *AccountLine(Color *c);
 
-int LauncherDrawHud(int x, int y)
+// The request list's order: what waits for the developer, what runs, what has just finished, what waits its turn
+typedef enum { ROW_ASKS, ROW_RUNNING, ROW_DONE, ROW_QUEUED, ROW_CLASSES } RowClass;
+
+// Where request q stands in the list, ROW_CLASSES: not in it. A finished one stays DONE_SHOW_TIME s (per-request
+// mode: longer while its terminal is still open)
+static RowClass RowClassOf(const OpenRequest *q)
 {
-    const int size = UI_M, step = 24, maxRows = 6;
+    if (!Listed(q)) return ROW_CLASSES;
+    if (q->done) return clockTime - q->doneTime <= DONE_SHOW_TIME || (!q->queue && WindowMaybeOpen(q)) ? ROW_DONE : ROW_CLASSES;
+    if (q->classifying) return ROW_RUNNING;
+    if (!q->queue) return q->term.launched ? ROW_RUNNING : ROW_ASKS;    // (not launched: run it by hand)
+    if (strcmp(q->state, "question") == 0 || strcmp(q->state, "approval") == 0) return ROW_ASKS;
+    return strcmp(q->state, "queued") == 0 ? ROW_QUEUED : ROW_RUNNING;
+}
+
+// The list's order: by class, then the older submit first (the id starts with its time stamp)
+static int RowCompare(const OpenRequest *a, RowClass ca, const OpenRequest *b, RowClass cb)
+{
+    if (ca != cb) return ca < cb ? -1 : 1;
+    int c = strcmp(a->id, b->id);
+    return c ? c : a->seq < b->seq ? -1 : a->seq > b->seq;
+}
+
+// printf into rowText (grown as needed, kept). False when out of memory
+static bool MSG_PRINTF(1, 2) RowPrintf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(NULL, 0, fmt, args);
+    va_end(args);
+    if (len < 0 || !MS_RESERVE(rowText, rowCap, len + 1)) return false;
+    va_start(args, fmt);
+    vsnprintf(rowText, (size_t)len + 1, fmt, args);
+    va_end(args);
+    return true;
+}
+
+// Makes rowText plus `suffix` fit maxW px at `size`: the text is cut at a character boundary and gets "...",
+// the suffix (what to do about it) stays
+static const char *RowFit(int maxW, int size, const char *suffix)
+{
+    int len = (int)strlen(rowText), sufLen = (int)strlen(suffix);
+    float width = 0.0f, limit = (float)(maxW - UiMeasure(suffix, size)), dots = (float)UiMeasure("...", size) + 2.0f;
+    int cut = 0;            // the longest start that still has room for the dots
+    for (int i = 0; i < len; ) {
+        int n = 0, cp = GetCodepointNext(rowText + i, &n);
+        width += UiAdvance(cp, size);
+        i += n;
+        if (width + dots <= limit) cut = i;
+    }
+    bool tooLong = width > limit;
+    if (!MS_RESERVE(rowText, rowCap, len + 3 + sufLen + 1)) return rowText;
+    if (tooLong) { memcpy(rowText + cut, "...", 3); len = cut + 3; }
+    memcpy(rowText + len, suffix, (size_t)sufLen + 1);
+    return rowText;
+}
+
+// The row of request q into rowText; *suffix: what follows it and is never cut, *c: its colour
+static bool RowBuild(const OpenRequest *q, const char **suffix, Color *c)
+{
+    int t = (int)(clockTime - q->submitTime), m = t / 60, s = t % 60;
+    *suffix = "";
+    *c = UI_TEXT;               // queued, running (a white bar)
+    if (q->classifying) return RowPrintf("[%d] classifying %s (%02d:%02d)", q->number, q->slug, m, s);
+    if (q->done) {
+        float age = (float)(clockTime - q->doneTime);
+        bool failed = q->queue && strcmp(q->state, "failed") == 0, cancelled = q->queue && strcmp(q->state, "cancelled") == 0;
+        *c = UiAlpha(failed ? UI_WARN : cancelled ? UI_DIM : UI_OK, (DONE_SHOW_TIME - age) / DONE_FADE_TIME);
+        if (!q->queue && age > DONE_SHOW_TIME) {
+            // After its 20 s a finished request stays as a dim line while its terminal
+            // is still open, so it can still be closed by number (K / CTRL+K n)
+            *c = UiAlpha(UI_OK, 110.0f / 255.0f);
+            return RowPrintf("[%d] done %s (terminal open)", q->number, q->slug);
+        }
+        if (!q->queue && WindowMaybeOpen(q)) c->a = (unsigned char)fmaxf(c->a, 110.0f);
+        return RowPrintf("[%d] [%s] %s: %s", q->number, failed || cancelled ? q->state : "done", q->slug, q->summary);
+    }
+    if (!q->queue) {
+        if (!q->term.launched) {
+            *c = UI_WARN;
+            return RowPrintf("[%d] [!] %s not launched, run it by hand (see log), waiting (%02d:%02d)", q->number, q->slug, m, s);
+        }
+        // (a gone process is not necessarily a failure: some terminals hand the window to a daemon
+        // and exit right away, kitty --single-instance or wezterm with a mux)
+        return RowPrintf("[%d] ... %s %s (%02d:%02d)", q->number, q->slug,
+                         q->term.exited ? "waiting for result.md, terminal process gone" : "running", m, s);
+    }
+    const char *cancel = q->cancelAsked ? ", cancelling" : "";
+    if (strcmp(q->state, "question") == 0 || strcmp(q->state, "approval") == 0) {
+        bool question = q->state[0] == 'q';
+        *c = UI_ASK;
+        *suffix = question ? " (answer in the coordinator terminal)" : " (approve in the coordinator terminal)";
+        return RowPrintf("[%d] [%s] %s: %s", q->number, question ? "?" : "code?", q->slug, q->summary);
+    }
+    if (strcmp(q->state, "claimed") != 0) return RowPrintf("[%d] queued %s (%02d:%02d%s)", q->number, q->slug, m, s, cancel);
+    if (q->landing != LANDING_NONE)
+        return RowPrintf("[%d] %s %s (%02d:%02d%s)", q->number, q->landing == LANDING_MERGING ? "merging" : "landing", q->slug, m, s, cancel);
+    if (q->partNumber)
+        return RowPrintf("[%d] ... %s running (%02d:%02d%s), part %d: %s", q->number, q->slug, m, s, cancel, q->partNumber, q->partText);
+    return RowPrintf("[%d] ... %s running (%02d:%02d%s)", q->number, q->slug, m, s, cancel);
+}
+
+// The width a row at height y may take: to `right`, but short of the crosshair when the row is level with it
+static int RowRoom(int x, int y, int right, Vector2 crosshair)
+{
+    const int mark = 8, gap = 6, reach = 16;    // UiHudMark's bar and gap; its backdrop; the crosshair's half size
+    if (crosshair.x > x && y < crosshair.y + reach && y + HUD_ROW_STEP > crosshair.y - reach)
+        right = right < (int)crosshair.x - reach ? right : (int)crosshair.x - reach;
+    return right - x - mark - gap;
+}
+
+static void RowDraw(const char *suffix, int x, int y, int right, Vector2 crosshair, Color c)
+{
+    UiHudMark(RowFit(RowRoom(x, y, right, crosshair), UI_M, suffix), x, y, HUD_ROW_STEP, UI_M, c);
+}
+
+// The last row of a list that doesn't fit: how many are left out, and in which state
+static bool RowMissing(const int missing[ROW_CLASSES])
+{
+    static const char *const NAMES[ROW_CLASSES] = { "waiting for you", "running", "finished", "queued" };
+    int total = 0, classes = 0, only = 0;
+    for (int k = 0; k < ROW_CLASSES; k++)
+        if (missing[k]) { total += missing[k]; classes++; only = k; }
+    if (classes == 1) return RowPrintf("+ %d more %s", total, NAMES[only]);
+    char list[128];             // (four counts and their fixed names)
+    int n = 0;
+    for (int k = 0; k < ROW_CLASSES; k++)
+        if (missing[k]) n += snprintf(list + n, sizeof(list) - (size_t)n, "%s%d %s", n ? ", " : "", missing[k], NAMES[k]);
+    return RowPrintf("+ %d more: %s", total, list);
+}
+
+int LauncherDrawHud(int x, int y, int right, int bottom, Vector2 crosshair)
+{
     int rows = 0;
     Color cc;
+    int left[ROW_CLASSES] = { 0 }, total = 0;
+    for (int i = 0; i < reqCount; i++) {
+        RowClass k = RowClassOf(&reqs[i]);
+        if (k != ROW_CLASSES) { left[k]++; total++; }
+    }
+    int room = (bottom - y) / HUD_ROW_STEP;
     const char *coordText = CoordinatorLine(&cc);
-    if (coordText) {
-        UiHudMark(coordText, x, y, step, size, cc);
+    if (coordText && rows < room && RowPrintf("%s", coordText)) {
+        RowDraw("", x, y, right, crosshair, cc);
         rows++;
     }
     // The accounts' line (a malformed MONOLITH_CLAUDE_FALLBACK, a limited account), while the
@@ -3126,70 +3366,48 @@ int LauncherDrawHud(int x, int y)
     bool listed = coordText != NULL;
     for (int i = 0; i < reqCount && !listed; i++) listed = Listed(&reqs[i]);
     const char *accText = listed ? AccountLine(&cc) : NULL;
-    if (accText) {
-        UiHudMark(accText, x, y + rows * step, step, size, cc);
+    if (accText && rows < room && RowPrintf("%s", accText)) {
+        RowDraw("", x, y + rows * HUD_ROW_STEP, right, crosshair, cc);
         rows++;
     }
-    long below = 1L << 30;      // walk the list from the newest request down
-    while (rows < maxRows) {
-        OpenRequest *q = NULL;
-        for (int i = 0; i < reqCount; i++)
-            if (Listed(&reqs[i]) && reqs[i].seq < below && (!q || reqs[i].seq > q->seq)) q = &reqs[i];
-        if (!q) break;
-        below = q->seq;
-
-        const char *text;
-        Color c = UI_TEXT;          // queued, running (a white bar)
-        int t = (int)(clockTime - q->submitTime);
-        if (q->classifying)
-            text = TextFormat("[%d] classifying %s (%02d:%02d)", q->number, q->slug, t / 60, t % 60);
-        else if (q->queue && q->done) {
-            float age = (float)(clockTime - q->doneTime);
-            if (age > DONE_SHOW_TIME) continue;
-            bool ok = strcmp(q->state, "failed") != 0 && strcmp(q->state, "cancelled") != 0;
-            Color base = ok ? UI_OK : strcmp(q->state, "failed") == 0 ? UI_WARN : UI_DIM;     // (dim: cancelled)
-            c = UiAlpha(base, (DONE_SHOW_TIME - age) / DONE_FADE_TIME);
-            text = TextFormat("[%d] [%s] %s: %s", q->number, ok ? "done" : q->state, q->slug, q->summary);
-        } else if (q->queue) {
-            const char *cancel = q->cancelAsked ? ", cancelling" : "";
-            if (strcmp(q->state, "question") == 0) {
-                c = UI_ASK;
-                text = TextFormat("[%d] [?] %s: %s (answer in the coordinator terminal)", q->number, q->slug, q->summary);
-            } else if (strcmp(q->state, "approval") == 0) {
-                c = UI_ASK;
-                text = TextFormat("[%d] [code?] %s: %s (approve in the coordinator terminal)", q->number, q->slug, q->summary);
-            } else if (strcmp(q->state, "claimed") == 0)
-                text = TextFormat("[%d] ... %s running (%02d:%02d%s)", q->number, q->slug, t / 60, t % 60, cancel);
-            else
-                text = TextFormat("[%d] queued %s (%02d:%02d%s)", q->number, q->slug, t / 60, t % 60, cancel);
-        } else if (q->done) {
-            float age = (float)(clockTime - q->doneTime);
-            if (age > DONE_SHOW_TIME) {
-                // After its 20 s a finished request stays as a dim line while its terminal
-                // is still open, so it can still be closed by number (K / CTRL+K n)
-                if (!WindowMaybeOpen(q)) continue;
-                c = UiAlpha(UI_OK, 110.0f / 255.0f);
-                text = TextFormat("[%d] done %s (terminal open)", q->number, q->slug);
-            } else {
-                c = UiAlpha(UI_OK, (DONE_SHOW_TIME - age) / DONE_FADE_TIME);
-                if (WindowMaybeOpen(q)) c.a = (unsigned char)fmaxf(c.a, 110.0f);
-                text = TextFormat("[%d] [done] %s: %s", q->number, q->slug, q->summary);
-            }
-        } else {
-            if (!q->term.launched) {
-                c = UI_WARN;
-                text = TextFormat("[%d] [!] %s not launched, run it by hand (see log), waiting (%02d:%02d)", q->number, q->slug, t / 60, t % 60);
-            } else if (q->term.exited)
-                // Not necessarily a failure: some terminals hand the window to a daemon
-                // and exit right away (kitty --single-instance, wezterm with a mux)
-                text = TextFormat("[%d] ... %s waiting for result.md, terminal process gone (%02d:%02d)", q->number, q->slug, t / 60, t % 60);
-            else
-                text = TextFormat("[%d] ... %s running (%02d:%02d)", q->number, q->slug, t / 60, t % 60);
+    // Every request that fits; else one row less, for the row that counts the rest
+    int shown = total <= room - rows ? total : room - rows - 1;
+    const OpenRequest *last = NULL;
+    RowClass lastClass = ROW_ASKS;
+    for (int n = 0; n < shown; n++) {
+        const OpenRequest *next = NULL;
+        RowClass nextClass = ROW_CLASSES;
+        for (int i = 0; i < reqCount; i++) {
+            const OpenRequest *q = &reqs[i];
+            RowClass k = RowClassOf(q);
+            if (k == ROW_CLASSES || (last && RowCompare(q, k, last, lastClass) <= 0)) continue;
+            if (!next || RowCompare(q, k, next, nextClass) < 0) { next = q; nextClass = k; }
         }
-        UiHudMark(text, x, y + rows * step, step, size, c);
+        if (!next) break;
+        last = next;
+        lastClass = nextClass;
+        left[nextClass]--;
+        const char *suffix;
+        Color c;
+        if (!RowBuild(next, &suffix, &c)) continue;
+        RowDraw(suffix, x, y + rows * HUD_ROW_STEP, right, crosshair, c);
         rows++;
     }
-    return rows * step;
+    if (shown < total && rows < room && RowMissing(left)) {
+        RowDraw("", x, y + rows * HUD_ROW_STEP, right, crosshair, left[ROW_ASKS] ? UI_ASK : UI_TEXT);
+        rows++;
+    }
+    return rows * HUD_ROW_STEP;
+}
+
+bool LauncherNumberContinues(int prefix)
+{
+    for (int i = 0; i < reqCount; i++) {
+        if (RowClassOf(&reqs[i]) == ROW_CLASSES) continue;
+        for (int n = reqs[i].number / 10; n >= prefix; n /= 10)
+            if (n == prefix) return true;
+    }
+    return false;
 }
 
 bool LauncherLastDone(Vector3 *eye, float *yaw, float *pitch)
@@ -3812,7 +4030,7 @@ unsigned char LauncherCloseNumber(int number)
     if (!q->done && !(confirmSeq == q->seq && clockTime <= confirmUntil)) {
         confirmSeq = q->seq;
         confirmUntil = clockTime + CONFIRM_TIME;
-        MsgSetf(&note, "press %d again to stop running request %s", number % 10, q->slug);
+        MsgSetf(&note, "press %d again to stop running request %s", number == 10 ? 0 : number, q->slug);
         return 1;
     }
     CloseMessage(q, CloseRequest(q));
@@ -4197,7 +4415,10 @@ static void RestoreBundle(const char *id, time_t now, const char *how)
         q->doneTime = clockTime - fmax(difftime(now, at), 0.0);
         if (!ReadFirstLine(q, "result.md", NULL, q->summary, (int)sizeof(q->summary)))
             snprintf(q->summary, sizeof(q->summary), "%s (no result.md)", word);
-    } else ReadAsked(q);
+    } else {
+        ReadAsked(q);
+        ReadProgress(q);        // (a --shot run polls never)
+    }
     TraceLog(LOG_INFO, "monolith: request %s %s [%d]: %s%s", q->id, how, q->number, word, q->cancelAsked ? " (cancel asked)" : "");
 }
 
@@ -4372,7 +4593,10 @@ static void CoordinatorLimitCheck(int alive)
 // once and settled (picked up, or found final and old, or unknown) goes into `pickedUpSettled` (a heap list, freed by
 // LauncherShutdown) and is never read again, so a test costs one readdir plus a few reads for new bundles, and a
 // cancelled one that left the list isn't added twice. An id without a state file yet (still being written) is looked
-// at again next time, for a minute. A bundle without a camera (an organize bundle) is listed without a view.
+// at again next time: request.json is the last file before the state, so only a folder that has it (and, a minute
+// old, still no state: a per-request bundle) is settled. Its age alone says nothing: the folder's time doesn't
+// move while the classifier runs or the submitting process is stopped. A bundle without a camera (an organize
+// bundle) is listed without a view.
 
 // Remembers an id as settled (out of memory: it is only looked at again)
 static void PickedUpSettle(const char *id)
@@ -4407,9 +4631,11 @@ static void PickUpForeignBundles(void)
             RestoreBundle(id, now, "picked up");
             PickedUpSettle(id);
         } else if (r == 1 && dir && stat(dir, &st) == 0 && difftime(now, st.st_mtime) > 60.0) {
-            // no state file a minute after the folder last changed: not a bundle being written (a per-request
-            // bundle, or not a bundle at all), so not looked at again
-            PickedUpSettle(id);
+            // no state file a minute after the folder last changed, and complete: a per-request bundle, so not
+            // looked at again. Without request.json it may still be classifying (the comment above)
+            char *json = MonoStrf("%srequest.json", dir);
+            if (json && FileExists(json)) PickedUpSettle(id);
+            free(json);
         }
         free(dir);
     }
@@ -4611,7 +4837,7 @@ static unsigned char CancelRequest(OpenRequest *q)
     if (!queued && !(confirmSeq == q->seq && clockTime <= confirmUntil)) {
         confirmSeq = q->seq;
         confirmUntil = clockTime + CONFIRM_TIME;
-        MsgSetf(&note, "press %d again to cancel running request %s", q->number % 10, q->slug);
+        MsgSetf(&note, "press %d again to cancel running request %s", q->number == 10 ? 0 : q->number, q->slug);
         return 1;
     }
     if (confirmSeq == q->seq) confirmSeq = 0;
@@ -4958,6 +5184,7 @@ unsigned char LauncherSubmit(const DesignRequest *req, Image view, Image marked,
     unsigned char decided = LauncherChooseModel(&mq, &model);     // 0: an override decided
     B.userPrompt = req->prompt + model.promptSkip;
     B.fromChat = chatSubmit;
+    B.afterOlder = model.afterOlder;
     MakeSlug(B.userPrompt, B.slug, sizeof(B.slug));
 
     MakeDirectory(requestsDir);     // raylib: recursive, fine if it exists

@@ -85,7 +85,7 @@ Every run uses a hidden window (`--shot`, `--dump-*`, ...) or none: nothing appe
 - `run-sh.o` (`tools/run-sh.c`, built with the sanitizer into the build folder): `--check` on allowed, refused and unterminated lines, `-c`, `--hook` on Bash / Monitor / bad JSON; and its unit test (`./build.sh test run_sh`: ASan + UBSan, with its own sanitizer build of `run-sh.c` on every case).
 - The other programs of `build/tools/`, each built with the sanitizer into `<build folder>/tools/`, on harmless inputs only:
   - `stub-terminal` with a log;
-  - `request-queue` on a scratch requests folder (usage, list, wait, a bad id);
+  - `request-queue` on a scratch requests folder (usage, list, wait, a bad id, a code change's approval), and two requests on a package of their own (a part, an end, a conflict, a merge with markers left, recovery, failed);
   - `todo` / `ai-todo`: `list` and refused arguments in a scratch copy of the repo root (their lists are copies; only where `submodules/simple-todo` is checked out);
   - `stub-coordinator` and `test-coordinator` in that scratch root (they stop at their first check: no queue program, no monolith);
   - `bench-export-ab --summarize` on hand-made reports;

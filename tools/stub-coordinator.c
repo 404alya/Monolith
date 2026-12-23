@@ -1,13 +1,11 @@
 // tools/stub-coordinator.c -> build/tools/stub-coordinator: a fake request coordinator for tests (no Claude,
-// no window). It applies the coordinator skill's scheduling rules (§4) through build/tools/request-queue,
-// and after every finished (done) request its organize step (docs/request-queue.md section 5a); keep them in
-// step with the skill. Its "subagents" are child processes that sleep and write result.md.
+// no window). It applies the coordinator skill's scheduling rules (§4) through build/tools/request-queue
+// (which row may start: the listing's ready=; how many at once: `load`'s suggest), lands what its workers did in
+// their work copies, runs the merges (docs/request-queue.md section 4b), and after every finished (done) request
+// its organize step (section 5a); keep them in step with the skill. Its "subagents" are child processes that sleep and write result.md.
 // Reference: docs/code/stub-coordinator.md
 
 #include "tool.h"
-
-// The most subagents at once (one GPU renders every --shot).
-#define MAX_RUNNING 3
 
 // The request-queue program (absolute path), set in main().
 static const char *gQueue;
@@ -82,14 +80,20 @@ static void Organize(const char *id)
 // What a worker does in its turn. WORK_ASK, WORK_APPROVED and WORK_DENIED are a [needs-code] request's: it finds
 // out that the engine has to change (needs-code.md, no result), then goes on with the developer's yes or no.
 // WORK_QUESTION and WORK_ANSWERED are a [question] request's: it asks something (question.md, no result), then
-// goes on with the answer (typed in the coordinator's terminal, or the chat session's answer.md).
-typedef enum { WORK_EDIT, WORK_ASK, WORK_APPROVED, WORK_DENIED, WORK_QUESTION, WORK_ANSWERED } Work;
+// goes on with the answer (typed in the coordinator's terminal, or the chat session's answer.md). WORK_PART: one part
+// of a [parts:<k>] request (a line in parts.md, no result). WORK_MERGE: the merge agent of a landing.
+typedef enum { WORK_EDIT, WORK_ASK, WORK_APPROVED, WORK_DENIED, WORK_QUESTION, WORK_ANSWERED, WORK_PART, WORK_MERGE } Work;
 
-// One worker: the bundle id, the pid of the child doing its "work" (0 = none) and what its turn is.
+// The merge agent's exit status: its reply MERGED, FAILED or QUESTION.
+enum { MERGE_MERGED = 0, MERGE_FAILED = 3, MERGE_QUESTION = 4 };
+
+// One worker: the bundle id, the pid of the child doing its "work" (0 = none), what its turn is, and its exit
+// status once it is reaped.
 typedef struct {
     char *id;
     pid_t pid;
     Work kind;
+    int status;
 } Worker;
 
 // Whether the listing's first line said the queue is paused (the pause file): nothing new is claimed.
@@ -132,7 +136,11 @@ static void ForgetWorker(const char *id)
 static void ReapChildren(void)
 {
     for (size_t i = 0; i < gChildren.count;) {
-        if (waitpid(gChildren.items[i], NULL, WNOHANG) == gChildren.items[i]) {
+        int status = 0;
+        if (waitpid(gChildren.items[i], &status, WNOHANG) == gChildren.items[i]) {
+            for (size_t k = 0; k < gWorkers.count; k++) {
+                if (gWorkers.items[k].pid == gChildren.items[i]) gWorkers.items[k].status = ToolStatus(status);
+            }
             gChildren.items[i] = gChildren.items[--gChildren.count];
         } else {
             i++;
@@ -172,7 +180,7 @@ static char *Field(const char *rest, const char *key)
 // Reads `request-queue list` into rows: a line starting with "    prompt " gives the prompt of the row
 // before it (the text after its first ": "), a line with " state=" is a row (`read -r id rest`: the first
 // word, then the rest with outer blanks removed); "(N open)" is skipped.
-static void ReadList(Row **rows, size_t *count, char ***prompts, size_t *promptCount)
+static void ReadList(Row **rows, size_t *count)
 {
     Nob_Cmd cmd = {0};
     nob_cmd_append(&cmd, gQueue, "list");
@@ -181,8 +189,6 @@ static void ReadList(Row **rows, size_t *count, char ***prompts, size_t *promptC
     nob_cmd_free(cmd);
     *rows = NULL;
     *count = 0;
-    *prompts = NULL;
-    *promptCount = 0;
     for (size_t i = 0; i < out.count;) {
         size_t end = i;
         while (end < out.count && out.items[end] != '\n') end++;
@@ -192,8 +198,10 @@ static void ReadList(Row **rows, size_t *count, char ***prompts, size_t *promptC
         if (first) gPaused = strncmp(line, "paused=yes", 10) == 0;
         if (strncmp(line, "    prompt ", 11) == 0) {
             const char *colon = strstr(line, ": ");
-            *prompts = realloc(*prompts, (*promptCount + 1) * sizeof **prompts);
-            (*prompts)[(*promptCount)++] = strdup(colon ? colon + 2 : line);
+            if (*count) {
+                free((*rows)[*count - 1].prompt);
+                (*rows)[*count - 1].prompt = strdup(colon ? colon + 2 : line);
+            }
         } else if (strstr(line, " state=")) {
             // read -r id rest: blanks around the words go
             char *p = line;
@@ -207,6 +215,7 @@ static void ReadList(Row **rows, size_t *count, char ***prompts, size_t *promptC
             (*rows)[*count] = (Row){
                 .id = strndup(p, idLen),
                 .rest = strdup(nob_temp_sprintf(" %.*s", (int)restLen, rest)),
+                .prompt = strdup(""),
             };
             (*count)++;
         }
@@ -215,55 +224,162 @@ static void ReadList(Row **rows, size_t *count, char ***prompts, size_t *promptC
     nob_sb_free(out);
 }
 
-// The set of busy packages for one pass (the script's `busy` array).
-typedef struct {
-    char **items;
-    size_t count, capacity;
-} Names;
-
-// Whether name is in the set.
-static bool Has(Names *set, const char *name)
+static void FreeRows(Row *rows, size_t count)
 {
-    for (size_t i = 0; i < set->count; i++) {
-        if (strcmp(set->items[i], name) == 0) return true;
+    for (size_t i = 0; i < count; i++) {
+        free(rows[i].id);
+        free(rows[i].rest);
+        free(rows[i].prompt);
     }
-    return false;
+    free(rows);
 }
 
-// Starts the "subagent" of a claimed bundle: a child that (with [edit], but not before it asks) appends a line
-// to the package's stub-edit.txt, sleeps MONOLITH_STUB_WORK seconds and writes the bundle's result.md (or its
-// needs-code.md), then exits. An approved one changes <MONOLITH_CODE_REPO>/src/engine.c (never the real
-// repository: nothing when the variable isn't set). Returns its pid.
-static pid_t StartWorker(const char *id, const char *pkg, bool edit, Work kind, double work)
+// The number in the prompt's "[<word>:<n>]", 0 when it has none.
+static int PromptNumber(const char *prompt, const char *word)
 {
-    // abs: the package as an absolute path (relative ones are relative to the repo root)
-    char *abs = pkg[0] == '/' ? strdup(pkg) : strdup(nob_temp_sprintf("%s/%s", gToolRoot, pkg));
-    const char *requests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
-    char *result = strdup(nob_temp_sprintf("%s/%s/%s", requests, id, kind == WORK_ASK ? "needs-code.md" : kind == WORK_QUESTION ? "question.md" : "result.md"));
+    const char *at = strstr(prompt, nob_temp_sprintf("[%s:", word));
+    return at ? atoi(at + strlen(word) + 2) : 0;
+}
+
+// The requests folder.
+static const char *Requests(void)
+{
+    return ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
+}
+
+// Appends a line to a file.
+static void AppendLine(const char *path, const char *line)
+{
+    FILE *f = fopen(path, "ab");
+    if (!f) return;
+    fprintf(f, "%s\n", line);
+    if (fclose(f) != 0) ToolErr("%s: %s", path, strerror(errno));
+}
+
+// Rewrites a text file line by line: `edit` gets each line (without its newline) and appends what it becomes.
+typedef void (*LineEdit)(Nob_String_Builder *out, const char *line, void *data);
+
+static void EditLines(const char *path, LineEdit edit, void *data)
+{
+    Nob_String_Builder text = {0}, out = {0};
+    if (access(path, R_OK) != 0 || !nob_read_entire_file(path, &text)) return;
+    nob_sb_append_null(&text);
+    for (char *line = text.items; *line;) {
+        size_t n = strcspn(line, "\n");
+        bool more = line[n] == '\n';
+        line[n] = '\0';
+        edit(&out, line, data);
+        line += n + more;
+    }
+    if (!nob_write_entire_file(path, out.items ? out.items : "", out.count)) ToolErr("%s: not written", path);
+    nob_sb_free(text);
+    nob_sb_free(out);
+}
+
+// [box:<n>]: the line "# slot <n>" of the main map becomes a box that names the request ("id <k> box ..." with
+// [id:<k>]).
+typedef struct {
+    int slot, idNumber;
+    const char *id;
+} SlotEdit;
+
+static void FillSlot(Nob_String_Builder *out, const char *line, void *data)
+{
+    const SlotEdit *e = data;
+    if (strcmp(line, nob_temp_sprintf("# slot %d", e->slot)) != 0) {
+        nob_sb_appendf(out, "%s\n", line);
+        return;
+    }
+    if (e->idNumber) nob_sb_appendf(out, "id %d ", e->idNumber);
+    nob_sb_appendf(out, "box %d 0 0 %d 1 1 # %s\n", 4 * e->slot, 4 * e->slot + 1, e->id);
+}
+
+// The merge agent's keep-both: git's marker lines go (and the base part some configurations add).
+static void KeepBoth(Nob_String_Builder *out, const char *line, void *data)
+{
+    bool *base = data;
+    if (strncmp(line, "||||||| ", 8) == 0) *base = true;
+    else if (strcmp(line, "=======") == 0) *base = false;
+    else if (strncmp(line, "<<<<<<< ", 8) != 0 && strncmp(line, ">>>>>>> ", 8) != 0 && !*base) nob_sb_appendf(out, "%s\n", line);
+}
+
+// The merge agent's way out of a duplicate id: the request's own lines lose theirs.
+static void DropOwnId(Nob_String_Builder *out, const char *line, void *data)
+{
+    const char *id = data;
+    if (strncmp(line, "id ", 3) == 0 && strstr(line, id)) {
+        line += 3;
+        line += strcspn(line, " ");
+        line += *line == ' ';
+    }
+    nob_sb_appendf(out, "%s\n", line);
+}
+
+// The merge agent's work in the copy, by the prompt's words: [merge-fail] fails, [merge-ask] asks until there is an
+// answer.md, else both sides are kept. Its exit status.
+static int Merge(const char *bundle, const char *id, const char *copy, const char *prompt)
+{
+    if (strstr(prompt, "[merge-fail]")) return MERGE_FAILED;
+    if (strstr(prompt, "[merge-ask]") && access(nob_temp_sprintf("%s/answer.md", bundle), F_OK) != 0) {
+        AppendLine(nob_temp_sprintf("%s/question.md", bundle), "Stub: the two requests contradict each other, which one?");
+        return MERGE_QUESTION;
+    }
+    Nob_String_Builder text = {0};
+    if (!nob_read_entire_file(nob_temp_sprintf("%s/landing.txt", bundle), &text)) return MERGE_FAILED;
+    nob_sb_append_null(&text);
+    int files = 0;
+    for (char *line = text.items; *line;) {
+        size_t n = strcspn(line, "\n");
+        if (strncmp(line, "file ", 5) == 0) {
+            bool base = false;
+            EditLines(nob_temp_sprintf("%s/%.*s", copy, (int)(n - 5), line + 5), KeepBoth, &base);
+            files++;
+        }
+        line += n + (line[n] == '\n');
+    }
+    nob_sb_free(text);
+    if (!files) EditLines(nob_temp_sprintf("%s/%s.map", copy, nob_path_name(copy)), DropOwnId, (void *)id);
+    AppendLine(nob_temp_sprintf("%s/merge.md", bundle), files ? "Stub: kept both sides" : "Stub: dropped the second id");
+    return MERGE_MERGED;
+}
+
+// Starts the "subagent" of a claimed bundle: a child that does what the prompt's words say in `folder` (its work
+// copy, or the package when it has none), sleeps MONOLITH_STUB_WORK seconds and writes the bundle's result.md (or its
+// needs-code.md, question.md, or a line of parts.md), then exits. An approved one changes
+// <MONOLITH_CODE_REPO>/src/engine.c (never the real repository: nothing when the variable isn't set). part: which
+// part of a [parts:<k>] request, from 1. Returns its pid.
+static pid_t StartWorker(const char *id, const char *folder, const char *prompt, Work kind, int part, double work)
+{
+    // abs: the folder as an absolute path (relative ones are relative to the repo root)
+    char *abs = folder[0] == '/' ? strdup(folder) : strdup(nob_temp_sprintf("%s/%s", gToolRoot, folder));
+    char *bundle = strdup(nob_temp_sprintf("%s/%s", Requests(), id));
+    char *result = strdup(nob_temp_sprintf("%s/%s", bundle, kind == WORK_ASK ? "needs-code.md" : kind == WORK_QUESTION ? "question.md" : "result.md"));
     const char *code = ToolEnv("MONOLITH_CODE_REPO", "");
     fflush(stdout);
     fflush(stderr);
     pid_t pid = fork();
     if (pid == 0) {
         // the child: no stdio buffers of the parent are flushed again (_exit), nothing else is touched
-        if (edit && kind != WORK_ASK && kind != WORK_QUESTION) {
-            const char *editPath = nob_temp_sprintf("%s/stub-edit.txt", abs);
-            FILE *f = fopen(editPath, "ab");
-            if (f) {
-                fprintf(f, "stub edit for %s\n", id);
-                if (fclose(f) != 0) ToolErr("%s: %s", editPath, strerror(errno));
-            }
-        }
-        if (kind == WORK_APPROVED && *code) {
-            const char *engine = nob_temp_sprintf("%s/src/engine.c", code);
-            FILE *f = fopen(engine, "ab");
-            if (f) {
-                fprintf(f, "// changed for %s\n", id);
-                if (fclose(f) != 0) ToolErr("%s: %s", engine, strerror(errno));
-            }
-        }
         struct timespec ts = {(time_t)work, (long)((work - (double)(time_t)work) * 1e9)};
+        if (kind == WORK_MERGE) {
+            while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+            _exit(Merge(bundle, id, abs, prompt));
+        }
+        if (kind != WORK_ASK && kind != WORK_QUESTION) {
+            if (strstr(prompt, "[edit]")) AppendLine(nob_temp_sprintf("%s/stub-edit.txt", abs), nob_temp_sprintf("stub edit for %s", id));
+            if (strstr(prompt, "[brief]")) AppendLine(nob_temp_sprintf("%s/MAP.md", abs), nob_temp_sprintf("- stub brief for %s", id));
+            int slot = PromptNumber(prompt, "box");
+            if (slot) {
+                SlotEdit e = {slot + (part ? part - 1 : 0), PromptNumber(prompt, "id"), id};
+                EditLines(nob_temp_sprintf("%s/%s.map", abs, nob_path_name(abs)), FillSlot, &e);
+            }
+        }
+        if (kind == WORK_APPROVED && *code) AppendLine(nob_temp_sprintf("%s/src/engine.c", code), nob_temp_sprintf("// changed for %s", id));
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+        if (kind == WORK_PART) {
+            AppendLine(nob_temp_sprintf("%s/parts.md", bundle), nob_temp_sprintf("Stub part %d of %d", part, PromptNumber(prompt, "parts")));
+            _exit(0);
+        }
         FILE *f = fopen(result, "wb");
         if (f) {
             if (kind == WORK_ASK) fprintf(f, "Stub: the engine has to change for this\n\nFiles: src/engine.c\n");
@@ -279,24 +395,76 @@ static pid_t StartWorker(const char *id, const char *pkg, bool edit, Work kind, 
         _exit(0);
     }
     free(abs);
+    free(bundle);
     free(result);
     return pid;
 }
 
-// Starts a worker and remembers it as the bundle's.
-static void StartTurn(const char *id, const char *pkg, const char *prompt, Work kind, double work)
+// The folder a row's workers edit: its work copy (work=), else the package. Heap string.
+static char *WorkFolder(const Row *row)
 {
-    pid_t pid = StartWorker(id, pkg, strstr(prompt, "[edit]") != NULL, kind, work);
+    char *work = Field(row->rest, "work");
+    if (strcmp(work, "none") != 0) return work;
+    free(work);
+    return Field(row->rest, "package");
+}
+
+// Starts a worker and remembers it as the bundle's. A [parts:<k>] request's turn is its next part, and the last
+// one ends like any request.
+static void StartTurn(const Row *row, Work kind, double work)
+{
+    char *folder = WorkFolder(row), *landed = Field(row->rest, "parts");
+    int part = PromptNumber(row->prompt, "parts") ? atoi(landed) + 1 : 0;
+    if (kind == WORK_EDIT && part && part < PromptNumber(row->prompt, "parts")) kind = WORK_PART;
+    pid_t pid = StartWorker(row->id, folder, row->prompt, kind, part, work);
     if (pid > 0) nob_da_append(&gChildren, pid);
-    ForgetWorker(id);
-    nob_da_append(&gWorkers, ((Worker){strdup(id), pid, kind}));
+    ForgetWorker(row->id);
+    nob_da_append(&gWorkers, ((Worker){strdup(row->id), pid, kind, 0}));
+    free(landed);
+    free(folder);
+}
+
+// Ends or lands a row: `finish <id> done`, or `land <id>` for a part. When it is through, the request has ended or
+// goes on with its next part; else the listing's landing= says what the next pass does. False: it stays as it is.
+static bool Land(const char *id, bool part)
+{
+    char t[32];
+    int status = Queue(true, part ? "land" : "finish", id, part ? NULL : "done", NULL);
+    if (status == 0 && !part) {
+        printf("%s end %s\n", T(t), id);
+        ForgetWorker(id);
+        Organize(id);
+    } else if (status == 0) {
+        printf("%s part %s landed\n", T(t), id);
+        ForgetWorker(id);       // (no worker, no landing: the next pass starts its next turn)
+    } else if (status != 4) {
+        printf("%s landing %s: exit %d\n", T(t), id, status);
+    }
+    return status == 0;
+}
+
+// `load`'s working < suggest: there is room for one more.
+static bool Room(void)
+{
+    Nob_Cmd cmd = {0};
+    Nob_String_Builder out = {0};
+    nob_cmd_append(&cmd, gQueue, "load");
+    ToolCapture(&cmd, &out, (ToolIo){0});
+    nob_cmd_free(cmd);
+    nob_sb_append_null(&out);
+    char *working = Field(out.items, "working"), *suggest = Field(out.items, "suggest");
+    suggest[strcspn(suggest, "\n")] = '\0';
+    bool room = atoi(working) < atoi(suggest);
+    free(working);
+    free(suggest);
+    nob_sb_free(out);
+    return room;
 }
 
 // The developer's answer to a code change: a test makes the file stub-approve or stub-deny in the bundle.
 static bool Answered(const char *id, const char *name)
 {
-    const char *requests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
-    return access(nob_temp_sprintf("%s/%s/%s", requests, id, name), F_OK) == 0;
+    return access(nob_temp_sprintf("%s/%s/%s", Requests(), id, name), F_OK) == 0;
 }
 
 // Whether $MONOLITH_ACCOUNT ("main" when unset) is in the comma-separated MONOLITH_STUB_LIMITED: this
@@ -326,8 +494,7 @@ static void HitLimit(void)
     for (size_t i = 0; i < gWorkers.count; i++) {
         if (gWorkers.items[i].pid > 0 && Alive(gWorkers.items[i].pid)) kill(gWorkers.items[i].pid, SIGTERM);
     }
-    const char *requests = ToolEnv("MONOLITH_REQUESTS_DIR", nob_temp_sprintf("%s/requests", gToolRoot));
-    char *hookIn = strdup(nob_temp_sprintf("%s/.coordinator/stub-hook.json", requests));
+    char *hookIn = strdup(nob_temp_sprintf("%s/.coordinator/stub-hook.json", Requests()));
     const char *json = "{\"hook_event_name\":\"StopFailure\",\"error\":\"rate_limit\",\"error_details\":\"429 Too Many Requests\","
                        "\"last_assistant_message\":\"You've hit your session limit\"}\n";
     FILE *f = fopen(hookIn, "wb");
@@ -379,76 +546,93 @@ int main(int argc, char **argv)
         }
         Row *rows;
         size_t count;
-        char **prompts;
-        size_t promptCount;
-        ReadList(&rows, &count, &prompts, &promptCount);
-        Names busy = {0};
-        int running = 0, open = 0;      // subagents at work; every bundle that isn't queued (it keeps code from starting)
+        ReadList(&rows, &count);
+        int open = 0;                   // every bundle that isn't queued (it keeps code from starting)
         bool code = false;
+        bool again = false;             // something was claimed: the next pass reads the new listing at once
         size_t approved = count;        // the oldest approved code request that hasn't gone on yet (count: none)
         int waiting = 0;                // how many of those there are
 
-        // The running ones: finished (result.md), cancelled, or still busy
+        // The running ones: finished (result.md), landing, cancelled, or still busy
         for (size_t i = 0; i < count; i++) {
             char *state = Field(rows[i].rest, "state");
-            char *pkg = Field(rows[i].rest, "package");
-            const char *id = rows[i].id;
-            const char *prompt = i < promptCount ? prompts[i] : "";
-            if (strcmp(state, "claimed") == 0 || strcmp(state, "question") == 0 || strcmp(state, "approval") == 0) {
-                if (strstr(rows[i].rest, " result=yes")) {
-                    if (Queue(true, "finish", id, "done", NULL) == 0) {
-                        printf("%s end %s\n", T(t), id);
-                        Organize(id);
-                    }
-                    ForgetWorker(id);
-                } else if (strstr(rows[i].rest, " cancel=yes")) {
-                    Worker *w = FindWorker(id);
+            char *landing = Field(rows[i].rest, "landing"), *landingFor = Field(rows[i].rest, "landing-for");
+            const char *id = rows[i].id, *prompt = rows[i].prompt;
+            Worker *w = FindWorker(id);
+            bool part = strcmp(landingFor, "part") == 0, lands = strcmp(landing, "none") != 0;
+            bool claimed = strcmp(state, "claimed") == 0, result = strstr(rows[i].rest, " result=yes") != NULL;
+            if (claimed || strcmp(state, "question") == 0 || strcmp(state, "approval") == 0) {
+                if (strstr(rows[i].rest, " cancel=yes") && (lands || !result)) {
                     if (w && w->pid > 0 && Alive(w->pid)) kill(w->pid, SIGTERM);
                     ForgetWorker(id);
                     if (Queue(true, "finish", id, "cancelled", "Cancelled by the developer while running") == 0) {
                         printf("%s cancelled %s\n", T(t), id);
                     }
+                } else if (claimed && lands) {
+                    open++;
+                    bool merging = strcmp(landing, "merging") == 0;
+                    bool failed = false;
+                    if (strcmp(landing, "waiting") == 0) {
+                        Land(id, part);
+                    } else if (merging && w && w->kind == WORK_MERGE && !Alive(w->pid)) {
+                        int status = w->status;
+                        ForgetWorker(id);
+                        printf("%s merge %s: %s\n", T(t), id, status == MERGE_MERGED ? "MERGED" : status == MERGE_QUESTION ? "QUESTION" : "FAILED");
+                        if (status == MERGE_MERGED) Land(id, part);
+                        else if (status == MERGE_QUESTION) Queue(true, "set", id, "question", NULL);
+                        else failed = true;
+                    }
+                    // a fresh merge agent: for a conflict, and again after one that failed
+                    if (failed || (!merging && strcmp(landing, "waiting") != 0)) {
+                        int status = Queue(true, "merge", id, NULL, NULL);
+                        if (status == 0) {
+                            printf("%s merge %s start\n", T(t), id);
+                            StartTurn(&rows[i], WORK_MERGE, work);
+                        } else if (status == 5 && Queue(true, "finish", id, "failed", "two merges with the other requests' changes failed") == 0) {
+                            printf("%s failed %s (two merges failed)\n", T(t), id);
+                        }
+                    }
+                } else if (result && strcmp(state, "question") != 0) {
+                    if (!Land(id, false)) open++;
                 } else {
                     open++;
-                    nob_da_append(&busy, strdup(pkg));
                     if (strstr(prompt, "[code]")) code = true;
                     char *decision = Field(rows[i].rest, "approval");
-                    Worker *w = FindWorker(id);
                     char *chat = Field(rows[i].rest, "decision"), *answer = Field(rows[i].rest, "answer");
                     if (strcmp(state, "approval") == 0) {
-                        // waits for the developer, like a question: holds nothing back but its package. The word comes
+                        // waits for the developer, like a question: it holds nothing back. The word comes
                         // from the chat session's decision.md (the listing's decision=; the coordinator reads that
                         // fixed word and nothing else) or from a file a test makes (stub-approve, stub-deny)
                         if (Answered(id, "stub-approve") || strcmp(chat, "approved") == 0) {
                             if (Queue(true, "approve", id, NULL, NULL) == 0) printf("%s approved %s\n", T(t), id);
                         } else if ((Answered(id, "stub-deny") || strcmp(chat, "denied") == 0) && Queue(true, "deny", id, NULL, NULL) == 0) {
                             printf("%s denied %s\n", T(t), id);
-                            StartTurn(id, pkg, prompt, WORK_DENIED, work);
-                            running++;
+                            StartTurn(&rows[i], WORK_DENIED, work);
                         }
                     } else if (strcmp(state, "question") == 0) {
-                        // waits for the developer: holds its package only. The chat session's answer (answer=yes) is
-                        // relayed: claimed again, and the worker goes on (its text is below line 1 of answer.md; the
-                        // stub doesn't read it, as the coordinator doesn't)
+                        // waits for the developer. The chat session's answer (answer=yes) is relayed: claimed again,
+                        // and the worker goes on, or its landing does when the merge agent had asked (the text is
+                        // below line 1 of answer.md; the stub doesn't read it, as the coordinator doesn't)
                         if (strcmp(answer, "yes") == 0 && Queue(true, "set", id, "claimed", NULL) == 0) {
                             printf("%s answered %s\n", T(t), id);
-                            StartTurn(id, pkg, prompt, WORK_ANSWERED, work);
-                            running++;
+                            if (!lands) StartTurn(&rows[i], WORK_ANSWERED, work);
                         }
                     } else if (w && w->kind == WORK_QUESTION && !Alive(w->pid)) {
                         // its worker has ended without a result: it asked something
                         ForgetWorker(id);
                         if (Queue(true, "set", id, "question", NULL) == 0) printf("%s question %s\n", T(t), id);
+                    } else if (w && w->kind == WORK_PART && !Alive(w->pid)) {
+                        // it replied PART: that much lands, then its next turn
+                        Land(id, true);
+                    } else if (!w && PromptNumber(prompt, "parts")) {
+                        StartTurn(&rows[i], WORK_EDIT, work);
                     } else if (strcmp(decision, "approved") == 0) {
                         code = true;
-                        if (w) running++;
-                        else if (waiting++ == 0) approved = i;
+                        if (!w && waiting++ == 0) approved = i;
                     } else if (strstr(prompt, "[needs-code]") && strcmp(decision, "none") == 0 && w && !Alive(w->pid)) {
                         // its worker has ended without a result: it replied NEEDS-CODE
                         ForgetWorker(id);
                         if (Queue(true, "set", id, "approval", NULL) == 0) printf("%s approval %s (needs a code change)\n", T(t), id);
-                    } else {
-                        running++;
                     }
                     free(decision);
                     free(chat);
@@ -456,24 +640,20 @@ int main(int argc, char **argv)
                 }
             }
             free(state);
-            free(pkg);
+            free(landing);
+            free(landingFor);
         }
 
         // The approved code request goes on once every other open bundle only waits for the same
         if (approved < count && open == waiting) {
-            char *pkg = Field(rows[approved].rest, "package");
             printf("%s resume %s [code]\n", T(t), rows[approved].id);
-            StartTurn(rows[approved].id, pkg, approved < promptCount ? prompts[approved] : "", WORK_APPROVED, work);
-            running++;
-            free(pkg);
+            StartTurn(&rows[approved], WORK_APPROVED, work);
         }
 
-        // The queued ones, oldest first
-        for (size_t i = 0; i < count; i++) {
-            char *state = Field(rows[i].rest, "state");
-            char *pkg = Field(rows[i].rest, "package");
-            const char *id = rows[i].id;
-            const char *prompt = i < promptCount ? prompts[i] : "";
+        // The queued ones, oldest first: the first that is ready starts, when there is room
+        for (size_t i = 0; i < count && !again; i++) {
+            char *state = Field(rows[i].rest, "state"), *pkg = Field(rows[i].rest, "package"), *ready = Field(rows[i].rest, "ready");
+            const char *id = rows[i].id, *prompt = rows[i].prompt;
             bool stop = false;
             if (strcmp(state, "queued") == 0) {
                 bool isCode = strstr(prompt, "[code]") != NULL;
@@ -489,37 +669,38 @@ int main(int argc, char **argv)
                     code = true;
                     printf("%s wait %s (code request: waits until it is alone)\n", T(t), id);
                     stop = true;
-                } else if (Has(&busy, pkg)) {
-                    // same package is claimed (or an older one waits): the next one
-                } else if (running >= MAX_RUNNING) {
+                } else if (strcmp(ready, "yes") != 0) {
+                    // it waits for something (its package, an older request): the next one
+                } else if (!Room()) {
                     stop = true;
                 } else if (Queue(true, "claim", id, isCode ? "code" : NULL, NULL) == 0) {
                     printf("%s start %s %s%s\n", T(t), id, pkg, isCode ? " [code]" : "");
-                    StartTurn(id, pkg, prompt, strstr(prompt, "[needs-code]") ? WORK_ASK : strstr(prompt, "[question]") ? WORK_QUESTION : WORK_EDIT, work);
-                    running++;
-                    open++;
-                    nob_da_append(&busy, strdup(pkg));
-                    if (isCode) code = true;
+                    again = true;
                 }
             }
             free(state);
             free(pkg);
+            free(ready);
+            if (again) {
+                // its row as it is now names the work copy
+                Row *now;
+                size_t n;
+                ReadList(&now, &n);
+                for (size_t k = 0; k < n; k++) {
+                    if (strcmp(now[k].id, id) == 0) {
+                        StartTurn(&now[k], strstr(prompt, "[needs-code]") ? WORK_ASK : strstr(prompt, "[question]") ? WORK_QUESTION : WORK_EDIT, work);
+                    }
+                }
+                FreeRows(now, n);
+            }
             if (stop) break;
         }
 
         // this pass's lists go
-        for (size_t i = 0; i < busy.count; i++) free(busy.items[i]);
-        nob_da_free(busy);
-        for (size_t i = 0; i < count; i++) {
-            free(rows[i].id);
-            free(rows[i].rest);
-        }
-        free(rows);
-        for (size_t i = 0; i < promptCount; i++) free(prompts[i]);
-        free(prompts);
+        FreeRows(rows, count);
         nob_temp_reset();
 
         // Wait for the next event, or a second (workers finish without an event)
-        Queue(true, "wait", "--timeout", "1", NULL);
+        if (!again) Queue(true, "wait", "--timeout", "1", NULL);
     }
 }

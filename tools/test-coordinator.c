@@ -143,6 +143,20 @@ static bool FileHas(const char *path, bool (*match)(const char *, size_t, const 
     return found;
 }
 
+// How many lines of the file contain the text (`grep -c`).
+static int CountIn(const char *path, const char *text)
+{
+    char *all = Slurp(path);
+    int n = 0;
+    for (char *line = all; *line;) {
+        size_t len = strcspn(line, "\n");
+        n += Contains(line, len, text);
+        line += len + (line[len] == '\n');
+    }
+    free(all);
+    return n;
+}
+
 // `head -n1 file`, without the newline; heap string ("" for a missing file).
 static char *Head1(const char *path)
 {
@@ -478,9 +492,9 @@ static long PatchSize(const char *path)
 }
 
 // CheckHistory <id> <package> <state> <changed>: the finished bundle's commit and map.patch, as
-// docs/request-queue.md section 4a says. changed: one new commit in the package, on base-map, with the message
-// "<slug>: <line 1 of result.md>", "Request: <id>", "State: <state>"; map.patch reverts it (git apply -R
-// --check on a clone at the commit) and replays it (git am on a clone at base-map gives the commit's tree).
+// docs/request-queue.md sections 4a and 4b say. changed: one new commit in the package's linear history, with the
+// message "<slug>: <line 1 of result.md>", "Request: <id>", "State: <state>"; map.patch reverts it (git apply -R
+// --check on a clone at the commit) and replays it (git am on a clone at its parent gives the commit's tree).
 // Not changed: no commit and map.patch = "no changes". A code.patch exactly when wantCode.
 static void CheckHistory(const char *id, const char *pkg, const char *state, bool changed, bool wantCode)
 {
@@ -513,13 +527,14 @@ static void CheckHistory(const char *id, const char *pkg, const char *state, boo
         slug = strdup(u2 ? u2 + 1 : id);
         char *line1 = Head1(nob_temp_sprintf("%s/%s/result.md", gR, id));
         const char *want = nob_temp_sprintf("%s: %.20s", slug, line1);
+        bool inHistory = GitT(NULL, pkg, "merge-base", "--is-ancestor", commit, "HEAD", NULL) == 0;
         bool shape = strncmp(message, want, strlen(want)) == 0 && strstr(message, nob_temp_sprintf("\n\nRequest: %s\nState: %s", id, state));
-        if (*full && *base && strcmp(parent, base) == 0 && shape) {
-            Ok("%s (%s): one commit %s on base-map, \"%s...\", State: %s", id, name, commit, want, state);
+        if (*full && *parent && inHistory && shape) {
+            Ok("%s (%s): one commit %s in the history, \"%s...\", State: %s", id, name, commit, want, state);
         } else {
             Bad("%s: commit %s, parent %s (base-map %s), message \"%s\"", id, commit, parent, base, message);
         }
-        // the patch: reverts on a clone at the commit, replays on a clone at base-map
+        // the patch: reverts on a clone at the commit, replays on a clone at its parent
         const char *clone = nob_temp_sprintf("%s/clone-%s", gT, id);
         char *clonePath = strdup(clone);
         Nob_Cmd cmd = {0};
@@ -528,13 +543,13 @@ static void CheckHistory(const char *id, const char *pkg, const char *state, boo
         nob_cmd_free(cmd);
         ok = ok && GitT(NULL, clonePath, "checkout", "-q", full, NULL) == 0;
         bool revert = ok && GitT(NULL, clonePath, "apply", "-R", "--check", patchPath, NULL) == 0;
-        ok = ok && GitT(NULL, clonePath, "checkout", "-q", base, NULL) == 0;
+        ok = ok && GitT(NULL, clonePath, "checkout", "-q", parent, NULL) == 0;
         bool am = ok && GitT(NULL, clonePath, "am", "-q", patchPath, NULL) == 0;
         char *t1 = NULL, *t2 = NULL;
         GitT(&t1, clonePath, "rev-parse", "HEAD^{tree}", NULL);
         GitT(&t2, pkg, "rev-parse", nob_temp_sprintf("%s^{tree}", commit), NULL);
         if (revert && am && *t1 && strcmp(t1, t2) == 0 && codePatch == wantCode) {
-            Ok("%s: map.patch (%ld bytes) reverts (apply -R --check) and replays (am at base-map = the commit's tree)", id,
+            Ok("%s: map.patch (%ld bytes) reverts (apply -R --check) and replays (am at its parent = the commit's tree)", id,
                size);
         } else {
             Bad("%s: map.patch: revert %s, am %s, trees %s / %s, code.patch %s", id, revert ? "ok" : "FAILED",
@@ -1080,8 +1095,8 @@ static void RunnerCases(const char *program, bool first, bool faults)
     const char *edits[] = {a1, a2, b1};
     if (!WaitFor(40, AllFinal, edits, 3)) Bad("not finished after 40 s (see %s)", run.out);
     Show(edits, 3);
-    if (Overlap(a1, a2) == 1) Ok("same package: one after the other");
-    else Bad("same package: overlap");
+    if (Overlap(a1, a2) == 0) Ok("same package: at the same time");
+    else Bad("same package: no overlap");
     if (Overlap(a1, b1) == 0) Ok("different packages ran in parallel");
     else Bad("different packages did not run in parallel");
     ExpectEnd(a1, "done", "Stub agent:", "an edit");
@@ -1196,7 +1211,7 @@ static void RunnerCases(const char *program, bool first, bool faults)
     ExpectEnd(x1, "cancelled", "Cancelled by the developer", "a hung program, cancelled");
     if (HangAlive(x1) == 0) Ok("its three processes are gone (one had left the group and its session)");
     else Bad("%d of the cancelled session's processes live", HangAlive(x1));
-    CheckHistory(x1, A, "cancelled", true, false);
+    CheckHistory(x1, A, "cancelled", false, false);
 
     // organize: a package over the limit
     char *O = OrganizePackage(nob_temp_sprintf("%s_org", program), 1600, 2, 0, 0);
@@ -1221,14 +1236,15 @@ static void RunnerCases(const char *program, bool first, bool faults)
     if (gone && StateIs(h1, "claimed") && StateIs(h2, "claimed")) Ok("SIGKILL to the runner: both sessions and their children are gone, both still claimed");
     else Bad("after SIGKILL: %d and %d processes live", HangAlive(h1), HangAlive(h2));
     run = StartRunner();
-    ExpectEnd(h1, "failed", "Interrupted", "the next runner: the touched one is reported");
-    time_t t0 = time(NULL);
-    while (HangAlive(h2) < 3 && time(NULL) - t0 < 20) Sleep(0.2);
-    if (FileHas(gLog, Contains, nob_temp_sprintf("requeued %s", h2))) Ok("the untouched one was requeued and runs again");
-    else Bad("%s was not requeued", h2);
+    bool again = WaitHang(h1, 3, 20) && WaitHang(h2, 3, 20);
+    if (again && FileHas(gLog, Contains, nob_temp_sprintf("requeued %s", h1)) && FileHas(gLog, Contains, nob_temp_sprintf("requeued %s", h2)))
+        Ok("the next runner: both were requeued and run again from fresh copies");
+    else Bad("%s or %s was not requeued", h1, h2);
     Type(&run, "status");
     Type(&run, "cancel 1");
-    ExpectEnd(h2, "cancelled", "Cancelled by the developer", "`cancel 1` typed in the terminal");
+    ExpectEnd(h1, "cancelled", "Cancelled by the developer", "`cancel 1` typed in the terminal");
+    Type(&run, "cancel 2");
+    ExpectEnd(h2, "cancelled", "Cancelled by the developer", "`cancel 2`");
 
     // a login error: the program's message in the result, nothing new until `resume`
     const char *out = strdup(nob_temp_sprintf("%s/stub-logged-out", gR)), *was = strdup(nob_temp_sprintf("%s/stub-was-out", gR));
@@ -1538,8 +1554,12 @@ static void ApprovalCases(void)
     QueueT("claim", N6, NULL);
     AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, N6), "The engine has to change");
     QueueT("set", N6, "approval", NULL);
-    AppendLine(nob_temp_sprintf("%s/approval_a.map", P), "# touched");
-    ExpectQueue("recover, the map changed", 0, N6, "failed", "recover", NULL);
+    char *work6 = BundleValue(N6, "claim.txt", "work ");
+    AppendLine(nob_temp_sprintf("%s/approval_a.map", work6), "# touched");
+    ExpectQueue("recover, its copy changed: a fresh one next time", 0, N6, "queued", "recover", NULL);
+    if (stat(work6, &st) != 0 && !FileHas(nob_temp_sprintf("%s/approval_a.map", P), Contains, "# touched")) Ok("its half-done edit is gone with the copy, the map never had it");
+    else Bad("the half-done edit after recover (%s)", work6);
+    free(work6);
 
     Echo("10b. approval end to end: the editor, the stub coordinator, approve, deny, cancel, recovery");
     RunnerFolder("approval", "e2e");
@@ -1934,7 +1954,7 @@ static void ChatAnswer(const char *A, const char *B)
     Expect(status == 0 && strcmp(written, "from: chat\nleft\nright \xc3\xbc\n") == 0 && StateIs(Q, "question"), "answer: answer.md is \"from: chat\", then the text; the state is still question");
     free(written);
     free(out);
-    Expect(RowHas(Q, " approval=none answer=yes decision=none commit="), "list: answer=yes (after approval=)");
+    Expect(RowHas(Q, " approval=none answer=yes decision=none work="), "list: answer=yes (after approval=)");
     char *event = QueueRun(&status, "wait", "--timeout", "5", NULL);
     Expect(status == 0 && strstr(event, nob_temp_sprintf("event: answer %s\n--- queue\n", Q)), "wait: \"event: answer <id>\"");
     free(event);
@@ -1960,7 +1980,9 @@ static void ChatAnswer(const char *A, const char *B)
     free(event);
     // an organize bundle with no question.md has nothing to answer
     const char *O = "2026-01-01_000011_org";
-    ChatBundle(O, A, "test", false, "  \"kind\": \"organize\",\n");
+    char *alone = RunnerPackage("chat_organize");       // (an organize request waits for the others on its package)
+    ChatBundle(O, alone, "test", false, "  \"kind\": \"organize\",\n");
+    free(alone);
     QueueT("claim", O, NULL);
     QueueT("set", O, "question", NULL);
     free(QueueRun(&status, "answer", O, ok, NULL));
@@ -2011,7 +2033,7 @@ static void ChatDecision(const char *A)
     char *text = Slurp(nob_temp_sprintf("%s/%s/decision.md", gR, D));
     Expect(status == 0 && strcmp(text, "from: chat\napproved\n") == 0 && StateIs(D, "approval"), "chat-approve: decision.md = \"from: chat\", \"approved\"; the state is still approval");
     free(text);
-    Expect(RowHas(D, " approval=waiting answer=no decision=approved commit="), "list: decision=approved (after answer=)");
+    Expect(RowHas(D, " approval=waiting answer=no decision=approved work="), "list: decision=approved (after answer=)");
     out = QueueRun(&status, "wait", "--timeout", "5", NULL);
     Expect(status == 0 && strstr(out, nob_temp_sprintf("event: decision %s\n--- queue\n", D)), "wait: \"event: decision <id>\"");
     free(out);
@@ -2021,7 +2043,7 @@ static void ChatDecision(const char *A)
     Sleep(0.1);
     free(QueueRun(&status, "chat-deny", D, words, NULL));
     text = Slurp(nob_temp_sprintf("%s/%s/decision.md", gR, D));
-    Expect(status == 0 && strcmp(text, "from: chat\ndenied\nnot now \xc3\xbc\nsecond line\n") == 0 && RowHas(D, " decision=denied commit="),
+    Expect(status == 0 && strcmp(text, "from: chat\ndenied\nnot now \xc3\xbc\nsecond line\n") == 0 && RowHas(D, " decision=denied work="),
            "chat-deny with words: line 2 denied, the words below it; a later one replaces the earlier; list: decision=denied");
     free(text);
     out = QueueRun(&status, "wait", "--timeout", "5", NULL);
@@ -2038,12 +2060,12 @@ static void ChatDecision(const char *A)
         fclose(f);
     }
     out = QueueRun(&status, "wait", "--timeout", "2", NULL);
-    Expect(status == 3 && RowHas(D, " decision=none commit="), "a decision.md whose line 2 is neither word: decision=none, no event");
+    Expect(status == 3 && RowHas(D, " decision=none work="), "a decision.md whose line 2 is neither word: decision=none, no event");
     free(out);
     // applied by the coordinator (approve): the file stays but means nothing; the next approval sets it aside
     free(QueueRun(&status, "chat-approve", D, NULL));
     QueueT("approve", D, NULL);
-    Expect(StateIs(D, "claimed") && Exists(D, "decision.md") && RowHas(D, " decision=none commit="), "after `approve`: claimed; decision.md stays, list says decision=none");
+    Expect(StateIs(D, "claimed") && Exists(D, "decision.md") && RowHas(D, " decision=none work="), "after `approve`: claimed; decision.md stays, list says decision=none");
     AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, D), "Again");
     QueueT("set", D, "approval", NULL);
     Expect(StateIs(D, "approval") && !Exists(D, "decision.md") && Exists(D, "decision-earlier.md"), "`set approval` renames the old decision.md to decision-earlier.md");
@@ -2108,11 +2130,11 @@ static void ChatCancel(const char *A, const char *B)
     int status;
     const char *K1 = "2026-01-01_000001_k1", *K2 = "2026-01-01_000002_k2", *K3 = "2026-01-01_000003_k3", *K4 = "2026-01-01_000004_k4";
     const char *K5 = "2026-01-01_000005_k5";
-    // (K2 waits for K1 on map A, K4 for K3 on map B)
+    // (K2, marked @after, waits for K1 on map A, K4 for K3 on map B)
     ChatBundle(K1, A, "test k1", true, NULL);
-    ChatBundle(K2, A, "test k2", true, NULL);
+    ChatBundle(K2, A, "test k2", true, "  \"afterOlder\": true,\n");
     ChatBundle(K3, B, "test k3", false, NULL);
-    ChatBundle(K4, B, "test k4", false, NULL);
+    ChatBundle(K4, B, "test k4", false, "  \"afterOlder\": true,\n");
     ChatBundle(K5, B, "test k5", true, NULL);
     char *out = QueueRun(&status, "cancel", K5, NULL);
     char *line = Slurp(nob_temp_sprintf("%s/%s/cancel", gR, K5));
@@ -2129,7 +2151,7 @@ static void ChatCancel(const char *A, const char *B)
     free(stamp);
     pid_t stub = StartStub(outS);
     const char *run[] = {K1, K3};
-    Expect(WaitFor(30, AllClaimed, run, 2) && StateIs(K2, "queued") && StateIs(K4, "queued"), "two claimed, the other two queued behind them on their packages");
+    Expect(WaitFor(30, AllClaimed, run, 2) && StateIs(K2, "queued") && StateIs(K4, "queued"), "two claimed, the other two (@after) queued behind them on their packages");
     free(QueueRun(&status, "cancel", K2, NULL));     // the queue tool: a queued bundle
     int s2 = status;
     AppendLine(nob_temp_sprintf("%s/%s/cancel", gR, K4), "2026-01-01T00:00:00");   // the editor's file
@@ -2233,7 +2255,7 @@ static void ChatSubmitted(const char *A, const char *B)
     Echo("13.7 a bundle submitted by the chat is scheduled like the editor's");
     RunnerFolder("chat", "from");
     const char *outS = nob_temp_sprintf("%s/stub-chat-from.out", gT);
-    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "2");
+    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "4"), room = SetEnvFor("MONOLITH_GPU_FREE", "20000");
     const char *S1 = "2026-01-01_000001_s1", *S2 = "2026-01-01_000002_s2", *S3 = "2026-01-01_000003_s3", *S4 = "2026-01-01_000004_s4";
     ChatBundle(S1, A, "test s1", true, NULL);
     ChatBundle(S2, A, "test s2", false, NULL);      // the editor's
@@ -2246,7 +2268,7 @@ static void ChatSubmitted(const char *A, const char *B)
     const char *all[] = {S1, S2, S3, S4};
     Expect(WaitFor(60, AllFinal, all, 4), "all four finished");
     Show(all, 4);
-    Expect(Overlap(S1, S2) == 1 && Overlap(S2, S3) == 1 && Overlap(S1, S3) == 1, "same package: one at a time, chat and editor bundles alike");
+    Expect(Overlap(S1, S2) == 0 && Overlap(S2, S3) == 0 && Overlap(S1, S3) == 0, "same package: at the same time, chat and editor bundles alike");
     Expect(ClaimTime(S1) < ClaimTime(S2) && ClaimTime(S2) < ClaimTime(S3), "... in the order of their ids");
     Expect(Overlap(S1, S4) == 0, "another package ran in parallel with the chat's first one");
     char *out = QueueRun(NULL, "list", "--all", NULL), *row = LastLineWith(out, S1);
@@ -2254,6 +2276,7 @@ static void ChatSubmitted(const char *A, const char *B)
     free(row);
     free(out);
     StopStub(stub);
+    RestoreEnv(room);
     RestoreEnv(work);
 }
 
@@ -2375,13 +2398,986 @@ static void ChatCases(void)
 
 // #endregion
 
+// #region Requests on one map in parallel (docs/request-queue.md section 4b): work copies and landing
+
+// A requests folder and a scratch folder (request-work/) of the case's own
+static void ParFolder(const char *name)
+{
+    RunnerFolder("par", name);
+    setenv("MONOLITH_TMP", nob_temp_sprintf("%s/tmp-%s", gT, name), 1);
+}
+
+// A package <scratch>/<name> with the lines `# slot 1` to `# slot 9` in its map, far enough apart that git merges
+// changes of two of them, committed. Heap string.
+static char *SlotPackage(const char *name)
+{
+    char *pkg = RunnerPackage(name);
+    char *map = strdup(nob_temp_sprintf("%s/%s.map", pkg, name));
+    for (int i = 1; i <= 9; i++) AppendLine(map, nob_temp_sprintf("# slot %d\n#\n#\n#", i));
+    GitT(NULL, pkg, "commit", "-q", "-a", "-m", "slots", NULL);
+    free(map);
+    return pkg;
+}
+
+// The bundle's work copy, "" when it has none. Heap string.
+static char *CopyOf(const char *id)
+{
+    return BundleValue(id, "claim.txt", "work ");
+}
+
+// The main map of a package or of its copy (both folders have the package's name). Temp string.
+static const char *MapOf(const char *folder)
+{
+    return nob_temp_sprintf("%s/%s.map", folder, strrchr(folder, '/') ? strrchr(folder, '/') + 1 : folder);
+}
+
+// Puts `text` in the place of the line `# slot <n>` of the folder's map
+static void Slot(const char *folder, int n, const char *text)
+{
+    char *path = strdup(MapOf(folder)), *all = Slurp(path), *want = strdup(nob_temp_sprintf("# slot %d\n", n)), *at = strstr(all, want);
+    FILE *f = at ? fopen(path, "wb") : NULL;
+    if (f) {
+        fwrite(all, 1, (size_t)(at - all), f);
+        fprintf(f, "%s\n%s", text, at + strlen(want));
+        if (fclose(f) != 0) ToolErr("%s: %s", path, strerror(errno));
+    } else {
+        Bad("no slot %d in %s", n, path);
+    }
+    free(want);
+    free(all);
+    free(path);
+}
+
+// Takes git's marker lines and the base part out of a file: both sides stay (what a merge agent does)
+static void KeepBothSides(const char *path)
+{
+    char *file = strdup(path), *all = Slurp(file);
+    FILE *f = fopen(file, "wb");
+    bool base = false;
+    for (char *line = all; f && *line;) {
+        size_t n = strcspn(line, "\n");
+        n += line[n] == '\n';
+        if (strncmp(line, "||||||| ", 8) == 0) base = true;
+        else if (strncmp(line, "=======\n", 8) == 0) base = false;
+        else if (strncmp(line, "<<<<<<< ", 8) != 0 && strncmp(line, ">>>>>>> ", 8) != 0 && !base) fwrite(line, 1, n, f);
+        line += n;
+    }
+    if (f && fclose(f) != 0) ToolErr("%s: %s", file, strerror(errno));
+    free(all);
+    free(file);
+}
+
+// Does monolith load the package?
+static bool Loads(const char *pkg)
+{
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, gGame, "--map", pkg, "--dump-scene", "/dev/null");
+    int status = ToolRun(&cmd, (ToolIo){.out = "/dev/null", .errToOut = true});
+    nob_cmd_free(cmd);
+    return status == 0;
+}
+
+// Runs request-queue with up to three words after the first; checks its exit status and that it says `text` (NULL:
+// any). Silent when it's right.
+static bool Step(int want, const char *text, const char *a, const char *b, const char *c, const char *d)
+{
+    int status;
+    char *out = QueueRun(&status, a, b, c, d, NULL);
+    bool good = status == want && (!text || strstr(out, text));
+    if (!good) Bad("request-queue %s %s %s: exit %d (want %d, \"%s\"): %s", a, b ? b : "", c ? c : "", status, want, text ? text : "", out);
+    free(out);
+    return good;
+}
+
+static void Result(const char *id)
+{
+    AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, id), nob_temp_sprintf("Did %s", id));
+}
+
+// The package's HEAD, or a count over its history. Heap string.
+static char *HeadOf(const char *pkg)
+{
+    char *head = NULL;
+    GitT(&head, pkg, "rev-parse", "HEAD", NULL);
+    return head;
+}
+
+// What every case ends with: a linear history of `commits` commits after "slots", a clean status, a package that
+// loads, no conflict marker, and nothing left of the copies: no folder, no entry of git's.
+static void ParEnd(const char *pkg, int commits, const char *what)
+{
+    char *merges = NULL, *count = NULL, *status = NULL, *trees = NULL;
+    GitT(&merges, pkg, "rev-list", "--merges", "--count", "HEAD", NULL);
+    GitT(&count, pkg, "rev-list", "--count", "HEAD", NULL);
+    GitT(&status, pkg, "status", "--porcelain", NULL);
+    GitT(&trees, pkg, "worktree", "list", NULL);
+    int left = 0;
+    DIR *d = opendir(nob_temp_sprintf("%s/request-work", ToolEnv("MONOLITH_TMP", "?")));
+    for (struct dirent *e; d && (e = readdir(d));) left += e->d_name[0] != '.';
+    if (d) closedir(d);
+    bool loads = Loads(pkg), markers = FileHas(MapOf(pkg), StartsWith, "<<<<<<<") || FileHas(MapOf(pkg), StartsWith, ">>>>>>>");
+    bool good = strcmp(merges, "0") == 0 && atoi(count) == commits + 2 && !*status && !strchr(trees, '\n') && left == 0 && loads && !markers;
+    Expect(good, "%s: %s commits (want %d), %s merge commits, status \"%s\", %s, %d copies left%s%s", what, count, commits + 2, merges, status,
+           loads ? "loads" : "DOESN'T LOAD", left, strchr(trees, '\n') ? ", worktree entries left" : "", markers ? ", MARKERS" : "");
+    free(merges);
+    free(count);
+    free(status);
+    free(trees);
+}
+
+// map.patch of a request with parts: `want` commits, each only this request's; they apply one after the other's parent
+static void PartPatches(const char *id, const char *pkg, int want)
+{
+    char *patch = strdup(nob_temp_sprintf("%s/%s/map.patch", gR, id)), *text = Slurp(patch);
+    int n = 0;
+    for (const char *p = text; p; p = strstr(p + 1, "\nFrom ")) n += strncmp(p, p == text ? "From " : "\nFrom ", p == text ? 5 : 6) == 0;
+    char *own = NULL;
+    GitT(&own, pkg, "log", "--format=%h", nob_temp_sprintf("--grep=^Request: %s$", id), NULL);
+    int commits = *own != 0;
+    for (const char *p = own; *p; p++) commits += *p == '\n';
+    Expect(n == want && commits == want, "%s: map.patch holds its own %d commits (%d in the history)", id, n, commits);
+    free(own);
+    free(text);
+    free(patch);
+}
+
+static void ParReady(void)
+{
+    Echo("14.1 `load`, `ready=` and what `claim` refuses");
+    ParFolder("ready");
+    const struct { const char *gpu, *most, *want; } loads[] = {
+        {"?", "", "load: working=0 most=6 gpu-free=? gpu-total=? suggest=3\n"},
+        {"4700", "", "gpu-free=4700 gpu-total=? suggest=3\n"},
+        {"20000", "", "suggest=6\n"},
+        {"100", "", "suggest=2\n"},
+        {"20000", "1", "most=1 gpu-free=20000 gpu-total=? suggest=1\n"},
+    };
+    for (size_t i = 0; i < NOB_ARRAY_LEN(loads); i++) {
+        SavedEnv g = SetEnvFor("MONOLITH_GPU_FREE", loads[i].gpu), m = SetEnvFor("MONOLITH_AI_PARALLEL", loads[i].most);
+        if (Step(0, loads[i].want, "load", NULL, NULL, NULL)) Ok("free %s MiB, MONOLITH_AI_PARALLEL \"%s\": %.*s", loads[i].gpu, loads[i].most, (int)strlen(loads[i].want) - 1, loads[i].want);
+        RestoreEnv(m);
+        RestoreEnv(g);
+    }
+
+    char *P = SlotPackage("par_ready"), *Q = SlotPackage("par_ready_two");
+    const char *E1 = "2026-01-01_000001_e1", *E2 = "2026-01-01_000002_e2", *E3 = "2026-01-01_000003_e3", *G4 = "2026-01-01_000004_g4", *E5 = "2026-01-01_000005_e5";
+    ChatBundle(E1, P, "t", false, NULL);
+    ChatBundle(E2, P, "t", false, "  \"afterOlder\": true,\n");
+    ChatBundle(E3, P, "t", false, NULL);
+    ChatBundle(G4, P, "t", false, "  \"kind\": \"organize\",\n");
+    ChatBundle(E5, P, "t", false, NULL);
+    Expect(RowHas(E1, " ready=yes ") && RowHas(E2, " ready=after ") && RowHas(E3, " ready=yes ") && RowHas(G4, " ready=organize ") && RowHas(E5, " ready=organize "),
+           "an edit: yes; @after: after; organize behind others, and an edit behind the organize: organize");
+    if (Step(2, "ready=after", "claim", E2, NULL, NULL) && Step(2, "ready=organize", "claim", G4, NULL, NULL) && Step(2, "ready=organize", "claim", E5, NULL, NULL) &&
+        StateIs(E2, "queued") && StateIs(G4, "queued") && StateIs(E5, "queued"))
+        Ok("claim refuses all three (exit 2), they stay queued");
+    Step(0, NULL, "pause", NULL, NULL, NULL);
+    if (RowHas(E1, " ready=paused ") && Step(2, "ready=paused", "claim", E1, NULL, NULL)) Ok("paused: ready=paused, claim refuses");
+    Step(0, NULL, "resume", NULL, NULL, NULL);
+    SavedEnv m = SetEnvFor("MONOLITH_AI_PARALLEL", "1");
+    Step(0, "work copy ", "claim", E1, NULL, NULL);
+    if (RowHas(E3, " ready=full ") && Step(2, "ready=full", "claim", E3, NULL, NULL)) Ok("one works, one at most: ready=full, claim refuses");
+    AppendLine(nob_temp_sprintf("%s/%s/question.md", gR, E1), "Which?");
+    Step(0, NULL, "set", E1, "question", NULL);
+    Expect(RowHas(E3, " ready=yes ") && RowHas(E1, " ready=- "), "... a request that waits for an answer doesn't count; its own ready=-");
+    RestoreEnv(m);
+    const char *ends[] = {E1, E2, E3, G4, E5};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(ends); i++) Step(0, NULL, "finish", ends[i], "cancelled", NULL);
+    ParEnd(P, 0, "all cancelled");
+
+    // a code request, and a package that a repository around it tracks
+    ParFolder("ready-code");
+    ChatBundle(E1, P, "t", false, NULL);
+    ChatBundle(E2, Q, "t", false, NULL);
+    Step(0, NULL, "claim", E1, "code", NULL);
+    if (RowHas(E2, " ready=code ") && Step(2, "ready=code", "claim", E2, NULL, NULL)) Ok("a code request is open: ready=code on every package, claim refuses");
+    Step(0, NULL, "finish", E1, "cancelled", NULL);
+    Step(0, NULL, "finish", E2, "cancelled", NULL);
+
+    ParFolder("ready-tracked");
+    char *repo = strdup(nob_temp_sprintf("%s/par-around", gT)), *T = strdup(nob_temp_sprintf("%s/maps/tracked", repo));
+    ToolMkdirP(nob_temp_sprintf("%s/maps", repo));
+    GitT(NULL, repo, "init", "-q", NULL);
+    {
+        Nob_Cmd cmd = {0};
+        nob_cmd_append(&cmd, gGame, "--new-map", T);
+        ToolRun(&cmd, (ToolIo){.out = nob_temp_sprintf("%s/newmap-par-tracked.out", gT), .errToOut = true});
+        nob_cmd_free(cmd);
+    }
+    GitT(NULL, repo, "add", "-A", NULL);
+    GitT(NULL, repo, "commit", "-q", "-m", "all", NULL);
+    ChatBundle(E1, T, "t", false, NULL);
+    ChatBundle(E3, T, "t", false, NULL);
+    Expect(RowHas(E1, " ready=yes ") && RowHas(E3, " ready=single "), "a tracked package: the older yes, the newer single");
+    if (Step(0, "no work copy (", "claim", E1, NULL, NULL) && RowHas(E1, " work=none ") && Step(2, "ready=single", "claim", E3, NULL, NULL)) Ok("... no copy, one line says why; the second is refused");
+    AppendLine(MapOf(T), "box 0 0 0 1 1 1");
+    Result(E1);
+    if (Step(0, NULL, "finish", E1, "done", NULL) && RowHas(E3, " ready=yes ") && FileHas(nob_temp_sprintf("%s/%s/map.patch", gR, E1), Contains, "+box 0 0 0 1 1 1"))
+        Ok("... done in the real package as before, then the next is ready");
+    Step(0, NULL, "finish", E3, "cancelled", NULL);
+    free(T);
+    free(repo);
+    free(P);
+    free(Q);
+}
+
+static void ParLand(void)
+{
+    Echo("14.2 landing: three requests on one package, hand edits, a commit in a copy, the same id twice, git's lock");
+    ParFolder("land");
+    char *P = SlotPackage("par_land");
+    const char *ids[] = {"2026-01-01_000011_l1", "2026-01-01_000012_l2", "2026-01-01_000013_l3"};
+    char *copies[3];
+    for (int i = 0; i < 3; i++) {
+        ChatBundle(ids[i], P, "t", false, NULL);
+        Step(0, "work copy ", "claim", ids[i], NULL, NULL);
+        copies[i] = CopyOf(ids[i]);
+        Slot(copies[i], i + 1, nob_temp_sprintf("box %d 0 0 %d 1 1 # l%d", i * 4, i * 4 + 1, i + 1));
+        AppendLine(nob_temp_sprintf("%s/MAP.md", copies[i]), nob_temp_sprintf("- brief l%d", i + 1));
+        Result(ids[i]);
+    }
+    char *before = Slurp(MapOf(P));
+    Expect(!strstr(before, "# l1") && !strstr(before, "# l2") && !strstr(before, "# l3"), "three copies edited: the real package has nothing of it");
+    free(before);
+    GitT(NULL, copies[1], "commit", "-q", "-a", "-m", "a subagent that commits", NULL);
+    AppendLine(nob_temp_sprintf("%s/notes.txt", copies[1]), "after its commit");
+    AppendLine(MapOf(P), "# a hand edit during the run");
+    int status;
+    char *changed = QueueRun(&status, "changed", ids[1], NULL);
+    Expect(status == 1 && strstr(changed, "par_land.map") && strstr(changed, "notes.txt"), "`changed` lists the copy's changes, also what its subagent had committed there");
+    free(changed);
+    for (int i = 0; i < 3; i++) {
+        Step(0, NULL, "finish", ids[i], "done", NULL);
+        Expect(Loads(P), "%s landed, the package loads", ids[i]);
+    }
+    const char *map = strdup(MapOf(P)), *brief = strdup(nob_temp_sprintf("%s/MAP.md", P));
+    Expect(CountIn(map, "# l1") == 1 && CountIn(map, "# l2") == 1 && CountIn(map, "# l3") == 1 && CountIn(map, "# a hand edit") == 1 &&
+               FileHas(nob_temp_sprintf("%s/notes.txt", P), Exactly, "after its commit"), "all three changes and the hand edit are in the map, each once");
+    char *b = Slurp(brief), *b1 = strstr(b, "- brief l1\n"), *b2 = strstr(b, "- brief l2\n"), *b3 = strstr(b, "- brief l3\n");
+    Expect(b1 && b2 && b3 && b1 < b2 && b2 < b3 && !FileHas(gLog, Contains, "landing-conflict"), "three lines at the end of MAP.md: all there, in the order they landed, no merge agent");
+    free(b);
+    for (int i = 0; i < 3; i++) CheckHistory(ids[i], P, "done", true, false);
+    char *hand = NULL;
+    GitT(&hand, P, "log", "--format=%s", "--grep=^Hand edits before request l1", NULL);
+    Expect(strstr(hand, "Hand edits before request l1") != NULL, "the hand edit is a commit of its own");
+    free(hand);
+    ParEnd(P, 4, "after three landings and a hand edit");
+
+    // the same `id n` from two requests: merges cleanly, doesn't load
+    const char *I1 = "2026-01-01_000014_i1", *I2 = "2026-01-01_000015_i2";
+    ChatBundle(I1, P, "t", false, NULL);
+    ChatBundle(I2, P, "t", false, NULL);
+    Step(0, NULL, "claim", I1, NULL, NULL);
+    Step(0, NULL, "claim", I2, NULL, NULL);
+    char *c1 = CopyOf(I1), *c2 = CopyOf(I2);
+    Slot(c1, 5, "id 70 box 20 0 0 21 1 1 # i1");
+    Slot(c2, 7, "id 70 box 24 0 0 25 1 1 # i2");
+    Result(I1);
+    Result(I2);
+    Step(0, NULL, "finish", I1, "done", NULL);
+    char *head = HeadOf(P);
+    if (Step(3, "load-failed: par_land.map:", "finish", I2, "done", NULL) && RowHas(I2, " landing=load-failed landing-for=finish ") && StateIs(I2, "claimed")) Ok("the same id twice: exit 3, load-failed with monolith's message");
+    char *now = HeadOf(P);
+    Expect(strcmp(head, now) == 0 && Loads(P) && FileHas(nob_temp_sprintf("%s/%s/landing.md", gR, I2), Contains, I1), "... the real package is unchanged and loads; landing.md names %s", I1);
+    free(now);
+    Step(0, "agent-model=", "merge", I2, NULL, NULL);
+    Expect(RowHas(I2, " landing=merging "), "`merge`: landing=merging");
+    char *text = Slurp(MapOf(c2)), *at = strstr(text, "id 70 box 24");
+    if (at) at[4] = '1';     // id 71
+    FILE *f = fopen(MapOf(c2), "wb");
+    if (f) { fputs(text, f); fclose(f); }
+    free(text);
+    if (Step(0, NULL, "finish", I2, "done", NULL)) Ok("fixed in the copy: it lands");
+    Expect(CountIn(map, "id 70 ") == 1 && CountIn(map, "id 71 ") == 1, "both boxes are in the map");
+    ParEnd(P, 6, "after the same id twice");
+    free(head);
+
+    // git's lock in the real package: the developer's own git, or a killed one
+    const char *K1 = "2026-01-01_000016_k1";
+    ChatBundle(K1, P, "t", false, NULL);
+    Step(0, NULL, "claim", K1, NULL, NULL);
+    char *k = CopyOf(K1), *lock = strdup(nob_temp_sprintf("%s/.git/index.lock", P));
+    Slot(k, 8, "box 28 0 0 29 1 1 # k1");
+    Result(K1);
+    head = HeadOf(P);
+    AppendLine(lock, "");
+    struct stat st;
+    Step(1, "index.lock", "finish", K1, "done", NULL);
+    now = HeadOf(P);
+    Expect(strcmp(head, now) == 0 && CountIn(map, "# k1") == 0 && stat(lock, &st) == 0 && StateIs(K1, "claimed"), "index.lock in the real package: exit 1, said, the lock and the package untouched, still claimed");
+    unlink(lock);
+    if (Step(0, NULL, "finish", K1, "done", NULL)) Ok("... without it the same command lands");
+    ParEnd(P, 7, "after git's lock");
+
+    // a package that is a submodule (its .git is a file)
+    char *super = strdup(nob_temp_sprintf("%s/par-super", gT)), *S = strdup(nob_temp_sprintf("%s/par_land", super));
+    ToolMkdirP(super);
+    GitT(NULL, super, "init", "-q", NULL);
+    GitT(NULL, super, "-c", "protocol.file.allow=always", "submodule", "add", "-q", P, "par_land", NULL);
+    const char *S1 = "2026-01-01_000017_s1", *S2 = "2026-01-01_000018_s2";
+    ChatBundle(S1, S, "t", false, NULL);
+    ChatBundle(S2, S, "t", false, NULL);
+    Step(0, "work copy ", "claim", S1, NULL, NULL);
+    Step(0, "work copy ", "claim", S2, NULL, NULL);
+    char *s1 = CopyOf(S1), *s2 = CopyOf(S2);
+    Slot(s1, 4, "box 32 0 0 33 1 1 # s1");
+    Slot(s2, 9, "box 36 0 0 37 1 1 # s2");
+    Result(S1);
+    Result(S2);
+    Step(0, NULL, "finish", S1, "done", NULL);
+    Step(0, NULL, "finish", S2, "done", NULL);
+    Expect(stat(nob_temp_sprintf("%s/.git", S), &st) == 0 && S_ISREG(st.st_mode) && CountIn(MapOf(S), "# s1") == 1 && CountIn(MapOf(S), "# s2") == 1, "a submodule package: two copies, both landed");
+    ParEnd(S, 9, "the submodule");
+    free(s1);
+    free(s2);
+    free(S);
+    free(super);
+    free(now);
+    free(head);
+    free(lock);
+    free(k);
+    free(c1);
+    free(c2);
+    free((char *)map);
+    free((char *)brief);
+    for (int i = 0; i < 3; i++) free(copies[i]);
+    free(P);
+}
+
+static void ParParts(void)
+{
+    Echo("14.3 parts: landed one by one, a conflict in the second, cancelled and stopped after the first");
+    ParFolder("parts");
+    char *P = SlotPackage("par_parts");
+    const char *A = "2026-01-01_000021_a", *B = "2026-01-01_000022_b", *C = "2026-01-01_000023_c", *D = "2026-01-01_000024_d";
+    ChatBundle(A, P, "t", false, NULL);
+    ChatBundle(B, P, "t", false, NULL);
+    Step(0, NULL, "claim", A, NULL, NULL);
+    Step(0, NULL, "claim", B, NULL, NULL);
+    char *a = CopyOf(A), *b = CopyOf(B), *map = strdup(MapOf(P)), *partsMd = strdup(nob_temp_sprintf("%s/%s/parts.md", gR, A));
+    if (Step(2, "parts.md", "land", A, NULL, NULL)) Ok("`land` without a new line in parts.md: refused");
+    Slot(a, 1, "box 0 0 0 1 1 1 # a1");
+    AppendLine(partsMd, "first of three");
+    if (Step(0, "part 1 landed as ", "land", A, NULL, NULL) && CountIn(map, "# a1") == 1 && StateIs(A, "claimed") && RowHas(A, " landing=none landing-for=none parts=1 ")) Ok("part 1 is in the real map, the request is still claimed, parts=1");
+    Slot(b, 2, "box 4 0 0 5 1 1 # b");
+    Result(B);
+    Step(0, NULL, "finish", B, "done", NULL);
+    Slot(a, 2, "box 4 0 0 6 1 1 # a2");
+    AppendLine(partsMd, "second of three");
+    if (Step(3, "conflict", "land", A, NULL, NULL) && RowHas(A, " landing=conflict landing-for=part parts=1 ") && CountIn(map, "# a2") == 0) Ok("part 2 conflicts with what landed in between: exit 3, landing-for=part, the map has nothing of it");
+    Step(0, "agent-model=", "merge", A, NULL, NULL);
+    if (Step(3, "conflict", "land", A, NULL, NULL)) Ok("markers left in the file: a conflict again");
+    Step(0, NULL, "merge", A, NULL, NULL);
+    KeepBothSides(MapOf(a));
+    if (Step(0, "part 2 landed as ", "land", A, NULL, NULL) && CountIn(map, "# a2") == 1 && CountIn(map, "# b") == 1) Ok("merged: part 2 landed, the other request's change is still there");
+    Slot(a, 3, "box 8 0 0 9 1 1 # a3");
+    Result(A);
+    Step(0, "after 2 landed part(s)", "finish", A, "done", NULL);
+    PartPatches(A, P, 3);
+    Expect(FileHas(nob_temp_sprintf("%s/%s/commit.txt", gR, A), StartsWith, "part 1 ") && FileHas(nob_temp_sprintf("%s/%s/commit.txt", gR, A), StartsWith, "part 2 "), "commit.txt lists the two parts");
+    ParEnd(P, 4, "three parts and another request in between");
+
+    // cancelled after a part; and the coordinator stopped after a part
+    ChatBundle(C, P, "t", false, NULL);
+    ChatBundle(D, P, "t", false, NULL);
+    Step(0, NULL, "claim", C, NULL, NULL);
+    Step(0, NULL, "claim", D, NULL, NULL);
+    char *c = CopyOf(C), *d = CopyOf(D);
+    Slot(c, 4, "box 12 0 0 13 1 1 # c1");
+    AppendLine(nob_temp_sprintf("%s/%s/parts.md", gR, C), "c one");
+    Step(0, "part 1 landed", "land", C, NULL, NULL);
+    Slot(c, 5, "box 16 0 0 17 1 1 # c2");
+    Result(C);
+    Step(0, NULL, "finish", C, "cancelled", "Cancelled by the developer");
+    char *line = Head1(nob_temp_sprintf("%s/%s/result.md", gR, C));
+    Expect(CountIn(map, "# c1") == 1 && CountIn(map, "# c2") == 0 && FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, C), Contains, "+box 16 0 0 17 1 1 # c2") && strncmp(line, "Not in the map: ", 16) == 0,
+           "cancelled after part 1: the part stays, the rest is in unlanded.patch, result.md: \"%s\"", line);
+    free(line);
+    PartPatches(C, P, 1);
+    Slot(d, 6, "box 20 0 0 21 1 1 # d1");
+    AppendLine(nob_temp_sprintf("%s/%s/parts.md", gR, D), "d one");
+    Step(0, "part 1 landed", "land", D, NULL, NULL);
+    Slot(d, 7, "box 24 0 0 25 1 1 # half done");
+    Step(0, "1 landed part(s) stay", "start", NULL, NULL, NULL);
+    Expect(StateIs(D, "queued") && RowHas(D, " parts=1 ready=yes "), "stopped after part 1: queued again, parts=1");
+    Step(0, "work copy ", "claim", D, NULL, NULL);
+    Expect(CountIn(MapOf(d), "# d1") == 1 && CountIn(MapOf(d), "# half done") == 0, "... its new copy has the part, not the half-done rest");
+    Slot(d, 7, "box 24 0 0 25 1 1 # d2");
+    Result(D);
+    Step(0, NULL, "finish", D, "done", NULL);
+    Expect(CountIn(map, "# d1") == 1 && CountIn(map, "# d2") == 1, "... both parts are in the map once");
+    PartPatches(D, P, 2);
+    ParEnd(P, 7, "after the cancel and the restart");
+    free(partsMd);
+    free(map);
+    free(a);
+    free(b);
+    free(c);
+    free(d);
+    free(P);
+}
+
+// request-queue ended by MONOLITH_LAND_STOP right after a step of the landing, as a kill would
+static void StopAfter(const char *step, const char *verb, const char *id, const char *state)
+{
+    SavedEnv stop = SetEnvFor("MONOLITH_LAND_STOP", step);
+    int status;
+    free(QueueRun(&status, verb, id, state, NULL));
+    if (status == 0) Bad("MONOLITH_LAND_STOP=%s: %s %s went on", step, verb, id);
+    RestoreEnv(stop);
+}
+
+static void ParRecover(void)
+{
+    Echo("14.4 stopped after each step of a landing: `start` puts it right (a hand edit is in the package too)");
+    char *P = SlotPackage("par_recover"), *map = strdup(MapOf(P));
+    int commits = 0;
+    for (int part = 0; part < 2; part++) {
+        for (int step = 1; step <= 8; step++) {
+            ParFolder(nob_temp_sprintf("recover-%d-%d", part, step));
+            // (one package for all of them: each run fills no slot but appends to a file of its own)
+            const char *id = nob_temp_sprintf("2026-01-01_0000%d%d_%s%d", 3 + part, step, part ? "p" : "f", step);
+            char *me = strdup(id), *own = strdup(nob_temp_sprintf("own-%d-%d.txt", part, step));
+            ChatBundle(me, P, "t", false, NULL);
+            Step(0, NULL, "claim", me, NULL, NULL);
+            char *copy = CopyOf(me);
+            AppendLine(nob_temp_sprintf("%s/%s", copy, own), "the change");
+            AppendLine(map, nob_temp_sprintf("# hand %d-%d", part, step));
+            if (part) AppendLine(nob_temp_sprintf("%s/%s/parts.md", gR, me), "a part");
+            else Result(me);
+            StopAfter(nob_temp_sprintf("%d", step), part ? "land" : "finish", me, part ? NULL : "done");
+            bool started = Step(0, NULL, "start", NULL, NULL, NULL);
+            bool there = CountIn(nob_temp_sprintf("%s/%s", P, own), "the change") == 1;
+            bool want = !part || step >= 7;     // (a part that didn't land runs again)
+            char *line = BundleValue(me, "parts.txt", "1 "), *md = Slurp(nob_temp_sprintf("%s/%s/parts.md", gR, me));
+            bool good = started && there == want && StateIs(me, part ? "queued" : "done") && CountIn(map, nob_temp_sprintf("# hand %d-%d", part, step)) == 1 &&
+                        (!part || ((*line != 0) == want && (strstr(md, "a part") != NULL) == want)) && !Exists(me, "landing.txt");
+            Expect(good, "%s, stopped after step %d: %s", part ? "a part" : "the end", step,
+                   !part ? "done, in the map once" : want ? "the part counts as landed, queued for the rest" : "the part didn't land, queued to run again");
+            char *landed = NULL, *hand = NULL;
+            GitT(&landed, P, "log", "--format=%h", nob_temp_sprintf("--grep=^Request: %s$", me), NULL);
+            Expect((*landed != 0) == want && !strchr(landed, '\n'), "... %s", want ? "one commit" : "no commit");
+            GitT(&hand, P, "status", "--porcelain", NULL);
+            if (part) Step(0, NULL, "finish", me, "cancelled", NULL);
+            if (*hand) GitT(NULL, P, "commit", "-q", "-a", "-m", "hand", NULL);     // (step 1 came before the hand edits' commit)
+            commits += 1 + (*landed != 0);
+            free(hand);
+            free(landed);
+            free(line);
+            free(md);
+            free(copy);
+            free(own);
+            free(me);
+        }
+    }
+    ParEnd(P, commits, "after sixteen stops");
+    free(map);
+    free(P);
+
+    // step 7 cut in the middle: some of the new commit's files are there, HEAD is still the old one
+    for (int hand = 0; hand < 2; hand++) {
+        ParFolder(hand ? "half-hand" : "half");
+        P = SlotPackage(hand ? "par_half_hand" : "par_half");
+        const char *H = "2026-01-01_000051_h";
+        ChatBundle(H, P, "t", false, NULL);
+        Step(0, NULL, "claim", H, NULL, NULL);
+        char *copy = CopyOf(H);
+        Slot(copy, 1, "box 0 0 0 1 1 1 # h");
+        AppendLine(nob_temp_sprintf("%s/new.txt", copy), "new");
+        AppendLine(nob_temp_sprintf("%s/MAP.md", copy), "- brief h");
+        Result(H);
+        StopAfter("6", "finish", H, "done");
+        Slot(P, 1, "box 0 0 0 1 1 1 # h");
+        AppendLine(nob_temp_sprintf("%s/new.txt", P), "new");
+        if (hand) {
+            AppendLine(nob_temp_sprintf("%s/MAP.md", P), "my own line");
+            char *head = HeadOf(P), *was = NULL, *is = NULL;
+            GitT(&was, P, "diff", NULL);
+            Step(1, "MAP.md: neither the old nor the new file", "start", NULL, NULL, NULL);
+            GitT(&is, P, "diff", NULL);
+            char *now = HeadOf(P);
+            struct stat st;
+            Expect(strcmp(head, now) == 0 && strcmp(was, is) == 0 && stat(nob_temp_sprintf("%s/new.txt", P), &st) == 0 && StateIs(H, "claimed"),
+                   "cut in the middle and a hand edit in a third file: exit 1, nothing touched, still claimed");
+            free(now);
+            free(head);
+            free(was);
+            free(is);
+        } else {
+            Step(0, NULL, "start", NULL, NULL, NULL);
+            Expect(StateIs(H, "done") && CountIn(MapOf(P), "# h") == 1 && CountIn(nob_temp_sprintf("%s/MAP.md", P), "- brief h") == 1, "cut in the middle: put back, landed again, done");
+            CheckHistory(H, P, "done", true, false);
+            ParEnd(P, 1, "... no hand edits' commit was made of the half");
+        }
+        free(copy);
+        free(P);
+    }
+
+    // the scratch folder was emptied while nothing ran: finished work without its copy can't land, so it runs again
+    ParFolder("lost");
+    P = SlotPackage("par_lost");
+    const char *L1 = "2026-01-01_000055_lost";
+    ChatBundle(L1, P, "t", false, NULL);
+    Step(0, NULL, "claim", L1, NULL, NULL);
+    char *lost = CopyOf(L1);
+    Slot(lost, 1, "box 0 0 0 1 1 1 # lost");
+    Result(L1);
+    GitT(NULL, P, "worktree", "remove", "--force", lost, NULL);
+    Step(0, "claimed -> queued", "start", NULL, NULL, NULL);
+    Step(0, "work copy ", "claim", L1, NULL, NULL);
+    Expect(StateIs(L1, "claimed") && Exists(L1, "result-earlier.md") && !Exists(L1, "result.md"), "a copy that is gone: queued again; the old result.md is set aside at the claim");
+    Step(0, NULL, "finish", L1, "cancelled", NULL);
+    ParEnd(P, 0, "... nothing landed");
+    free(lost);
+    free(P);
+
+    // stopped during a merge: the end lands again from its own change; a part starts anew
+    for (int part = 0; part < 2; part++) {
+        ParFolder(part ? "merging-part" : "merging");
+        P = SlotPackage(part ? "par_merging_part" : "par_merging");
+        const char *M1 = "2026-01-01_000061_m1", *M2 = "2026-01-01_000062_m2";
+        ChatBundle(M1, P, "t", false, NULL);
+        ChatBundle(M2, P, "t", false, NULL);
+        Step(0, NULL, "claim", M1, NULL, NULL);
+        Step(0, NULL, "claim", M2, NULL, NULL);
+        char *c1 = CopyOf(M1), *c2 = CopyOf(M2);
+        Slot(c1, 1, "box 0 0 0 1 1 1 # m1");
+        Slot(c2, 1, "box 0 0 0 2 1 1 # m2");
+        Result(M1);
+        Step(0, NULL, "finish", M1, "done", NULL);
+        if (part) AppendLine(nob_temp_sprintf("%s/%s/parts.md", gR, M2), "m2 one");
+        else Result(M2);
+        Step(3, "conflict", part ? "land" : "finish", M2, part ? NULL : "done", NULL);
+        Step(0, NULL, "merge", M2, NULL, NULL);
+        AppendLine(MapOf(c2), "a merge agent's half-done work");
+        Step(0, NULL, "start", NULL, NULL, NULL);
+        if (part) {
+            Expect(StateIs(M2, "queued") && RowHas(M2, " work=none landing=none "), "a part, stopped during its merge: queued again, the copy gone");
+            Step(0, NULL, "finish", M2, "cancelled", NULL);
+        } else {
+            Expect(StateIs(M2, "claimed") && !RowHas(M2, " landing=merging "), "the end, stopped during its merge: still claimed, to be merged again");
+            Step(3, "conflict", "finish", M2, "done", NULL);
+            Expect(CountIn(MapOf(c2), "half-done") == 0 && CountIn(MapOf(c2), "# m2") == 1, "... the copy is the conflict again, without the half-done merge");
+            Step(0, NULL, "merge", M2, NULL, NULL);
+            // its merge agent asks: only the answer lets it land
+            Step(0, NULL, "set", M2, "question", NULL);
+            if (Step(2, "its merge asked the developer", "finish", M2, "done", NULL) && StateIs(M2, "question") && RowHas(M2, " landing=waiting "))
+                Ok("... its merge asked: finish done is refused until the answer");
+            Step(0, NULL, "set", M2, "claimed", NULL);
+            Step(3, "conflict", "finish", M2, "done", NULL);
+            Step(0, NULL, "merge", M2, NULL, NULL);
+            KeepBothSides(MapOf(c2));
+            Step(0, NULL, "finish", M2, "done", NULL);
+            Expect(CountIn(MapOf(P), "# m1") == 1 && CountIn(MapOf(P), "# m2") == 1, "... merged and landed");
+        }
+        ParEnd(P, part ? 1 : 2, "after a stop during a merge");
+        free(c1);
+        free(c2);
+        free(P);
+    }
+}
+
+// Waits until all are final; the real package has to load the whole time
+static bool WaitLoading(int seconds, const char *pkg, const char **ids, size_t count)
+{
+    bool loads = true;
+    int looks = 0;
+    for (time_t t0 = time(NULL); !AllFinal(ids, count); Sleep(0.05)) {
+        if (time(NULL) - t0 >= seconds) { Bad("not finished after %d s", seconds); break; }
+        loads = Loads(pkg) && loads;
+        looks++;
+    }
+    Expect(loads, "the real package loaded every time (%d looks)", looks);
+    return loads;
+}
+
+// How many lines of a stub coordinator's output hold both texts
+static int Lines(const char *path, const char *a, const char *b)
+{
+    char *all = Slurp(path);
+    int n = 0;
+    for (char *line = all; *line; ) {
+        size_t len = strcspn(line, "\n");
+        n += Contains(line, len, a) && Contains(line, len, b);
+        line += len + (line[len] == '\n');
+    }
+    free(all);
+    return n;
+}
+
+static void ParStub(void)
+{
+    SavedEnv work = SetEnvFor("MONOLITH_STUB_WORK", "3"), room = SetEnvFor("MONOLITH_GPU_FREE", "20000");
+    Echo("14.5 the stub coordinator: conflicts, one merge at a time, a contradiction, a merge that fails, parts");
+    ParFolder("stub");
+    char *P = SlotPackage("par_stub"), *map = strdup(MapOf(P));
+    const char *out = strdup(nob_temp_sprintf("%s/stub-par.out", gT));
+
+    // three side by side, then two conflicts at the same time with a fourth that works on
+    const char *w[] = {"2026-01-01_000071_w1", "2026-01-01_000072_w2", "2026-01-01_000073_w3", "2026-01-01_000074_w4", "2026-01-01_000075_w5"};
+    ChatBundle(w[0], P, "[box:1] [brief]", false, NULL);
+    ChatBundle(w[1], P, "[box:1] [brief]", false, NULL);
+    ChatBundle(w[2], P, "[box:1] [brief]", false, NULL);
+    ChatBundle(w[3], P, "[box:2]", false, NULL);
+    ChatBundle(w[4], P, "[id:9] [box:3]", false, NULL);
+    SavedEnv longer = SetEnvFor("MONOLITH_STUB_WORK", "8");     // (all five are claimed before the first ends, also on a busy machine)
+    pid_t stub = StartStub(out);
+    WaitLoading(120, P, w, 5);
+    RestoreEnv(longer);
+    Show(w, 5);
+    Expect(Overlap(w[0], w[1]) == 0 && Overlap(w[1], w[2]) == 0 && Overlap(w[0], w[3]) == 0, "five requests on one package at the same time");
+    bool all = true;
+    for (int i = 0; i < 5; i++) all = all && StateIs(w[i], "done") && CountIn(map, nob_temp_sprintf("# %s", w[i])) == 1;
+    Expect(all, "all done, every change is in the map once, also of the three on one line");
+    Expect(Lines(out, "merge ", " start") == 2 && Lines(out, "merge ", ": MERGED") == 2, "two merge agents, one for each conflict");
+    // never two at once: a start, its end, the next start
+    char *text = Slurp(out), *m1 = strstr(text, " start\n") ? strstr(text, "merge ") : NULL;
+    int open = 0, most = 0;
+    for (char *line = text; *line;) {
+        size_t len = strcspn(line, "\n");
+        if (Contains(line, len, " merge ") && Contains(line, len, " start")) open++;
+        else if (Contains(line, len, " merge ") && Contains(line, len, ": MERGED")) open--;
+        most = open > most ? open : most;
+        line += len + (line[len] == '\n');
+    }
+    Expect(m1 && most == 1, "never two merge agents at the same time");
+    free(text);
+    for (int i = 0; i < 5; i++) CheckHistory(w[i], P, "done", true, false);
+    ParEnd(P, 5, "after two conflicts");
+
+    // a contradiction: the merge agent asks, another one lands meanwhile, the answer finishes it
+    const char *q[] = {"2026-01-01_000076_q1", "2026-01-01_000077_q2", "2026-01-01_000078_q3"};
+    ChatBundle(q[0], P, "[box:4]", false, NULL);
+    ChatBundle(q[1], P, "[box:4] [merge-ask]", false, NULL);
+    Expect(WaitState(q[1], "question", 60) && RowHas(q[1], " landing=waiting landing-for=finish "), "the merge agent asks: question, landing=waiting");
+    ChatBundle(q[2], P, "[box:5]", false, NULL);
+    const char *third[] = {q[2]};
+    WaitLoading(40, P, third, 1);
+    Expect(StateIs(q[2], "done") && StateIs(q[1], "question") && CountIn(map, q[2]) == 1 && CountIn(map, q[1]) == 0, "another request lands while it waits");
+    char *answer = ChatFile("par-answer.txt", "both", 4);
+    Step(0, NULL, "answer", q[1], answer, NULL);
+    const char *second[] = {q[1]};
+    WaitLoading(60, P, second, 1);
+    Expect(StateIs(q[1], "done") && CountIn(map, q[0]) == 1 && CountIn(map, q[1]) == 1, "the answer: merged and landed, both changes are there");
+    ParEnd(P, 8, "after the question");
+
+    // a merge that fails twice; the same id twice
+    const char *f[] = {"2026-01-01_000081_f1", "2026-01-01_000082_f2"};
+    ChatBundle(f[0], P, "[box:6]", false, NULL);
+    ChatBundle(f[1], P, "[box:6] [merge-fail]", false, NULL);
+    WaitLoading(60, P, f, 2);
+    Expect(StateIs(f[0], "done") && StateIs(f[1], "failed") && CountIn(map, f[1]) == 0 && FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, f[1]), Contains, f[1]) &&
+               Lines(out, "merge ", nob_temp_sprintf("%s: FAILED", f[1])) == 2, "two failed merges: failed, nothing of it in the map, its change in unlanded.patch");
+    ParEnd(P, 9, "after the failed merge");
+    const char *d[] = {"2026-01-01_000083_d1", "2026-01-01_000084_d2"};
+    ChatBundle(d[0], P, "[id:12] [box:7]", false, NULL);
+    ChatBundle(d[1], P, "[id:12] [box:8]", false, NULL);
+    WaitLoading(60, P, d, 2);
+    Expect(StateIs(d[0], "done") && StateIs(d[1], "done") && CountIn(map, "id 12 ") == 1 && CountIn(map, d[0]) == 1 && CountIn(map, d[1]) == 1 &&
+               FileHas(gLog, Contains, nob_temp_sprintf("landing-load-failed %s", d[1])), "the same id twice: the merge agent changes the second, both land");
+    ParEnd(P, 11, "after the same id twice");
+    StopStub(stub);
+    free(map);
+    free(P);
+
+    // three parts, another request lands in between, a hand edit during the run; then stopped during a merge and during work
+    ParFolder("stub-parts");
+    P = SlotPackage("par_stub_parts");
+    map = strdup(MapOf(P));
+    out = strdup(nob_temp_sprintf("%s/stub-par-parts.out", gT));
+    const char *p[] = {"2026-01-01_000091_p1", "2026-01-01_000092_p2"};
+    ChatBundle(p[0], P, "[parts:3] [box:1]", false, NULL);
+    stub = StartStub(out);
+    bool part1 = WaitText(out, nob_temp_sprintf("part %s landed", p[0]), 30);
+    Expect(part1 && CountIn(map, p[0]) == 1 && StateIs(p[0], "claimed"), "part 1 is in the real map while the request goes on");
+    ChatBundle(p[1], P, "[box:5]", false, NULL);
+    AppendLine(nob_temp_sprintf("%s/hand.txt", P), "by hand");
+    WaitLoading(60, P, p, 2);
+    Expect(StateIs(p[0], "done") && StateIs(p[1], "done") && CountIn(map, p[0]) == 3 && CountIn(map, p[1]) == 1, "three parts and the other request are in the map");
+    char *subjects = NULL;
+    GitT(&subjects, P, "log", "--reverse", "--format=%s", NULL);
+    char *s1 = strstr(subjects, "p1 (part 1)"), *s2 = strstr(subjects, "p2: "), *s3 = strstr(subjects, "p1: ");
+    Expect(s1 && s2 && s3 && s1 < s2 && s2 < s3 && strstr(subjects, "Hand edits before request "), "the other one landed between its parts, the hand edit is a commit of its own");
+    free(subjects);
+    PartPatches(p[0], P, 3);
+    ParEnd(P, 5, "after three parts");
+
+    const char *k[] = {"2026-01-01_000093_k1", "2026-01-01_000094_k2", "2026-01-01_000095_k3"};
+    ChatBundle(k[0], P, "[box:6]", false, NULL);
+    ChatBundle(k[1], P, "[box:6]", false, NULL);
+    ChatBundle(k[2], P, "[parts:2] [box:7]", false, NULL);
+    Expect(WaitText(out, nob_temp_sprintf("merge %s start", k[1]), 40), "a merge agent works");
+    StopStub(stub);
+    Expect(RowHas(k[1], " landing=merging "), "the coordinator is stopped in the middle of it");
+    stub = StartStub(out);
+    WaitLoading(90, P, k, 3);
+    Expect(StateIs(k[0], "done") && StateIs(k[1], "done") && StateIs(k[2], "done") && CountIn(map, k[0]) == 1 && CountIn(map, k[1]) == 1 && CountIn(map, k[2]) == 2,
+           "the next one merges again; every change is in the map once");
+    ParEnd(P, 9, "after the stop during a merge");
+    StopStub(stub);
+
+    // an organize request waits for the older ones and holds up the newer ones
+    ParFolder("stub-organize");
+    const char *g[] = {"2026-01-01_000101_g1", "2026-01-01_000102_g2", "2026-01-01_000103_g3"};
+    ChatBundle(g[0], P, "t", false, NULL);
+    ChatBundle(g[1], P, "t", false, "  \"kind\": \"organize\",\n");
+    ChatBundle(g[2], P, "t", false, NULL);
+    out = strdup(nob_temp_sprintf("%s/stub-par-organize.out", gT));
+    stub = StartStub(out);
+    if (!WaitFor(60, AllFinal, g, 3)) Bad("not finished after 60 s");
+    Expect(Overlap(g[0], g[1]) == 1 && Overlap(g[1], g[2]) == 1 && ClaimTime(g[1]) < ClaimTime(g[2]), "an organize request runs alone on its package, in its turn");
+    StopStub(stub);
+    free(map);
+    free(P);
+    RestoreEnv(room);
+    RestoreEnv(work);
+}
+
+// Work that was lost, or could be, before 2026-12-22's independent test of the landing found it
+static void ParNothingLost(void)
+{
+    Echo("14.7 nothing gets lost: a conflict without markers, a killed git's locks, an unfinished merge, two endings at once, an old commit");
+    ParFolder("kept");
+    char *P = SlotPackage("par_kept"), *texture = strdup(nob_temp_sprintf("%s/tile.bin", P));
+    const char *B1 = "2026-01-01_000071_b1", *B2 = "2026-01-01_000072_b2", *F = "2026-01-01_000073_f", *G = "2026-01-01_000074_g",
+               *H = "2026-01-01_000075_h", *O = "2026-01-01_000076_o";
+
+    // both make the same binary file: git puts no markers in it
+    ChatBundle(B1, P, "t", false, NULL);
+    ChatBundle(B2, P, "t", false, NULL);
+    Step(0, NULL, "claim", B1, NULL, NULL);
+    Step(0, NULL, "claim", B2, NULL, NULL);
+    char *c1 = CopyOf(B1), *c2 = CopyOf(B2);
+    nob_write_entire_file(nob_temp_sprintf("%s/tile.bin", c1), "FIRST\0\n", 7);
+    nob_write_entire_file(nob_temp_sprintf("%s/tile.bin", c2), "SECOND\0\n", 8);
+    Result(B1);
+    Result(B2);
+    Step(0, NULL, "finish", B1, "done", NULL);
+    Step(3, "conflict", "finish", B2, "done", NULL);
+    Step(0, NULL, "merge", B2, NULL, NULL);
+    Expect(FileHas(nob_temp_sprintf("%s/%s/landing.md", gR, B2), Contains, "- tile.bin (no conflict markers in it)") &&
+               FileHas(nob_temp_sprintf("%s/%s/own-change.patch", gR, B2), Contains, "tile.bin"), "a binary conflict: landing.md marks it, own-change.patch has the request's change");
+    if (Step(3, "merge.md doesn't say what became of tile.bin", "finish", B2, "done", NULL) && StateIs(B2, "claimed")) Ok("... nobody decided: it does not land");
+    Step(0, NULL, "merge", B2, NULL, NULL);
+    nob_write_entire_file(nob_temp_sprintf("%s/tile.bin", c2), "SECOND\0\n", 8);
+    AppendLine(nob_temp_sprintf("%s/%s/merge.md", gR, B2), "tile.bin: took the second");
+    Step(0, NULL, "finish", B2, "done", NULL);
+    Expect(FileHas(texture, StartsWith, "SECOND"), "... decided and named in merge.md: it lands");
+
+    // the locks of a killed git: in the bundle, and the copy's own
+    ChatBundle(F, P, "t", false, NULL);
+    Step(0, NULL, "claim", F, NULL, NULL);
+    char *c = CopyOf(F), *head = NULL;
+    Slot(c, 2, "# f");
+    Result(F);
+    AppendLine(nob_temp_sprintf("%s/%s/map-index.lock", gR, F), "");
+    GitT(&head, c, "rev-parse", "--path-format=absolute", "--git-path", "HEAD.lock", NULL);
+    AppendLine(head, "");
+    Step(0, NULL, "finish", F, "done", NULL);
+    Expect(CountIn(MapOf(P), "# f") == 1, "locks of a killed git in the bundle and the copy: it lands all the same");
+    free(head);
+    free(c);
+
+    // a copy that can't be read is kept, never thrown away
+    ChatBundle(G, P, "t", false, NULL);
+    Step(0, NULL, "claim", G, NULL, NULL);
+    c = CopyOf(G);
+    Slot(c, 3, "# g");
+    char *link = strdup(nob_temp_sprintf("%s/.git", c)), *away = strdup(nob_temp_sprintf("%s/%s/git-link", gR, G));
+    rename(link, away);
+    Step(1, "is kept", "finish", G, "failed", NULL);
+    Expect(StateIs(G, "claimed") && CountIn(MapOf(c), "# g") == 1, "failed, but its change can't be read: exit 1, the copy is still there");
+    rename(away, link);
+    Step(0, NULL, "finish", G, "failed", NULL);
+    Expect(FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, G), Contains, "+# g"), "... readable again: failed, the change is in unlanded.patch");
+    free(link);
+    free(away);
+    free(c);
+
+    // the developer's own merge is not finished in the package
+    ChatBundle(H, P, "t", false, NULL);
+    Step(0, NULL, "claim", H, NULL, NULL);
+    c = CopyOf(H);
+    Slot(c, 4, "# h");
+    Result(H);
+    char *branch = NULL;
+    GitT(&branch, P, "symbolic-ref", "--short", "HEAD", NULL);
+    GitT(NULL, P, "checkout", "-q", "-b", "theirs", NULL);
+    Slot(P, 5, "# theirs");
+    GitT(NULL, P, "commit", "-q", "-a", "-m", "theirs", NULL);
+    GitT(NULL, P, "checkout", "-q", branch, NULL);
+    Slot(P, 5, "# mine");
+    GitT(NULL, P, "commit", "-q", "-a", "-m", "mine", NULL);
+    GitT(NULL, P, "merge", "-q", "theirs", NULL);
+    if (Step(1, "a git merge is not finished", "finish", H, "done", NULL) && Exists(H, "result.md") && StateIs(H, "claimed")) Ok("an unfinished merge in the package: exit 1, said");
+    char *unmerged = NULL;
+    GitT(&unmerged, P, "ls-files", "-u", NULL);
+    Expect(*unmerged != 0, "... and still the developer's to finish");
+    ChatBundle(O, P, "t", false, NULL);
+    if (Step(1, "a git merge is not finished", "claim", O, NULL, NULL) && StateIs(O, "queued")) Ok("... a claim says the same and stays queued");
+    GitT(NULL, P, "merge", "--abort", NULL);
+    Step(0, NULL, "finish", H, "done", NULL);
+    free(unmerged);
+    free(branch);
+    free(c);
+
+    // a subagent checked out an older commit in its copy
+    Step(0, NULL, "claim", O, NULL, NULL);
+    c = CopyOf(O);
+    GitT(NULL, c, "checkout", "-q", "HEAD~1", NULL);
+    Slot(c, 6, "# o");
+    Result(O);
+    Step(0, NULL, "finish", O, "done", NULL);
+    Expect(CountIn(MapOf(P), "# o") == 1 && CountIn(MapOf(P), "# h") == 1, "an older commit checked out in a copy: what landed since stays");
+    free(c);
+
+    // two endings at the same moment: only one counts, and the bundle says what the map has
+    bool same = true;
+    int landed = 0;
+    for (int i = 0; i < 6; i++) {
+        const char *id = nob_temp_sprintf("2026-01-01_00008%d_r", i), *file = nob_temp_sprintf("race-%d.txt", i);
+        ChatBundle(id, P, "t", false, NULL);
+        Step(0, NULL, "claim", id, NULL, NULL);
+        c = CopyOf(id);
+        AppendLine(nob_temp_sprintf("%s/%s", c, file), id);
+        Result(id);
+        pid_t pids[2];
+        for (int k = 0; k < 2; k++) {
+            fflush(NULL);
+            if ((pids[k] = fork()) == 0) {
+                int status;
+                free(QueueRun(&status, "finish", id, k ? "cancelled" : "done", NULL));
+                _exit(0);
+            }
+        }
+        for (int k = 0; k < 2; k++) waitpid(pids[k], NULL, 0);
+        bool in = CountIn(nob_temp_sprintf("%s/%s", P, file), id) == 1;
+        same = same && StateIs(id, in ? "done" : "cancelled");
+        landed += in;
+        free(c);
+    }
+    Expect(same, "done and cancelled at the same moment, six times: the state says what is in the map (%d landed)", landed);
+    ParEnd(P, 6 + landed, "after all of it");
+    free(texture);
+    free(c1);
+    free(c2);
+    free(P);
+}
+
+static void ParRunner(void)
+{
+    Echo("14.6 the request runner: a merge session, its question, a part, a stop during a merge");
+    const char *agentLog = strdup(nob_temp_sprintf("%s/agent-par.log", gT));
+    SavedEnv env[] = {
+        SetEnvFor("MONOLITH_AI", "opencode"), SetEnvFor("MONOLITH_AI_PROGRAM", ToolProgram("stub-agent")), SetEnvFor("MONOLITH_STUB_AGENT_LOG", agentLog),
+        SetEnvFor("MONOLITH_STUB_WORK", "2"), SetEnvFor("MONOLITH_MODEL_HEAVY", "other/heavy"), SetEnvFor("MONOLITH_GPU_FREE", "20000"),
+        SetEnvFor("MONOLITH_AI_TIMEOUT", "60"), SetEnvFor("MONOLITH_AI_IDLE", "10"), SetEnvFor("MONOLITH_MODEL", ""),
+    };
+    ParFolder("runner");
+    char *P = SlotPackage("par_runner"), *edits = strdup(nob_temp_sprintf("%s/stub-edit.txt", P));
+    char *a = RunnerBundle(1, "a", P, "[edit] one", NULL), *b = RunnerBundle(2, "b", P, "[edit] two", NULL), *c = RunnerBundle(3, "c", P, "[parts:3] long", NULL);
+    Runner run = StartRunner();
+    const char *first[] = {a, b, c};
+    WaitLoading(60, P, first, 3);
+    Show(first, 3);
+    Expect(Overlap(a, b) == 0 && Overlap(a, c) == 0, "three on one package at the same time");
+    Expect(StateIs(a, "done") && StateIs(b, "done") && CountIn(edits, a) == 1 && CountIn(edits, b) == 1, "two that change the same file: both are in the map");
+    Expect(FileHas(run.out, Contains, "] b: merge session started on "), "a merge session of its own did it");
+    bool three = true;
+    for (int i = 1; i <= 3; i++) three = three && CountIn(nob_temp_sprintf("%s/stub-part-%d.txt", P, i), c) == 1;
+    Expect(StateIs(c, "done") && three && FileHas(nob_temp_sprintf("%s/%s/parts.txt", gR, c), StartsWith, "2 "), "PART: two parts landed, the session went on, done");
+    PartPatches(c, P, 3);
+    ParEnd(P, 5, "after the merge and the parts");
+    char *asks = Slurp(nob_temp_sprintf("%s/%s/session/1-prompt.txt", gR, c)), *merges = Slurp(nob_temp_sprintf("%s/%s/merge/1-prompt.txt", gR, b));
+    Expect(strstr(asks, nob_temp_sprintf("/request-work/%s/par_runner", c)) && strstr(asks, P) && !strstr(asks, "<copy>") && !strstr(asks, "<package>") &&
+               !strstr(asks, "An earlier session") && strstr(merges, nob_temp_sprintf("/request-work/%s/par_runner", b)) && !strstr(merges, "<copy>") &&
+               !strstr(merges, "has answered"), "the prompts name the copy and the package it stands for, no placeholder is left");
+    free(asks);
+    free(merges);
+
+    // it gives up, with a result.md and a half-done edit
+    char *up = RunnerBundle(14, "up", P, "[edit] [give-up] never mind", NULL);
+    ExpectEnd(up, "failed", "Not in the map: ", "FAILED with a result.md: failed");
+    Expect(CountIn(edits, up) == 0 && FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, up), Contains, up), "... its half-done edit is not in the map but in unlanded.patch");
+
+    // the merge session asks; the answer goes to the next one
+    char *d = RunnerBundle(4, "d", P, "[edit] three", NULL), *e = RunnerBundle(5, "e", P, "[edit] [merge-ask] four", NULL);
+    bool asked = WaitState(e, "question", 40);
+    char *dora = RunnerBundle(6, "f", P, "[parts:1] beside it", NULL);
+    ExpectEnd(dora, "done", "Stub agent:", "another request lands while the merge's question waits");
+    char *answer = ChatFile("par-runner-answer.txt", "both of them", 12);
+    Step(0, NULL, "answer", e, answer, NULL);
+    ExpectEnd(e, "done", "Stub agent:", asked ? "the merge session asked, the answer went to the next one" : "the merge session did not ask");
+    Expect(CountIn(edits, d) == 1 && CountIn(edits, e) == 1, "both edits are in the map");
+    ParEnd(P, 8, "after the merge's question");
+
+    // two merges fail; then the runner is killed during a merge and started again
+    char *g = RunnerBundle(7, "g", P, "[edit] five", NULL), *h = RunnerBundle(8, "h", P, "[edit] [merge-fail] six", NULL);
+    ExpectEnd(h, "failed", "", "two merge sessions that fail");
+    Expect(StateIs(g, "done") && CountIn(edits, h) == 0 && Exists(h, "unlanded.patch"), "... nothing of it is in the map");
+    char *k = RunnerBundle(9, "k", P, "[edit] seven", NULL), *l = RunnerBundle(10, "l", P, "[edit] eight", NULL);
+    bool merging = false;
+    for (time_t t0 = time(NULL); !merging && time(NULL) - t0 < 40; Sleep(0.1)) merging = RowHas(l, " landing=merging ") || RowHas(k, " landing=merging ");
+    char *runOut = strdup(run.out);
+    EndRunner(&run, SIGTERM);
+    run = StartRunner();
+    const char *last[] = {k, l};
+    WaitLoading(60, P, last, 2);
+    Expect(merging && StateIs(k, "done") && StateIs(l, "done") && CountIn(edits, k) == 1 && CountIn(edits, l) == 1, "the runner stopped during a merge: the next one finishes it, each edit once (see %s)", runOut);
+    ParEnd(P, 11, "after the runner's restart");
+
+    // cancelled during its merge
+    char *m = RunnerBundle(11, "m", P, "[edit] nine", NULL), *n = RunnerBundle(12, "n", P, "[edit] ten", NULL);
+    merging = false;
+    for (time_t t0 = time(NULL); !merging && time(NULL) - t0 < 40; Sleep(0.1)) merging = RowHas(n, " landing=merging ");
+    AppendLine(nob_temp_sprintf("%s/%s/cancel", gR, n), "2026-01-01T00:00:00");
+    ExpectEnd(n, "cancelled", "Not in the map: Cancelled by the developer", merging ? "cancelled during its merge" : "no merge to cancel");
+    Expect(merging && StateIs(m, "done") && CountIn(edits, m) == 1 && CountIn(edits, n) == 0 && FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, n), Contains, n), "... the map has nothing of it, unlanded.patch has its change");
+    ParEnd(P, 12, "after the cancel");
+
+    // stopped after a part: the next session is told what is done, and does only the rest
+    char *o = RunnerBundle(13, "o", P, "[parts:2] long again", NULL);
+    WaitText(nob_temp_sprintf("%s/%s/parts.txt", gR, o), "1 ", 30);
+    EndRunner(&run, SIGTERM);
+    run = StartRunner();
+    ExpectEnd(o, "done", "Stub agent:", "stopped after a part");
+    bool told = false;
+    for (int i = 2; i <= 3; i++) told = told || FileHas(nob_temp_sprintf("%s/%s/session/%d-prompt.txt", gR, o, i), StartsWith, "An earlier session worked on this request");
+    Expect(told && CountIn(nob_temp_sprintf("%s/stub-part-1.txt", P), o) == 1 && CountIn(nob_temp_sprintf("%s/stub-part-2.txt", P), o) == 1,
+           "... the new session's prompt has the going on paragraph, each part is in the map once");
+    PartPatches(o, P, 2);
+    ParEnd(P, 14, "after the stop between two parts");
+    int ended = EndRunner(&run, 0);
+    Expect(ended == 0, "`stop`: the runner ended (exit %d)", ended);
+    for (size_t i = NOB_ARRAY_LEN(env); i > 0; i--) RestoreEnv(env[i - 1]);
+}
+
+static void ParallelCases(void)
+{
+    const char *R = gR, *L = gLog;
+    SavedEnv rd = SetEnvFor("MONOLITH_REQUESTS_DIR", gR), tmp = SetEnvFor("MONOLITH_TMP", ToolEnv("MONOLITH_TMP", ""));
+    ParReady();
+    ParLand();
+    ParParts();
+    ParRecover();
+    ParStub();
+    ParNothingLost();
+    ParRunner();
+    RestoreEnv(tmp);
+    RestoreEnv(rd);
+    gR = R;
+    gLog = L;
+}
+
+// #endregion
+
 int main(int argc, char **argv)
 {
     ToolInit(argv, "test-coordinator", "test-coordinator");
     // cd "$ROOT": monolith, the bundles' paths and the messages are relative to the repo root
     if (chdir(gToolRoot) != 0) ToolDie(1, "cd %s: %s", gToolRoot, strerror(errno));
     // the parts don't depend on each other and may run at the same time; none named: all of them
-    bool keep = false, mainPart = false, limitPart = false, historyPart = false, approvalPart = false, chatPart = false;
+    bool keep = false, mainPart = false, limitPart = false, historyPart = false, approvalPart = false, chatPart = false, parallelPart = false;
     bool opencodePart = false, opencodeFaults = false, codexPart = false, codexFaults = false;
     for (int i = 1; i < argc; i++) {
         keep = keep || strcmp(argv[i], "--keep") == 0;
@@ -2391,14 +3387,15 @@ int main(int argc, char **argv)
         historyPart = historyPart || strcmp(argv[i], "--history") == 0;
         approvalPart = approvalPart || strcmp(argv[i], "--approval") == 0;
         chatPart = chatPart || strcmp(argv[i], "--chat") == 0;
+        parallelPart = parallelPart || strcmp(argv[i], "--parallel") == 0;
         opencodePart = opencodePart || runner || strcmp(argv[i], "--opencode") == 0;
         opencodeFaults = opencodeFaults || runner || strcmp(argv[i], "--opencode-faults") == 0;
         codexPart = codexPart || runner || strcmp(argv[i], "--codex") == 0;
         codexFaults = codexFaults || runner || strcmp(argv[i], "--codex-faults") == 0;
     }
 
-    if (!mainPart && !limitPart && !historyPart && !approvalPart && !chatPart && !opencodePart && !opencodeFaults && !codexPart && !codexFaults)
-        mainPart = limitPart = historyPart = approvalPart = chatPart = opencodePart = opencodeFaults = codexPart = codexFaults = true;
+    if (!mainPart && !limitPart && !historyPart && !approvalPart && !chatPart && !parallelPart && !opencodePart && !opencodeFaults && !codexPart && !codexFaults)
+        mainPart = limitPart = historyPart = approvalPart = chatPart = parallelPart = opencodePart = opencodeFaults = codexPart = codexFaults = true;
 
     // what the test needs: monolith, flock (the editor's lock wrapper uses it), gio (the scratch folder goes to
     // the trash at the end, and the editor refuses to start a coordinator without it), the three programs
@@ -2435,6 +3432,11 @@ int main(int argc, char **argv)
     // the default, which closes an idle coordinator on exit)
     setenv("MONOLITH_CLOSE_ON_EXIT", "0", 1);
     setenv("MONOLITH_NOTIFY", "", 1);   // no notes on the developer's desktop (section 12 has a stub for them)
+    // the work copies in the test's own folder; the graphics memory's reading out of the way (3 requests at once)
+    setenv("MONOLITH_TMP", nob_temp_sprintf("%s/tmp", gT), 1);
+    setenv("MONOLITH_GPU_FREE", "?", 1);
+    unsetenv("MONOLITH_AI_PARALLEL");
+    unsetenv("MONOLITH_LAND_STOP");
     unsetenv("MONOLITH_CLOSE_METHOD");
     unsetenv("MONOLITH_STUB_LOG");
     unsetenv("MONOLITH_CLAUDE_ARGS");
@@ -2505,8 +3507,8 @@ int main(int argc, char **argv)
         AppendLine(nob_temp_sprintf("%s/map_b.map", B), "# a hand edit before the first request");
     }
 
-    // 1. three submits, one terminal, the same package in sequence, two packages in parallel
-    Echo("1. three submits (two on map_a, one on map_b): one terminal, same map in sequence, two maps in parallel");
+    // 1. three submits, one terminal, all three at once, two of them on one package
+    Echo("1. three submits (two on map_a, one on map_b): one terminal, all three at the same time");
     char *A1 = Submit(A, "[edit] test one on map a", NULL, 0);
     char *A2 = Submit(A, "test two on map a", NULL, 0);
     char *B1 = Submit(B, "[edit] test one on map b", NULL, 0);
@@ -2516,8 +3518,8 @@ int main(int argc, char **argv)
     if (!WaitFor(60, AllFinal, s1, 3)) Bad("requests not finished after 60 s");
     Show(s1, 3);
     int st = Overlap(A1, A2);
-    if (st == 1) Ok("same package: %s and %s did not overlap", A1 ? A1 : "", A2 ? A2 : "");
-    else Bad("same package: overlap (status %d)", st);
+    if (st == 0) Ok("same package: %s and %s ran at the same time", A1 ? A1 : "", A2 ? A2 : "");
+    else Bad("same package: no overlap (status %d)", st);
     if (Overlap(A1, B1) == 0 || Overlap(A2, B1) == 0) Ok("different packages ran in parallel");
     else Bad("map_b's request did not run in parallel with map_a's");
     if (Opened() == 1) Ok("still one terminal");
@@ -2592,8 +3594,8 @@ int main(int argc, char **argv)
         free(s);
     }
 
-    // 4. killing the coordinator mid-run: the next submit starts a new one, which requeues or reports
-    Echo("4. killing the coordinator mid-run: the next submit starts a new one, which requeues / reports");
+    // 4. killing the coordinator mid-run: the next submit starts a new one, which requeues
+    Echo("4. killing the coordinator mid-run: the next submit starts a new one, which requeues them");
     char *A3 = Submit(A, "[edit] test interrupted on map a", NULL, 0);
     char *B3 = Submit(B, "test untouched on map b", NULL, 0);
     const char *s4[] = {A3, B3};
@@ -2628,9 +3630,9 @@ int main(int argc, char **argv)
     {
         const char *result = nob_temp_sprintf("%s/%s/result.md", gR, A3 ? A3 : "");
         char *h = Head1(result);
-        if (StateIs(A3 ? A3 : "", "failed") && strncmp(h, "Interrupted", 11) == 0 &&
-            FileHas(result, Contains, "stub-edit.txt")) {
-            Ok("touched %s was reported: %s (lists stub-edit.txt)", A3, h);
+        if (StateIs(A3 ? A3 : "", "done") && FileHas(gLog, Contains, nob_temp_sprintf("requeued %s", A3 ? A3 : "")) &&
+            CountIn(nob_temp_sprintf("%s/stub-edit.txt", A), A3 ? A3 : "?") == 1) {
+            Ok("%s, stopped in the middle of its edit, ran again from a fresh copy: its line is in the map once (%s)", A3, h);
         } else {
             char *s = StateOf(A3 ? A3 : "");
             Bad("%s: %s", A3 ? A3 : "", s);
@@ -2639,7 +3641,7 @@ int main(int argc, char **argv)
         free(h);
     }
     st = Overlap(B3, B4);
-    if (st == 1) Ok("after the restart map_b's requests still ran in sequence");
+    if (st == 0) Ok("after the restart map_b's requests ran at the same time");
     else Bad("overlap %s / %s (status %d)", B3 ? B3 : "", B4 ? B4 : "", st);
 
     // 4b. the map history of every request so far, and a first request on a plain folder
@@ -2664,8 +3666,10 @@ int main(int argc, char **argv)
     }
     CheckHistory(C1, A, "done", false, false);
     CheckHistory(B2, B, "done", false, false);
-    CheckHistory(X1, A, "cancelled", true, false);
-    CheckHistory(A3, A, "interrupted", true, false);
+    CheckHistory(X1, A, "cancelled", false, false);
+    if (FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, X1 ? X1 : ""), Contains, "stub-edit.txt")) Ok("the cancelled request's edit is in unlanded.patch, not in the map");
+    else Bad("the cancelled request's unlanded.patch");
+    CheckHistory(A3, A, "done", true, false);
     CheckHistory(B3, B, "done", false, false);
     CheckHistory(B4, B, "done", false, false);
     {
@@ -2813,10 +3817,9 @@ limit:
         {
             const char *result = nob_temp_sprintf("%s/%s/result.md", gR, L1 ? L1 : "");
             char *h = Head1(result);
-            if (StateIs(L1 ? L1 : "", "failed") &&
-                strcmp(h, "Interrupted: the account's usage limit was reached; restarted on fallback-config; files changed, check them") == 0 &&
-                FileHas(result, Contains, "stub-edit.txt")) {
-                Ok("touched %s was reported: %s", L1, h);
+            if (StateIs(L1 ? L1 : "", "done") && FileHas(gLog, Contains, nob_temp_sprintf("requeued %s", L1 ? L1 : "")) &&
+                CountIn(nob_temp_sprintf("%s/stub-edit.txt", A), L1 ? L1 : "?") == 1) {
+                Ok("%s, stopped in the middle of its edit, ran again on the fallback; its line is in the map once", L1);
             } else {
                 char *s = StateOf(L1 ? L1 : "");
                 Bad("%s: %s: %s", L1 ? L1 : "", s, h);
@@ -3136,9 +4139,11 @@ history:
         // a code request on map_d: the map change (with a 64 KiB binary file) and a code change
         const char *H1 = "2026-01-01_000001_code-request";
         MakeBundle(H1, D);
-        QueueT("claim", H1, NULL);
-        AppendLine(nob_temp_sprintf("%s/map_d.map", D), "box 0 0 0 1 1 1");
-        FILE *f = fopen(nob_temp_sprintf("%s/models/blob.bin", D), "wb");
+        QueueT("claim", H1, "code", NULL);
+        char *H1work = BundleValue(H1, "claim.txt", "work ");
+        AppendLine(nob_temp_sprintf("%s/map_d.map", H1work), "box 0 0 0 1 1 1");
+        FILE *f = fopen(nob_temp_sprintf("%s/models/blob.bin", H1work), "wb");
+        free(H1work);
         if (f) {
             unsigned int x = 12345;
             for (int i = 0; i < 65536; i++) fputc((int)((x = x * 1103515245u + 12345u) >> 24), f);
@@ -3268,6 +4273,11 @@ history:
         MakeBundle(O1, D);
         QueueT("claim", O1, NULL);
         {
+            // (it had no copy either)
+            char *work = BundleValue(O1, "claim.txt", "work ");
+            GitT(NULL, D, "worktree", "remove", "--force", work, NULL);
+            free(work);
+            unlink(nob_temp_sprintf("%s/%s/work-base", gR, O1));
             // claim.txt as an older request-queue wrote it: the fingerprint lines only
             const char *claim = nob_temp_sprintf("%s/%s/claim.txt", gR, O1);
             char *text = Slurp(claim);
@@ -3275,7 +4285,7 @@ history:
             for (char *line = text; *line;) {
                 char *nl = strchr(line, '\n');
                 size_t len = nl ? (size_t)(nl - line + 1) : strlen(line);
-                if (strncmp(line, "map-repo ", 9) != 0 && strncmp(line, "base-", 5) != 0) nob_sb_append_buf(&kept, line, len);
+                if (strncmp(line, "map-repo ", 9) != 0 && strncmp(line, "base-", 5) != 0 && strncmp(line, "work ", 5) != 0) nob_sb_append_buf(&kept, line, len);
                 line += len;
             }
             FILE *cf = fopen(claim, "wb");
@@ -3320,8 +4330,9 @@ history:
         unsetenv("MONOLITH_CLOSE_ON_EXIT");     // (the default)
         SavedEnv cm = SetEnvFor("MONOLITH_CLOSE_METHOD", "signal");
         SavedEnv wk = SetEnvFor("MONOLITH_STUB_WORK", "15");
+        SavedEnv one = SetEnvFor("MONOLITH_AI_PARALLEL", "1");
 
-        // two submits on one package: the first runs, the second waits; each editor run quits with work open
+        // two submits, one at a time: the first runs, the second waits; each editor run quits with work open
         char *E1 = Submit(A, "test restart one", NULL, 0);
         const char *outE1 = strdup(nob_temp_sprintf("%s/submit-%d.out", gT, gN));
         char *E2 = Submit(A, "test restart two", NULL, 0);
@@ -3389,6 +4400,7 @@ history:
         free((char *)outE1);
         free((char *)outE3);
 
+        RestoreEnv(one);
         RestoreEnv(wk);
         RestoreEnv(cm);
         RestoreEnv(co);
@@ -3570,8 +4582,8 @@ history:
         }
         AppendMapLines(nob_temp_sprintf("%s/org_e2e.map", E), 1600, 2);
         // (the edit claimed at ~1 s and done at ~11 s, the organize bundle made then and claimed, done at ~22 s; the
-        // editor tests every 2 s: picked up by ~14 s; the close at 16 s finds it running)
-        const char *waitE[] = {"--submit-wait", "16", "--close-submitted"};
+        // editor tests every 2 s: picked up by ~14 s; the close at 19 s finds it running)
+        const char *waitE[] = {"--submit-wait", "19", "--close-submitted"};
         char *E1 = Submit(E, "test organize end to end", waitE, 3);
         const char *subOut = strdup(nob_temp_sprintf("%s/submit-%d.out", gT, gN));
         char *made = FindLine(outE, Contains, nob_temp_sprintf("organize %s: organize: ", E1 ? E1 : "none"), false);
@@ -3631,6 +4643,9 @@ parts:
 
     // 13. the chat session: watch, answer, chat-approve / chat-deny, cancel, pause and resume
     if (chatPart) ChatCases();
+
+    // 14. requests on one map in parallel: work copies and landing
+    if (parallelPart) ParallelCases();
 
     // 12. the request runner, which takes the coordinator's place for every other AI program
     if (opencodePart || opencodeFaults) RunnerCases("opencode", opencodePart, opencodeFaults);

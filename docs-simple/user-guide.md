@@ -51,26 +51,26 @@ All of this happens in spectator mode.
 
 Snips, the pen, volumes and the 3D snip are described in [editor tools](editor-tools.md#pointing-in-more-ways-snips-sketches-volumes).
 
-Press **Enter**, type what you want ("plant three more pines along the path", "hang a neon sign over each of these stalls") and press **Enter** to send. **Shift+Enter** starts a new line, **Esc** cancels. "This" and "here" mean what the crosshair points at, "these" the selection, a rectangle "this area", a volume "this space" (V1, V2, ...). Start with `@fast`, `@default` or `@heavy` to choose the Claude model tier; otherwise a small classifier picks it (`MONOLITH_CLASSIFIER=off` turns it off).
+Press **Enter**, type what you want ("plant three more pines along the path", "hang a neon sign over each of these stalls") and press **Enter** to send. **Shift+Enter** starts a new line, **Esc** cancels. "This" and "here" mean what the crosshair points at, "these" the selection, a rectangle "this area", a volume "this space" (V1, V2, ...). Start with `@after` when the request builds on earlier ones (it waits for them), and with `@fast`, `@default` or `@heavy` to choose the Claude model tier; otherwise a small classifier picks it (`MONOLITH_CLASSIFIER=off` turns it off).
 
 A request needs the map file to show what you see. With unsaved manual edits, **Enter** sends nothing and says so; **Ctrl+S** in the prompt box saves and sends.
 
 ## What happens next
 
-The editor saves the request, with screenshots and what it knows about the spot, into `requests/<id>/` and queues it. The first request opens the **coordinator**, a Claude Code terminal that takes requests one by one (several at once on different maps) and hands each to a helper agent. When the edit is saved, the running editor reloads it.
+The editor saves the request, with screenshots and what it knows about the spot, into `requests/<id>/` and queues it. The first request opens the **coordinator**, a Claude Code terminal that hands each request to a helper agent, several at the same time, also on the same map. When a request is finished, its change is merged into your map and the running editor reloads it; a long one delivers in parts.
 
-The HUD numbers your requests: `classifying`, `queued`, `running`, `[?]` (a question waits for you in the coordinator's terminal; answer there), `[code?]` (a request wants to change monolith's code; type yes or no there), then `[done]`, `[failed]` or `[cancelled]` for 20 seconds. The list survives an editor restart.
+The HUD numbers your requests: `classifying`, `queued`, `running`, `[?]` (a question waits for you in the coordinator's terminal; answer there), `[code?]` (a request wants to change monolith's code; type yes or no there), then `[done]`, `[failed]` or `[cancelled]` for 20 seconds. A running request shows the last part it has put into the map; `merging` or `landing` means its work is going in now. All open requests are listed (what waits for you first); if they don't fit, the last line counts the rest. The list survives an editor restart.
 
 | Key | Action |
 |---|---|
 | **R** | fly back to where the last finished request was made |
 | **K** / **Shift+K** | take the latest / all finished requests off the list |
-| **Ctrl+K**, then a number | finished: off the list; queued: cancel; running: press the number again within 3 s to cancel |
+| **Ctrl+K**, then a number | finished: off the list; queued: cancel; running: type the number again within 3 s to cancel. Two digits work too (**Enter** ends the number; `0` alone is 10) |
 | **Ctrl+Shift+K** | close the coordinator's terminal |
 
 In the coordinator's terminal you can also type `status`, `pause` / `resume`, `cancel <name>` or `stop`. Each finished request leaves a `result.md` in its folder. A request that changed C code says "restart needed".
 
-**Every request is a commit** in the map package's own git repository, `<slug>: <summary>`; your hand edits before it are committed first. Read one with `git -C maps/<name> log -p -1`; take it back with `git -C maps/<name> revert <commit>`. If Claude's usage limit is reached, a second account can take over (`MONOLITH_CLAUDE_FALLBACK`, [command line](command-line.md)). How it works inside: [how it works](how-it-works.md).
+**Every request is a commit** in the map package's own git repository, `<slug>: <summary>` (a long request: one per part); your hand edits before it are committed first. Read one with `git -C maps/<name> log -p -1`; take it back with `git -C maps/<name> revert <commit>`. If Claude's usage limit is reached, a second account can take over (`MONOLITH_CLAUDE_FALLBACK`, [command line](command-line.md)). How it works inside: [how it works](how-it-works.md).
 
 ## Render inspector (F3, Shift+F3, F4)
 

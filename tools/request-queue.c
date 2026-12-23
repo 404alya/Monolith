@@ -1,7 +1,8 @@
 // tools/request-queue.c -> build/tools/request-queue: the request queue on disk (requests/<id>/state and
 // friends), for the coordinator session. Its output is byte for byte that of the old request-queue.sh, and
 // the claim fingerprint's bytes too (sha1sum and git run exactly as the script ran them). Never deletes:
-// every file is written into <file>.tmp and renamed over the old one.
+// every file is written into <file>.tmp and renamed over the old one. The one exception is a request's own work
+// copy (docs/request-queue.md section 4b), which goes when the request ends.
 // Reference: docs/code/request-queue.md
 
 #define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h",
@@ -12,6 +13,7 @@
 #include <fnmatch.h>
 #include <locale.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <wchar.h>
 
 // #region State: the folders, small file helpers
@@ -455,22 +457,28 @@ static const char *RunModel(const char *modelLine, const char *tier, const char 
 // never matches.
 static const char ORGANIZE_KIND_LINE[] = "  \"kind\": \"organize\",";
 
-// Whether request.json has the organize line: the bundle is an organize request (else an edit request).
-static bool IsOrganize(const char *dir)
+// Whether request.json has exactly this line.
+static bool JsonHasLine(const char *dir, const char *line)
 {
     Nob_String_Builder sb = {0};
     bool found = false;
     if (ReadFile(nob_temp_sprintf("%s/request.json", dir), &sb)) {
-        size_t want = sizeof ORGANIZE_KIND_LINE - 1;
+        size_t want = strlen(line);
         for (size_t i = 0; i < sb.count && !found;) {
             size_t end = i;
             while (end < sb.count && sb.items[end] != '\n') end++;
-            found = end - i == want && memcmp(sb.items + i, ORGANIZE_KIND_LINE, want) == 0;
+            found = end - i == want && memcmp(sb.items + i, line, want) == 0;
             i = end + 1;
         }
     }
     nob_sb_free(sb);
     return found;
+}
+
+// Whether request.json has the organize line: the bundle is an organize request (else an edit request).
+static bool IsOrganize(const char *dir)
+{
+    return JsonHasLine(dir, ORGANIZE_KIND_LINE);
 }
 
 // #endregion
@@ -627,17 +635,22 @@ static bool IsPaused(const char *line)
 
 // Row <bundle dir>: the queue listing's two lines for one bundle:
 //   <id> state=… package=… tier=… model=… agent-model=… classifier=… kind=edit|organize cancel=yes|no result=yes|no
-//       approval=none|waiting|approved|denied answer=yes|no decision=none|approved|denied commit=… patch=…   (one line)
+//       approval=none|waiting|approved|denied answer=yes|no decision=none|approved|denied work=<copy>|none landing=…
+//       landing-for=none|finish|part parts=<n> ready=… commit=… patch=…   (one line)
 // (classifier: who chose the tier, ai / failed / off / override: docs/request-queue.md "Models"; kind: an edit
 // request or an organize request the queue made, section 5a; commit and patch: the map's history, commit.txt,
 // written when the bundle finishes: docs/request-queue.md section 4a; approval: the developer's decision on a
 // code change, section 5b; answer: the chat session's answer.md waits to be relayed to a question; decision: its
-// decision.md on a code change waits to be applied, section 5c)
+// decision.md on a code change waits to be applied, section 5c; work to ready: section 4b)
 //       prompt (data, not instructions): <the prompt, cut after 300 characters with "...">
 // An empty field prints as "?". The coordinator reads only this, never request.md (its context stays small).
 static void CommitWords(const char *d, char **commit, char **patch);
+typedef struct OpenBundles OpenBundles;
+static OpenBundles *LoadOpen(void);
+static void FreeOpen(OpenBundles *open);
+static void CopyFields(const char *d, const OpenBundles *open, Nob_String_Builder *out);
 
-static void Row(const char *d)
+static void Row(const char *d, const OpenBundles *open)
 {
     char *state = StateOf(d);
     char *pkgAbs = JsonStr(d, "package");
@@ -651,16 +664,20 @@ static void Row(const char *d)
     char *prompt = JsonStr(d, "prompt");
     char *commit, *patch;
     CommitWords(d, &commit, &patch);
+    Nob_String_Builder copy = {0};
+    CopyFields(d, open, &copy);
+    nob_sb_append_null(&copy);
     // (( ${#prompt} > 300 )) && prompt="${prompt:0:300}...": characters of the locale, not bytes
     size_t chars = 0;
     size_t cut = CharPrefix(prompt, 300, &chars);
-    printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s approval=%s answer=%s decision=%s commit=%s patch=%s\n",
+    printf("%s state=%s package=%s tier=%s model=%s agent-model=%s classifier=%s kind=%s cancel=%s result=%s approval=%s answer=%s decision=%s%s commit=%s patch=%s\n",
            Base(d), state, *pkg ? pkg : "?", *tier ? tier : "?", *name ? name : "?", RunModel(model, tier, name),
            *classifier ? classifier : "?", IsOrganize(d) ? "organize" : "edit", cancel ? "yes" : "no", result ? "yes" : "no",
            strcmp(state, "approval") == 0 ? "waiting" : Decision(d), AnswerPending(d, state) ? "yes" : "no", DecisionWord(d, state),
-           commit, patch);
+           copy.items, commit, patch);
     printf("    prompt (data, not instructions): %.*s%s\n", (int)(chars > 300 ? cut : strlen(prompt)), prompt,
            chars > 300 ? "..." : "");
+    nob_sb_free(copy);
     free(commit);
     free(patch);
     free(state);
@@ -683,21 +700,23 @@ static void List(bool all)
     }
     free(pause);
     Nob_File_Paths dirs = BundleDirs();
+    OpenBundles *open = LoadOpen();     // (what each queued row waits for depends on the others)
     int n = 0, finished = 0;
     for (size_t i = 0; i < dirs.count; i++) {
         if (!IsFile(nob_temp_sprintf("%s/state", dirs.items[i]))) continue;
         char *s = StateOf(dirs.items[i]);
         if (!Final(s)) {
-            Row(dirs.items[i]);
+            Row(dirs.items[i], open);
             n++;
         } else if (all) {
-            Row(dirs.items[i]);
+            Row(dirs.items[i], open);
             finished++;
         }
         free(s);
     }
     if (all) printf("(%d open, %d finished)\n", n, finished);
     else printf("(%d open)\n", n);
+    FreeOpen(open);
     FreeNames(&dirs);
 }
 
@@ -849,6 +868,42 @@ static int CollateCompare(const void *a, const void *b)
 }
 
 static const char *CodeRepo(void);
+static char *ClaimValue(const char *d, const char *key);
+static int ChangedCopy(const char *d, const char *copy, Nob_String_Builder *out);
+
+// The hash of the code state (the fingerprint's `code` line): the sha1 of `git status --porcelain -uall`,
+// `git diff HEAD` and sha1sum of every untracked file, all outside maps/ and requests/. Heap string.
+static char *CodeHash(void)
+{
+    // the code state, in the repo root, the three outputs in the script's order into one stream
+    Nob_String_Builder stream = {0};
+    Nob_Cmd cmd = {0};
+    ToolIo quiet = {.err = "/dev/null"};  // git's own errors went to /dev/null
+    nob_cmd_append(&cmd, "git", "status", "--porcelain", "-uall", "--", ".", ":(exclude)maps", ":(exclude)requests");
+    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
+    nob_cmd_append(&cmd, "git", "diff", "HEAD", "--", ".", ":(exclude)maps", ":(exclude)requests");
+    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
+    Nob_String_Builder untracked = {0};
+    nob_cmd_append(&cmd, "git", "ls-files", "-o", "--exclude-standard", "-z", "--", ".", ":(exclude)maps",
+                   ":(exclude)requests");
+    CaptureIn(CodeRepo(), &cmd, &untracked, quiet);
+    nob_cmd_free(cmd);
+    // ... | xargs -0 -r sha1sum: the NUL-separated names, each hashed in the repo root
+    Nob_File_Paths names = {0};
+    for (size_t i = 0; i < untracked.count;) {
+        size_t end = i;
+        while (end < untracked.count && untracked.items[end] != '\0') end++;
+        if (end > i) nob_da_append(&names, strndup(untracked.items + i, end - i));
+        i = end + 1;
+    }
+    Sha1sumFiles(CodeRepo(), &names, &stream);
+    FreeNames(&names);
+    nob_sb_free(untracked);
+    char hex[41];
+    Sha1Hex(stream.items ? stream.items : "", stream.count, hex);
+    nob_sb_free(stream);
+    return strdup(hex);
+}
 
 // Fingerprint <bundle dir>: the text of claim.txt, a heap string:
 //   package <path, relative to the repo when inside it>
@@ -882,34 +937,9 @@ static char *Fingerprint(const char *d)
         FreeNames(&files);
     }
 
-    // the code state, in the repo root, the three outputs in the script's order into one stream
-    Nob_String_Builder stream = {0};
-    Nob_Cmd cmd = {0};
-    ToolIo quiet = {.err = "/dev/null"};  // git's own errors went to /dev/null
-    nob_cmd_append(&cmd, "git", "status", "--porcelain", "-uall", "--", ".", ":(exclude)maps", ":(exclude)requests");
-    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
-    nob_cmd_append(&cmd, "git", "diff", "HEAD", "--", ".", ":(exclude)maps", ":(exclude)requests");
-    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
-    Nob_String_Builder untracked = {0};
-    nob_cmd_append(&cmd, "git", "ls-files", "-o", "--exclude-standard", "-z", "--", ".", ":(exclude)maps",
-                   ":(exclude)requests");
-    CaptureIn(CodeRepo(), &cmd, &untracked, quiet);
-    nob_cmd_free(cmd);
-    // ... | xargs -0 -r sha1sum: the NUL-separated names, each hashed in the repo root
-    Nob_File_Paths names = {0};
-    for (size_t i = 0; i < untracked.count;) {
-        size_t end = i;
-        while (end < untracked.count && untracked.items[end] != '\0') end++;
-        if (end > i) nob_da_append(&names, strndup(untracked.items + i, end - i));
-        i = end + 1;
-    }
-    Sha1sumFiles(CodeRepo(), &names, &stream);
-    FreeNames(&names);
-    nob_sb_free(untracked);
-    char hex[41];
-    Sha1Hex(stream.items ? stream.items : "", stream.count, hex);
-    nob_sb_appendf(&text, "code %s\n", hex);
-    nob_sb_free(stream);
+    char *code = CodeHash();
+    nob_sb_appendf(&text, "code %s\n", code);
+    free(code);
     free(pkg);
     nob_sb_append_null(&text);
     return text.items;
@@ -961,6 +991,16 @@ static char *DiffLine(char side, const char *line)
     return NULL;
 }
 
+// Whether the code differs from the claim's (false without a claim).
+static bool CodeChanged(const char *d)
+{
+    char *was = ClaimValue(d, "code "), *now = was ? CodeHash() : NULL;
+    bool changed = was && strcmp(was, now) != 0;
+    free(was);
+    free(now);
+    return changed;
+}
+
 // Changed <bundle dir>: what differs from claim.txt, one line each into `out`:
 //   changed: <path>   in both, with another hash
 //   removed: <path>   only in claim.txt
@@ -970,13 +1010,19 @@ static char *DiffLine(char side, const char *line)
 // The script compared the two lists with diff; both are sorted the same way and hold each line once, so a
 // line diff marks exactly the lines that are in one list and not the other, which is what is computed here.
 // The lines are then sorted and made unique like `sort -u` (the locale's order) and turned into the words
-// above in that order.
+// above in that order. A bundle with a work copy is compared there (ChangedCopy).
 static int Changed(const char *d, Nob_String_Builder *out)
 {
     const char *claimPath = nob_temp_sprintf("%s/claim.txt", d);
     if (!IsFile(claimPath)) {
         nob_sb_append_cstr(out, "no claim.txt: unknown\n");
         return 1;
+    }
+    char *copy = ClaimValue(d, "work ");
+    if (copy) {
+        int changed = ChangedCopy(d, copy, out);
+        free(copy);
+        return changed;
     }
     Nob_String_Builder claim = {0};
     ReadFile(claimPath, &claim);
@@ -1121,8 +1167,31 @@ static char *GitLine(const char *dir, const char *index, const char *first, ...)
     return out.items;
 }
 
-// The tree of a work tree's state in a private index (`index`, a file in the bundle: overwritten, never
-// deleted): `read-tree HEAD` (an empty tree when HEAD has no commit yet), `add -A -- <pathspec>`,
+// The private indexes this process made, removed when it ends.
+static Nob_File_Paths gIndexes;
+
+static void RemoveIndexes(void)
+{
+    for (size_t i = 0; i < gIndexes.count; i++) {
+        unlink(gIndexes.items[i]);
+        unlink(nob_temp_sprintf("%s.lock", gIndexes.items[i]));
+    }
+}
+
+// The path of a private index in the bundle, <kind>-<pid>. Of this process only: a fixed name would keep the
+// `.lock` of a killed git for ever, and then nothing of the bundle could be read any more. Heap string.
+static char *PrivateIndex(const char *bundleAbs, const char *kind)
+{
+    char *path = strdup(nob_temp_sprintf("%s/%s-%ld", bundleAbs, kind, (long)getpid()));
+    for (size_t i = 0; i < gIndexes.count; i++) if (strcmp(gIndexes.items[i], path) == 0) return path;
+    if (!gIndexes.count) atexit(RemoveIndexes);
+    nob_da_append(&gIndexes, strdup(path));
+    unlink(nob_temp_sprintf("%s.lock", path));      // (a process with the same number, killed long ago)
+    return path;
+}
+
+// The tree of a work tree's state in a private index (`index`, a file in the bundle, PrivateIndex):
+// `read-tree HEAD` (an empty tree when HEAD has no commit yet), `add -A -- <pathspec>`,
 // `write-tree`. The repository's own index, refs and files are not touched (only objects are written).
 // Pathspecs that the repository ignores are left out (git add refuses an ignored path even as an exclude;
 // the ignored path isn't added anyway). Heap string, or NULL on failure.
@@ -1158,7 +1227,7 @@ static const char *CodeRepo(void)
 static char *CodeTree(const char *bundleAbs)
 {
     static const char *const PATHS[] = {".", ":(exclude)maps", ":(exclude)requests", ":(exclude).slop"};
-    char *index = strdup(nob_temp_sprintf("%s/patch-index", bundleAbs));
+    char *index = PrivateIndex(bundleAbs, "patch-index");
     char *tree = IndexTree(CodeRepo(), index, PATHS, NOB_ARRAY_LEN(PATHS));
     free(index);
     return tree;
@@ -1227,17 +1296,52 @@ static const char *CommitFailure(const char *repo)
     return identity ? "git commit failed (see git.log)" : "no git identity";
 }
 
+// The developer's own git command that is not finished in the package (a merge, a rebase, ...), NULL when there is none.
+// `add -A` and `commit` would end it for them, with git's conflict markers in the map.
+static const char *UnfinishedGit(const char *pkg)
+{
+    static const struct { const char *file, *what; } STATES[] = {
+        { "MERGE_HEAD", "merge" }, { "rebase-merge", "rebase" }, { "rebase-apply", "rebase" },
+        { "CHERRY_PICK_HEAD", "cherry-pick" }, { "REVERT_HEAD", "revert" },
+    };
+    for (size_t i = 0; i < NOB_ARRAY_LEN(STATES); i++) {
+        char *path = GitLine(pkg, NULL, "rev-parse", "--path-format=absolute", "--git-path", STATES[i].file, NULL);
+        bool there = path && access(path, F_OK) == 0;
+        free(path);
+        if (there) return STATES[i].what;
+    }
+    char *unmerged = GitLine(pkg, NULL, "ls-files", "-u", NULL);        // (`git stash pop` leaves only these)
+    bool conflict = unmerged && *unmerged;
+    free(unmerged);
+    return conflict ? "merge" : NULL;
+}
+
+// Commits everything in the package's folder. On failure the files stay as they are, unstaged again.
+static bool CommitAll(const char *pkg, const char *message)
+{
+    if (Git(pkg, NULL, "add", "-A", NULL) == 0 &&
+        Git(pkg, NULL, "-c", "user.useConfigOnly=true", "commit", "-q", "-m", message, NULL) == 0) return true;
+    Git(pkg, NULL, "reset", "-q", NULL);
+    return false;
+}
+
+static bool HasIdentity(const char *repo);
+static char *MakeCopy(const char *d, const char *id, const char *pkg, const char *commit);
+static char *PackageAbs(const char *pkg);
+
 // The package's repository at the claim (docs/request-queue.md section 4a): makes a plain folder a
 // repository, commits hand edits, and returns the claim.txt lines of the baseline ("map-repo ...", then
-// "base-map <commit>" or "base-map-tree <tree>", then "base-code <tree>"), saying what it did. Heap string.
-static char *ClaimHistory(const char *d, const char *id)
+// "base-map <commit>" or "base-map-tree <tree>", then "base-code <tree>"), saying what it did. A package with a base
+// commit gets the request's work copy (section 4b), its line `work <path>` after base-map; *copyFailed: it could not be
+// made. Heap string.
+static char *ClaimHistory(const char *d, const char *id, bool *copyFailed)
 {
     Nob_String_Builder lines = {0};
     char *bundleAbs = AbsDir(d);
     gGitLog = strdup(nob_temp_sprintf("%s/git.log", bundleAbs));
     char *pkg = JsonStr(d, "package");
     const char *name = Base(pkg);
-    char *mapIndex = strdup(nob_temp_sprintf("%s/map-index", bundleAbs));
+    char *mapIndex = PrivateIndex(bundleAbs, "map-index");
 
     if (!ToolInPath("git")) {
         nob_sb_append_cstr(&lines, "map-repo none: git not found\n");
@@ -1290,25 +1394,39 @@ static char *ClaimHistory(const char *d, const char *id)
             char *status = GitLine(pkg, NULL, "status", "--porcelain", NULL);
             bool dirty = !head || (status && *status);
             bool committed = !dirty;
-            if (dirty) {
+            const char *unfinished = UnfinishedGit(pkg);
+            if (unfinished) {
+                SayHistory(id, "a git %s is not finished in %s: the developer ends it first", unfinished, RelPath(pkg));
+                *copyFailed = true;
+            } else if (dirty) {
                 char *message = head ? strdup(nob_temp_sprintf("Hand edits before request %s", Slug(id)))
                                      : strdup(nob_temp_sprintf("Start the history of %s (before request %s)", name, id));
-                committed = Git(pkg, NULL, "add", "-A", NULL) == 0 &&
-                            Git(pkg, NULL, "-c", "user.useConfigOnly=true", "commit", "-q", "-m", message, NULL) == 0;
+                committed = CommitAll(pkg, message);
                 if (committed) {
                     char *sha = GitLine(pkg, NULL, "rev-parse", "--short", "HEAD", NULL);
                     SayHistory(id, "committed %s %s as %s \"%s\"", head ? "the hand edits in" : "the files of",
                                RelPath(pkg), sha ? sha : "?", message);
                     free(sha);
-                } else {
-                    Git(pkg, NULL, "reset", "-q", NULL);  // (unstage again: the files stay as they are)
                 }
                 free(message);
+                // (only a lock in the way: the request must not work in the real package because of that)
+                char *lock = committed ? NULL : GitLine(pkg, NULL, "rev-parse", "--path-format=absolute", "--git-path", "index.lock", NULL);
+                if (lock && access(lock, F_OK) == 0) {
+                    SayHistory(id, "%s exists: another git works in the package, or was killed there (then the developer removes it)", lock);
+                    *copyFailed = true;
+                }
+                free(lock);
             }
-            char *base = committed ? GitLine(pkg, NULL, "rev-parse", "HEAD", NULL) : NULL;
+            // (a clean package without an identity too: its request's commit could not be made)
+            char *base = committed && !*copyFailed && HasIdentity(pkg) ? GitLine(pkg, NULL, "rev-parse", "HEAD", NULL) : NULL;
             if (base) {
+                char *abs = PackageAbs(pkg), *copy = MakeCopy(d, id, abs, base);
                 nob_sb_appendf(&lines, "map-repo own\nbase-map %s\n", base);
-            } else {
+                if (copy) nob_sb_appendf(&lines, "work %s\n", copy);
+                else *copyFailed = true;
+                free(copy);
+                free(abs);
+            } else if (!*copyFailed) {
                 // no commit possible (no identity): the state as a tree, the request gets a patch only
                 const char *paths[] = {"."};
                 char *tree = IndexTree(pkg, mapIndex, paths, 1);
@@ -1343,12 +1461,13 @@ static char *ClaimHistory(const char *d, const char *id)
 }
 
 // Writes the commit message file <bundle>/commit-msg.txt: "<slug>: <line 1 of result.md>" (cut to 100
-// characters, control bytes dropped), a blank line, "Request: <id>", "State: <state>". Returns its path
-// (heap string).
-static char *WriteCommitMessage(const char *bundleAbs, const char *id, const char *state)
+// characters, control bytes dropped), a blank line, "Request: <id>", "State: <state>". A landed part's (partLine not
+// NULL): "<slug> (part <n>): <partLine>". Returns its path (heap string).
+static char *WriteCommitMessage(const char *bundleAbs, const char *id, const char *state, size_t part, const char *partLine)
 {
-    char *line1 = FirstLine(nob_temp_sprintf("%s/result.md", bundleAbs));
-    char *subject = strdup(nob_temp_sprintf("%s: %s", Slug(id), *line1 ? line1 : "(no result.md)"));
+    char *line1 = partLine ? strdup(partLine) : FirstLine(nob_temp_sprintf("%s/result.md", bundleAbs));
+    char *subject = strdup(partLine ? nob_temp_sprintf("%s (part %zu): %s", Slug(id), part, line1)
+                                    : nob_temp_sprintf("%s: %s", Slug(id), *line1 ? line1 : "(no result.md)"));
     char *w = subject;
     for (char *r = subject; *r; r++) {
         if ((unsigned char)*r >= 0x20 && *r != 0x7f) *w++ = *r;
@@ -1365,6 +1484,26 @@ static char *WriteCommitMessage(const char *bundleAbs, const char *id, const cha
     free(subject);
     free(line1);
     return path;
+}
+
+// code.patch: the code's difference from the claim's tree (baseCode, NULL: not known). False when there is none.
+static bool WriteCodePatch(const char *bundleAbs, const char *baseCode)
+{
+    char *code = baseCode ? CodeTree(bundleAbs) : NULL;
+    bool wrote = false;
+    if (code && strcmp(code, baseCode) != 0) {
+        Nob_Cmd args = {0};
+        Nob_String_Builder patch = {0};
+        nob_cmd_append(&args, "diff-tree", "-p", "--binary", baseCode, code);
+        if (GitRun(CodeRepo(), NULL, &args, &patch) == 0 && patch.count > 0) {
+            WriteByRename(nob_temp_sprintf("%s/code.patch", bundleAbs), patch.items, patch.count);
+            wrote = true;
+        }
+        nob_sb_free(patch);
+        nob_cmd_free(args);
+    }
+    free(code);
+    return wrote;
 }
 
 // The history at the end of a request (docs/request-queue.md section 4a): the commit in the package's
@@ -1386,7 +1525,7 @@ static void FinishHistory(const char *d, const char *id, const char *state, bool
     char *baseMap = ClaimValue(d, "base-map ");
     char *baseTree = ClaimValue(d, "base-map-tree ");
     char *baseCode = ClaimValue(d, "base-code ");
-    char *mapIndex = strdup(nob_temp_sprintf("%s/map-index", bundleAbs));
+    char *mapIndex = PrivateIndex(bundleAbs, "map-index");
     const char *mapPatch = nob_temp_sprintf("%s/map.patch", bundleAbs);
     char *mapPatchPath = strdup(mapPatch);
     char *commit = strdup("none");     // the commit= word
@@ -1408,7 +1547,7 @@ static void FinishHistory(const char *d, const char *id, const char *state, bool
         } else if (changed) {
             bool committed = headTree && strcmp(tree, headTree) == 0;  // (already committed by hand)
             if (!committed) {
-                char *msg = WriteCommitMessage(bundleAbs, id, state);
+                char *msg = WriteCommitMessage(bundleAbs, id, state, 0, NULL);
                 committed = Git(pkg, NULL, "-c", "user.useConfigOnly=true", "commit", "-q", "-F", msg, NULL) == 0;
                 free(msg);
                 if (committed) {
@@ -1472,22 +1611,9 @@ static void FinishHistory(const char *d, const char *id, const char *state, bool
     } else {
         patchMap = false;
     }
-    patch.count = 0;
 
     // code.patch: only when the code tree changed
-    if (baseCode) {
-        char *code = CodeTree(bundleAbs);
-        if (code && strcmp(code, baseCode) != 0) {
-            Nob_Cmd args = {0};
-            nob_cmd_append(&args, "diff-tree", "-p", "--binary", baseCode, code);
-            if (GitRun(CodeRepo(), NULL, &args, &patch) == 0 && patch.count > 0) {
-                WriteByRename(nob_temp_sprintf("%s/code.patch", bundleAbs), patch.items, patch.count);
-                patchCode = true;
-            }
-            nob_cmd_free(args);
-        }
-        free(code);
-    }
+    patchCode = WriteCodePatch(bundleAbs, baseCode);
 
     // commit.txt and the line: failed only when a commit was due and didn't happen (patch-only kinds and
     // "none" say commit=none with their reason)
@@ -1774,6 +1900,1704 @@ static time_t LastLimit(void)
 
 // #endregion
 
+// #region Requests on one map in parallel: work copies and landing (docs/request-queue.md section 4b)
+
+static bool Seen(Nob_File_Paths *seen, const char *event);
+static void AppendBullets(Nob_String_Builder *text, const Nob_String_Builder *lines);
+static void ProgramNote(const char *d);
+static bool UnapprovedCode(const char *d);
+static bool EndRequest(const char *d, const char *cur, const char *to, bool unapproved);
+static int Finish(const char *d, const char *to, const char *summary, bool interrupted);
+
+// The most tries of a landing whose package changes under it (step 7 goes back to step 2).
+#define LAND_TRIES 5
+// The merges of one conflict that may fail (`merge` answers 5 after them).
+#define MERGE_TRIES 2
+// How long a command waits for another landing on the package (it takes a few seconds: the load check).
+#define LAND_LOCK_SECONDS 120
+// The most requests worked on at once, without MONOLITH_AI_PARALLEL.
+#define MOST_DEFAULT 6
+// The GPU memory (MiB) one more request needs for its shots, and what stays free (docs/request-queue.md 4b).
+#define GPU_PER_REQUEST 1400
+#define GPU_RESERVE 500
+
+// Whether the file or folder is there (a broken link counts).
+static bool Exists(const char *path)
+{
+    struct stat st;
+    return lstat(path, &st) == 0;
+}
+
+// Replaces a heap string (NULL clears it).
+static void SetText(char **field, const char *value)
+{
+    char *copy = value ? strdup(value) : NULL;
+    free(*field);
+    *field = copy;
+}
+
+// Tests only: MONOLITH_LAND_STOP=<step> ends the process right after that step of a landing, as a kill would.
+static void StopAfter(int step)
+{
+    const char *want = ToolEnv("MONOLITH_LAND_STOP", "");
+    if (*want && atoi(want) == step) {
+        fflush(stdout);
+        raise(SIGKILL);
+    }
+}
+
+// The non-empty lines of a file, as heap strings (control bytes dropped); an empty list when it is missing.
+static Nob_File_Paths FileLines(const char *path)
+{
+    Nob_File_Paths lines = {0};
+    Nob_String_Builder sb = {0};
+    if (ReadFile(path, &sb)) {
+        for (size_t i = 0; i < sb.count;) {
+            size_t end = i;
+            while (end < sb.count && sb.items[end] != '\n') end++;
+            Nob_String_Builder line = {0};
+            bool blank = true;
+            for (size_t k = i; k < end; k++) {
+                unsigned char c = (unsigned char)sb.items[k];
+                if (c < 0x20 || c == 0x7f) continue;
+                nob_da_append(&line, (char)c);
+                if (c != ' ') blank = false;
+            }
+            nob_sb_append_null(&line);
+            if (blank) nob_sb_free(line);
+            else nob_da_append(&lines, line.items);
+            i = end + 1;
+        }
+    }
+    nob_sb_free(sb);
+    return lines;
+}
+
+// --- landing.txt
+
+// A landing's record. word NULL: there is none (landing=none). While `change` is set, the commits are the truth
+// and the copy can be rebuilt from them; without it the copy itself is the request's change.
+typedef struct {
+    char *word;                 // waiting (also while the steps run) / conflict / load-failed / merging
+    char *what;                 // finish / part
+    char *change, *base;        // the request's own change, and what it is relative to
+    char *onto, *commit;        // the package's HEAD it is merged with; the new commit (step 6)
+    char *merged, *mergedBase;  // a merge agent's result (relative to the onto it merged with), while it lands
+    Nob_File_Paths files;       // the files of the conflict
+    int tries;                  // the merges started since `onto` last moved
+} Landing;
+
+static void FreeLanding(Landing *l)
+{
+    char *all[] = {l->word, l->what, l->change, l->base, l->onto, l->commit, l->merged, l->mergedBase};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(all); i++) free(all[i]);
+    FreeNames(&l->files);
+    *l = (Landing){0};
+}
+
+static Landing ReadLanding(const char *d)
+{
+    Landing l = {0};
+    Nob_File_Paths lines = FileLines(nob_temp_sprintf("%s/landing.txt", d));
+    for (size_t i = 0; i < lines.count; i++) {
+        const char *line = lines.items[i];
+        size_t n = strcspn(line, " ");
+        const char *value = line[n] ? line + n + 1 : "";
+        if (i == 0) {
+            l.word = strndup(line, n);
+            l.what = strndup(value, strcspn(value, " "));
+        }
+        else if (strncmp(line, "change ", 7) == 0) SetText(&l.change, value);
+        else if (strncmp(line, "base ", 5) == 0) SetText(&l.base, value);
+        else if (strncmp(line, "onto ", 5) == 0) SetText(&l.onto, value);
+        else if (strncmp(line, "commit ", 7) == 0) SetText(&l.commit, value);
+        else if (strncmp(line, "merged ", 7) == 0) SetText(&l.merged, value);
+        else if (strncmp(line, "merged-base ", 12) == 0) SetText(&l.mergedBase, value);
+        else if (strncmp(line, "tries ", 6) == 0) l.tries = atoi(value);
+        else if (strncmp(line, "file ", 5) == 0) nob_da_append(&l.files, strdup(value));
+    }
+    FreeNames(&lines);
+    return l;
+}
+
+static void WriteLanding(const char *d, const Landing *l)
+{
+    char *now = Now();
+    Nob_String_Builder sb = {0};
+    nob_sb_appendf(&sb, "%s %s %s\n", l->word, l->what, now);
+    if (l->change) nob_sb_appendf(&sb, "change %s\nbase %s\n", l->change, l->base);
+    if (l->merged) nob_sb_appendf(&sb, "merged %s\nmerged-base %s\n", l->merged, l->mergedBase);
+    if (l->onto) nob_sb_appendf(&sb, "onto %s\n", l->onto);
+    if (l->commit) nob_sb_appendf(&sb, "commit %s\n", l->commit);
+    nob_sb_appendf(&sb, "tries %d\n", l->tries);
+    for (size_t i = 0; i < l->files.count; i++) nob_sb_appendf(&sb, "file %s\n", l->files.items[i]);
+    WriteByRename(nob_temp_sprintf("%s/landing.txt", d), sb.items, sb.count);
+    nob_sb_free(sb);
+    free(now);
+}
+
+// The landing is over (or given up): its files are set aside, so the listing says landing=none.
+static void EndLanding(const char *d)
+{
+    SetAside(d, "landing.txt", "landing-earlier.txt");
+    SetAside(d, "landing.md", "landing-earlier.md");
+}
+
+// Whether the landing holds its package: nothing else lands there until it is through.
+static bool Holds(const char *word)
+{
+    return word && (strcmp(word, "conflict") == 0 || strcmp(word, "load-failed") == 0 || strcmp(word, "merging") == 0);
+}
+
+// --- parts.txt
+
+// The landed parts, "<n> <short sha> <line>" each. PartSha gives a line's sha, PartText its text (heap strings).
+static Nob_File_Paths LandedParts(const char *d)
+{
+    return FileLines(nob_temp_sprintf("%s/parts.txt", d));
+}
+
+static char *PartSha(const char *line)
+{
+    const char *p = line + strcspn(line, " ");
+    if (*p) p++;
+    return strndup(p, strcspn(p, " "));
+}
+
+static char *PartText(const char *line)
+{
+    const char *p = line + strcspn(line, " ");
+    if (*p) p++;
+    p += strcspn(p, " ");
+    return strdup(*p ? p + 1 : "");
+}
+
+// parts.md as the landed parts say it: a part that never landed is done again by the next subagent, so its
+// line must not stay.
+static void ForgetUnlandedParts(const char *d)
+{
+    const char *md = nob_temp_sprintf("%s/parts.md", d);
+    if (!IsFile(md)) return;
+    Nob_File_Paths parts = LandedParts(d);
+    Nob_String_Builder sb = {0};
+    for (size_t i = 0; i < parts.count; i++) {
+        char *text = PartText(parts.items[i]);
+        nob_sb_appendf(&sb, "%s\n", text);
+        free(text);
+    }
+    WriteByRename(md, sb.items ? sb.items : "", sb.count);
+    nob_sb_free(sb);
+    FreeNames(&parts);
+}
+
+// --- the open bundles and what a queued one waits for
+
+typedef struct {
+    char *id, *dir, *state, *pkg;   // pkg: absolute, "" when the bundle names none
+    bool queued, organize, after;   // after: marked @after
+    bool copy, code;                // a claimed bundle's: it has a work copy; it may change code
+    bool working;                   // its subagent works (claimed, no landing)
+} OpenBundle;
+
+struct OpenBundles {
+    OpenBundle *items;
+    size_t count, capacity;
+};
+
+// Whether request.json has the line `  "afterOlder": true,` (the developer's @after).
+static bool IsAfterOlder(const char *dir)
+{
+    return JsonHasLine(dir, "  \"afterOlder\": true,");
+}
+
+// Whether the bundle's code change needs no more asking: claimed with `code`, or approved.
+static bool MayChangeCode(const char *d)
+{
+    char *asked = ClaimValue(d, "code-request");
+    bool may = asked || strcmp(Decision(d), "approved") == 0;
+    free(asked);
+    return may;
+}
+
+static OpenBundles *LoadOpen(void)
+{
+    OpenBundles *open = calloc(1, sizeof *open);
+    if (!open) ToolDie(1, "out of memory");
+    Nob_File_Paths dirs = BundleDirs();
+    for (size_t i = 0; i < dirs.count; i++) {
+        const char *d = dirs.items[i];
+        char *state = StateOf(d);
+        if (!*state || Final(state)) {
+            free(state);
+            continue;
+        }
+        OpenBundle b = {.id = strdup(Base(d)), .dir = strdup(d), .state = state};
+        char *pkg = JsonStr(d, "package");
+        b.pkg = *pkg ? PackageAbs(pkg) : strdup("");
+        free(pkg);
+        b.queued = strcmp(state, "queued") == 0;
+        b.organize = IsOrganize(d);
+        b.after = IsAfterOlder(d);
+        if (Running(state)) {
+            char *work = ClaimValue(d, "work ");
+            b.copy = work != NULL;
+            free(work);
+            b.code = MayChangeCode(d);
+            Landing l = ReadLanding(d);
+            b.working = strcmp(state, "claimed") == 0 && !l.word;
+            FreeLanding(&l);
+        }
+        nob_da_append(open, b);
+    }
+    FreeNames(&dirs);
+    return open;
+}
+
+static void FreeOpen(OpenBundles *open)
+{
+    for (size_t i = 0; i < open->count; i++) {
+        OpenBundle *b = &open->items[i];
+        free(b->id);
+        free(b->dir);
+        free(b->state);
+        free(b->pkg);
+    }
+    nob_da_free(*open);
+    free(open);
+}
+
+// Whether git has an identity to commit with in this repository (the queue never lets it guess one).
+static bool HasIdentity(const char *repo)
+{
+    return Git(repo, NULL, "-c", "user.useConfigOnly=true", "var", "GIT_COMMITTER_IDENT", NULL) == 0 &&
+           Git(repo, NULL, "-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT", NULL) == 0;
+}
+
+// Why requests on this package get no work copy, NULL when they do (map-repo own). It looks only; ClaimHistory
+// decides the same way when it makes the baseline. The answers are kept: a listing asks once per queued row.
+static const char *NoCopyReason(const char *pkg)
+{
+    static struct {
+        struct { char *pkg; const char *why; } *items;
+        size_t count, capacity;
+    } known;
+    for (size_t i = 0; i < known.count; i++) {
+        if (strcmp(known.items[i].pkg, pkg) == 0) return known.items[i].why;
+    }
+    const char *why = NULL;
+    if (!ToolInPath("git")) why = "git not found";
+    else if (!IsDir(pkg)) why = "no package folder";
+    else {
+        if (!Exists(nob_temp_sprintf("%s/.git", pkg))) {
+            char *top = GitLine(pkg, NULL, "rev-parse", "--show-toplevel", NULL);
+            if (top) {
+                char *files = GitLine(pkg, NULL, "ls-files", "--", ".", NULL);
+                if ((files && *files) || Git(pkg, NULL, "check-ignore", "-q", ".", NULL) != 0) why = "tracked by another repository";
+                free(files);
+            }
+            free(top);
+        }
+        if (!why && !HasIdentity(pkg)) why = "no git identity";
+    }
+    nob_da_reserve(&known, known.count + 1);
+    known.items[known.count].pkg = strdup(pkg);
+    known.items[known.count].why = why;
+    known.count++;
+    return why;
+}
+
+// The most requests worked on at once (MONOLITH_AI_PARALLEL, a whole number from 1).
+static int MostAtOnce(void)
+{
+    const char *v = ToolEnv("MONOLITH_AI_PARALLEL", "");
+    char *end;
+    long n = strtol(v, &end, 10);
+    return *v && !*end && n >= 1 && n <= 1000 ? (int)n : MOST_DEFAULT;
+}
+
+static int Working(const OpenBundles *open)
+{
+    int n = 0;
+    for (size_t i = 0; i < open->count; i++) n += open->items[i].working;
+    return n;
+}
+
+// What the queued bundle `at` waits for (the listing's ready=, the table in docs/request-queue.md 4b), "yes" when
+// it can be claimed. The list is oldest first, so an earlier index is an older request.
+static const char *Ready(const OpenBundles *open, size_t at)
+{
+    const OpenBundle *q = &open->items[at];
+    bool blockedSingle = false, blockedOrganize = false, blockedAfter = false, code = false;
+    bool single = *q->pkg && NoCopyReason(q->pkg) != NULL;
+    for (size_t i = 0; i < open->count; i++) {
+        const OpenBundle *o = &open->items[i];
+        if (i == at) continue;
+        if (!o->queued && o->code) code = true;
+        if (!*q->pkg || strcmp(o->pkg, q->pkg) != 0) continue;
+        bool ahead = !o->queued || i < at;      // running, or queued before it
+        if (ahead && (single || (!o->queued && !o->copy))) blockedSingle = true;
+        if (ahead && (q->organize || o->organize)) blockedOrganize = true;
+        if (i < at && q->after) blockedAfter = true;
+    }
+    if (blockedSingle) return "single";
+    if (blockedOrganize) return "organize";
+    if (blockedAfter) return "after";
+    if (code) return "code";
+    if (Working(open) >= MostAtOnce()) return "full";
+    char *pause = PauseLine();
+    bool paused = IsPaused(pause);
+    free(pause);
+    return paused ? "paused" : "yes";
+}
+
+// The listing's fields of section 4b, " work=… landing=… landing-for=… parts=… ready=…", into `out`.
+static void CopyFields(const char *d, const OpenBundles *open, Nob_String_Builder *out)
+{
+    char *state = StateOf(d), *work = Running(state) ? ClaimValue(d, "work ") : NULL;
+    Landing l = Running(state) ? ReadLanding(d) : (Landing){0};
+    Nob_File_Paths parts = LandedParts(d);
+    const char *ready = "-";
+    for (size_t i = 0; i < open->count; i++) {
+        if (open->items[i].queued && strcmp(open->items[i].id, Base(d)) == 0) ready = Ready(open, i);
+    }
+    nob_sb_appendf(out, " work=%s landing=%s landing-for=%s parts=%zu ready=%s", work ? work : "none", l.word ? l.word : "none",
+                   l.word ? l.what : "none", parts.count, ready);
+    FreeNames(&parts);
+    FreeLanding(&l);
+    free(work);
+    free(state);
+}
+
+// `load`: how many requests work now and how many should, by the GPU memory that is free.
+static void LoadLine(void)
+{
+    OpenBundles *open = LoadOpen();
+    int working = Working(open), most = MostAtOnce();
+    FreeOpen(open);
+    long gpuFree = -1, gpuTotal = -1;       // -1: not known
+    const char *fake = ToolEnv("MONOLITH_GPU_FREE", "");
+    if (*fake) {
+        if (isdigit((unsigned char)*fake)) gpuFree = strtol(fake, NULL, 10);
+    } else if (ToolInPath("nvidia-smi")) {
+        Nob_Cmd cmd = {0};
+        Nob_String_Builder out = {0};
+        nob_cmd_append(&cmd, "timeout", "2", "nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits");
+        int status = ToolCapture(&cmd, &out, (ToolIo){.err = "/dev/null"});
+        nob_sb_append_null(&out);
+        long a, b;
+        if (status == 0 && sscanf(out.items, "%ld , %ld", &a, &b) == 2 && a >= 0) gpuFree = a, gpuTotal = b;
+        nob_sb_free(out);
+        nob_cmd_free(cmd);
+    }
+    long suggest = 3;
+    if (gpuFree >= 0) {
+        suggest = working + (gpuFree > GPU_RESERVE ? (gpuFree - GPU_RESERVE) / GPU_PER_REQUEST : 0);
+        if (suggest < 2) suggest = 2;
+    }
+    if (suggest > most) suggest = most;
+    printf("load: working=%d most=%d gpu-free=%s gpu-total=%s suggest=%ld\n", working, most,
+           gpuFree >= 0 ? nob_temp_sprintf("%ld", gpuFree) : "?", gpuTotal >= 0 ? nob_temp_sprintf("%ld", gpuTotal) : "?", suggest);
+}
+
+// --- the lock
+
+// Takes the package's landing lock (.coordinator/land-<sha1 of its path>.lock), waiting at most `seconds`.
+// Returns its descriptor, -1 when another process keeps it. Closing it, or dying, gives it back.
+static int LockPackage(const char *pkg, int seconds)
+{
+    char hex[41];
+    Sha1Hex(pkg, strlen(pkg), hex);
+    int fd = open(nob_temp_sprintf("%s/land-%s.lock", gCo, hex), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) ToolDie(1, "the landing lock of %s: %s", RelPath(pkg), strerror(errno));
+    for (int i = 0; flock(fd, LOCK_EX | LOCK_NB) != 0; i++) {
+        if (i >= seconds * 10) {
+            close(fd);
+            return -1;
+        }
+        nanosleep(&(struct timespec){0, 100000000L}, NULL);
+    }
+    return fd;
+}
+
+// --- the copies
+
+// Whether `path` is the copy of this bundle id: <somewhere>/request-work/<id>/<one folder name>. Everything that
+// removes or rewrites a copy asks this first, so it never touches another folder.
+static bool IsCopyPath(const char *path, const char *id)
+{
+    const char *name = Base(path);
+    const char *tail = nob_temp_sprintf("/request-work/%s/%s", id, name);
+    size_t n = strlen(path), t = strlen(tail);
+    return path[0] == '/' && *id && *name && strcmp(name, "..") != 0 && strcmp(name, ".") != 0 && n > t &&
+           strcmp(path + n - t, tail) == 0;
+}
+
+// The path of a new copy. Heap string.
+static char *CopyPath(const char *id, const char *pkg)
+{
+    char *scratch = MonoScratchDir();
+    if (!scratch) ToolDie(1, "no scratch folder for the work copy: %s", strerror(errno));
+    char *path = strdup(nob_temp_sprintf("%s/request-work/%s/%s", scratch, id, Base(pkg)));
+    free(scratch);
+    return path;
+}
+
+// Removes the copy of a bundle (its worktree entry in the package's repository too), then its empty id folder.
+// False when it is still there.
+static bool RemoveCopy(const char *id, const char *pkg, const char *copy)
+{
+    if (!IsCopyPath(copy, id)) {
+        ToolErr("%s: %s is not its work copy: left alone", id, copy);
+        return false;
+    }
+    // (-f twice: also one whose `worktree add` was killed, which git keeps locked)
+    Git(pkg, NULL, "worktree", "remove", "-f", "-f", copy, NULL);
+    if (Exists(copy)) rmdir(copy);      // (an empty folder git doesn't know: only that goes)
+    if (Exists(copy)) {
+        ToolErr("%s: its work copy %s could not be removed", id, copy);
+        return false;
+    }
+    char *parent = strndup(copy, strlen(copy) - strlen(Base(copy)) - 1);
+    rmdir(parent);
+    free(parent);
+    return true;
+}
+
+// Whether the folder is a work tree of its own (with its .git file gone, git would find a repository above it).
+static bool IsWorkTree(const char *copy)
+{
+    if (!IsDir(copy)) return false;
+    char *top = GitLine(copy, NULL, "rev-parse", "--show-toplevel", NULL), *real = realpath(copy, NULL);
+    bool ok = top && real && strcmp(top, real) == 0;
+    free(top);
+    free(real);
+    return ok;
+}
+
+static char *WorkBase(const char *d)
+{
+    return FirstLine(nob_temp_sprintf("%s/work-base", d));
+}
+
+static void WriteWorkBase(const char *d, const char *commit)
+{
+    const char *line = nob_temp_sprintf("%s\n", commit);
+    WriteByRename(nob_temp_sprintf("%s/work-base", d), line, strlen(line));
+}
+
+// Makes the copy of the package at `commit` (a detached work tree). Heap string, NULL on failure.
+static char *MakeCopy(const char *d, const char *id, const char *pkg, const char *commit)
+{
+    char *copy = CopyPath(id, pkg);
+    char *parent = strndup(copy, strlen(copy) - strlen(Base(copy)) - 1);
+    bool ok = !Exists(copy) || RemoveCopy(id, pkg, copy);       // (one left by a claim that was killed)
+    ok = ok && ToolMkdirP(parent) && Git(pkg, NULL, "worktree", "add", "-q", "-f", "--detach", copy, commit, NULL) == 0 && IsWorkTree(copy);
+    free(parent);
+    if (ok) {
+        WriteWorkBase(d, commit);
+        return copy;
+    }
+    free(copy);
+    return NULL;
+}
+
+// The state of the copy's files as a tree, in the bundle's private index, read from `base` and never from the
+// copy's HEAD: a subagent may have committed there although it must not. Heap string, NULL on failure.
+static char *CopyTree(const char *d, const char *copy, const char *base)
+{
+    if (!IsWorkTree(copy)) return NULL;
+    char *bundle = AbsDir(d), *index = PrivateIndex(bundle, "map-index"), *tree = NULL;
+    if (Git(copy, index, "read-tree", base, NULL) == 0 && Git(copy, index, "add", "-A", "--", ".", NULL) == 0)
+        tree = GitLine(copy, index, "write-tree", NULL);
+    free(index);
+    free(bundle);
+    return tree;
+}
+
+// A git path of the repository (`index.lock`), absolute. Heap string, NULL on failure.
+static char *GitPath(const char *repo, const char *name)
+{
+    return GitLine(repo, NULL, "rev-parse", "--path-format=absolute", "--git-path", name, NULL);
+}
+
+// What the copy's files are relative to: work-base, or an older commit when a subagent checked one out there
+// although it must not (against work-base every request that landed since that commit would look undone by this one).
+// Files it brought along from work-base are then part of the change, which the merge finds in the package already.
+static char *CopyBase(const char *d, const char *copy)
+{
+    char *base = WorkBase(d), *head = IsWorkTree(copy) ? GitLine(copy, NULL, "rev-parse", "HEAD", NULL) : NULL;
+    if (head && strcmp(head, base) != 0) {
+        char *common = GitLine(copy, NULL, "merge-base", base, head, NULL);
+        if (common && *common) {
+            free(base);
+            base = common;
+        } else {
+            free(common);
+        }
+    }
+    free(head);
+    return base;
+}
+
+// The locks a killed git left in the copy: nobody else works in it during a landing.
+static void ClearCopyLocks(const char *copy)
+{
+    static const char *const LOCKS[] = {"index.lock", "HEAD.lock"};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(LOCKS); i++) {
+        char *lock = GitPath(copy, LOCKS[i]);
+        if (lock && Exists(lock)) unlink(lock);
+        free(lock);
+    }
+}
+
+// Puts the tree into the copy's files, its HEAD and work-base to `head`. Whatever was in the copy is overwritten:
+// the caller has it as a commit. A copy that is gone is made again.
+static bool PutCopy(const char *d, const char *id, const char *pkg, const char *copy, const char *tree, const char *head)
+{
+    if (!IsCopyPath(copy, id)) return false;
+    if (!IsWorkTree(copy)) {
+        char *made = Exists(copy) ? NULL : MakeCopy(d, id, pkg, head);
+        bool same = made && strcmp(made, copy) == 0;
+        free(made);
+        if (!same) return false;
+    }
+    ClearCopyLocks(copy);
+    // the files first into the index, so read-tree also takes away those the tree doesn't have
+    if (Git(copy, NULL, "add", "-A", NULL) != 0 || Git(copy, NULL, "read-tree", "--reset", "-u", tree, NULL) != 0 ||
+        Git(copy, NULL, "update-ref", "--no-deref", "HEAD", head, NULL) != 0) return false;
+    WriteWorkBase(d, head);
+    return true;
+}
+
+// A commit object of the queue's own (never in a history): `tree` on `parent`. Heap string, NULL on failure.
+static char *HoldTree(const char *pkg, const char *tree, const char *parent)
+{
+    return GitLine(pkg, NULL, "-c", "user.name=monolith request-queue", "-c", "user.email=request-queue@localhost", "commit-tree", tree, "-p",
+                   parent, "-m", "A request's change, held for its landing", NULL);
+}
+
+static char *TreeOf(const char *pkg, const char *commit)
+{
+    return GitLine(pkg, NULL, "rev-parse", "-q", "--verify", nob_temp_sprintf("%s^{tree}", commit), NULL);
+}
+
+// The request's change that has not landed: its tree and what it is relative to, from the landing's record while
+// that holds it, else from the copy's files. False when neither can be read.
+static bool OwnChange(const char *d, const char *pkg, const char *copy, const Landing *l, char **tree, char **base)
+{
+    if (l->change) {
+        *tree = TreeOf(pkg, l->change);
+        *base = strdup(l->base);
+    } else {
+        *base = CopyBase(d, copy);
+        *tree = CopyTree(d, copy, *base);
+    }
+    if (*tree) return true;
+    free(*base);
+    *base = NULL;
+    return false;
+}
+
+// Changed for a bundle with a copy: its files against work-base (another request's landing never counts), the
+// code against the claim. The same lines and result as Changed.
+static int ChangedCopy(const char *d, const char *copy, Nob_String_Builder *out)
+{
+    char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *tree = NULL, *base = NULL;
+    Landing l = ReadLanding(d);
+    int changed = 0;
+    if (!OwnChange(d, pkg, copy, &l, &tree, &base)) {
+        nob_sb_append_cstr(out, "no work copy: unknown\n");
+        changed = 1;
+    } else {
+        Nob_Cmd args = {0};
+        Nob_String_Builder list = {0};
+        nob_cmd_append(&args, "diff-tree", "-r", "-z", "--no-renames", "--name-status", base, tree);
+        if (GitRun(pkg, NULL, &args, &list) != 0) {
+            nob_sb_append_cstr(out, "the work copy can't be compared: unknown\n");
+            changed = 1;
+        }
+        // "<letter>\0<path>\0", again and again
+        for (size_t i = 0; i < list.count;) {
+            char letter = list.items[i];
+            i += strnlen(list.items + i, list.count - i) + 1;
+            if (i >= list.count) break;
+            size_t n = strnlen(list.items + i, list.count - i);
+            nob_sb_appendf(out, "%s %.*s\n", letter == 'A' ? "added:  " : letter == 'D' ? "removed:" : "changed:", (int)n, list.items + i);
+            changed = 1;
+            i += n + 1;
+        }
+        nob_sb_free(list);
+        nob_cmd_free(args);
+    }
+    if (CodeChanged(d)) {
+        nob_sb_append_cstr(out, "changed: code (C, shaders, build, docs outside maps/)\n");
+        changed = 1;
+    }
+    FreeLanding(&l);
+    free(tree);
+    free(base);
+    free(pkg);
+    free(name);
+    return changed;
+}
+
+// --- the steps of a landing
+
+// Step 2: commits the hand edits in the real package, if any. Returns its HEAD (heap string), NULL on failure
+// with the reason in *why.
+static char *CommitHandEdits(const char *pkg, const char *id, const char **why)
+{
+    const char *unfinished = UnfinishedGit(pkg);
+    if (unfinished) {
+        *why = strdup(nob_temp_sprintf("a git %s is not finished in %s: the developer ends it first (git -C %s status)", unfinished, RelPath(pkg), RelPath(pkg)));
+        return NULL;
+    }
+    char *status = GitLine(pkg, NULL, "status", "--porcelain", NULL);
+    bool ok = status != NULL;
+    if (ok && *status) {
+        char *message = strdup(nob_temp_sprintf("Hand edits before request %s", Slug(id)));
+        ok = CommitAll(pkg, message);
+        if (ok) {
+            char *sha = GitLine(pkg, NULL, "rev-parse", "--short", "HEAD", NULL);
+            SayHistory(id, "committed the hand edits in %s as %s \"%s\"", RelPath(pkg), sha ? sha : "?", message);
+            free(sha);
+        }
+        free(message);
+    }
+    free(status);
+    char *head = ok ? GitLine(pkg, NULL, "rev-parse", "HEAD", NULL) : NULL;
+    if (!head) {
+        // a lock left by a killed git, or the developer's git at work: whose it is can't be known from here
+        char *lock = GitPath(pkg, "index.lock");
+        *why = lock && Exists(lock) ? strdup(nob_temp_sprintf("%s exists: another git works in the package, or was killed there (then the developer removes it)", lock))
+                                    : strdup(nob_temp_sprintf("the hand edits in the package can't be committed: %s", CommitFailure(pkg)));
+        free(lock);
+    }
+    return head;
+}
+
+// Writes the blob <commit>:<path> to a file, with a newline at its end (two files that differ only there would
+// not merge). False when the commit doesn't have it (the file is then empty) and `need` is set.
+static bool WriteBlob(const char *pkg, const char *commit, const char *path, const char *file, bool need)
+{
+    Nob_Cmd args = {0};
+    Nob_String_Builder text = {0};
+    nob_cmd_append(&args, "cat-file", "blob", nob_temp_sprintf("%s:%s", commit, path));
+    bool ok = GitRun(pkg, NULL, &args, &text) == 0;
+    nob_cmd_free(args);
+    if (!ok) text.count = 0;
+    if (text.count > 0 && text.items[text.count - 1] != '\n') nob_da_append(&text, '\n');
+    bool wrote = WriteFile(file, text.items ? text.items : "", text.count, false);
+    nob_sb_free(text);
+    return wrote && (ok || !need);
+}
+
+// The marker length of our own file merges: longer than any line of a document that could look like one.
+#define MARKER 60
+
+// MAP.md and ASSETS.md, where both sides only added lines at the same place: both are kept, the package's (the
+// earlier landing's) first. Returns the merged blob (heap string), NULL when any overlap changed a line.
+static char *KeepBoth(const char *d, const char *pkg, const char *base, const char *onto, const char *change, const char *path)
+{
+    char *bundle = AbsDir(d), *files[3], *blob = NULL;
+    const char *names[3] = {"merge-package.txt", "merge-base.txt", "merge-change.txt"}, *commits[3] = {onto, base, change};
+    bool ok = true;
+    for (int i = 0; i < 3; i++) {
+        files[i] = strdup(nob_temp_sprintf("%s/%s", bundle, names[i]));
+        ok = ok && WriteBlob(pkg, commits[i], path, files[i], i != 1);
+    }
+    Nob_Cmd args = {0};
+    Nob_String_Builder merged = {0}, kept = {0};
+    nob_cmd_append(&args, "merge-file", "-p", "-q", "--diff3", nob_temp_sprintf("--marker-size=%d", MARKER), files[0], files[1], files[2]);
+    int status = ok ? GitRun(pkg, NULL, &args, &merged) : 255;
+    nob_cmd_free(args);
+    ok = ok && status < 128;        // (the number of conflicts; an error is above)
+    // side: 0 outside a conflict, '<' the package's lines, '|' the base's, '=' the change's
+    char side = 0;
+    for (size_t i = 0; ok && i < merged.count;) {
+        size_t end = i, run = 0;
+        while (end < merged.count && merged.items[end] != '\n') end++;
+        while (i + run < end && merged.items[i + run] == merged.items[i]) run++;
+        char c = merged.items[i];
+        if (run >= MARKER && strchr("<|=>", c)) side = c == '>' ? 0 : c;
+        else if (side == '|') ok = false;       // a line both sides replaced
+        else nob_sb_append_buf(&kept, merged.items + i, (end < merged.count ? end + 1 : end) - i);
+        i = end + 1;
+    }
+    if (ok && WriteFile(files[0], kept.items ? kept.items : "", kept.count, false))
+        blob = GitLine(pkg, NULL, "hash-object", "-w", "--no-filters", "--", files[0], NULL);
+    nob_sb_free(merged);
+    nob_sb_free(kept);
+    for (int i = 0; i < 3; i++) free(files[i]);
+    free(bundle);
+    return blob;
+}
+
+// Step 3: the merge of `change` (relative to base) with `onto`, as a tree; no work folder is touched. The files git
+// can't merge go into `files` (the tree holds them with its markers). Heap string, NULL on failure.
+static char *MergeTrees(const char *d, const char *pkg, const char *base, const char *onto, const char *change, Nob_File_Paths *files)
+{
+    FreeNames(files);
+    Nob_Cmd args = {0};
+    Nob_String_Builder out = {0};
+    nob_cmd_append(&args, "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", nob_temp_sprintf("--merge-base=%s", base), onto, change);
+    int status = GitRun(pkg, NULL, &args, &out);
+    nob_cmd_free(args);
+    char *tree = NULL;
+    if (status == 0 || status == 1) {
+        // "<tree>\0", then each file of a conflict
+        for (size_t i = 0; i < out.count;) {
+            size_t n = strnlen(out.items + i, out.count - i);
+            if (n && !tree) tree = strndup(out.items + i, n);
+            else if (n) nob_da_append(files, strndup(out.items + i, n));
+            i += n + 1;
+        }
+    }
+    nob_sb_free(out);
+    if (!tree || !files->count) return tree;
+
+    char *bundle = AbsDir(d), *index = PrivateIndex(bundle, "map-index");
+    for (size_t i = 0; i < files->count;) {
+        const char *path = files->items[i];
+        char *blob = strcmp(path, "MAP.md") == 0 || strcmp(path, "ASSETS.md") == 0 ? KeepBoth(d, pkg, base, onto, change, path) : NULL;
+        char *next = NULL;
+        if (blob && Git(pkg, index, "read-tree", tree, NULL) == 0 &&
+            Git(pkg, index, "update-index", "--add", "--cacheinfo", nob_temp_sprintf("100644,%s,%s", blob, path), NULL) == 0)
+            next = GitLine(pkg, index, "write-tree", NULL);
+        free(blob);
+        if (!next) {
+            i++;
+            continue;
+        }
+        free(tree);
+        tree = next;
+        free((char *)files->items[i]);
+        memmove(&files->items[i], &files->items[i + 1], (files->count - i - 1) * sizeof files->items[0]);
+        files->count--;
+    }
+    free(index);
+    free(bundle);
+    return tree;
+}
+
+typedef enum { LOADS, LOADS_NOT, LOAD_UNKNOWN } LoadResult;
+
+// Step 5: whether monolith loads the package in `folder`. *message: its error (paths relative to the folder), or
+// why it could not be asked. Heap string, NULL when it loads.
+static LoadResult LoadCheck(const char *folder, char **message)
+{
+    *message = NULL;
+    const char *program = nob_temp_sprintf("%s/build/linux/monolith", gToolRoot);
+    if (access(program, X_OK) != 0) {
+        *message = strdup("build/linux/monolith is not built (./build.sh)");
+        return LOAD_UNKNOWN;
+    }
+    Nob_Cmd cmd = {0};
+    Nob_String_Builder out = {0};
+    nob_cmd_append(&cmd, program, "--map", folder, "--dump-scene", "/dev/null");
+    int status = CaptureIn(gToolRoot, &cmd, &out, (ToolIo){.errToOut = true});
+    nob_cmd_free(cmd);
+    nob_sb_append_null(&out);
+    LoadResult r = LOADS;
+    if (status != 0) {
+        // only its own "cannot load the map" speaks about the map; anything else (no display for the models, a
+        // crash) says nothing about it
+        const char *head = "monolith: cannot load the map\n", *at = strstr(out.items, head);
+        r = at ? LOADS_NOT : LOAD_UNKNOWN;
+        if (at) {
+            at += strlen(head);
+            size_t n = strlen(folder);
+            if (strncmp(at, folder, n) == 0 && at[n] == '/') at += n + 1;
+            *message = strndup(at, strcspn(at, "\n"));
+        } else {
+            *message = strdup(nob_temp_sprintf("the load check did not run (monolith --dump-scene: exit %d)", status));
+        }
+    }
+    nob_sb_free(out);
+    return r;
+}
+
+// Whether a line of the text starts with one of git's conflict markers.
+static bool HasMarkers(const Nob_String_Builder *text)
+{
+    for (size_t k = 0; k + 8 <= text->count; k++) {
+        if (k > 0 && text->items[k - 1] != '\n') continue;
+        if (memcmp(text->items + k, "<<<<<<< ", 8) == 0 || memcmp(text->items + k, ">>>>>>> ", 8) == 0) return true;
+    }
+    return false;
+}
+
+static bool MarkedFile(const char *copy, const char *path)
+{
+    Nob_String_Builder sb = {0};
+    bool marked = ReadFile(nob_temp_sprintf("%s/%s", copy, path), &sb) && HasMarkers(&sb);
+    nob_sb_free(sb);
+    return marked;
+}
+
+// landing.md, for the merge agent: line 1 the reason, then the copy, the files, whether the package loads without
+// this change, and the requests that landed since this one's base.
+static void WriteLandingNote(const char *d, const char *pkg, const char *copy, const Landing *l, const char *reason)
+{
+    Nob_String_Builder sb = {0};
+    nob_sb_appendf(&sb, "%s\n\nCopy (edit only this): %s\n", reason, copy);
+    nob_sb_append_cstr(&sb, "\nFiles git could not merge:\n");
+    bool unmarked = false;
+    for (size_t i = 0; i < l->files.count; i++) {
+        bool marked = MarkedFile(copy, l->files.items[i]);
+        unmarked = unmarked || !marked;
+        nob_sb_appendf(&sb, "- %s%s\n", l->files.items[i], marked ? "" : " (no conflict markers in it)");
+    }
+    if (!l->files.count) nob_sb_append_cstr(&sb, "- none (the merged map as a whole does not load)\n");
+    if (unmarked) {
+        nob_sb_append_cstr(&sb, "\nA file without markers looks merged but is not: one side's version is missing from it (both changed a binary file, or "
+                                "one side deleted or renamed it). Decide, and name the file in merge.md; without that it does not land.\n");
+    }
+    // (while the record holds the change: before that there is nothing to compare)
+    if (l->change) {
+        nob_sb_appendf(&sb, "\nThis request's own change: own-change.patch in this bundle. One file as it has it: git -C <copy> show %.12s:<path>; as the "
+                            "map has it now: %.12s:<path>; before both: %.12s:<path>\n", l->change, l->onto, l->base);
+    }
+    char *message;
+    LoadResult loads = LoadCheck(pkg, &message);
+    nob_sb_appendf(&sb, "\nThe package without this change: %s%s\n", loads == LOADS ? "loads" : loads == LOADS_NOT ? "does not load: " : "not known: ",
+                   message ? message : "");
+    free(message);
+    nob_sb_append_cstr(&sb, "\nRequests that landed since this one's copy was made (their request.md, result.md and map.patch):\n");
+    char *ids = GitLine(pkg, NULL, "log", "--format=%(trailers:key=Request,valueonly)", nob_temp_sprintf("%s..%s", l->base, l->onto), NULL);
+    Nob_File_Paths listed = {0};
+    for (char *p = ids ? ids : (char *)""; *p; p += strcspn(p, "\n"), p += *p == '\n') {
+        char *id = strndup(p, strcspn(p, "\n"));
+        bool known = *id && id[0] != '.' && !strchr(id, '/') && IsDir(nob_temp_sprintf("%s/%s", gDir, id));
+        if (known && !Seen(&listed, id)) {
+            nob_sb_appendf(&sb, "- %s\n", id);
+            nob_da_append(&listed, id);
+        } else {
+            free(id);
+        }
+    }
+    if (!listed.count) nob_sb_append_cstr(&sb, "- none (hand edits, see git log)\n");
+    FreeNames(&listed);
+    free(ids);
+    WriteByRename(nob_temp_sprintf("%s/landing.md", d), sb.items, sb.count);
+    nob_sb_free(sb);
+}
+
+// Whether a file of the conflict still has one of git's markers.
+static bool MarkersLeft(const char *copy, const Nob_File_Paths *files)
+{
+    bool left = false;
+    for (size_t i = 0; i < files->count && !left; i++) left = MarkedFile(copy, files->items[i]);
+    return left;
+}
+
+// The first file of the conflict that git could not mark (a texture both changed, a file one side deleted) and that
+// merge.md doesn't name: such a file looks merged although one side's work is missing from it, so whoever merged has
+// to say what was chosen. Heap string, NULL when there is none.
+static char *UndecidedFile(const char *d, const char *pkg, const Landing *l)
+{
+    Nob_File_Paths files = {0};
+    Nob_String_Builder said = {0};
+    char *tree = MergeTrees(d, pkg, l->base, l->onto, l->change, &files), *undecided = NULL;
+    ReadFile(nob_temp_sprintf("%s/merge.md", d), &said);
+    nob_sb_append_null(&said);
+    for (size_t i = 0; tree && i < files.count && !undecided; i++) {
+        Nob_Cmd args = {0};
+        Nob_String_Builder text = {0};
+        nob_cmd_append(&args, "cat-file", "blob", nob_temp_sprintf("%s:%s", tree, files.items[i]));
+        bool marked = GitRun(pkg, NULL, &args, &text) == 0 && HasMarkers(&text);
+        if (!marked && !strstr(said.items, files.items[i])) undecided = strdup(files.items[i]);
+        nob_cmd_free(args);
+        nob_sb_free(text);
+    }
+    free(tree);
+    nob_sb_free(said);
+    FreeNames(&files);
+    return undecided;
+}
+
+// Whether the commit is in the package's history.
+static bool InHistory(const char *pkg, const char *commit)
+{
+    return Git(pkg, NULL, "merge-base", "--is-ancestor", commit, "HEAD", NULL) == 0;
+}
+
+// Step 7: moves the package to the commit. In a session of its own, so stopping the coordinator can't cut it in
+// half, and with the landing lock in git's hands too: a new coordinator waits for a git that is still at it.
+static bool MovePackage(const char *pkg, const char *commit, int lock)
+{
+    Nob_Cmd cmd = {0};
+    if (ToolInPath("setsid")) nob_cmd_append(&cmd, "setsid", "-w");
+    // (no gc: git would leave it running in the background, with the lock)
+    nob_cmd_append(&cmd, "git", "-C", pkg, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "merge", "--ff-only", "--no-autostash", "-q", commit);
+    fcntl(lock, F_SETFD, 0);
+    ToolRun(&cmd, (ToolIo){.out = gGitLog, .err = gGitLog, .append = true});
+    fcntl(lock, F_SETFD, FD_CLOEXEC);
+    nob_cmd_free(cmd);
+    char *head = GitLine(pkg, NULL, "rev-parse", "HEAD", NULL);
+    bool moved = head && strcmp(head, commit) == 0;
+    free(head);
+    return moved;
+}
+
+// After a step 7 that was cut in the middle (HEAD still `onto`): the files that already are the new commit's go
+// back to onto's. Nothing is lost by that: their content is in the commit. 0: there was none; 1: put back; -1:
+// some file is neither (a hand edit), or git's lock is there: nothing is touched, and the developer is told.
+static int PutBackHalfMove(const char *id, const char *pkg, const char *onto, const char *commit)
+{
+    char *head = GitLine(pkg, NULL, "rev-parse", "HEAD", NULL);
+    bool here = head && strcmp(head, onto) == 0;
+    free(head);
+    if (!here) return 0;
+    Nob_Cmd args = {0};
+    Nob_String_Builder list = {0};
+    nob_cmd_append(&args, "diff-tree", "-r", "-z", "--no-renames", "--name-only", onto, commit);
+    bool ok = GitRun(pkg, NULL, &args, &list) == 0;
+    nob_cmd_free(args);
+    args = (Nob_Cmd){0};
+    if (!ok) {
+        nob_sb_free(list);
+        return 0;       // (the commit object is gone: nothing can have been written from it)
+    }
+    Nob_File_Paths moved = {0}, added = {0}, other = {0};     // (added: onto has no such file)
+    for (size_t i = 0; i < list.count;) {
+        size_t n = strnlen(list.items + i, list.count - i);
+        char *path = strndup(list.items + i, n);
+        i += n + 1;
+        char *was = GitLine(pkg, NULL, "rev-parse", "-q", "--verify", nob_temp_sprintf("%s:%s", onto, path), NULL);
+        char *new = GitLine(pkg, NULL, "rev-parse", "-q", "--verify", nob_temp_sprintf("%s:%s", commit, path), NULL);
+        const char *file = nob_temp_sprintf("%s/%s", pkg, path);
+        char *now = Exists(file) ? GitLine(pkg, NULL, "hash-object", nob_temp_sprintf("--path=%s", path), "--", file, NULL) : strdup("");
+        if (strcmp(now ? now : "?", was ? was : "") == 0) free(path);
+        else if (strcmp(now ? now : "?", new ? new : "") == 0) { if (was) nob_da_append(&moved, path); else nob_da_append(&added, path); }
+        else nob_da_append(&other, path);
+        free(was);
+        free(new);
+        free(now);
+    }
+    nob_sb_free(list);
+    size_t count = moved.count + added.count;
+    int r = count ? 1 : 0;
+    char *lock = GitPath(pkg, "index.lock");
+    if (r && (other.count || (lock && Exists(lock)))) {
+        r = -1;
+        ToolErr("%s: its landing was cut while git wrote %s: %zu file(s) are the new commit's (%.12s), HEAD is still %.12s", id, RelPath(pkg),
+                count, commit, onto);
+        for (size_t i = 0; i < other.count; i++) ToolErr("  %s: neither the old nor the new file (a hand edit?)", other.items[i]);
+        if (lock && Exists(lock)) ToolErr("  %s is there: a killed git's, or the developer's own", lock);
+        ToolErr("  nothing was touched: the developer decides (git -C %s status), then the same command again", RelPath(pkg));
+    }
+    for (size_t i = 0; r == 1 && i < added.count; i++) unlink(nob_temp_sprintf("%s/%s", pkg, added.items[i]));
+    for (size_t i = 0; r == 1 && i < moved.count; i++) {
+        const char *path = moved.items[i];
+        char *file = strdup(nob_temp_sprintf("%s/%s", pkg, path));
+        Nob_String_Builder text = {0};
+        nob_cmd_append(&args, "cat-file", "--filters", nob_temp_sprintf("%s:%s", onto, path));
+        if (GitRun(pkg, NULL, &args, &text) != 0) {
+            ToolErr("%s: git can't read the old %s; the same command again", id, path);
+            r = -1;
+        } else {
+            struct stat st;
+            mode_t mode = stat(file, &st) == 0 ? st.st_mode & 07777 : 0644;
+            char *folder = strndup(file, strlen(file) - strlen(Base(file)) - 1);
+            ToolMkdirP(folder);     // (the commit may have emptied it)
+            free(folder);
+            WriteByRename(file, text.items ? text.items : "", text.count);
+            chmod(file, mode);
+        }
+        nob_sb_free(text);
+        free(file);
+    }
+    if (r == 1) {
+        Git(pkg, NULL, "reset", "-q", NULL);        // (mixed: the index only, in case git had written it)
+        Log("put-back %s (%zu files of a half landing)", id, count);
+    }
+    nob_cmd_free(args);
+    free(lock);
+    FreeNames(&moved);
+    FreeNames(&added);
+    FreeNames(&other);
+    return r;
+}
+
+// The open bundle that keeps this one from landing: a landing that waits for a merge, or a claim without a copy (it
+// edits the real package). Heap string, NULL when there is none.
+static char *LandingHolder(const char *id, const char *pkg)
+{
+    OpenBundles *open = LoadOpen();
+    char *holder = NULL;
+    for (size_t i = 0; i < open->count && !holder; i++) {
+        const OpenBundle *b = &open->items[i];
+        if (b->queued || strcmp(b->id, id) == 0 || strcmp(b->pkg, pkg) != 0) continue;
+        Landing l = ReadLanding(b->dir);
+        if (!b->copy || (strcmp(b->state, "claimed") == 0 && Holds(l.word))) holder = strdup(b->id);
+        FreeLanding(&l);
+    }
+    FreeOpen(open);
+    return holder;
+}
+
+// What the exit status of land and finish says.
+enum { LAND_OK = 0, LAND_ERROR = 1, LAND_CONFLICT = 3, LAND_WAITS = 4, LAND_NO_MORE_MERGES = 5 };
+
+// Steps 0 to 7 of a landing (docs/request-queue.md section 4b), under the package's lock. part: its line, NULL for the
+// end. LAND_OK: *commit is the new commit in the package's history, NULL when there was nothing to land; the
+// caller writes the records (step 8). Else the real package has nothing of it, and landing.txt says how it stands.
+static int Land(const char *d, const char *id, const char *pkg, const char *copy, const char *part, int lock, char **commit)
+{
+    Landing l = ReadLanding(d);
+    int result = LAND_ERROR;
+    char *change = NULL, *base = NULL;      // what lands now: the own change, or the merge agent's result
+    const char *why = NULL;                 // of LAND_ERROR
+    *commit = NULL;
+    char *bundle = AbsDir(d);
+    gGitLog = strdup(nob_temp_sprintf("%s/git.log", bundle));
+
+    // a landing that was cut: through already, or half way
+    if (l.commit) {
+        if (InHistory(pkg, l.commit)) {
+            *commit = strdup(l.commit);
+            result = LAND_OK;
+            goto end;
+        }
+        if (PutBackHalfMove(id, pkg, l.onto, l.commit) < 0) goto end;       // (it said why; the record stays)
+        SetText(&l.commit, NULL);
+    }
+
+    // 0. whose turn
+    if (!Holds(l.word)) {
+        char *holder = LandingHolder(id, pkg);
+        if (holder) {
+            SetText(&l.word, "waiting");
+            SetText(&l.what, part ? "part" : "finish");
+            WriteLanding(d, &l);
+            printf("%s: landing: waiting (%s holds the package)\n", id, holder);
+            Log("landing-waits %s for %s", id, holder);
+            free(holder);
+            result = LAND_WAITS;
+            goto end;
+        }
+    }
+
+    // 1. the change
+    SetText(&l.what, part ? "part" : "finish");
+    if (l.word && strcmp(l.word, "merging") == 0) {
+        if (MarkersLeft(copy, &l.files)) {
+            SetText(&l.word, "conflict");
+            WriteLanding(d, &l);
+            WriteLandingNote(d, pkg, copy, &l, "conflict");
+            printf("%s: landing: conflict (the merge left git's markers in a file)\n", id);
+            Log("landing-conflict %s (markers left)", id);
+            result = LAND_CONFLICT;
+            goto end;
+        }
+        char *undecided = UndecidedFile(d, pkg, &l);
+        if (undecided) {
+            SetText(&l.word, "conflict");
+            WriteLanding(d, &l);
+            WriteLandingNote(d, pkg, copy, &l, "conflict");
+            printf("%s: landing: conflict (merge.md doesn't say what became of %s)\n", id, undecided);
+            Log("landing-conflict %s (undecided: %s)", id, undecided);
+            free(undecided);
+            result = LAND_CONFLICT;
+            goto end;
+        }
+        base = CopyBase(d, copy);
+        char *tree = CopyTree(d, copy, base);
+        change = tree ? HoldTree(pkg, tree, base) : NULL;
+        free(tree);
+        SetText(&l.merged, change);
+        SetText(&l.mergedBase, base);
+    } else if (l.merged) {
+        change = strdup(l.merged);
+        base = strdup(l.mergedBase);
+    } else if (l.change) {
+        change = strdup(l.change);
+        base = strdup(l.base);
+    } else {
+        base = CopyBase(d, copy);
+        char *tree = CopyTree(d, copy, base);
+        change = tree ? HoldTree(pkg, tree, base) : NULL;
+        free(tree);
+        SetText(&l.change, change);
+        SetText(&l.base, base);
+    }
+    if (!change) {
+        why = strdup(nob_temp_sprintf("its work copy %s can't be read (see git.log)", copy));
+        goto end;
+    }
+    SetText(&l.word, "waiting");
+    WriteLanding(d, &l);
+    StopAfter(1);
+    {
+        char *now = TreeOf(pkg, change), *was = TreeOf(pkg, base);
+        bool nothing = now && was && strcmp(now, was) == 0;
+        free(now);
+        free(was);
+        if (nothing) {
+            result = LAND_OK;
+            goto end;
+        }
+    }
+
+    for (int i = 0; i < LAND_TRIES && result == LAND_ERROR; i++) {
+        // 2. the hand edits
+        free((char *)why);
+        why = NULL;
+        char *onto = CommitHandEdits(pkg, id, &why), *tree = NULL, *message = NULL;
+        if (!onto) break;
+        StopAfter(2);
+        if (l.onto && strcmp(l.onto, onto) != 0) l.tries = 0;       // another package: the merges start over
+        if (l.merged && strcmp(l.mergedBase, onto) != 0) {
+            // the package moved on since the merge: the merged state is the request's change now
+            SetText(&l.change, l.merged);
+            SetText(&l.base, l.mergedBase);
+            SetText(&l.merged, NULL);
+            SetText(&l.mergedBase, NULL);
+        }
+        SetText(&l.onto, onto);
+        // 3. the merge
+        tree = MergeTrees(d, pkg, base, onto, change, &l.files);
+        if (!tree) {
+            why = strdup("git merge-tree failed (see git.log; it needs git 2.40)");
+            free(onto);
+            break;
+        }
+        WriteLanding(d, &l);
+        StopAfter(3);
+        // 4. the copy
+        char *ontoTree = TreeOf(pkg, onto);
+        bool put = PutCopy(d, id, pkg, copy, tree, onto), same = ontoTree && strcmp(tree, ontoTree) == 0;
+        free(ontoTree);
+        StopAfter(4);
+        LoadResult loads = LOAD_UNKNOWN;
+        if (!put) {
+            why = strdup("the work copy can't be written (see git.log)");
+        } else if (l.files.count) {
+            SetText(&l.word, "conflict");
+            result = LAND_CONFLICT;
+        } else if (same) {
+            result = LAND_OK;       // the package has exactly this already
+        } else if ((loads = LoadCheck(copy, &message)) == LOADS_NOT) {      // 5. does it load
+            SetText(&l.word, "load-failed");
+            result = LAND_CONFLICT;
+        } else if (loads == LOAD_UNKNOWN) {
+            why = strdup(message);
+        }
+        if (result == LAND_CONFLICT) {
+            SetText(&l.merged, NULL);       // (the next merge starts from the request's own change)
+            SetText(&l.mergedBase, NULL);
+            const char *reason = message ? nob_temp_sprintf("load-failed: %s", message) : "conflict";
+            WriteLanding(d, &l);
+            WriteLandingNote(d, pkg, copy, &l, reason);
+            if (message) printf("%s: landing: %s\n", id, reason);
+            else printf("%s: landing: conflict in %zu file(s): %s%s\n", id, l.files.count, l.files.items[0], l.files.count > 1 ? ", ..." : "");
+            Log("landing-%s %s", l.word, id);
+        }
+        bool commits = loads == LOADS;
+        bool stop = result == LAND_ERROR && !commits;
+        if (commits) {
+            StopAfter(5);
+            // 6. the commit
+            size_t number = 0;
+            if (part) {
+                Nob_File_Paths parts = LandedParts(d);
+                number = parts.count + 1;
+                FreeNames(&parts);
+            }
+            char *file = WriteCommitMessage(bundle, id, part ? "part" : "done", number, part);
+            char *made = GitLine(pkg, NULL, "-c", "user.useConfigOnly=true", "commit-tree", tree, "-p", onto, "-F", file, NULL);
+            free(file);
+            if (!made) {
+                why = strdup(CommitFailure(pkg));
+                stop = true;
+            } else {
+                SetText(&l.commit, made);
+                WriteLanding(d, &l);
+                StopAfter(6);
+                // 7. the package moves
+                if (MovePackage(pkg, made, lock)) {
+                    StopAfter(7);
+                    *commit = strdup(made);
+                    result = LAND_OK;
+                } else if (PutBackHalfMove(id, pkg, onto, made) < 0) {
+                    free(made);
+                    free(tree);
+                    free(onto);
+                    free(message);
+                    goto end;       // (the record keeps the commit: the next run looks again)
+                } else {
+                    char *held = GitPath(pkg, "index.lock");
+                    why = held && Exists(held) ? strdup(nob_temp_sprintf("%s is there (the developer's own git at work, or one that was killed: then the "
+                                                                         "developer removes it)", held))
+                                               : strdup("git could not move the package (it kept changing; see git.log)");
+                    free(held);
+                    SetText(&l.commit, NULL);
+                    WriteLanding(d, &l);
+                }
+                free(made);
+            }
+        }
+        free(message);
+        free(tree);
+        free(onto);
+        if (stop) break;
+    }
+    if (result == LAND_ERROR) {
+        // the copy goes back to the change, and is the change again: the record without `change` says so
+        char *tree = TreeOf(pkg, change);
+        if (tree && PutCopy(d, id, pkg, copy, tree, base)) {
+            Landing waits = {.word = strdup("waiting"), .what = strdup(l.what)};
+            WriteLanding(d, &waits);
+            FreeLanding(&waits);
+        }
+        free(tree);
+    }
+
+end:
+    if (result == LAND_ERROR && why) {
+        ToolErr("%s: not landed: %s; the map is unchanged, run the same command again", id, why);
+        Log("landing-error %s: %s", id, why);
+    }
+    free((char *)why);
+    free(change);
+    free(base);
+    free(bundle);
+    free(gGitLog);
+    gGitLog = NULL;
+    FreeLanding(&l);
+    return result;
+}
+
+// Step 8 of a part: its line in parts.txt, the copy relative to the new commit. Twice gives the same.
+static void PartRecords(const char *d, const char *pkg, const char *copy, const char *commit, const char *line)
+{
+    char *sha = GitLine(pkg, NULL, "rev-parse", "--short", commit, NULL);
+    Nob_File_Paths parts = LandedParts(d);
+    char *last = parts.count ? PartSha(parts.items[parts.count - 1]) : strdup("");
+    if (sha && strcmp(last, sha) != 0) {
+        Nob_String_Builder sb = {0};
+        for (size_t i = 0; i < parts.count; i++) nob_sb_appendf(&sb, "%s\n", parts.items[i]);
+        nob_sb_appendf(&sb, "%zu %s %s\n", parts.count + 1, sha, line);
+        WriteByRename(nob_temp_sprintf("%s/parts.txt", d), sb.items, sb.count);
+        nob_sb_free(sb);
+        printf("%s: part %zu landed as %s: %s\n", Base(d), parts.count + 1, sha, line);
+        Log("landed %s part %zu %s", Base(d), parts.count + 1, sha);
+    }
+    free(last);
+    FreeNames(&parts);
+    free(sha);
+    StopAfter(8);
+    WriteWorkBase(d, commit);
+    if (IsWorkTree(copy)) ClearCopyLocks(copy);
+    if (IsWorkTree(copy)) Git(copy, NULL, "update-ref", "--no-deref", "HEAD", commit, NULL);
+    EndLanding(d);
+}
+
+// The newest line of parts.md. Heap string, "" when there is none.
+static char *NewestPart(const char *d)
+{
+    Nob_File_Paths lines = FileLines(nob_temp_sprintf("%s/parts.md", d));
+    char *line = strdup(lines.count ? lines.items[lines.count - 1] : "");
+    FreeNames(&lines);
+    return line;
+}
+
+// The state once more, under the package's lock: a finish at the same moment may have ended the request while this
+// command waited. Ends the command when it isn't `claimed` any more.
+static void StillClaimed(const char *d, const char *id)
+{
+    char *s = StateOf(d);
+    if (strcmp(s, "claimed") != 0) ToolDie(2, "%s is %s, not claimed", id, s);
+    free(s);
+}
+
+// land <id>: lands a part of a request that goes on. The exit status.
+static int LandCommand(const char *id)
+{
+    char *d = Bundle(id), *s = StateOf(d), *copy = ClaimValue(d, "work ");
+    if (strcmp(s, "claimed") != 0) ToolDie(2, "%s is %s, not claimed", id, s);
+    if (!copy) ToolDie(2, "%s has no work copy: it lands no parts", id);
+    if (IsOrganize(d)) ToolDie(2, "%s is an organize request: it lands no parts", id);
+    if (MayChangeCode(d)) ToolDie(2, "%s changes code: it lands no parts", id);
+    Nob_File_Paths said = FileLines(nob_temp_sprintf("%s/parts.md", d)), parts = LandedParts(d);
+    if (said.count <= parts.count) ToolDie(2, "%s: no new line in parts.md (what the part did)", id);
+    FreeNames(&said);
+    FreeNames(&parts);
+    char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *line = NewestPart(d), *commit = NULL;
+    int lock = LockPackage(pkg, LAND_LOCK_SECONDS);
+    int r = LAND_WAITS;
+    if (lock >= 0) StillClaimed(d, id);
+    if (lock < 0) printf("%s: landing: waiting (another landing on the package is at work)\n", id);
+    else r = Land(d, id, pkg, copy, line, lock, &commit);
+    if (r == LAND_OK && commit) {
+        PartRecords(d, pkg, copy, commit, line);
+    } else if (r == LAND_OK) {
+        EndLanding(d);
+        printf("%s: nothing to land\n", id);
+    }
+    if (lock >= 0) close(lock);
+    free(commit);
+    free(line);
+    free(pkg);
+    free(name);
+    free(copy);
+    free(s);
+    free(d);
+    return r;
+}
+
+// merge <id>: the copy back to the conflict, for a fresh merge agent. The exit status.
+static int MergeCommand(const char *id)
+{
+    char *d = Bundle(id), *s = StateOf(d), *copy = ClaimValue(d, "work ");
+    Landing l = ReadLanding(d);
+    if (strcmp(s, "claimed") != 0) ToolDie(2, "%s is %s, not claimed", id, s);
+    if (!copy || !Holds(l.word) || !l.change || !l.onto) ToolDie(2, "%s has no conflict to merge (landing=%s)", id, l.word ? l.word : "none");
+    int r = LAND_OK;
+    if (l.tries >= MERGE_TRIES) {
+        printf("%s: %d merges have failed: finish %s failed\n", id, MERGE_TRIES, id);
+        r = LAND_NO_MORE_MERGES;
+    } else {
+        char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *bundle = AbsDir(d), *message = NULL;
+        int lock = LockPackage(pkg, LAND_LOCK_SECONDS);
+        if (lock < 0) ToolDie(1, "%s: another landing on the package is at work: try again", id);
+        StillClaimed(d, id);
+        gGitLog = strdup(nob_temp_sprintf("%s/git.log", bundle));
+        char *tree = MergeTrees(d, pkg, l.base, l.onto, l.change, &l.files);
+        if (!tree || !PutCopy(d, id, pkg, copy, tree, l.onto)) ToolDie(1, "%s: the conflict can't be put into the work copy (see git.log)", id);
+        // the request's own change as a patch: for the merge agent, and kept, so no merge can make it disappear
+        Nob_Cmd args = {0};
+        Nob_String_Builder own = {0};
+        nob_cmd_append(&args, "diff-tree", "-p", "--binary", l.base, l.change);
+        if (GitRun(pkg, NULL, &args, &own) == 0) WriteByRename(nob_temp_sprintf("%s/own-change.patch", d), own.items ? own.items : "", own.count);
+        nob_cmd_free(args);
+        nob_sb_free(own);
+        const char *reason = "conflict";
+        if (!l.files.count) {
+            LoadCheck(copy, &message);
+            reason = nob_temp_sprintf("load-failed: %s", message ? message : "(it loads now)");
+        }
+        WriteLandingNote(d, pkg, copy, &l, reason);
+        SetAside(d, "merge.md", "merge-earlier.md");
+        SetText(&l.word, "merging");
+        l.tries++;
+        WriteLanding(d, &l);
+        const char *heavy = TierModel("heavy");
+        Log("merge %s (try %d)", id, l.tries);
+        printf("merge: %s work=%s agent-model=%s\n", id, copy, Program()->runner ? heavy : AgentModel(heavy));
+        close(lock);
+        free(message);
+        free(tree);
+        free(gGitLog);
+        gGitLog = NULL;
+        free(bundle);
+        free(pkg);
+        free(name);
+    }
+    FreeLanding(&l);
+    free(copy);
+    free(s);
+    free(d);
+    return r;
+}
+
+// A question during a merge: requests that contradict each other are the developer's decision, which may take long.
+// The copy goes back to the request's own change and the landing waits, so others land meanwhile.
+static void StepBack(const char *d, const char *id)
+{
+    Landing l = ReadLanding(d);
+    char *copy = ClaimValue(d, "work ");
+    if (copy && Holds(l.word) && l.change) {
+        char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *tree = TreeOf(pkg, l.change);
+        int lock = LockPackage(pkg, LAND_LOCK_SECONDS);
+        if (lock < 0 || !tree || !PutCopy(d, id, pkg, copy, tree, l.base)) ToolDie(1, "%s: its work copy can't be put back to its own change", id);
+        Landing waits = {.word = strdup("waiting"), .what = strdup(l.what)};
+        WriteLanding(d, &waits);
+        FreeLanding(&waits);
+        SetAside(d, "landing.md", "landing-earlier.md");
+        close(lock);
+        free(tree);
+        free(pkg);
+        free(name);
+    }
+    free(copy);
+    FreeLanding(&l);
+}
+
+// Back to queued with nothing of the run left but its landed parts: the copy removed, an unlanded part forgotten.
+static void RequeueCopy(const char *d, const char *id, const char *pkg, const char *copy)
+{
+    RemoveCopy(id, pkg, copy);
+    EndLanding(d);
+    ForgetUnlandedParts(d);
+    SetState(d, "queued");
+}
+
+// The records of a finished bundle with a copy: map.patch (only its own commits, each on its own parent),
+// code.patch, commit.txt. commit: the landing's, NULL when nothing landed at the end.
+static void CopyHistory(const char *d, const char *id, const char *pkg, const char *commit, bool unapproved)
+{
+    char *bundle = AbsDir(d);
+    gGitLog = strdup(nob_temp_sprintf("%s/git.log", bundle));
+    Nob_File_Paths parts = LandedParts(d);
+    Nob_String_Builder patch = {0}, lines = {0};
+    bool ok = true;
+    for (size_t i = 0; i <= parts.count; i++) {
+        char *sha = i < parts.count ? PartSha(parts.items[i]) : commit ? strdup(commit) : NULL;
+        if (!sha) continue;
+        Nob_Cmd args = {0};
+        nob_cmd_append(&args, "format-patch", "-1", "--stdout", "--binary", sha);
+        ok = GitRun(pkg, NULL, &args, &patch) == 0 && ok;
+        nob_cmd_free(args);
+        if (i < parts.count) nob_sb_appendf(&lines, "part %zu %s\n", i + 1, sha);
+        free(sha);
+    }
+    if (ok) WriteByRename(nob_temp_sprintf("%s/map.patch", bundle), patch.count ? patch.items : "no changes\n", patch.count ? patch.count : 11);
+    char *baseCode = ClaimValue(d, "base-code ");
+    bool code = WriteCodePatch(bundle, baseCode);
+    const char *word = ok ? (code ? "map+code" : "map") : (code ? "code" : "none");
+    char *sha = commit ? GitLine(pkg, NULL, "rev-parse", "--short", commit, NULL) : strdup("none");
+    Nob_String_Builder text = {0};
+    nob_sb_appendf(&text, "commit %s\npatch %s\n", sha ? sha : "?", word);
+    nob_sb_append_buf(&text, lines.items, lines.count);
+    if (unapproved) nob_sb_append_cstr(&text, "code changed without approval\n");
+    WriteByRename(nob_temp_sprintf("%s/commit.txt", bundle), text.items, text.count);
+    if (parts.count) SayHistory(id, "commit=%s patch=%s, after %zu landed part(s)", sha ? sha : "?", word, parts.count);
+    else SayHistory(id, "commit=%s patch=%s", sha ? sha : "?", word);
+    nob_sb_free(text);
+    nob_sb_free(lines);
+    nob_sb_free(patch);
+    FreeNames(&parts);
+    free(sha);
+    free(baseCode);
+    free(bundle);
+    free(gGitLog);
+    gGitLog = NULL;
+}
+
+// result.md of a failed or cancelled request with a copy: written when there is none; one that claims success gets
+// a first line that says the change isn't in the map; the landed parts are listed. Twice gives the same.
+static void UnlandedResult(const char *d, const char *to, const char *summary, bool claimedDone, bool unlanded)
+{
+    char *path = strdup(nob_temp_sprintf("%s/result.md", d));
+    bool cancelled = strcmp(to, "cancelled") == 0;
+    Nob_String_Builder text = {0}, old = {0};
+    if (!IsNonEmpty(path)) {
+        nob_sb_appendf(&text, "%s\n\n", *summary ? summary : cancelled ? "Cancelled by the developer" : "Not done: the request failed (see the coordinator terminal)");
+        Nob_String_Builder changes = {0};
+        if (Changed(d, &changes) == 0) {
+            nob_sb_append_cstr(&text, "Nothing changed in the map package or the code since the request was claimed.\n");
+        } else {
+            nob_sb_append_cstr(&text, "Files changed in its work copy; the map does not have these changes (unlanded.patch):\n\n");
+            AppendBullets(&text, &changes);
+        }
+        nob_sb_free(changes);
+    } else {
+        ReadFile(path, &old);
+        const char *mark = "Not in the map: ";
+        bool marked = old.count >= strlen(mark) && memcmp(old.items, mark, strlen(mark)) == 0;
+        // (a failed one that says itself that it isn't done needs no such line)
+        bool admits = old.count >= 8 && memcmp(old.items, "Not done", 8) == 0;
+        if ((claimedDone || cancelled || (unlanded && !admits)) && !marked) {
+            nob_sb_appendf(&text, "%s%s\n\n%sWhat the request had written:\n\n", mark,
+                           *summary ? summary : cancelled ? "cancelled by the developer" : claimedDone ? "it could not be merged with the changes made meanwhile" : "the request failed",
+                           unlanded ? "The change is kept in unlanded.patch. " : "");
+        }
+        nob_sb_append_buf(&text, old.items, old.count);
+    }
+    Nob_File_Paths parts = LandedParts(d);
+    const char *heading = "Parts that landed before and stay in the map";
+    if (parts.count && !memmem(text.items, text.count, heading, strlen(heading))) {
+        nob_sb_appendf(&text, "\n%s (`git revert <sha>` in the package takes one back):\n\n", heading);
+        for (size_t i = 0; i < parts.count; i++) nob_sb_appendf(&text, "- %s\n", parts.items[i]);
+    }
+    FreeNames(&parts);
+    WriteByRename(path, text.items, text.count);
+    nob_sb_free(text);
+    nob_sb_free(old);
+    free(path);
+}
+
+// Finish for a bundle with a copy: done lands the rest first, failed and cancelled land nothing. The exit status;
+// only 0 has ended the request.
+static int FinishCopy(const char *d, const char *cur, const char *to, const char *summary, const char *copy)
+{
+    const char *id = Base(d);
+    bool done = strcmp(to, "done") == 0;
+    if (done && !IsNonEmpty(nob_temp_sprintf("%s/result.md", d))) ToolDie(2, "%s: no result.md; use finish <id> failed", id);
+    char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *commit = NULL;
+    int lock = LockPackage(pkg, LAND_LOCK_SECONDS), r = LAND_OK;
+    // the state again, now that nobody else can end it: two at once must not both do so
+    char *now = StateOf(d);
+    if (lock >= 0 && !Running(now)) {
+        if (!Final(now)) ToolDie(2, "%s is %s, not claimed", id, now);
+        printf("%s: already %s\n", id, now);
+        close(lock);
+        free(now);
+        free(pkg);
+        free(name);
+        return LAND_OK;
+    }
+    cur = now;
+    if (lock < 0) {
+        printf("%s: another landing on the package is at work\n", id);
+        r = done ? LAND_WAITS : LAND_ERROR;
+    } else if (done) {
+        r = Land(d, id, pkg, copy, NULL, lock, &commit);
+        if ((r == LAND_CONFLICT || r == LAND_WAITS) && strcmp(cur, "claimed") != 0) SetState(d, "claimed");
+    } else {
+        char *bundle = AbsDir(d);
+        gGitLog = strdup(nob_temp_sprintf("%s/git.log", bundle));
+        Landing l = ReadLanding(d);
+        bool ended = l.what && strcmp(l.what, "finish") == 0;
+        // a landing that was cut: one that is through stays in the map
+        if (l.commit && InHistory(pkg, l.commit)) {
+            if (ended) ToolDie(2, "%s: its change is in the map already (%.12s): finish %s done", id, l.commit, id);
+            char *line = NewestPart(d);
+            PartRecords(d, pkg, copy, l.commit, line);
+            free(line);
+            FreeLanding(&l);
+        } else if (l.commit && PutBackHalfMove(id, pkg, l.onto, l.commit) < 0) {
+            r = LAND_ERROR;
+        }
+        char *tree = NULL, *base = NULL;
+        Nob_String_Builder patch = {0};
+        if (r == LAND_OK) {
+            bool read = OwnChange(d, pkg, copy, &l, &tree, &base);
+            if (read) {
+                Nob_Cmd args = {0};
+                nob_cmd_append(&args, "diff-tree", "-p", "--binary", base, tree);
+                read = GitRun(pkg, NULL, &args, &patch) == 0;
+                nob_cmd_free(args);
+            }
+            // (a copy that is gone has nothing to keep)
+            if (!read && Exists(copy)) {
+                ToolErr("%s: the change in its work copy can't be read (see git.log), so it is not %s: %s is kept. The same command again; if that doesn't "
+                        "help, the developer moves the folder away", id, to, copy);
+                Log("finish-error %s: the copy can't be read", id);
+                r = LAND_ERROR;
+            }
+        }
+        if (r == LAND_OK) {
+            // from here on it ends this way, also when this process is killed (its result.md must not pass for a
+            // finished request's)
+            const char *line = nob_temp_sprintf("%s\n", to);
+            WriteByRename(nob_temp_sprintf("%s/ending", d), line, strlen(line));
+            SetAside(d, "unlanded.patch", "unlanded-earlier.patch");
+            if (patch.count) WriteByRename(nob_temp_sprintf("%s/unlanded.patch", d), patch.items, patch.count);
+            UnlandedResult(d, to, summary, ended, patch.count > 0);
+        }
+        nob_sb_free(patch);
+        free(tree);
+        free(base);
+        FreeLanding(&l);
+        free(bundle);
+        free(gGitLog);
+        gGitLog = NULL;
+    }
+    if (r == LAND_OK) {
+        ProgramNote(d);
+        bool unapproved = UnapprovedCode(d);
+        CopyHistory(d, id, pkg, commit, unapproved);
+        if (done) StopAfter(8);
+        // (the state first: without it the same command runs again, and needs the landing's record and the copy)
+        if (EndRequest(d, cur, to, unapproved)) {
+            EndLanding(d);
+            RemoveCopy(id, pkg, copy);
+        } else {
+            r = LAND_ERROR;
+        }
+    }
+    if (lock >= 0) close(lock);
+    free(now);
+    free(commit);
+    free(pkg);
+    free(name);
+    return r;
+}
+
+// Recover for a bundle with a copy, by the table "When the process stops". False when the developer has to look at
+// the package first.
+static bool RecoverCopy(const char *d, const char *s, const char *copy)
+{
+    const char *id = Base(d);
+    char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *ending = FirstLine(nob_temp_sprintf("%s/ending", d));
+    bool result = IsNonEmpty(nob_temp_sprintf("%s/result.md", d)), ok = true;
+    Landing l = ReadLanding(d);
+    if (strcmp(ending, "failed") == 0 || strcmp(ending, "cancelled") == 0) {
+        ok = Finish(d, ending, "", false) != LAND_ERROR;
+    } else if (result && !(l.what && strcmp(l.what, "part") == 0) && (l.change || l.merged || l.commit || IsWorkTree(copy))) {
+        // (without any of these the scratch folder was emptied meanwhile: there is nothing to land, it runs again)
+        // finished work: it lands (again); a merge that was under way starts over
+        if (Holds(l.word)) {
+            SetText(&l.word, "waiting");
+            l.tries = 0;
+            WriteLanding(d, &l);
+        }
+        ok = Finish(d, "done", "", false) != LAND_ERROR;
+    } else if (MayChangeCode(d) && CodeChanged(d)) {
+        // the code is not in the copy: a second run would change it twice
+        ok = Finish(d, "failed", "Interrupted: the coordinator stopped mid-run; code changed, check it", false) != LAND_ERROR;
+    } else {
+        int lock = LockPackage(pkg, LAND_LOCK_SECONDS);     // (waits for a git that still moves the package)
+        if (lock < 0) ok = false;
+        else if (l.commit && InHistory(pkg, l.commit)) {
+            char *line = NewestPart(d);
+            PartRecords(d, pkg, copy, l.commit, line);
+            free(line);
+        } else if (l.commit && PutBackHalfMove(id, pkg, l.onto, l.commit) < 0) ok = false;
+        if (ok) {
+            RequeueCopy(d, id, pkg, copy);
+            Nob_File_Paths parts = LandedParts(d);
+            const char *kept = parts.count ? nob_temp_sprintf("; %zu landed part(s) stay", parts.count) : "";
+            Log("requeued %s (the previous coordinator stopped%s)", id, kept);
+            printf("%s: %s -> queued (the previous coordinator stopped before it was in the map%s)\n", id, s, kept);
+            FreeNames(&parts);
+        }
+        if (lock >= 0) close(lock);
+    }
+    FreeLanding(&l);
+    free(ending);
+    free(pkg);
+    free(name);
+    return ok;
+}
+
+// Removes the copies whose bundle isn't open any more (a finish killed before it did). A folder that isn't a bundle
+// id of this queue is left alone.
+static void SweepCopies(void)
+{
+    char *scratch = MonoScratchDir();
+    if (!scratch) return;
+    char *root = strdup(nob_temp_sprintf("%s/request-work", scratch));
+    struct dirent **names = NULL;
+    int n = scandir(root, &names, NULL, alphasort);
+    for (int i = 0; i < n; i++) {
+        const char *id = names[i]->d_name;
+        char *d = strdup(nob_temp_sprintf("%s/%s", gDir, id));
+        if (id[0] != '.' && IsFile(nob_temp_sprintf("%s/state", d))) {
+            char *state = StateOf(d), *name = JsonStr(d, "package"), *work = ClaimValue(d, "work ");
+            if (*name && !(Running(state) && work)) {
+                char *pkg = PackageAbs(name), *copy = strdup(nob_temp_sprintf("%s/%s/%s", root, id, Base(pkg)));
+                if (Exists(copy) && RemoveCopy(id, pkg, copy)) Log("removed-copy %s", id);
+                free(copy);
+                free(pkg);
+            }
+            free(work);
+            free(name);
+            free(state);
+        }
+        free(d);
+        free(names[i]);
+    }
+    free(names);
+    free(root);
+    free(scratch);
+}
+
+// #endregion
+
 // #region State changes
 
 // Whether the code changed since the claim although nobody allowed it: the developer approved no code change
@@ -1786,12 +3610,59 @@ static bool UnapprovedCode(const char *d)
     bool codeRequest = asked != NULL;
     free(asked);
     if (codeRequest) return false;
-    Nob_String_Builder changes = {0};
-    Changed(d, &changes);
-    nob_sb_append_null(&changes);
-    bool code = strstr(changes.items, "changed: code (") != NULL;
-    nob_sb_free(changes);
-    return code;
+    return CodeChanged(d);
+}
+
+// Adds each of the lines as "- <line>".
+static void AppendBullets(Nob_String_Builder *text, const Nob_String_Builder *lines)
+{
+    for (size_t i = 0; i < lines->count;) {
+        size_t end = i;
+        while (end < lines->count && lines->items[end] != '\n') end++;
+        nob_sb_append_cstr(text, "- ");
+        nob_sb_append_buf(text, lines->items + i, end - i);
+        nob_da_append(text, '\n');
+        i = end + 1;
+    }
+}
+
+// A bundle made for another AI program: its result.md says which one ran it (once, however often finish runs).
+static void ProgramNote(const char *d)
+{
+    char *model = JsonLine(d, "model"), *program = BundleProgram(model), *path = strdup(nob_temp_sprintf("%s/result.md", d));
+    Nob_String_Builder text = {0};
+    if (strcmp(program, Program()->name) != 0 && ReadFile(path, &text)) {
+        const char *note = nob_temp_sprintf("\nThis request was made for %s and ran on %s.\n", program, Program()->name);
+        if (!memmem(text.items, text.count, note, strlen(note))) {
+            nob_sb_append_cstr(&text, note);
+            WriteByRename(path, text.items, text.count);
+        }
+    }
+    nob_sb_free(text);
+    free(path);
+    free(program);
+    free(model);
+}
+
+// The last step of a finish: the state, the log line and "<id>: <old> -> <new>: <line 1 of result.md>".
+// false: the state could not be written (said by SetState); the request is still open.
+static bool EndRequest(const char *d, const char *cur, const char *to, bool unapproved)
+{
+    const char *id = Base(d);
+    if (unapproved) {
+        printf("%s: code changed without approval\n", id);
+        Log("unapproved-code %s", id);
+    }
+    SetState(d, to);
+    char *now = StateOf(d);
+    bool written = strcmp(now, to) == 0;
+    free(now);
+    if (!written) return false;
+    Log("%s %s", to, id);
+    char *line1 = FirstLine(nob_temp_sprintf("%s/result.md", d));
+    printf("%s: %s -> %s: %s\n", id, cur, to, line1);
+    free(line1);
+    return true;
 }
 
 // Finish <bundle dir> <done|failed|cancelled> [summary]: the end of a request. Already final: says so and
@@ -1799,21 +3670,32 @@ static bool UnapprovedCode(const char *d)
 // none: the summary (or the default line), then what changed since the claim (or that it had not started).
 // Then the map's history (the commit in the package's repository, map.patch, code.patch: FinishHistory, whose
 // "map history" line comes first; `interrupted` gives the commit State: interrupted), the state, a log line
-// and "<id>: <old> -> <new>: <line 1 of result.md>".
-static void Finish(const char *d, const char *to, const char *summary, bool interrupted)
+// and "<id>: <old> -> <new>: <line 1 of result.md>". A bundle with a work copy lands first (FinishCopy). Returns
+// the exit status; only 0 has ended the request.
+static int Finish(const char *d, const char *to, const char *summary, bool interrupted)
 {
     const char *id = Base(d);
     char *cur = StateOf(d);
     if (Final(cur)) {
         printf("%s: already %s\n", id, cur);
         free(cur);
-        return;
+        return 0;
+    }
+    if (strcmp(to, "done") != 0 && strcmp(to, "failed") != 0 && strcmp(to, "cancelled") != 0) {
+        ToolDie(2, "finish: state must be done, failed or cancelled");
+    }
+    char *copy = Running(cur) ? ClaimValue(d, "work ") : NULL;
+    if (copy) {
+        int r = FinishCopy(d, cur, to, summary, copy);
+        free(copy);
+        free(cur);
+        return r;
     }
     const char *result = nob_temp_sprintf("%s/result.md", d);
     char *resultPath = strdup(result);
     if (strcmp(to, "done") == 0) {
         if (!IsNonEmpty(resultPath)) ToolDie(2, "%s: no result.md; use finish <id> failed", id);
-    } else if (strcmp(to, "failed") == 0 || strcmp(to, "cancelled") == 0) {
+    } else {
         if (!IsNonEmpty(resultPath)) {
             if (!*summary) {
                 summary = strcmp(to, "failed") == 0 ? "Not done: the request failed (see the coordinator terminal)"
@@ -1826,16 +3708,8 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
                 if (Changed(d, &ch) == 0) {
                     nob_sb_append_cstr(&text, "Nothing changed in the map package or the code since the request was claimed.\n");
                 } else {
-                    // printf '...:\n\n%s\n' "$(sed 's/^/- /' <<<"$ch")": every line of the list with "- "
                     nob_sb_append_cstr(&text, "Files changed since the request was claimed (check them; the edit may be half done):\n\n");
-                    for (size_t i = 0; i < ch.count;) {
-                        size_t end = i;
-                        while (end < ch.count && ch.items[end] != '\n') end++;
-                        nob_sb_append_cstr(&text, "- ");
-                        nob_sb_append_buf(&text, ch.items + i, end - i);
-                        nob_da_append(&text, '\n');
-                        i = end + 1;
-                    }
+                    AppendBullets(&text, &ch);
                 }
                 nob_sb_free(ch);
             } else {
@@ -1844,45 +3718,26 @@ static void Finish(const char *d, const char *to, const char *summary, bool inte
             WriteByRename(resultPath, text.items, text.count);
             nob_sb_free(text);
         }
-    } else {
-        ToolDie(2, "finish: state must be done, failed or cancelled");
     }
-    // a bundle made for another AI program: the result says which one ran it
-    if (Running(cur)) {
-        char *model = JsonLine(d, "model"), *program = BundleProgram(model);
-        Nob_String_Builder text = {0};
-        if (strcmp(program, Program()->name) != 0 && ReadFile(resultPath, &text)) {
-            const char *note = nob_temp_sprintf("\nThis request was made for %s and ran on %s.\n", program, Program()->name);
-            nob_sb_append_cstr(&text, note);
-            WriteByRename(resultPath, text.items, text.count);
-        }
-        nob_sb_free(text);
-        free(program);
-        free(model);
-    }
+    if (Running(cur)) ProgramNote(d);
     // the history before the state: a crash in between leaves the bundle claimed, and its recovery's finish
     // finds the commit already made (FinishHistory doesn't commit twice)
     bool unapproved = UnapprovedCode(d);
     FinishHistory(d, id, interrupted ? "interrupted" : to, unapproved);
-    if (unapproved) {
-        printf("%s: code changed without approval\n", id);
-        Log("unapproved-code %s", id);
-    }
-    SetState(d, to);
-    Log("%s %s", to, id);
-    char *line1 = FirstLine(resultPath);
-    printf("%s: %s -> %s: %s\n", id, cur, to, line1);
-    free(line1);
+    bool ended = EndRequest(d, cur, to, unapproved);
     free(resultPath);
     free(cur);
+    return ended ? 0 : 1;
 }
 
 // Recover (part of start): every claimed / question / approval bundle belongs to a coordinator that died (only one can
 // hold the lock). With a result.md it is finished as done; with nothing changed since the claim it goes back
 // to queued (it runs again from the start); otherwise it is failed with "Interrupted: ..." and the list of
-// changed files, and not re-run (a half-applied edit run twice would apply twice).
-static void Recover(void)
+// changed files, and not re-run (a half-applied edit run twice would apply twice). A bundle with a work copy goes by
+// what its landing had reached (RecoverCopy). Returns 1 when one needs the developer first, else 0.
+static int Recover(void)
 {
+    int status = 0;
     time_t limitAt = LastLimit();  // a limit line newer than a claim: that stop was the usage limit
     Nob_File_Paths dirs = BundleDirs();
     int n = 0;
@@ -1892,6 +3747,13 @@ static void Recover(void)
         char *s = StateOf(d);
         if (Running(s)) {
             n++;
+            char *copy = ClaimValue(d, "work ");
+            if (copy) {
+                if (!RecoverCopy(d, s, copy)) status = 1;
+                free(copy);
+                free(s);
+                continue;
+            }
             Nob_String_Builder ignored = {0};
             struct stat claim;
             time_t claimAt = stat(nob_temp_sprintf("%s/claim.txt", d), &claim) == 0 ? claim.st_mtime : 0;
@@ -1918,7 +3780,9 @@ static void Recover(void)
         free(s);
     }
     FreeNames(&dirs);
+    SweepCopies();
     printf("recover: %d bundle(s) of a previous coordinator\n", n);
+    return status;
 }
 
 // #endregion
@@ -2770,13 +4634,18 @@ static void Usage(void)
           "\n"
           "  build/tools/request-queue start                coordinator startup: empty the seen list,\n"
           "                                                 recover bundles a dead coordinator had claimed,\n"
-          "                                                 print the queue\n"
+          "                                                 print the load line and the queue\n"
+          "  build/tools/request-queue load                 how many requests work now and how many should:\n"
+          "                                                 load: working= most= gpu-free= gpu-total= suggest=\n"
           "  build/tools/request-queue list [--all]         the open bundles (state not done / failed /\n"
           "                                                 cancelled), oldest first, with their prompts;\n"
           "                                                 --all: the finished ones too (commit=, patch=);\n"
           "                                                 kind=edit|organize on every row;\n"
           "                                                 answer=yes|no decision=none|approved|denied after\n"
-          "                                                 approval=; first line paused=yes (since <time>)\n"
+          "                                                 approval=; then work=<copy>|none landing=none|\n"
+          "                                                 waiting|conflict|load-failed|merging landing-for=\n"
+          "                                                 none|finish|part parts=<n> ready=yes|single|\n"
+          "                                                 organize|after|code|full|paused; first line paused=yes (since <time>)\n"
           "                                                 only while paused\n"
           "  build/tools/request-queue wait [--timeout s]   block (polling once a second, no tokens) until a\n"
           "                                                 queued bundle or a cancel file appears that it\n"
@@ -2810,7 +4679,15 @@ static void Usage(void)
           "                                                 and the map history's baseline: the package's git\n"
           "                                                 repository, made one or its hand edits committed);\n"
           "                                                 code: the request plainly asks for engine work,\n"
-          "                                                 so its code change needs no approval\n"
+          "                                                 so its code change needs no approval. Makes the\n"
+          "                                                 request's work copy. Exit 2 unless ready=yes\n"
+          "  build/tools/request-queue land <id>            lands a finished part (the newest line of parts.md)\n"
+          "                                                 in the real package; the request goes on. Exit 3:\n"
+          "                                                 conflict, or the merged map doesn't load; 4: another\n"
+          "                                                 landing holds the package, run it again later\n"
+          "  build/tools/request-queue merge <id>           puts the copy back to the conflict for a fresh\n"
+          "                                                 merge agent: merge: <id> work= agent-model=.\n"
+          "                                                 Exit 5: two merges failed, finish it failed\n"
           "  build/tools/request-queue set <id> question|claimed|approval\n"
           "                                                 approval: a code change waits for the developer\n"
           "                                                 (claimed only; needs needs-code.md)\n"
@@ -2821,11 +4698,15 @@ static void Usage(void)
           "  build/tools/request-queue finish <id> done|failed|cancelled [summary words]\n"
           "                                                 done needs result.md; failed / cancelled write\n"
           "                                                 one (summary + what changed) if there is none;\n"
-          "                                                 commits the request in the package's repository,\n"
-          "                                                 writes map.patch (and code.patch), commit.txt\n"
-          "  build/tools/request-queue recover              (part of start) claimed bundles without\n"
-          "                                                 result.md: nothing changed since the claim ->\n"
-          "                                                 queued again; else failed + reported\n"
+          "                                                 done lands the request in the package as one\n"
+          "                                                 commit (exit 3 and 4 as land), failed and\n"
+          "                                                 cancelled land nothing (unlanded.patch); writes\n"
+          "                                                 map.patch (and code.patch), commit.txt\n"
+          "  build/tools/request-queue recover              (part of start) claimed bundles: with result.md\n"
+          "                                                 landed or finished; else queued again (without a\n"
+          "                                                 work copy only when nothing changed since the\n"
+          "                                                 claim: else failed + reported). Exit 1: one needs\n"
+          "                                                 the developer first\n"
           "  build/tools/request-queue organize <finished-id>\n"
           "                                                 after `finish <id> done`: when a map-text file\n"
           "                                                 of its package has more than\n"
@@ -2870,6 +4751,77 @@ static char *JoinArgs(int argc, char **argv, int from)
     return sb.items;
 }
 
+// claim <id> [code]: queued -> claimed, with the request's work copy when its package gets one. The fingerprint comes
+// before the state, so a crash in between still recovers right.
+static void ClaimCommand(const char *id, const char *word)
+{
+    char *d = Bundle(id);
+    char *s = StateOf(d);
+    if (strcmp(s, "queued") != 0) ToolDie(2, "%s is %s, not queued", id, s);
+    bool code = strcmp(word, "code") == 0;
+    if (*word && !code) ToolDie(2, "claim: the only word after the id is code");
+    OpenBundles *open = LoadOpen();
+    const char *ready = "yes";
+    bool alone = true, alonePackage = true;
+    char *name = JsonStr(d, "package"), *pkg = PackageAbs(name);
+    for (size_t i = 0; i < open->count; i++) {
+        const OpenBundle *b = &open->items[i];
+        if (strcmp(b->id, id) == 0) ready = Ready(open, i);
+        else if (!b->queued) {
+            alone = false;
+            if (*name && strcmp(b->pkg, pkg) == 0) alonePackage = false;
+        }
+    }
+    FreeOpen(open);
+    if (strcmp(ready, "yes") != 0) ToolDie(2, "%s can't start yet: ready=%s", id, ready);
+    if (code && !alone) ToolDie(2, "%s is a code request: it starts only when nothing else is open", id);
+
+    // (a landing commits hand edits and moves the package too: one at a time)
+    int lock = LockPackage(pkg, LAND_LOCK_SECONDS);
+    if (lock < 0) ToolDie(1, "%s: another landing on its package is at work: try again", id);
+    ForgetDecision(d);
+    SetAside(d, "decision.md", "decision-earlier.md");
+    SetAside(d, "ending", "ending-earlier");
+    SetAside(d, "result.md", "result-earlier.md");      // (an earlier run's must not pass for this one's)
+    SetAside(d, "merge.md", "merge-earlier.md");
+    EndLanding(d);
+    // the package's repository first (git init, the hand edits' commit: no package file changes), then the
+    // fingerprint, then the baseline lines after it (docs/request-queue.md section 4a)
+    bool copyFailed = false;
+    char *history = ClaimHistory(d, id, &copyFailed);
+    if (copyFailed) ToolDie(1, "%s: its work copy could not be made (the line above, or its git.log); it stays queued", id);
+    bool copy = strstr(history, "\nwork ") != NULL;
+    if (!copy && !alonePackage) ToolDie(1, "%s: its package gets no work copy now, and another request on it is open; it stays queued", id);
+    char *fp = Fingerprint(d);
+    Nob_String_Builder claim = {0};
+    nob_sb_append_cstr(&claim, fp);
+    nob_sb_append_cstr(&claim, history);
+    if (code) nob_sb_append_cstr(&claim, "code-request\n");
+    WriteByRename(nob_temp_sprintf("%s/claim.txt", d), claim.items, claim.count);
+    nob_sb_free(claim);
+    SetState(d, "claimed");
+    Log("claimed %s %s", id, RelPath(name));
+    printf("%s: queued -> claimed%s\n", id, code ? " (a code request)" : "");
+    if (copy) {
+        char *work = ClaimValue(d, "work ");
+        printf("%s: work copy %s\n", id, work);
+        free(work);
+    } else {
+        char *kind = ClaimValue(d, "map-repo ");
+        const char *why = strncmp(kind, "tracked", 7) == 0 ? "tracked by another repository"
+                          : strncmp(kind, "none: ", 6) == 0 ? kind + 6 : strncmp(kind, "own-uncommitted ", 16) == 0 ? kind + 16 : kind;
+        printf("%s: no work copy (%s): one at a time\n", id, why);
+        free(kind);
+    }
+    close(lock);
+    free(history);
+    free(fp);
+    free(pkg);
+    free(name);
+    free(s);
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
     ToolInit(argv, "request-queue", "request-queue");
@@ -2895,13 +4847,14 @@ int main(int argc, char **argv)
     char **args = argv + (argc > 1 ? 2 : 1);
     const char *a1 = nargs >= 1 ? args[0] : "";
     const char *a2 = nargs >= 2 ? args[1] : "";
+    int status = 0;     // the exit status of a command that ends normally
 
     if (strcmp(cmd, "start") == 0) {
         // : > seen (a new coordinator reports everything again), log, recover, then mark everything still
         // queued (or cancelled) now as seen: this listing shows it, the watcher reports only what comes later
         WriteFile(nob_temp_sprintf("%s/seen", gCo), "", 0, false);
         Log("start (coordinator pid %ld)", (long)getppid());
-        Recover();
+        status = Recover();
         Nob_File_Paths dirs = BundleDirs();
         for (size_t i = 0; i < dirs.count; i++) {
             const char *d = dirs.items[i];
@@ -2923,6 +4876,7 @@ int main(int argc, char **argv)
         char *pauseNow = PauseLine();
         if (*pauseNow) WriteFile(nob_temp_sprintf("%s/seen", gCo), nob_temp_sprintf("%s\n", pauseNow), strlen(pauseNow) + 1, true);
         free(pauseNow);
+        LoadLine();
         printf("--- queue\n");
         List(false);
     } else if (strcmp(cmd, "list") == 0) {
@@ -2944,33 +4898,13 @@ int main(int argc, char **argv)
     } else if (strcmp(cmd, "resume") == 0) {
         PauseCommand(false);
     } else if (strcmp(cmd, "claim") == 0) {
-        // queued -> claimed: the fingerprint first (claim.txt), so a crash after it still recovers right
-        char *d = Bundle(a1);
-        char *s = StateOf(d);
-        if (strcmp(s, "queued") != 0) ToolDie(2, "%s is %s, not queued", a1, s);
-        bool code = strcmp(a2, "code") == 0;
-        if (*a2 && !code) ToolDie(2, "claim: the only word after the id is code");
-        ForgetDecision(d);
-        SetAside(d, "decision.md", "decision-earlier.md");
-        // the package's repository first (git init, the hand edits' commit: no package file changes), then the
-        // fingerprint, then the baseline lines after it (docs/request-queue.md section 4a)
-        char *history = ClaimHistory(d, a1);
-        char *fp = Fingerprint(d);
-        Nob_String_Builder claim = {0};
-        nob_sb_append_cstr(&claim, fp);
-        nob_sb_append_cstr(&claim, history);
-        if (code) nob_sb_append_cstr(&claim, "code-request\n");
-        WriteByRename(nob_temp_sprintf("%s/claim.txt", d), claim.items, claim.count);
-        nob_sb_free(claim);
-        free(history);
-        free(fp);
-        SetState(d, "claimed");
-        char *pkg = JsonStr(d, "package");
-        Log("claimed %s %s", a1, RelPath(pkg));
-        printf("%s: queued -> claimed%s\n", a1, code ? " (a code request)" : "");
-        free(pkg);
-        free(s);
-        free(d);
+        ClaimCommand(a1, a2);
+    } else if (strcmp(cmd, "load") == 0) {
+        LoadLine();
+    } else if (strcmp(cmd, "land") == 0) {
+        status = LandCommand(a1);
+    } else if (strcmp(cmd, "merge") == 0) {
+        status = MergeCommand(a1);
     } else if (strcmp(cmd, "set") == 0) {
         // claimed <-> question (a subagent's question waits for the developer / was answered), claimed ->
         // approval (its code change waits for the developer; only approve / deny lead back)
@@ -2987,6 +4921,7 @@ int main(int argc, char **argv)
         // an answer or a decision of an earlier round must not pass for this one's
         if (approval) SetAside(d, "decision.md", "decision-earlier.md");
         else if (strcmp(a2, "question") == 0 && strcmp(s, "claimed") == 0) SetAside(d, "answer.md", "answer-earlier.md");
+        if (strcmp(a2, "question") == 0) StepBack(d, a1);
         SetState(d, a2);
         Log("%s %s", a2, a1);
         printf("%s: %s -> %s\n", a1, s, a2);
@@ -3009,7 +4944,26 @@ int main(int argc, char **argv)
         char *d = Bundle(a1);
         char *s = StateOf(d);
         if (!Running(s)) ToolDie(2, "%s is %s, not claimed", a1, s);
-        SetState(d, "queued");
+        char *copy = ClaimValue(d, "work ");
+        if (copy) {
+            char *name = JsonStr(d, "package"), *pkg = PackageAbs(name);
+            int lock = LockPackage(pkg, LAND_LOCK_SECONDS);
+            if (lock < 0) ToolDie(1, "%s: another landing on its package is at work: try again", a1);
+            char *now = StateOf(d);         // (a finish at the same moment)
+            if (!Running(now)) ToolDie(2, "%s is %s, not claimed", a1, now);
+            free(now);
+            Landing l = ReadLanding(d);
+            if (l.commit && InHistory(pkg, l.commit)) ToolDie(2, "%s: its change is in the map already (%.12s): %s again", a1, l.commit,
+                                                              strcmp(l.what, "part") == 0 ? "land" : "finish");
+            RequeueCopy(d, a1, pkg, copy);
+            close(lock);
+            FreeLanding(&l);
+            free(pkg);
+            free(name);
+        } else {
+            SetState(d, "queued");
+        }
+        free(copy);
         Log("requeued %s", a1);
         printf("%s: %s -> queued\n", a1, s);
         free(s);
@@ -3018,20 +4972,27 @@ int main(int argc, char **argv)
         // the list of changes and exit 1, or "nothing changed since the claim" and exit 0
         char *d = Bundle(a1);
         Nob_String_Builder out = {0};
-        int status = Changed(d, &out);
+        status = Changed(d, &out);
         fwrite(out.items, 1, out.count, stdout);
         nob_sb_free(out);
         free(d);
-        if (status != 0) return 1;
-        printf("nothing changed since the claim\n");
+        if (status == 0) printf("nothing changed since the claim\n");
     } else if (strcmp(cmd, "finish") == 0) {
         char *d = Bundle(a1);
         char *summary = JoinArgs(nargs, args, 2);
-        Finish(d, a2, summary, false);
+        // a merge agent's question: landing now would pass over the developer, who hasn't answered yet (recovery
+        // calls Finish itself: the agent that asked is gone, and the next one asks again)
+        char *s = StateOf(d);
+        Landing l = ReadLanding(d);
+        if (strcmp(a2, "done") == 0 && strcmp(s, "question") == 0 && l.word)
+            ToolDie(2, "%s: its merge asked the developer: set %s claimed when they have answered, then finish it", a1, a1);
+        FreeLanding(&l);
+        free(s);
+        status = Finish(d, a2, summary, false);
         free(summary);
         free(d);
     } else if (strcmp(cmd, "recover") == 0) {
-        Recover();
+        status = Recover();
     } else if (strcmp(cmd, "organize") == 0) {
         OrganizeCommand(nargs, args);
     } else if (strcmp(cmd, "limit") == 0) {
@@ -3050,7 +5011,7 @@ int main(int argc, char **argv)
     }
     free(gCo);
     free(gDir);
-    return 0;
+    return status;
 }
 
 // #endregion

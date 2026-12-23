@@ -1390,7 +1390,7 @@ int main(int argc, char **argv)
         WriteText(nob_temp_sprintf("%s/20261113-120200-code/state", rqDir), "claimed 2026-11-13T12:02:00 coordinator\n", false);
         WriteText(nob_temp_sprintf("%s/20261113-120200-code/needs-code.md", rqDir), "The engine has to change\n", false);
         WriteText(nob_temp_sprintf("%s/20261113-120200-code/request.json", rqDir),
-                  "{\n  \"format\": 6,\n  \"package\": \"maps/nonexistent\",\n  \"prompt\": \"code\"\n}\n", false);
+                  "{\n  \"format\": 6,\n  \"package\": \"maps/nonexistent-2\",\n  \"prompt\": \"code\"\n}\n", false);
         RUN("tool-request-queue-set-approval", 0, "env", rqEnv, tool[RQ], "set", "20261113-120200-code", "approval");
         RUN("tool-request-queue-deny", 0, "env", rqEnv, tool[RQ], "deny", "20261113-120200-code");
         RUN("tool-request-queue-approve-refused", 2, "env", rqEnv, tool[RQ], "approve", "20261113-120200-code");
@@ -1400,6 +1400,46 @@ int main(int argc, char **argv)
         RUN("tool-request-queue-requeue", 0, "env", rqEnv, tool[RQ], "requeue", "20261113-120200-code");
         RUN("tool-request-queue-claim", 0, "env", rqEnv, rqCode, tool[RQ], "claim", "20261113-120200-code");
         RUN("tool-request-queue-finish", 0, "env", rqEnv, rqCode, tool[RQ], "finish", "20261113-120200-code", "failed");
+        // requests in parallel (docs/request-queue.md section 4b), on a package of their own: two that change the same
+        // place; one lands a part and its end, the other conflicts, is merged badly (the markers stay), then fails
+        const char *landRoot = realpath(td, NULL);      // (the work copies need an absolute scratch folder)
+        const char *landPkg = strdup(nob_temp_sprintf("%s/landing", landRoot)), *landDir = strdup(nob_temp_sprintf("%s/requests-landing", landRoot));
+        const char *landEnv[] = {
+            strdup(nob_temp_sprintf("MONOLITH_REQUESTS_DIR=%s", landDir)), strdup(nob_temp_sprintf("MONOLITH_TMP=%s", landRoot)),
+            "MONOLITH_GPU_FREE=20000", "GIT_AUTHOR_NAME=leakcheck", "GIT_AUTHOR_EMAIL=leakcheck@localhost", "GIT_COMMITTER_NAME=leakcheck",
+            "GIT_COMMITTER_EMAIL=leakcheck@localhost",
+        };
+#define LAND(name, want, ...) \
+    RUN(name, want, "env", landEnv[0], landEnv[1], landEnv[2], landEnv[3], landEnv[4], landEnv[5], landEnv[6], rqCode, tool[RQ], __VA_ARGS__)
+        RUN("landing-new-map", 0, "env", landEnv[3], landEnv[4], landEnv[5], landEnv[6], "build/linux/monolith", "--new-map", landPkg);
+        for (int i = 1; i <= 2; i++) {
+            const char *bundle = strdup(nob_temp_sprintf("%s/20261113-12040%d-land", landDir, i));
+            MkdirP(bundle);
+            WriteText(nob_temp_sprintf("%s/state", bundle), "queued 2026-11-13T12:04:00 game\n", false);
+            WriteText(nob_temp_sprintf("%s/request.json", bundle),
+                      nob_temp_sprintf("{\n  \"format\": 6,\n  \"package\": \"%s\",\n  \"prompt\": \"land\"\n}\n", landPkg), false);
+        }
+        const char *landMap[2], *land1 = "20261113-120401-land", *land2 = "20261113-120402-land";
+        for (int i = 0; i < 2; i++) landMap[i] = strdup(nob_temp_sprintf("%s/request-work/%s/landing/landing.map", landRoot, i ? land2 : land1));
+        LAND("landing-load", 0, "load");
+        LAND("landing-claim-1", 0, "claim", land1);
+        LAND("landing-claim-2", 0, "claim", land2);
+        WriteText(landMap[0], "# part one\n", true);
+        WriteText(landMap[1], "# the other\n", true);
+        WriteText(nob_temp_sprintf("%s/%s/parts.md", landDir, land1), "part one\n", false);
+        WriteText(nob_temp_sprintf("%s/%s/result.md", landDir, land2), "did the other\n", false);
+        LAND("landing-part", 0, "land", land1);
+        WriteText(landMap[0], "# part two\n", true);
+        WriteText(nob_temp_sprintf("%s/%s/result.md", landDir, land1), "did both parts\n", false);
+        LAND("landing-changed", 1, "changed", land1);
+        LAND("landing-finish", 0, "finish", land1, "done");
+        LAND("landing-conflict", 3, "finish", land2, "done");
+        LAND("landing-list", 0, "list");
+        LAND("landing-merge", 0, "merge", land2);
+        LAND("landing-markers-left", 3, "finish", land2, "done");
+        LAND("landing-start", 0, "start");
+        LAND("landing-failed", 0, "finish", land2, "failed");
+#undef LAND
         // the usage limit: the hook's JSON on stdin (a reset time in its text), a subagent's report, the manual
         // switch, and both without MONOLITH_ACCOUNT (no fallback: exit 1)
         const char *hookJson = strdup(nob_temp_sprintf("%s/hook.json", td));

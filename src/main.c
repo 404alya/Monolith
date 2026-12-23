@@ -531,6 +531,13 @@ static char *Unescape(const char *in)
 // --submit-file: the text the chat session wrote (heap; a global so that an early exit leaves nothing unreachable;
 // handed over and freed by the submit block)
 #define SUBMIT_FILE_MAX (64 * 1024)
+
+#define CLOSE_PICK_TIME  3.0f   // CTRL+K: seconds to press a request's number
+#define CLOSE_DIGIT_WAIT 1.0f   // ... and for the next digit, while a longer listed number starts with the ones typed
+// The request list's lower end, above the window's: the key hints (two lines, keyhints.c), the toasts and the
+// map message line; with the prompt box open its 10 lines and message (designer.c DesignerDrawPrompt)
+#define LIST_ROOM        108
+#define PROMPT_ROOM      366
 static char *submitFileText;
 
 // Whether s[0..n) is valid UTF-8 (no overlong forms, surrogates, values above U+10FFFF or NUL bytes)
@@ -2197,7 +2204,8 @@ static int Run(int argc, char **argv)
     bool pendingApply = false;      // a heavy change waits one frame, so "applying ..." shows first
     const char *settingsSaveFile = automated ? (settingsPath && !noSettings ? settingsPath : NULL) : settingsFile;
     bool offApplied = false;  // --off toggles are applied on the first frame only
-    float closePickTime = 0.0f; // CTRL+K: seconds left to press a request's number
+    float closePickTime = 0.0f; // CTRL+K: seconds left to press a request's number (or its next digit)
+    int closeTyped = 0;         // ... the digits typed so far, as a number (0: none)
     int exitStatus = benchBadViews ? 1 : 0;
 
     // The request list of earlier editor runs (coordinator mode: requests/*/state). Interactive runs, and for
@@ -2385,13 +2393,20 @@ static int Run(int argc, char **argv)
         typing = typing || GroupsPanelCapturesInput(&groupsPanel);
 
         // Closing requests (launcher.c): K = the last finished request, SHIFT+K = all finished
-        // ones, CTRL+K then 1-9 / 0 (= 10) = request [n] of the HUD list, also a running one
-        // (then its number twice; coordinator mode: cancels it), CTRL+SHIFT+K = close the
-        // coordinator. While CTRL+K waits for the number, the digits don't toggle effects and
-        // ESC cancels instead of quitting.
-        bool closeKeys = spec.active && !typing && liveKeys && !bench;
+        // ones, CTRL+K then its number (0 = 10) = request [n] of the HUD list, also a running one
+        // (then its number again; coordinator mode: cancels it), CTRL+SHIFT+K = close the
+        // coordinator. A number that starts a longer listed one waits CLOSE_DIGIT_WAIT for the next
+        // digit (ENTER ends it). While CTRL+K waits, the digits don't toggle effects and ESC cancels
+        // instead of quitting.
+        // (an --input-script shot presses these keys too, but only on a scratch requests folder:
+        // CTRL+SHIFT+K must never reach the developer's coordinator)
+        const char *scratchRequests = getenv("MONOLITH_REQUESTS_DIR");
+        bool closeKeys = spec.active && !typing && !bench &&
+                         (liveKeys || (scripted && scratchRequests && *scratchRequests));
         bool picking = closeKeys && closePickTime > 0.0f;   // digits belong to the close
         closePickTime = picking ? closePickTime - GetFrameTime() : 0.0f;
+        if (!picking) closeTyped = 0;
+        bool closeEnter = false;    // ENTER ended a number this frame: nothing else gets it
         if (closeKeys && !MONOLITH_EDITING) {
             if (IsKeyPressed(KEY_K)) DesignerMessageStatic(&designer, true, MSG_VIEW_ONLY);    // (no requests: view-only)
         } else if (closeKeys) {
@@ -2399,16 +2414,18 @@ static int Run(int argc, char **argv)
             // LauncherCloseAllDone / LauncherCloseLatestDone is in the launcher's note)
             bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
             bool shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-            int number = 0;
+            int digit = -1;
             for (int k = 0; k < 10; k++)
-                if (IsKeyPressed(KEY_ZERO + k) || IsKeyPressed(KEY_KP_0 + k)) number = k ? k : 10;
+                if (IsKeyPressed(KEY_ZERO + k) || IsKeyPressed(KEY_KP_0 + k)) digit = k;
+            int number = 0;     // the finished number to close, 0: none yet
             if (IsKeyPressed(KEY_K)) {
                 closePickTime = 0.0f;
+                closeTyped = 0;
                 if (ctrl && shift) {
                     LauncherCloseCoordinator();
                     SpectatorMessagef(&spec, "%s", LauncherNote());
                 } else if (ctrl) {
-                    closePickTime = 3.0f;
+                    closePickTime = CLOSE_PICK_TIME;
                     SpectatorMessageStatic(&spec, "close which request? press its number (ESC cancels)");
                 } else if (shift) {
                     LauncherCloseAllDone();
@@ -2419,11 +2436,26 @@ static int Run(int argc, char **argv)
                 }
             } else if (picking && IsKeyPressed(KEY_ESCAPE)) {
                 closePickTime = 0.0f;
+                closeTyped = 0;
                 SpectatorMessageStatic(&spec, "nothing closed");
-            } else if (picking && number) {
+            } else if (picking && digit >= 0) {
+                if (!closeTyped && !digit) number = 10;     // (0 alone)
+                else {
+                    closeTyped = closeTyped * 10 + digit;
+                    if (LauncherNumberContinues(closeTyped)) {
+                        closePickTime = CLOSE_DIGIT_WAIT;
+                        SpectatorMessagef(&spec, "close request %d_  (next digit, or ENTER; ESC cancels)", closeTyped);
+                    } else number = closeTyped;
+                }
+            } else if (picking && closeTyped) {
+                closeEnter = IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER);
+                if (closeEnter || closePickTime <= 0.0f) number = closeTyped;
+            }
+            if (number) {
                 unsigned char r = LauncherCloseNumber(number);
                 // a running request asks for its number again (1): keep waiting for it
-                closePickTime = r == 1 ? 3.0f : 0.0f;
+                closePickTime = r == 1 ? CLOSE_PICK_TIME : 0.0f;
+                closeTyped = 0;
                 SpectatorMessagef(&spec, "%s", r >= 2 ? MS_LastError() : LauncherNote());   // 2, 3: failed
             }
         }
@@ -2707,7 +2739,7 @@ static int Run(int argc, char **argv)
                 DrawPanelAction act = DRAWPANEL_ACT_NONE;
                 bool onPanel = !drawMode.panelHidden && editCursor == 1 && DrawPanelUpdate(&drawPanel, &drawMode, &act);
                 spec.navBlocked = onPanel;
-                drawMode.keysBlocked = typing || drawPanel.typing;
+                drawMode.keysBlocked = typing || drawPanel.typing || closeEnter;
                 DrawModeResult dr = DrawModeUpdate(&drawMode, &edit, &designer, SpectatorCamera(&spec), onPanel, dt);
                 if (act != DRAWPANEL_ACT_NONE && DrawModePanelAction(&drawMode, &edit, (int)act, drawPanel.faces) == DRAWMODE_RELOADED)
                     dr = DRAWMODE_RELOADED;
@@ -2749,7 +2781,7 @@ static int Run(int argc, char **argv)
                     DesignerMessageStatic(&designer, true, MSG_VIEW_ONLY);
                 } else if (drawKey) {
                     DrawModeOpen(&drawMode, &edit, &designer);      // (B: the draw mode, edit / volume mode end; nothing else this frame)
-                } else if (!idPanel && !modal && !gizmoClick) {
+                } else if (!idPanel && !modal && !gizmoClick && !closeEnter) {
                     action = DesignerUpdate(&designer, dt);
                     typing = DesignerCapturesInput(&designer);
                     // (ENTER in the box opened for a note's text: the edit mode writes it)
@@ -2761,7 +2793,7 @@ static int Run(int argc, char **argv)
                 }
                 // Manual edits rewrite and reload the map: then the environment applies again,
                 // as after a hot reload (the selection already follows the edited objects)
-                if (!drawKey && (idPanel || modal || !typing) && action == DESIGNER_NONE &&
+                if (!drawKey && !closeEnter && (idPanel || modal || !typing) && action == DESIGNER_NONE &&
                     EditModeUpdate(&edit, &designer, SpectatorCamera(&spec), dt) == EDITMODE_RELOADED) {
                     ApplyEnvironment(&effects);
                     mapMessageError = false;
@@ -2995,19 +3027,25 @@ static int Run(int argc, char **argv)
                     if (!drawing || edit.ed.failedCount > 0) y += EditModeDrawHud(&edit, &designer, 12, y);
                     if (!otherPanel) y += InspectorDrawHud(&inspector, 12, y);
                     hudBottom = y + 6;
+                    // The request list ends above the key hints, the toasts and the map message line; while
+                    // the prompt box is open, above its tallest form (designer.c: 10 lines and its message)
+                    int listBottom = GetScreenHeight() - (designer.promptOpen ? PROMPT_ROOM : LIST_ROOM);
+                    bool crosshair = !cursorPick && !drawMode.active && !(EditModeModalRunning(&edit) && (!hidden || scripted));
+                    Vector2 cross = crosshair ? (Vector2){ GetScreenWidth() * 0.5f, GetScreenHeight() * 0.5f } : (Vector2){ 0 };
                     if (drawPanelShown) {
                         // The panel's top stays put: the refusal, the draw mode's message and the
                         // requests go to the right of it
                         int my = hudBottom + DrawModeDrawMessages(&drawMode, DRAWPANEL_RIGHT + 12, hudBottom);
-                        LauncherDrawHud(DRAWPANEL_RIGHT + 12, my + 4);
+                        LauncherDrawHud(DRAWPANEL_RIGHT + 12, my + 4, GetScreenWidth(), listBottom, cross);
                     } else {
                         y += DrawModeDrawMessages(&drawMode, 12, y);
-                        LauncherDrawHud(12, y + 4);
+                        LauncherDrawHud(12, y + 4, GetScreenWidth(), listBottom, cross);
                     }
                     if (spec.messageTime > 0.0f && !designer.promptOpen)
                         UiToast(MsgText(&spec.message), GetScreenWidth() / 2, GetScreenHeight() - 76, UI_XL, UI_INK, fminf(spec.messageTime, 1.0f));
                 } else if (!shotPath) {
-                    LauncherDrawHud(12, 10 + UI_HUD_LINE + 4);  // finished requests also show while walking
+                    // (finished requests also show while walking)
+                    LauncherDrawHud(12, 10 + UI_HUD_LINE + 4, GetScreenWidth(), GetScreenHeight() - LIST_ROOM, (Vector2){ 0 });
                 }
                 // The key-hint strip (keyhints.c): the keys that work now, above the map message line;
                 // it makes way for a toast at the bottom centre (spectator messages) until it fades

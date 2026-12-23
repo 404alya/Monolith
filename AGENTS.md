@@ -18,6 +18,7 @@ The workflows are project skills in `.claude/skills/<name>/SKILL.md`. They load 
 |---|---|
 | `map-request` | a request bundle `requests/<id>/request.md`; its first section lists the files to read before any edit |
 | `map-editing` | any change to a map package, by hand or for a request: rules and verification |
+| `merge-requests` | only if your start prompt says you are a merge subagent: a finished request that conflicts with what landed meanwhile |
 | `organize-map` | an organize request (`"kind": "organize"`), or splitting a map into parts by area: `move-to-file`, the identity proof, `MAP.md` |
 | `new-map` | creating a new map package: `/new-map <name> [description]` |
 | `migrate-map` | a map whose format is older than this monolith: `/migrate-map <package>` rewrites it to the current format, proven against a build of the last reader |

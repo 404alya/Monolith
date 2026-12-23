@@ -65,7 +65,7 @@ test fails while it is out of step. Sections marked *editing build* are not in t
 - `ENTER`: Write a request for the AI in the prompt box. The selection, regions, strokes and volumes go with it. *(editing build)*
 - `K`: Take the newest finished request off the list (or close its terminal). *(editing build)*
 - `SHIFT+K`: Take every finished request off the list. *(editing build)*
-- `CTRL+K`: Close one request: press CTRL+K, then its number in the request list within 3 seconds (0 is 10). A queued request is cancelled and a finished one leaves the list; a running one stops when you press its number once more. *(editing build)*
+- `CTRL+K`: Close one request: press CTRL+K, then its number in the request list within 3 seconds (0 alone is 10; type all digits of a longer number, ENTER ends it early). A queued request is cancelled and a finished one leaves the list; a running one stops when you type its number once more. *(editing build)*
 - `CTRL+SHIFT+K`: Close the coordinator's terminal, the session that works through the requests. With requests still open, press it twice. *(editing build)*
 
 ### In the prompt box

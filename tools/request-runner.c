@@ -1,7 +1,8 @@
 // tools/request-runner.c -> build/tools/request-runner: runs the request queue for every AI program but
 // Claude Code (docs/ai-programs.md), in the coordinator's terminal. It applies the coordinator skill's fixed
-// rules itself, starts one session of the program per request, checks the result before `done`, and shows
-// questions to the developer. Every state change goes through build/tools/request-queue.
+// rules itself, starts one session of the program per request in the request's work copy, checks the result
+// there before it lands, starts a session of its own for a merge git can't do (docs/request-queue.md section 4b),
+// and shows questions to the developer. Every state change goes through build/tools/request-queue.
 // What a session, a bundle or a check says is data: never on a command line, never raw on the terminal.
 // Reference: docs/code/request-runner.md
 
@@ -30,6 +31,9 @@ typedef enum {
     BUILD,          // the checks before `done`
     DUMP,
     ZFIGHT,
+    LAND,           // its change (or a part of it) goes into the map once the package is free
+    CONFLICT,       // it doesn't merge, or the merged map doesn't load: a merge session is due
+    MERGING,        // that session runs
     UNSETTLED,      // ended, but the queue on disk didn't take its end: tried again
     OVER
 } Phase;
@@ -38,6 +42,9 @@ typedef enum {
 typedef struct {
     char *id, *slug, *package, *map, *model;
     char *folder;           // <bundle>/session
+    char *packagePath;      // the package as the bundle names it (absolute)
+    char *work;             // its work copy, while it is claimed; NULL: it works in the real package
+    char *ready;            // the listing's ready=: "yes", or what it waits for
     Phase phase;
     bool organize;
     bool code;              // it may change code, and runs alone
@@ -47,6 +54,14 @@ typedef struct {
     bool dumped;            // the dump from before the edit is there
     bool mapChanged, codeChanged;
     bool noticeSaid;        // this turn's first "Reconnecting..." was shown
+    bool part;              // what the checks and the landing are about: a finished part, not the end
+    bool landWaitSaid;      // "another request's merge holds the map" was said
+    double landTried;
+    AgentSession merge;     // the merge session, a fresh one for every try
+    char *mergeFolder;      // <bundle>/merge
+    char *mergeModel;
+    char *mergeAnswer;      // the developer's answer to what a merge session asked, for the next one
+    bool mergeAsked;        // the question that waits is the merge session's
     const char *end, *endText;  // how it ended, for UNSETTLED (fixed words)
     double endTried;
     bool waitSaid;          // "waits until it runs alone" was said
@@ -60,9 +75,10 @@ typedef struct {
 static struct { Request **items; size_t count, capacity; } gRequests;   // (pointers: a session points into its request)
 static const AiProgram *gProgram;
 static char *gProgramPath, *gQueue, *gDir, *gShownDir;  // the requests folder: absolute, and as prompts name it
-static char *gPrompt, *gOrganize, *gCodeText;           // from the skill: the two prompts, the code paragraph
+static char *gPrompt, *gOrganize, *gMerge;  // from the skill: the three prompts
+static char *gCodeText, *gGoingOn;          // and two paragraphs: code is allowed, some parts are done
 static double gMinutes, gIdleMinutes;                   // the limits for one run
-static long gParallel;
+static int gQueueStatus;        // the exit status of the last Queue
 static bool gPaused, gLeaving;
 static char *gHeld;         // nothing starts until the developer types `resume`, and why
 
@@ -199,19 +215,37 @@ static char *Between(const char **at, const char *open, const char *close)
     return strndup(from, (size_t)(to - from));
 }
 
+// The ```text block after the line that starts with **<name>**
+static char *Block(const char *section, const char *name)
+{
+    const char *at = section ? strstr(section, nob_temp_sprintf("\n**%s**", name)) : NULL;
+    return Between(&at, "\n```text\n", "\n```");
+}
+
+// Takes the paragraph that starts with `start` out of a prompt
+static void DropParagraph(char *text, const char *start)
+{
+    char *from = strstr(text, nob_temp_sprintf("\n\n%s", start)), *to = from ? strstr(from + 2, "\n\n") : NULL;
+    if (from && to) memmove(from, to, strlen(to) + 1);
+    else if (from) *from = 0;
+}
+
 static void ReadPrompts(void)
 {
     char *skill = Text(nob_temp_sprintf("%s/%s", gToolRoot, SKILL));
     const char *at = strstr(skill, "\n## 7.");
     gCodeText = Between(&at, "replace the \"Do not change code\" paragraph with \"", "\"");
     gPrompt = Between(&at, "\n```text\n", "\n```");
-    gOrganize = Between(&at, "\n```text\n", "\n```");
+    gGoingOn = Block(at, "The going on paragraph");
+    gOrganize = Block(at, "The organize prompt");
+    gMerge = Block(at, "The merge prompt");
     free(skill);
     const char *bundle = "<requests folder>/<id>/";
     if (!gCodeText || !gPrompt || !strstr(gPrompt, bundle) || !strstr(gPrompt, "\n\nDo not change code ") ||
         !strstr(gPrompt, "NEEDS-CODE") || !strstr(gPrompt, "needs-code.md") || !strstr(gPrompt, "QUESTION") || !gOrganize || !strstr(gOrganize, bundle) ||
-        !strstr(gOrganize, "organize"))
-        ToolDie(1, "the two prompts for sessions aren't in %s, section 7, where they are expected; nothing was started", SKILL);
+        !strstr(gOrganize, "organize") || !strstr(gPrompt, "<copy>") || !strstr(gPrompt, "\n\nYour final reply") || !gGoingOn || !gMerge || !strstr(gMerge, bundle) || !strstr(gMerge, "<copy>") ||
+        !strstr(gMerge, "MERGED"))
+        ToolDie(1, "the three prompts for sessions aren't in %s, section 7, where they are expected; nothing was started", SKILL);
 }
 
 // The first prompt of a request's session
@@ -226,8 +260,39 @@ static char *StartPrompt(const Request *r)
             text = with;
         }
     }
+    if (!r->work) {
+        DropParagraph(text, "Your copy: ");
+        DropParagraph(text, "If the request has separable steps");
+    }
+    char *landed = Text(InBundle(r, "parts.txt")), *end = strstr(text, "\n\nYour final reply");
+    if (*landed && end) {
+        char *with = strdup(nob_temp_sprintf("%.*s\n\n%s%s", (int)(end - text), text, gGoingOn, end));
+        free(text);
+        text = with;
+    }
+    free(landed);
+    Replace(&text, "<copy>", r->work ? r->work : r->packagePath);
+    Replace(&text, "<package>", r->packagePath);
     Replace(&text, "<requests folder>", gShownDir);
     Replace(&text, "<id>", r->id);
+    return text;
+}
+
+// The prompt of a merge session
+static char *MergePrompt(const Request *r)
+{
+    char *text = strdup(gMerge);
+    DropParagraph(text, "The developer has answered ");      // (its own words below: they name the file as it is here)
+    Replace(&text, "<copy>", r->work);
+    Replace(&text, "<package>", r->packagePath);
+    Replace(&text, "<requests folder>", gShownDir);
+    Replace(&text, "<id>", r->id);
+    if (r->mergeAnswer) {
+        char *with = strdup(nob_temp_sprintf("%s\n\nThe developer has answered a question about this merge. The question is in %s/%s/question-earlier.md, "
+                                             "the answer: \"%s\"", text, gShownDir, r->id, r->mergeAnswer));
+        free(text);
+        text = with;
+    }
     return text;
 }
 
@@ -256,6 +321,7 @@ static bool Queue(const char *a, const char *b, const char *c, const char *d)
 {
     int status;
     char *out = QueueText(&status, a, b, c, d);
+    gQueueStatus = status;
     for (char *line = out, *next; *line; line = next) {
         next = line + strcspn(line, "\n");
         if (*next) *next++ = 0;
@@ -263,6 +329,17 @@ static bool Queue(const char *a, const char *b, const char *c, const char *d)
     }
     free(out);
     return status == 0;
+}
+
+// `load`: how many requests work now, and how many should (docs/request-queue.md section 4b)
+static void Load(long *working, long *suggest, long *most)
+{
+    char *out = QueueText(NULL, "load", NULL, NULL, NULL);
+    const char *w = strstr(out, " working="), *s = strstr(out, " suggest="), *m = strstr(out, " most=");
+    *working = w ? strtol(w + 9, NULL, 10) : 0;
+    *suggest = s ? strtol(s + 9, NULL, 10) : 1;
+    *most = m ? strtol(m + 6, NULL, 10) : 1;
+    free(out);
 }
 
 // The value behind " <key>=" in a row of the listing. Heap string.
@@ -282,6 +359,7 @@ static bool SetState(const Request *r, const char *a, const char *state, const c
         bool ran = Queue(a, r->id, state, summary);
         char *now = FirstLine(InBundle(r, "state"));
         size_t n = strlen(state);
+        if (!ran && (gQueueStatus == 3 || gQueueStatus == 4)) i = 2;    // (it didn't land: an answer, not a fault)
         // (a request that is over stays as it ended, whoever ended it)
         ok = ran && ((strncmp(now, state, n) == 0 && now[n] == ' ') ||
                      (strcmp(a, "finish") == 0 && (strncmp(now, "done ", 5) == 0 || strncmp(now, "failed ", 7) == 0 || strncmp(now, "cancelled ", 10) == 0)));
@@ -311,6 +389,10 @@ static Request *AddRequest(const char *id, const char *row)
         r->slug = strdup(two ? two + 1 : id);
     }
     r->map = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "path"));
+    r->packagePath = AiJsonString(AiJsonMember(AiJsonMember(json, "map"), "package"));
+    if (!r->packagePath) r->packagePath = strdup(r->package);
+    r->mergeFolder = strdup(InBundle(r, "merge"));
+    r->ready = strdup("");
     r->model = strdup("");
     free(json);
     free(kind);
@@ -328,6 +410,16 @@ static char *BelowLines(const Request *r, const char *name, int skip)
     free(all);
     for (size_t n = strlen(text); n && strchr(" \t\r\n", text[n - 1]); ) text[--n] = 0;
     return text;
+}
+
+// Its work copy, as the listing names it
+static void TakeWork(Request *r, const char *row)
+{
+    free(r->work);
+    r->work = Field(row, "work");
+    if (*r->work && strcmp(r->work, "none") != 0) return;
+    free(r->work);
+    r->work = NULL;
 }
 
 static void Answer(Request *r, const char *text);
@@ -378,9 +470,23 @@ static void ReadQueue(void)
         char *id = strndup(line, (size_t)(state - line)), *word = Field(state, "state"), *cancel = Field(state, "cancel");
         char *answer = Field(state, "answer"), *decision = Field(state, "decision");
         Request *r = Find(id);
-        // only queued ones: what a runner before this one had claimed, `start` has settled
+        char *landing = Field(state, "landing");
+        // only queued ones: what a runner before this one had claimed, `start` has settled, but for the finished
+        // work that could not land
         if (!r && strcmp(word, "queued") == 0) r = AddRequest(id, state);
+        else if (!r && strcmp(word, "claimed") == 0 && strcmp(landing, "none") != 0 && *landing) {
+            r = AddRequest(id, state);
+            r->phase = strcmp(landing, "waiting") == 0 ? LAND : CONFLICT;
+            char *what = Field(state, "landing-for");
+            r->part = strcmp(what, "part") == 0;
+            free(what);
+            TakeWork(r, state);
+            SayOf(r, "its finished work goes into the map now (a runner before this one stopped)");
+        }
+        free(landing);
         if (r && r->phase != OVER) {
+            free(r->ready);
+            r->ready = Field(state, "ready");
             r->cancelled = r->cancelled || strcmp(cancel, "yes") == 0;
             free(r->model);
             r->model = Field(state, "agent-model");
@@ -435,11 +541,19 @@ static void Hold(const char *why, const char *notice)
     Say("Nothing new starts: %s", why);
 }
 
-// Ends it in this state and asks whether its package needs organizing
+static void Landed(Request *r, int status);
+
+// Ends it in this state (`done`: its change lands first, which may take a merge) and asks whether its package needs
+// organizing
 static void Finish(Request *r, const char *state, const char *summary)
 {
     bool first = r->phase != UNSETTLED;
     if (!SetState(r, "finish", state, summary)) {
+        if (strcmp(state, "done") == 0 && (gQueueStatus == 3 || gQueueStatus == 4)) {
+            r->part = false;
+            Landed(r, gQueueStatus);
+            return;
+        }
         if (first) SayOf(r, "has ended (%s), but the queue could not write that (the lines above). It stays open and its map package stays "
                             "taken; tried again every 30 seconds, or at once when you type `resume`.", state);
         r->phase = UNSETTLED;
@@ -451,6 +565,7 @@ static void Finish(Request *r, const char *state, const char *summary)
     if (!first) SayOf(r, "its end is written now");
     r->phase = OVER;
     AgentSessionFree(&r->session);
+    AgentSessionFree(&r->merge);
     AgentProcFree(&r->check);
     if (strcmp(state, "done") != 0) return;
     char *out = QueueText(NULL, "organize", r->id, NULL, NULL), *made = NULL;
@@ -479,7 +594,8 @@ static void Fail(Request *r, const char *why, const char *details)
     char *changed = QueueText(&status, "changed", r->id, NULL, NULL);
     if (status == 0) nob_sb_append_cstr(&sb, "\nNothing changed in the map package or the code since the request was claimed.\n");
     else {
-        nob_sb_append_cstr(&sb, "\nFiles changed since the request was claimed (check them; the edit may be half done):\n");
+        nob_sb_append_cstr(&sb, r->work ? "\nFiles changed in its work copy (the map does not have these changes; they are kept in unlanded.patch):\n"
+                                        : "\nFiles changed since the request was claimed (check them; the edit may be half done):\n");
         AppendFenced(&sb, changed, 100000);
     }
     if (*own) nob_sb_appendf(&sb, "\n## What the session had written\n\n%s\n", own);
@@ -506,8 +622,15 @@ NOB_PRINTF_FORMAT(2, 3) static void Note(Request *r, const char *fmt, ...)
     free(text);
 }
 
+static void LandPart(Request *r);
+
+// The checks are through: the change goes into the map
 static void Done(Request *r)
 {
+    if (r->part) {
+        LandPart(r);
+        return;
+    }
     if (r->notes.count) {
         Nob_String_Builder sb = {0};
         char *own = Text(InBundle(r, "result.md"));
@@ -515,6 +638,7 @@ static void Done(Request *r)
         nob_write_entire_file(InBundle(r, "result.md"), sb.items, sb.count);
         nob_sb_free(sb);
         free(own);
+        r->notes.count = 0;
     }
     Finish(r, "done", NULL);
 }
@@ -577,7 +701,7 @@ static void StartDump(Request *r, Phase phase, const char *name)
     AiArgs args = {0};
     AiArg(&args, nob_temp_sprintf("%s/build/linux/monolith", gToolRoot));
     AiArg(&args, "--map");
-    AiArg(&args, r->map);
+    AiArg(&args, r->work ? r->work : r->map);
     AiArg(&args, "--dump-scene");
     AiArg(&args, nob_temp_sprintf("%s/%s.txt", r->folder, name));
     Check(r, phase, &args, gToolRoot, nob_temp_sprintf("%s-log.txt", name));
@@ -588,10 +712,19 @@ static void Claim(Request *r)
 {
     if (!GuardReady()) return;
     if (!Queue("claim", r->id, NULL, NULL)) {
+        char *state = FirstLine(InBundle(r, "state"));
+        bool later = gQueueStatus == 2 && strncmp(state, "queued ", 7) == 0;    // (the listing was older than the queue)
+        free(state);
+        if (later) return;
         SayOf(r, "could not be claimed; left alone");
         r->phase = OVER;
         return;
     }
+    char *claim = Text(InBundle(r, "claim.txt")), *work = strstr(claim, "\nwork ");
+    free(r->work);
+    r->work = work ? strndup(work + 6, strcspn(work + 6, "\n")) : NULL;
+    free(claim);
+    r->part = false;
     r->prompt = StartPrompt(r);
     ToolMkdirP(r->folder);
     if (r->map) StartDump(r, BEFORE, "scene-before");
@@ -744,7 +877,7 @@ static void CheckEnded(Request *r, bool late)
 
 // #region A session has ended
 
-typedef enum { REPLY_OTHER, REPLY_DONE, REPLY_FAILED, REPLY_QUESTION, REPLY_CODE } Reply;
+typedef enum { REPLY_OTHER, REPLY_DONE, REPLY_FAILED, REPLY_QUESTION, REPLY_CODE, REPLY_PART, REPLY_MERGED } Reply;
 
 // The one-line reply (the skill's section 7). Models like to write more: the last line counts, then the
 // first; marks such as ** around it don't matter.
@@ -752,6 +885,7 @@ static Reply ReadReply(const char *text)
 {
     static const struct { const char *word; Reply reply; } WORDS[] = {
         { "DONE", REPLY_DONE }, { "FAILED", REPLY_FAILED }, { "QUESTION", REPLY_QUESTION }, { "NEEDS-CODE", REPLY_CODE },
+        { "PART", REPLY_PART }, { "MERGED", REPLY_MERGED },
     };
     const char *SKIP = " \t\r*`_>\"'";
     const char *first = text ? text + strspn(text, "\n \t\r") : "", *last = first;
@@ -830,6 +964,146 @@ static void ProgramFailed(Request *r, AiErrorKind kind, const char *message, con
     free(clean);
 }
 
+// #region Landing: the change goes into the map (docs/request-queue.md section 4b)
+
+static int LinesIn(const Request *r, const char *name)
+{
+    char *text = Text(InBundle(r, name));
+    int n = 0;
+    for (char *p = text; *p; p += strcspn(p, "\n"), p += *p == '\n') n += p[strspn(p, " \t\r")] != '\n' && p[strspn(p, " \t\r")];
+    free(text);
+    return n;
+}
+
+// The part's line in parts.md. Models forget files: without a new line there the reply itself becomes one.
+static void NotePart(const Request *r, const char *reply)
+{
+    if (LinesIn(r, "parts.md") > LinesIn(r, "parts.txt")) return;
+    const char *what = NULL;
+    for (const char *p = strstr(reply, "PART"); p; p = strstr(p + 1, "PART")) what = p + 4;
+    what = what ? what + strspn(what, " \t\r:*`_") : "";
+    size_t n = strcspn(what, "\r\n");
+    char *old = Text(InBundle(r, "parts.md"));
+    size_t end = strlen(old);
+    const char *text = nob_temp_sprintf("%s%s%.*s\n", old, end && old[end - 1] != '\n' ? "\n" : "", n ? (int)n : 27, n ? what : "(the session said no more)");
+    nob_write_entire_file(InBundle(r, "parts.md"), text, strlen(text));
+    free(old);
+}
+
+// What `land` or `finish done` answered when the request isn't over by it
+static void Landed(Request *r, int status)
+{
+    r->landTried = AgentClock();
+    if (status == 3) {
+        r->phase = CONFLICT;
+        SayOf(r, "doesn't merge with what landed meanwhile; a merge session is next");
+    } else {
+        r->phase = LAND;
+        if (status == 4 && !r->landWaitSaid) SayOf(r, "waits: another request's merge holds the map");
+        r->landWaitSaid = true;
+    }
+}
+
+// `land <id>`: a finished part into the map, then the session goes on
+static void LandPart(Request *r)
+{
+    int status;
+    char *out = QueueText(&status, "land", r->id, NULL, NULL);
+    if (status != 4)
+        for (char *line = out, *next; *line; line = next) {
+            next = line + strcspn(line, "\n");
+            if (*next) *next++ = 0;
+            Say("  %s", line);
+        }
+    free(out);
+    if (status == 0 || status == 2) {
+        r->landWaitSaid = false;
+        r->fixed = false;
+        r->part = false;
+        Next(r, READY, strdup(status == 0 ? "That part is in the map now. Your work copy holds the map as it is with it, and with what other requests changed "
+                                            "meanwhile: line numbers and your notes about the files may be out of date, so read again what you edit. Go on with "
+                                            "the next part. Your final reply is one line, as before.\n"
+                                          : "That part could not go into the map on its own. Go on with the request; everything goes in at its end. Your final "
+                                            "reply is one line, as before (no PART any more).\n"));
+        // the dump the last check compares with: the map as it is now, with the others' changes
+        if (r->map) StartDump(r, BEFORE, "scene-before");
+    } else {
+        Landed(r, status);
+    }
+}
+
+// Runs the landing's command (again)
+static void LandNow(Request *r)
+{
+    if (r->part) LandPart(r);
+    else Finish(r, "done", NULL);
+}
+
+// Starts a merge session for a landing that git couldn't do; after two that failed the request fails
+static void StartMerge(Request *r)
+{
+    if (!GuardReady()) return;
+    if (Exists(InBundle(r, "question.md"), false)) rename(InBundle(r, "question.md"), InBundle(r, "question-earlier.md"));
+    int status;
+    char *out = QueueText(&status, "merge", r->id, NULL, NULL);
+    if (status == 5) {
+        Finish(r, "failed", "two merges with the other requests' changes failed");
+    } else if (status != 0) {
+        Say("  %s", out);
+        r->phase = LAND;        // (its command says anew how it stands)
+        r->landTried = AgentClock();
+    } else {
+        out[strcspn(out, "\n")] = 0;
+        free(r->mergeModel);
+        r->mergeModel = Field(out, "agent-model");
+        AgentSessionFree(&r->merge);
+        AgentSession *s = &r->merge;
+        s->program = gProgram;
+        s->path = gProgramPath;
+        s->folder = r->mergeFolder;
+        s->dir = gToolRoot;
+        s->model = r->mergeModel;
+        char *prompt = MergePrompt(r);
+        free(r->stopped);
+        r->stopped = NULL;
+        if (AgentStart(s, prompt)) {
+            r->phase = MERGING;
+            r->noticeSaid = false;
+            SayOf(r, "merge session started%s%s", *r->mergeModel ? " on " : "", r->mergeModel);
+        } else {
+            SayOf(r, "%s could not be started for the merge", gProgram->title);
+        }
+        free(prompt);
+    }
+    free(out);
+}
+
+static void AskDeveloper(Request *r);
+
+static void MergeEnded(Request *r)
+{
+    AiReport *said = &r->merge.report;
+    Reply reply = ReadReply(said->reply);
+    if (r->cancelled) {
+        Finish(r, "cancelled", "Cancelled by the developer while running");
+    } else if (!r->merge.fault && !r->stopped && !said->error && reply == REPLY_MERGED) {
+        LandNow(r);
+    } else if (!r->merge.fault && !r->stopped && !said->error && reply == REPLY_QUESTION && Exists(InBundle(r, "question.md"), true)) {
+        r->mergeAsked = true;
+        AskDeveloper(r);
+    } else {
+        char *why = Clean(r->merge.fault ? r->merge.fault : r->stopped ? r->stopped : said->error ? said->error : said->reply ? said->reply : "no reply", 200);
+        SayOf(r, "the merge session failed: %s", why);
+        r->phase = CONFLICT;
+        // (what would fail the next one the same way is the developer's to see to first)
+        if (said->error && said->errorKind != AI_ERROR_OTHER && said->errorKind != AI_ERROR_NONE)
+            Hold(nob_temp_sprintf("%s: %s. See to it, then type `resume` here.", gProgram->title, why), "Requests wait: the AI program reported an error");
+        free(why);
+    }
+}
+
+// #endregion
+
 static void SessionEnded(Request *r)
 {
     AgentSession *s = &r->session;
@@ -861,7 +1135,16 @@ static void SessionEnded(Request *r)
             AskDeveloper(r);
         } else if (reply == REPLY_CODE && !r->code && !r->organize && !r->denied) {
             AskApproval(r, said->reply);
+        } else if (reply == REPLY_PART && r->work && !r->code && !r->organize && s->session) {
+            r->part = true;
+            NotePart(r, said->reply);
+            StartChecks(r);
+        } else if (result && reply == REPLY_FAILED) {
+            // it gave up and says so in result.md: nothing half-done goes into the map
+            r->part = false;
+            Finish(r, "failed", NULL);
         } else if (result) {
+            r->part = false;
             StartChecks(r);
         } else {
             char *clean = Clean(said->reply ? said->reply : "", 1000);
@@ -878,20 +1161,22 @@ static void PollRequests(void)
 {
     for (size_t i = 0; i < gRequests.count; i++) {
         Request *r = gRequests.items[i];
-        if (r->phase == RUNNING) {
-            bool ended = AgentPoll(&r->session);
-            double now = AgentClock(), ran = now - r->session.proc.started, quiet = now - r->session.active;
-            if (r->session.notice && !r->noticeSaid) {
+        if (r->phase == RUNNING || r->phase == MERGING) {
+            AgentSession *s = r->phase == MERGING ? &r->merge : &r->session;
+            bool ended = AgentPoll(s);
+            double now = AgentClock(), ran = now - s->proc.started, quiet = now - s->active;
+            if (s->notice && !r->noticeSaid) {
                 r->noticeSaid = true;
-                SayOf(r, "%s says: %s", gProgram->title, r->session.notice);
+                SayOf(r, "%s says: %s", gProgram->title, s->notice);
             }
-            if (ended) SessionEnded(r);
-            else if (r->cancelled) AgentProcStop(&r->session.proc);
+            if (ended && r->phase == MERGING) MergeEnded(r);
+            else if (ended) SessionEnded(r);
+            else if (r->cancelled) AgentProcStop(&s->proc);
             else if (!r->stopped && ran > gMinutes * 60)
                 r->stopped = strdup(nob_temp_sprintf("stopped after the time limit of %g minutes (MONOLITH_AI_TIMEOUT)", gMinutes));
             else if (!r->stopped && quiet > gIdleMinutes * 60)
                 r->stopped = strdup(nob_temp_sprintf("stopped after %g minutes without a sign of life (MONOLITH_AI_IDLE)", gIdleMinutes));
-            if (!ended && r->stopped) AgentProcStop(&r->session.proc);
+            if (!ended && r->stopped) AgentProcStop(&s->proc);
         } else if (r->phase == BEFORE || (r->phase >= BUILD && r->phase <= ZFIGHT)) {
             bool ended = AgentProcEnded(&r->check), late = AgentClock() - r->check.started > CHECK_MINUTES * 60;
             if (!ended && (late || r->cancelled)) AgentProcStop(&r->check);
@@ -903,6 +1188,10 @@ static void PollRequests(void)
             Finish(r, "cancelled", "Cancelled by the developer before it started");
         } else if (r->cancelled && r->phase != OVER) {
             Finish(r, "cancelled", "Cancelled by the developer while running");
+        } else if (r->phase == LAND && AgentClock() - r->landTried > 1) {
+            LandNow(r);
+        } else if (r->phase == CONFLICT && !gHeld) {
+            StartMerge(r);
         }
     }
 }
@@ -918,19 +1207,24 @@ static void Schedule(void)
 {
     if (gHeld) return;
     long working = 0, claimed = 0, approved = 0;    // (approved: code requests that wait until they run alone)
-    bool code = false;
+    bool code = false, ready = false, queued = false;
     for (size_t i = 0; i < gRequests.count; i++) {
         const Request *r = gRequests.items[i];
         working += Working(r);
         claimed += Claimed(r);
         approved += r->phase == NEEDS_CODE;
         code = code || (Claimed(r) && (r->code || r->phase == NEEDS_CODE));
+        ready = ready || r->phase == READY;
+        queued = queued || (r->phase == QUEUED && !r->cancelled && strcmp(r->ready, "yes") == 0);
     }
+    if (gPaused || gLeaving || code) queued = false;
+    long taken = 0, suggest = 0, most;
+    if (ready || queued) Load(&taken, &suggest, &most);
 
     // a claimed request goes on before a new one starts: an answer, a try to fix, the approved code change
     for (size_t i = 0; i < gRequests.count; i++) {
         Request *r = gRequests.items[i];
-        if (r->phase == READY && working < gParallel) {
+        if (r->phase == READY && working < suggest) {
             if (!Run(r)) return;
             working += r->phase == RUNNING;
         } else if (r->phase == NEEDS_CODE && claimed == approved) {
@@ -947,21 +1241,19 @@ static void Schedule(void)
         }
     }
 
-    // new ones, oldest first; nothing while a code request runs or waits
-    if (gPaused || gLeaving || code) return;
-    for (size_t i = 0; i < gRequests.count && working < gParallel; i++) {
-        Request *r = gRequests.items[i];
-        if (r->phase != QUEUED || r->cancelled) continue;
-        // one at a time per package, in their order
-        bool busy = false;
-        for (size_t k = 0; k < gRequests.count && !busy; k++) {
-            const Request *other = gRequests.items[k];
-            busy = other != r && strcmp(other->package, r->package) == 0 && (Claimed(other) || (k < i && other->phase == QUEUED));
+    // new ones, oldest first, one at a time: the listing's ready= holds the rules (its package, its order, code), and
+    // it is read again after each claim. (taken: the queue's count of requests at work; it has the resumed ones)
+    while (queued && taken < suggest) {
+        Request *next = NULL;
+        for (size_t i = 0; i < gRequests.count && !next; i++) {
+            Request *r = gRequests.items[i];
+            if (r->phase == QUEUED && !r->cancelled && strcmp(r->ready, "yes") == 0) next = r;
         }
-        if (busy) continue;
-        Claim(r);
-        if (gHeld) return;
-        working += Working(r);
+        if (!next) return;
+        Claim(next);
+        if (gHeld || next->phase == QUEUED) return;
+        ReadQueue();
+        Load(&taken, &suggest, &most);
     }
 }
 
@@ -973,7 +1265,8 @@ static void Status(void)
 {
     static const char *const WORDS[] = {
         "queued", "starting", "running", "waits for your answer", "waits for your approval (code change)", "waits for a free place", "waits until it runs alone (code)",
-        "checking: build", "checking: the map loads", "checking: flickering surfaces", "ended, but the queue could not write it", "over",
+        "checking: build", "checking: the map loads", "checking: flickering surfaces", "waits for its place in the map",
+        "waits for a merge session", "merging with the other requests' changes", "ended, but the queue could not write it", "over",
     };
     _Static_assert(sizeof WORDS / sizeof *WORDS == OVER + 1, "a word for every phase");
     int open = 0;
@@ -1001,6 +1294,14 @@ static Request *TakeNumber(const char **p)
 static void Answer(Request *r, const char *text)
 {
     if (!SetState(r, "set", "claimed", NULL)) SayOf(r, "is answered, but the queue could not write that (the lines above); it still says question");
+    if (r->mergeAsked) {
+        // the merge starts over, from the map as it is now; its session gets the answer
+        r->mergeAsked = false;
+        free(r->mergeAnswer);
+        r->mergeAnswer = strdup(text);
+        r->phase = LAND;
+        return;
+    }
     Next(r, READY, strdup(nob_temp_sprintf("The developer answered: \"%s\"\n\nGo on with the request. If the answer is to skip it, write result.md "
                                            "with a first line that starts with \"Not done:\", and stop. Your final reply is one line, as before.\n", text)));
 }
@@ -1139,6 +1440,7 @@ static void MarkUnchecked(void)
         if (*next) *next++ = 0;
         char *state = line[0] != ' ' ? strstr(line, " state=") : NULL;
         if (!state || strncmp(state, " state=queued", 13) == 0 || !strstr(state, " result=yes")) continue;
+        if (!strstr(state, " landing=none ")) continue;     // (on its way into the map: it was checked)
         const char *path = nob_temp_sprintf("%s/%.*s/result.md", gDir, (int)(state - line), line);
         FILE *f = fopen(path, "ab");
         if (!f) continue;
@@ -1178,11 +1480,11 @@ int main(int argc, char **argv)
     TakeLock();
     gMinutes = Setting("MONOLITH_AI_TIMEOUT", 60);
     gIdleMinutes = Setting("MONOLITH_AI_IDLE", 10);
-    gParallel = (long)Setting("MONOLITH_AI_PARALLEL", 3);
-    if (gParallel < 1) gParallel = 1;
+    long working, suggest, most;
+    Load(&working, &suggest, &most);
 
     Say("Request runner: %s (%s), up to %ld at once. Type `status`, `pause`, `resume`, `stop` or `cancel <n>`.", gProgram->title,
-        gProgramPath, gParallel);
+        gProgramPath, most);
     MarkUnchecked();
     Queue("start", NULL, NULL, NULL);
 
@@ -1203,7 +1505,7 @@ int main(int argc, char **argv)
             size_t left = 0;
             for (size_t i = 0; i < gRequests.count; i++) {
                 const Request *r = gRequests.items[i];
-                bool waits = r->phase == ASKED || r->phase == APPROVAL || r->phase == READY || r->phase == NEEDS_CODE;
+                bool waits = r->phase == LAND || r->phase == CONFLICT || r->phase == MERGING || r->phase == ASKED || r->phase == APPROVAL || r->phase == READY || r->phase == NEEDS_CODE;
                 open = open || Working(r) || (waits && !gHeld);
                 left += Claimed(r);
             }

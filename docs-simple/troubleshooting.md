@@ -50,7 +50,7 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **No terminal opens.** The editor uses `MONOLITH_TERMINAL`, else `TERMINAL`, else the first of alacritty, kitty, foot, wezterm, xterm. Set one of them. kitty with `--single-instance` and wezterm's mux hand their window to a daemon and exit at once: the editor can close those windows only on i3 and sway.
 
-**A request stays `queued`.** Requests on the same map run one at a time, and a request that needs code changes runs alone; at most three run at once. A request whose map has an earlier request asking a question (`[?]` in the HUD), or waiting for your yes to a code change (`[code?]`), waits until you answer in the coordinator terminal. If that terminal was closed, the next submit opens a new one, which picks up the queue. `requests/.coordinator/log` shows what the coordinator did.
+**A request stays `queued`.** The coordinator starts as many as the GPU has memory for, up to 6 (`MONOLITH_AI_PARALLEL`). A request that needs code changes runs alone, one marked `@after` waits for the older ones on its map, and an organize request runs alone on its map. `build/tools/request-queue list` says what each one waits for (`ready=…`). If that terminal was closed, the next submit opens a new one, which picks up the queue. `requests/.coordinator/log` shows what the coordinator did.
 
 **Requests with another AI program wait or fail** (`MONOLITH_AI`; [setup](ai-programs.md)). The coordinator's terminal says why:
 - *Codex doesn't run the guard:* run `codex` in the repository, trust the project, type `/hooks`, trust monolith's hooks, then type `resume` in the terminal.
@@ -64,7 +64,11 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **`map history: … commit=failed: no git identity`.** The request finished but nothing was committed (its `map.patch` is still written). Set `user.name` and `user.email`; the next request commits the leftover change first.
 
-**A request finished as `failed` with "Interrupted".** The coordinator stopped while the request was changing files. Its `result.md` lists them: check them, then send the request again if needed.
+**A request shows `merging`.** Its work is done, but another request changed the same place meanwhile. A merge agent puts the two together; the map changes when it is through.
+
+**A failed or cancelled request's change isn't in the map.** That is meant: only finished work goes in. The change is in the request's folder as `unlanded.patch`.
+
+**A request finished as `failed` with "Interrupted".** Only on a map without a git repository of its own: the coordinator stopped while the request was changing files. Its `result.md` lists them: check them, then send the request again if needed.
 
 **The queue stopped: usage limit.** The coordinator terminal shows `You've hit your session limit · resets …` and nothing runs until then. To carry on with a second account, set `MONOLITH_CLAUDE_FALLBACK` before starting the editor (fish: `set -gx MONOLITH_CLAUDE_FALLBACK "CLAUDE_CONFIG_DIR=$HOME/.claude-personal"`). Start that account once by hand in the repo root (`CLAUDE_CONFIG_DIR=~/.claude-personal claude`): log in, accept "trust this folder?", quit. After that the editor restarts the coordinator on it when the limit comes. If the HUD still says `running` while the terminal shows the limit, type `! build/tools/request-queue switch` in the coordinator terminal.
 

@@ -1,13 +1,13 @@
 # `tools/request-runner.c`: the request queue without a coordinator session
 
-`build/tools/request-runner <requests folder>` runs the request queue for every AI program but Claude Code ([ai-programs.md](../ai-programs.md)). It sits in the coordinator's terminal, under the same lock, and does what the coordinator session does for Claude: it applies the scheduling rules of the `coordinator` skill (§4), starts one session of the AI program per request, shows questions and code changes that wait for approval, and changes state only through [`request-queue`](request-queue.md). Because the rules are fixed, no model is needed for them. Built by `./build.sh --tools request-runner`.
+`build/tools/request-runner <requests folder>` runs the request queue for every AI program but Claude Code ([ai-programs.md](../ai-programs.md)). It sits in the coordinator's terminal, under the same lock, and does what the coordinator session does for Claude: it starts the oldest request with `ready=yes` while `request-queue load` says `working` < `suggest` ([request-queue.md §4b](../request-queue.md#4b-requests-on-one-map-in-parallel-work-copies-and-landing)), one session of the AI program per request, several on one map package at the same time, shows questions and code changes that wait for approval, and changes state only through [`request-queue`](request-queue.md). Because the rules are fixed, no model is needed for them. Built by `./build.sh --tools request-runner`.
 
 ## What it needs
 
 | Needed | When it is missing |
 |---|---|
 | `MONOLITH_AI` names a program other than `claude`, and the program is found | exit 1, the message naming the file or every name and folder tried |
-| The two prompts for sessions, and the sentence that replaces "Do not change code" for a code request, in `.claude/skills/coordinator/SKILL.md` §7 (the only copy) | exit 1, nothing started |
+| The three prompts for sessions (a request: the section's first `text` block; an organize request and a merge: the block after the line that starts with `**The organize prompt**` / `**The merge prompt**`), the paragraph after `**The going on paragraph**`, and the sentence that replaces "Do not change code" for a code request, in `.claude/skills/coordinator/SKILL.md` §7 (the only copy) | exit 1, nothing started |
 | `gio` (sessions delete only with `gio trash`) | exit 1 |
 | The coordinator lock: held by the editor's wrapper, whose pid is in `.coordinator/pid` and which is this program's parent; started by hand, the runner takes the lock itself | exit 1 when another coordinator has it |
 
@@ -35,13 +35,15 @@ A bare `yes` approves nothing: an approval always names its request. Text from q
 
 ## One request
 
-1. **Claim** (`request-queue claim`), then a `--dump-scene` of its map as it is (`session/scene-before.txt`).
-2. **Session** ([agentproc.md](agentproc.md)), in the repo root, with the prompt of the skill's §7 on stdin, on the listing's `agent-model=`.
+1. **Claim** (`request-queue claim`), which makes the request's work copy, then a `--dump-scene` of the copy as it is (`session/scene-before.txt`). The checks below look at the copy too. A package without a copy is edited in place, one request at a time.
+2. **Session** ([agentproc.md](agentproc.md)), in the repo root, with the prompt of the skill's §7 on stdin (`<copy>` and `<package>` filled in; without a copy the paragraphs that start with `Your copy: ` and `If the request has separable steps` are left out; with landed parts the going on paragraph comes before `Your final reply`), on the listing's `agent-model=`.
 3. **The reply**: the last line counts, else the first; `**` and similar marks don't matter.
 
 | Reply | What happens |
 |---|---|
-| `DONE`, `FAILED`, or anything outside the rules | by `result.md`: there, the checks below and then `done`; missing, `failed` |
+| `FAILED` | `failed`: nothing (more) goes into the map; its `result.md` stays |
+| `DONE`, or anything outside the rules | by `result.md`: there, the checks below and then `done`; missing, `failed` |
+| `PART` (from a request with a copy that isn't an organize or code request) | the checks, then `request-queue land`: the part goes into the map, and the session is resumed in its copy, which then holds the map as it is now. Its line in `parts.md` is written from the reply when the session forgot it |
 | `QUESTION` (with a `question.md`) | state `question`, line 1 on the terminal; the answer goes to the resumed session through stdin |
 | `NEEDS-CODE` | state `approval`, line 1 of `needs-code.md` on the terminal (without the file, the reply becomes it); newer requests go on ([request-queue.md §5b](../request-queue.md#5b-code-changes-need-the-developers-approval)). `approve`: `claimed`, nothing new starts, resumed with code allowed once no other request is open (other approved ones that wait don't count; the oldest goes first). `deny`: resumed at once, told to change no code; its result is checked as any map request's, without a build. `NEEDS-CODE` again after that: by `result.md`, else `failed` |
 | the program ends with an error | `failed`, with the program's own message on line 1 (the error it reported, else the last line of its stderr) |
@@ -55,9 +57,11 @@ A bare `yes` approves nothing: an approval always names its request. Text from q
 | code, by an approved request (it runs alone) | `./build.sh` ends without an error and without `warning:`. The changed sources under `src/`, `runtime/` and `submodules/r3d/` get a new time first, so they are compiled again: the session has usually built them already, and the compiler warns only about what it compiles |
 | the map, or the code | the map loads (`--dump-scene`), then `check_zfight.py <after> --before <before>` finds no new pair |
 
-A fault: the session is resumed **once** with the check's output. A second one: `failed`, the output in `result.md`, the change stays (a map change is committed as for every failed request; a code change is taken back with `git apply -R` and the bundle's `code.patch`). A check that can't run (`check_zfight.py` exit 2, no `python3`, no dump from before) is noted in `result.md` and doesn't fail the request. A check that takes longer than 10 minutes counts as one that can't run, except the build, where it is a fault. Code that changed under a request that does *not* run alone is the developer's own work: only noted, since a build there would disturb the other requests.
+A fault: the session is resumed **once** with the check's output. A second one: `failed`, the output in `result.md`; the map never gets the change (it is in `unlanded.patch`; without a copy it stays in the package), and a code change is taken back with `git apply -R` and the bundle's `code.patch`. A check that can't run (`check_zfight.py` exit 2, no `python3`, no dump from before) is noted in `result.md` and doesn't fail the request. A check that takes longer than 10 minutes counts as one that can't run, except the build, where it is a fault. Code that changed under a request that does *not* run alone is the developer's own work: only noted, since a build there would disturb the other requests.
 
-5. `finish done`, then `request-queue organize <id>`, as the coordinator does.
+5. `finish done`, which lands the change, then `request-queue organize <id>`, as the coordinator does.
+
+**When it doesn't land.** Exit 4 (another request's merge holds the map): the same command again every second. Exit 3 (a conflict, or the merged map doesn't load): `request-queue merge <id>` and a **merge session**, a fresh one on the heavy model with the skill's third prompt, its files in the bundle's `merge/`. It doesn't count towards the requests at once. `MERGED`: the same command again. `QUESTION`: asked like any question, while other requests land; after the answer the landing starts over, and the next merge session's prompt holds the answer. Anything else is a failed merge; after two the request is `failed` and its change is in `unlanded.patch`.
 
 **A session is stopped at once** and its request fails when
 
@@ -76,7 +80,7 @@ Every change of state is checked on disk and tried twice. If the end of a reques
 
 ## When the runner ends
 
-However it ends, its sessions and everything they started are killed ([agentproc.md](agentproc.md)). The next runner's `request-queue start` recovers the claimed requests ([request-queue.md §4](../request-queue.md#4-recovery)). One that already had a `result.md` becomes `done`, with a line saying that it was not checked.
+However it ends, its sessions and everything they started are killed ([agentproc.md](agentproc.md)). The next runner's `request-queue start` recovers the claimed requests ([request-queue.md §4](../request-queue.md#4-recovery)). One that already had a `result.md` is landed and becomes `done`, with a line saying that it was not checked; when that takes a merge, the new runner starts it. One that was still at work runs again from a fresh copy; parts that had landed stay.
 
 ## Environment
 
@@ -84,7 +88,7 @@ However it ends, its sessions and everything they started are killed ([agentproc
 |---|---|
 | `MONOLITH_AI` | the AI program (`opencode`, `codex`) |
 | `MONOLITH_AI_PROGRAM` | another file for it (tests: [stub-agent.md](stub-agent.md)) |
-| `MONOLITH_AI_PARALLEL` | sessions at once (default 3) |
+| `MONOLITH_AI_PARALLEL` | the most requests that work at once (`request-queue`'s, default 6); how many of them start is `load`'s `suggest` |
 | `MONOLITH_AI_TIMEOUT` | minutes one turn may take (default 60; fractions allowed) |
 | `MONOLITH_AI_IDLE` | minutes without a sign of life, shell commands not counted (default 10) |
 | `MONOLITH_NOTIFY` | the program for desktop notes (default `notify-send`; empty: none) |
@@ -94,6 +98,6 @@ It sets `AI_AGENT=1` for everything it starts, so monolith refuses to open a win
 
 ## Files
 
-In the bundle, besides the queue's own: `session/` with each turn's files ([agentproc.md](agentproc.md)), `scene-before.txt`, `scene-after.txt`, `build-log.txt`, `zfight-log.txt`, and the dumps' `-log.txt`. In `.coordinator/`: `codex-hooks.jsonl`, Codex's last answer.
+In the bundle, besides the queue's own: `merge/` with the merge sessions' files, `session/` with each turn's files ([agentproc.md](agentproc.md)), `scene-before.txt`, `scene-after.txt`, `build-log.txt`, `zfight-log.txt`, and the dumps' `-log.txt`. In `.coordinator/`: `codex-hooks.jsonl`, Codex's last answer.
 
-Tested by [`test-coordinator`](test-coordinator.md), section 12.
+Tested by [`test-coordinator`](test-coordinator.md), sections 12 and 14.6.

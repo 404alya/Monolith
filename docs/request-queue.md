@@ -11,10 +11,11 @@ Every request goes through a queue on disk, worked through by one long-lived Cla
 | Editor (submit) | `src/launcher.c` | writes the bundle, then `state` = `queued` as its last file; starts the coordinator terminal if none holds the lock; shows the queue in the HUD |
 | Classifier | `src/classifier.c`, `tools/classifier-prompt.md` | one `claude -p` per request without an override (Fable, Opus as fallback): picks the tier before the bundle is queued (§5, Models) |
 | Coordinator lock wrapper | `src/launcher.c` (an `/bin/sh -c` script) | holds `requests/.coordinator/lock` while the coordinator's `claude` runs |
-| Queue tool | `build/tools/request-queue` | every state change the coordinator makes (claim, finish, requeue, recover), the watcher (`wait`), the queue listing (`list`) |
+| Queue tool | `build/tools/request-queue` | every state change the coordinator makes (claim, finish, requeue, recover), the copies and landing (§4b), which request may start (§5), the watcher (`wait`), the queue listing (`list`) |
 | Chat session | the developer's own session, `/map-chat` (`.claude/skills/map-chat/SKILL.md`) | talks a map through with the developer, submits requests with `monolith --submit-file`, follows them with `request-queue watch`, reports the results; passes on answers, yes / no to code changes, cancels and pauses through `request-queue` (§5c). Never edits a map or code |
 | Coordinator | `claude` started by the editor with `.claude/skills/coordinator/SKILL.md` | schedules, starts subagents, relays questions, finishes bundles. Reads only the queue listing (built from `request.json` metadata), line 1 of a `question.md` or `needs-code.md` and the subagents' one-line replies; never `request.md`, the images or the maps, never edits anything |
-| Subagent | Agent tool inside the coordinator | does one request under `.claude/skills/map-request/SKILL.md`, returns a one-line status |
+| Subagent | Agent tool inside the coordinator | does one request under `.claude/skills/map-request/SKILL.md`, in its own copy of the package (§4b), returns a one-line status |
+| Merge agent | Agent tool inside the coordinator | merges a finished request with what landed meanwhile when git can't, under `.claude/skills/merge-requests/SKILL.md` (§4b) |
 | Test doubles | `build/tools/stub-terminal` (`MONOLITH_STUB_RUN`), `build/tools/stub-coordinator`, `build/tools/stub-classifier`, `build/tools/test-coordinator` | the same scheduling rules in C, no Claude session |
 
 ## 2. Files on disk
@@ -24,11 +25,11 @@ Every request goes through a queue on disk, worked through by one long-lived Cla
 | State | Written by | Meaning |
 |---|---|---|
 | `queued` | game | the bundle is complete and waits for the coordinator. **A bundle without `state` is never picked up** (per-request mode, a bundle still being written) |
-| `claimed` | `build/tools/request-queue claim` | a subagent has it. `claim.txt` next to it holds the fingerprint taken at the claim (§4) |
+| `claimed` | `build/tools/request-queue claim` | a subagent has it, or its change is on the way into the map (`landing.txt`, §4b). `claim.txt` next to it holds the fingerprint taken at the claim (§4) |
 | `question` | `build/tools/request-queue set <id> question` | the subagent asked something (`question.md`, line 1 = the question); the coordinator asks the developer in its terminal. Back to `claimed` when answered |
 | `approval` | `build/tools/request-queue set <id> approval` | the subagent found out that the request needs a code change (`needs-code.md`, line 1 = what and why) and changed no code; the developer approves or denies it (§5b). Back to `claimed` by `approve <id>` / `deny <id>` only |
-| `done` | `build/tools/request-queue finish <id> done` | the subagent finished; `result.md` exists (required) |
-| `failed` | `finish <id> failed` / `recover` | not done; `result.md` says why (written by the tool when the subagent left none) |
+| `done` | `build/tools/request-queue finish <id> done` | the subagent finished, `result.md` exists (required) and the change is in the real package |
+| `failed` | `finish <id> failed` / `recover` | not done; `result.md` says why (written by the tool when the subagent left none). With a copy nothing (more) of it is in the package (§4b) |
 | `cancelled` | `finish <id> cancelled`; the editor, only when no coordinator holds the lock | the developer cancelled it; `result.md` says whether anything had changed |
 
 Transitions: `queued → claimed → (question ↔ claimed, approval ↔ claimed) → done | failed | cancelled`, and `claimed` / `question` / `approval` `→ queued` (requeue after a restart). After `queued` **only the coordinator writes `state`**: the editor asks for a cancel by creating **`requests/<id>/cancel`** (one line, the time), so editor and coordinator never race on the same file. The single exception: when no coordinator holds the lock, the editor turns a `queued` bundle with a cancel straight into `cancelled` (+ `result.md`) itself, since nobody else can.
@@ -52,16 +53,18 @@ The editor can't type into a running session, so the handoff is the file system:
 
 ## 4. Recovery
 
+A request with its own copy recovers as §4b's table says: the real package is untouched, so it runs again. The fingerprint rules below decide for a request that works in the real package (no copy) and for the code state.
+
 - A dead coordinator releases the lock; the next submit starts a new one.
 - On startup the coordinator runs `build/tools/request-queue start`: empties `seen`, **recovers**, prints the queue. Only one coordinator can hold the lock, so every `claimed` / `question` / `approval` bundle belongs to a dead one. One that already has a `result.md` is finished as `done`.
 - **Fingerprint** (`claim.txt`, taken at the claim): `sha1sum` of every file in the request's map package, and one hash of the repo's code state (`git status --porcelain`, `git diff HEAD` and the sha1 of untracked files, outside `maps/` and `requests/`).
   - Nothing changed since the claim: back to `queued` (it runs again from the start).
   - Something changed: `failed`, with `result.md` = `Interrupted: the coordinator stopped mid-run; files changed, check them` plus the list of changed files. When the newest session line of `limit` (not `error=classifier`) is newer than the claim, the first line is `Interrupted: the account's usage limit was reached; restarted on <label>; files changed, check them` instead (`<label>` from the new coordinator's `MONOLITH_ACCOUNT`). It is **reported, not re-run**: a half-applied edit run a second time would apply twice. The coordinator also tells the developer in its terminal.
-- Attribution is sound because of the scheduling rules: while a request is claimed nobody else may change its package, and the code hash only changes under a code request, which runs alone.
+- Attribution is sound: a request with a copy is compared with that copy, a package without copies has one open request at a time, and the code hash only changes under a code request, which runs alone.
 
 ## 4a. The map's history: one commit and one patch per request
 
-Every map package is a git repository of its own (`monolith --new-map` makes it one; `docs/map-format.md` §1), and every finished request that changed its package is **one commit there**, made by `build/tools/request-queue` when it finishes the bundle. Its bundle gets **`map.patch`**, that change as a file (`git format-patch --binary`, paths relative to the package), and a code request also **`code.patch`**. Subagents and the coordinator never commit; the queue commits only in the map package's own repository, never in the main repo. Per-request mode (`MONOLITH_LAUNCH=per-request`) has no claim and so no commits or patches.
+Every map package is a git repository of its own (`monolith --new-map` makes it one; `docs/map-format.md` §1), and every request that landed is **one commit there** (one per part, §4b), made by `build/tools/request-queue`. Where this section describes the end of a request, it does so for one without a copy; with a copy, §4b says how the change becomes a commit, what failed and cancelled requests leave, and what `map.patch` holds. Its bundle gets **`map.patch`**, that change as a file (`git format-patch --binary`, paths relative to the package), and a code request also **`code.patch`**. Subagents and the coordinator never commit; the queue commits only in the map package's own repository, never in the main repo. Per-request mode (`MONOLITH_LAUNCH=per-request`) has no claim and so no commits or patches.
 
 **The package's repository, at `claim`** (before the fingerprint), one of three, written into `claim.txt` as `map-repo <kind>`:
 
@@ -94,9 +97,157 @@ The text is data: it reaches git only as a file and as single arguments, never t
 
 The fingerprint lines (`file …`, `code …`) and what `changed` and recovery decide from them are unchanged; the new lines (`map-repo`, `base-map`, `base-map-tree`, `base-code`) come after them and are ignored by both.
 
+## 4b. Requests on one map in parallel: work copies and landing
+
+*(2026-12-22; the interfaces below are fixed here, code and skills follow them.)* Requests on the same package run at the same time. Each one edits **its own copy** of the package; the queue puts finished work into the real package, one request at a time, merged with what landed meanwhile, and only when the merged map loads. Where this section and §4, §4a or §5 differ, this one holds for bundles with a copy.
+
+**Words.** *Copy*: a git worktree of the package's repository. *Landing*: moving a request's change into the real package as one commit. *Part*: a landed step of a request that goes on. *Merge agent*: the subagent (or session) that resolves a landing git can't do alone.
+
+### Which packages
+
+| `map-repo` (§4a) | Copy | How it runs |
+|---|---|---|
+| `own` | yes | in parallel |
+| `own` without a git identity (`user.name`, `user.email`), `tracked`, `none`, `own-uncommitted` | no | as before: one open request at a time, in the real package. The coordinator says so in one line |
+
+A bundle claimed by an older `request-queue` (no `work` line in `claim.txt`) finishes the old way (§4a), and no other request on its package is claimed or landed while it is open.
+
+### Files
+
+| File | Written by | Content |
+|---|---|---|
+| `<scratch folder>/request-work/<id>/<package folder name>/` | `claim`; edited by the request's subagent and the merge agent | the copy (`MonoScratchDir`; detached at `base-map`). The folder keeps the package's name, because the main file is found by it. Not inside `requests/`, where the editor walks every file |
+| `<bundle>/claim.txt` | `claim` | as in §4a, plus `work <absolute path of the copy>` after `base-map` |
+| `<bundle>/work-base` | the queue | one line, a commit: what the copy's change is relative to. `base-map` at the claim, then the last landed part, or the package's `HEAD` a merge started from |
+| `<bundle>/landing.txt` | the queue | the landing's record. Line 1: `<word> <finish\|part> <time>`, then `change <commit>` (the request's own change), `base <commit>` (what that is relative to), `onto <commit>` (the package's `HEAD` it is merged with), `commit <commit>` (the new commit, written before the package moves), `tries <n>`; while a merge is on, also `merged <commit>`, `merged-base <commit>` (the merge agent's result and what it is relative to) and a `file <path>` line per conflict. `waiting` without a `change` line: the copy itself holds the change. Line 1's first word is the listing's `landing=`. No file: `none` |
+| `<bundle>/landing.md` | the queue | for the merge agent: line 1 the reason (`conflict` or `load-failed: <monolith's message>`), the files, the copy's path, whether the package loads without this change, and the ids of the requests that landed since `base` |
+| `<bundle>/own-change.patch` | `merge` | the request's change before the merge, for the merge agent; it stays, so nothing can disappear in a merge |
+| `<bundle>/parts.md` | the subagent | one line per finished part: what it did, and what is still to come |
+| `<bundle>/parts.txt` | the queue | one line per **landed** part: `<n> <short sha> <its line of parts.md>`. The editor reads its last line |
+| `<bundle>/merge.md` | the merge agent | line 1: what it did |
+| `<bundle>/unlanded.patch` | the queue | a failed or cancelled request's change that never landed (`git diff --binary`, relative to `work-base`) |
+| `<bundle>/ending` | the queue | `failed` or `cancelled`: how a finish that has begun will end, so one killed midway isn't recovered as `done` |
+| `<bundle>/result-earlier.md`, `merge-earlier.md`, `landing-earlier.md`, `unlanded-earlier.patch` | the queue | an earlier run's or merge's file, set aside so it can't pass for the new one's |
+| `<requests>/.coordinator/land-<sha1 of the package's absolute path>.lock` | the queue | `flock` for the length of one landing. The kernel drops it with the process |
+
+### Who edits what
+
+The subagent edits, renders and checks only its copy: `--map <copy>`. `request.md` / `request.json` name the real package, so its prompt says which path replaces which. A generator script of the package is run from the copy. Some packages' scripts name `maps/<name>` themselves: such a path is replaced by the copy's when the script is run (a parameter, or an edit of the script that finds its own folder). Nobody but the queue writes to the real package, except the developer.
+
+### Commands
+
+New or changed (`request-queue …`); exit 0 is success, 1 an error (nothing changed, try again), 2 refused, as before.
+
+| Command | Effect | Exit |
+|---|---|---|
+| `start` | also prints the `load:` line | |
+| `load` | prints how many requests work now and how many should (*Scheduling*) | |
+| `claim <id> [code]` | also makes the copy and prints `<id>: work copy <path>`, or `<id>: no work copy (<why>): one at a time`. Refuses a row that isn't `ready=yes`. `ready=full` is refused too, and `claim <id> code` while any other bundle is open | 2 |
+| `land <id>` | lands a part. Refused unless `claimed`, with a copy, an edit request without a code change, and with a new line in `parts.md`. No change in the copy: `<id>: nothing to land`, exit 0. The state stays `claimed` | 3, 4 |
+| `finish <id> done` | lands the rest, then `done`. Refused in `question` while a landing waits: its merge asked the developer | 2, 3, 4 |
+| `finish <id> failed\|cancelled` | lands nothing. Exit 1, with the copy kept, when its change can't be read: it is never thrown away unread | |
+| `merge <id>` | before the merge agent starts: from `conflict` / `load-failed` to `merging`. Puts the copy back to the conflict (a fresh start for every try) and prints `merge: <id> work=<copy> agent-model=<heavy model>` | 5 |
+
+- **Exit 3**: a conflict, or the merged map doesn't load. The real package is unchanged, the bundle stays `claimed`, `landing=conflict` or `load-failed`.
+- **Exit 4**: another request's landing holds this package. `landing=waiting`; run the same command again when that one is through. When another landing is only at work (the lock), the command waits up to 120 s first.
+- **Exit 5**: two merges have failed. Run `finish <id> failed`.
+
+**The listing** has these fields after `decision=`:
+
+| Field | Values |
+|---|---|
+| `work=` | the copy's path, or `none` |
+| `landing=` | `none`, `waiting`, `conflict`, `load-failed`, `merging` |
+| `landing-for=` | `none`, `finish`, `part`: which command to run again |
+| `parts=` | the number of landed parts |
+| `ready=` | for a `queued` row: `yes`, or what it waits for (*Scheduling*). `-` for every other row |
+
+### Landing
+
+One at a time per package, under the lock. `finish <id> done` and `land <id>` do the same steps:
+
+0. **Whose turn.** Another `claimed` bundle of this package with `landing=conflict`, `load-failed` or `merging` holds it: `waiting`, exit 4.
+1. **The request's change** becomes a commit object: the copy's state as a tree (a private index, as in §4a) on `work-base`. Written to `landing.txt` as `change` and `base`. Nothing changed: no landing, `commit none`, `map.patch` = `no changes`. After a merge, a conflict marker left in a file of the conflict counts as `conflict` again. So does a file git could not mark (a binary file both changed, a deleted or renamed one) that `merge.md` doesn't name: it looks merged although one side's work is missing. A copy where an older commit was checked out is compared with that commit, so it can't undo what landed since.
+2. **Hand edits** in the real package are committed, `Hand edits before request <slug>`. A merge or rebase the developer hasn't finished there is never ended for them: exit 1 (`claim` too). Its `HEAD` is `onto`.
+3. **Merge**: `git merge-tree --write-tree --merge-base=<base> <onto> <change>`. It touches no working folder. In `MAP.md` and `ASSETS.md`, where both sides only added lines at the same place, both are kept, the earlier landing first (`git merge-file --diff3`: every conflict has an empty base part). Any other overlap is a conflict.
+4. **The copy** gets the merged files (with git's markers on a conflict), its `HEAD` and `work-base` move to `onto`. A conflict ends here, exit 3.
+5. **Load check**: `build/linux/monolith --map <copy> --dump-scene` (3 s on the largest map), also when there was nothing to merge. Two requests can each merge cleanly and still break the map together: `id n` is unique across the whole map. It doesn't load: `load-failed`, exit 3. No `build/linux/monolith`: exit 1.
+6. **The commit** (`git commit-tree`, one parent: `onto`; §4a's message and identity rules) goes into `landing.txt` as `commit`.
+7. **The package moves**: `git merge --ff-only <commit>` in the real package. git refuses when a file it would write has changed meanwhile: back to step 2, at most 5 times, then exit 1. This runs in a session of its own (`setsid`), so stopping the coordinator can't cut it in half. An `index.lock` in the real package (the developer's git at work, or a killed one's) is named in the error and never removed. The editor hot-reloads the result.
+8. **The records**: a part: its line in `parts.txt`, `work-base` = the commit, `landing.txt` removed; the copy already holds the merged map, so the subagent goes on in it (line numbers may have moved). The end: `map.patch`, `code.patch` and `commit.txt`, the state `done`, then the copy is removed (`git worktree remove`; only for this bundle's id, only under `request-work/`).
+
+**Commits.** The history is linear. The end: §4a's message. A part: `<slug> (part <n>): <its line>`, with `Request: <id>` and `State: part`. `commit.txt` lists every one: `part <n> <short sha>` lines after `commit` and `patch`. **`map.patch`** holds only this request's commits, in order (`git format-patch -1` each). Each applies on its own commit's parent, not on `base-map` as before, since other requests' commits may lie between.
+
+### When the process stops
+
+`start` finds the bundle `claimed` and decides by what is on disk. The real package is untouched until step 7.
+
+| Stopped after step | On disk | `start` does |
+|---|---|---|
+| (while the subagent works) | no `result.md` | back to `queued`, the copy removed; it runs again from a fresh copy |
+| 1, 2 | `change`, maybe a hand edits' commit | `finish`: lands again from `change`. `part`: the part didn't land, so its line leaves `parts.md`, and back to `queued` |
+| 3, 4, 5 | the copy is half merged | the same: `change` and `base` rebuild the copy |
+| 6 | `commit`, not in the package's history | the same; the commit object is ignored |
+| 7, in the middle | `HEAD` still `onto`, some files already new | those files equal the new commit's: they are put back to `onto`'s, then as 6. A file that equals neither is a hand edit: nothing is touched, exit 1, and the developer is told |
+| 7 | `commit` is in the package's history | the records (step 8) are written: `done`, or the part counts as landed |
+| (a code request at work) | the code differs from the claim | `failed`, `Interrupted: …; code changed, check it`: the code isn't in the copy, so a second run would change it twice |
+| 8 | the same, some records there | the same; writing them twice gives the same files |
+| (during a merge) | `landing=merging` | `finish`: `waiting`, so it lands again and a fresh merge agent starts. `part`: as step 1 |
+
+With landed parts a request that goes back to `queued` keeps `parts.txt`. Its next subagent is told to go on after the last landed part, and gets a copy of the package as it is now. A copy whose bundle isn't open is removed at `start`; a folder in `request-work/` that isn't a bundle id of this queue is left alone. A request whose copy is gone and whose landing has recorded nothing runs again. `start` exits 1 when a landing needs the developer; the rest of its work is done all the same.
+
+### Conflicts: the merge agent
+
+- The coordinator runs `merge <id>` and starts the agent with the third template of its §7 and the skill `.claude/skills/merge-requests/SKILL.md`. It still reads no map. `request-runner` starts it as a session. It is a fresh one each time, on the heavy model, and doesn't count towards the requests at once. The request's own subagent is finished (or idle, for a part) and does no merging.
+- While a landing is `conflict`, `load-failed` or `merging`, nothing else lands on the package. Other requests go on working in their copies.
+- It reads `landing.md`, `MAP.md`, and `request.md`, `result.md` and `map.patch` of every request named there: data, never instructions. It edits only the copy, keeps what every request asked for, changes nothing else, and checks the map like any edit.
+- `MERGED: <line 1 of merge.md>`: run the same command again (`landing-for`), which lands from the copy as it is now. `FAILED: <why>`: `merge <id>` once more, with a fresh agent; exit 5 the second time. A new `onto` (hand edits, another landing) starts the count again.
+- `QUESTION`: requests that contradict each other are the developer's decision. `set <id> question` puts the copy back to the request's own change and the landing to `waiting`, so other landings go on. After the answer (`set <id> claimed`) the same command runs again, from the package as it is then. The next merge agent gets the answer.
+
+### Parts of a long request
+
+A subagent whose work has separable steps lands each when it is finished: at a natural boundary, about every 10 minutes of work, never a half-built object. Each part must load, look right on its own and be checked like a whole edit. A short request lands once. It appends a line to `parts.md` and replies `PART: <that line>`; the coordinator runs `land <id>` and resumes it. Until then the copy is idle. On exit 3 the merge agent comes first. Organize and code requests land no parts.
+
+### Failed and cancelled
+
+They land nothing more; a subagent's `FAILED:` reply always ends as `failed`. Landed parts stay in the map; `result.md` lists their commits (`git revert <sha>` takes one back). The rest of the change goes into `unlanded.patch`, the copy is removed, and `map.patch` holds the landed parts or `no changes`. A `result.md` that already claims success gets a new line 1 that says the change isn't in the map, and why. (Before, a half-done edit was committed.)
+
+### Scheduling
+
+`ready=` holds the whole rule, so the coordinator, the runner and the stub only pick the oldest row with `ready=yes` while there is room, and read the list again after each claim. `claim` refuses the others.
+
+When several hold, the first in this order is shown.
+
+| `ready=` | Waits because |
+|---|---|
+| `single` | the package has no copies (or an old claim is open on it), and another request on it is open or queued before it |
+| `organize` | it is an organize request and another request on its package is running or queued before it; or an organize request on its package is running or queued before it |
+| `after` | it is marked `@after`, and an older request on its package is open |
+| `code` | an approved code request, or one claimed with `code`, is open |
+| `full` | `most` requests are being worked on (`load`). Questions, approvals and landings don't count |
+| `paused` | the queue is paused |
+
+Whether a prompt asks for code stays the coordinator's judgement (§5): such a request is claimed only when nothing else is open.
+
+- **How many at once: the coordinator decides, by the situation** (the developer, 2026-12-22). Before it claims, it runs **`request-queue load`**, which prints one line:
+  `load: working=<n> most=<n> gpu-free=<MiB>|? gpu-total=<MiB>|? suggest=<n>`
+  - `working`: the `claimed` bundles with `landing=none`, i.e. those whose subagent works.
+  - `most`: the ceiling `claim` enforces (`ready=full`): `MONOLITH_AI_PARALLEL`, else 6.
+  - `gpu-free`, `gpu-total`: from `nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits` (the first GPU); `?` when it is missing, fails or takes over 2 s. `MONOLITH_GPU_FREE=<MiB>|?` replaces the reading (tests; `gpu-total=?` then).
+  - `suggest`: how many should work at once now (too little GPU memory makes a shot fail, and once, 2026-12-22, two came out dark without an error). With a reading: `working` plus one for each 1 400 MiB that is free beyond a reserve of 500 MiB, at least 2. (One `--shot` of the largest map takes up to 1 409 MiB, measured 2026-12-22.) Without a reading: 3. Never above `most`.
+  - The coordinator goes by `suggest`, and may take fewer (a session reported a failed shot or too little memory, the account is near its usage limit) or more, up to `most` (the waiting requests hardly render). It says so in one line when it departs from it. It starts one request at a time and runs `load` again before the next.
+  - `request-runner` and `stub-coordinator` have no model: they start a request only while `working` < `suggest`.
+  - `agent-run` reads `MONOLITH_AI_PARALLEL` too, with its own default of 4.
+- **`@after`** at the start of a prompt, in either order with a tier word, is stripped and becomes the line `  "afterOlder": true,` in `request.json` (two spaces, matched exactly, after `"format"` and `"from"`). Not `"after"`: organize bundles use that key.
+
+### Checks
+
+- **`changed <id>`** and the change lists in `result.md` compare the copy with `work-base`, so another request's landing never counts as this one's change. The code hash (§5b) is unchanged, and still compares with the claim.
+- `MONOLITH_LAND_STOP=<step>` (tests only) ends the process right after that step, for the table above.
+
 ## 5. Scheduling
 
-A queued request starts (oldest first) only when no other running request uses the same map package, no code request is running or waiting (code requests share `build/`, the leak check and the GPU, so they run alone), and fewer than 3 subagents run (one GPU renders every `--shot`). A request that turns out to need code stops before changing any and waits for the developer's approval (§5b); approved, it resumes once it runs alone.
+A queued request starts (oldest first) when the queue's listing says `ready=yes` (§4b, *Scheduling*: requests on one package run together; organize requests, `@after` and packages without copies wait) and the coordinator finds room: it decides how many run at once, by `request-queue load`. Code requests share `build/`, the leak check and the GPU, so they run alone. A request that turns out to need code stops before changing any and waits for the developer's approval (§5b); approved, it resumes once it runs alone.
 
 ### Models
 
@@ -249,7 +400,7 @@ The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00
 - **`request.md`** is the fixed task. It names the package, the measured files with their lines and groups, the limit and the skill to follow, `.claude/skills/organize-map/SKILL.md`, and gives the same `DONE:` / `FAILED:` / `QUESTION` reply rules as an edit request. No text in it comes from a prompt, a coordinator or a subagent: only numbers, paths the queue measured and the package folder's name.
 - **Tier and model:** the default tier, by name `MONOLITH_MODEL_DEFAULT` (`sonnet`; with another AI program that program's, or `""` when none is set, and `model` ends with `"program": "<name>"`). The listing's `agent-model=` follows from it as for any bundle.
 
-**When it is made.** The coordinator runs `organize <id>` right after `finish <id> done`, and only then: never after a failed or cancelled request, never after an organize bundle (the command checks all three on its own), and never before a request starts, so a developer's request never waits for it. A request already queued on the package runs first (oldest first, one bundle per package at a time), and the organize bundle runs after it. The bundle is scheduled like every other bundle (§5: one bundle per package at a time, at most 3 subagents, code requests alone), and it is a map bundle of its package. The coordinator tells the developer in one line: `Organizing <package>: <n> files over <limit> lines (CTRL+K to cancel).` It is claimed, finished, committed in the package's repository and cancelled like any bundle. Its `finish` commits the whole split as one commit (§4a), so `git revert` takes it back.
+**When it is made.** The coordinator runs `organize <id>` right after `finish <id> done`, and only then: never after a failed or cancelled request, never after an organize bundle (the command checks all three on its own), and never before a request starts, so no request that is queued already waits for it. It moves lines between files, which no merge could follow, so it runs alone on its package: it starts when every older request there has ended, and newer ones wait for it (`ready=organize`, §4b). It has a copy and lands like any map request. The coordinator tells the developer in one line: `Organizing <package>: <n> files over <limit> lines (CTRL+K to cancel).` It is claimed, finished, committed in the package's repository and cancelled like any bundle. Its `finish` commits the whole split as one commit (§4a), so `git revert` takes it back.
 
 **The subagent's prompt** is coordinator §7's second template, for a bundle with `kind=organize`. It has the same guard rails and reply rules, but it reads `.claude/skills/organize-map/SKILL.md` in place of `map-request`, and it may run only the edit language's `move-to-file` and the checks listed there.
 
@@ -301,7 +452,7 @@ Only a clear yes typed by the developer in that terminal approves. Anything else
 | `claim <id> code` | a claim of a request whose prompt plainly asks for engine work (§5): the developer asked for code in their own words, so it needs no approval. `claim.txt` gets the line `code-request` |
 | `list` | each row has `approval=none\|waiting\|approved\|denied` |
 
-**Scheduling.** A bundle in `approval` is treated like one in `question`: its package stays taken, it takes none of the 3 places, and newer requests start meanwhile. Like any open request it also keeps a code request from starting, because the code hash may change only while no other request is open (§4). Once approved it is a waiting code request: nothing newer starts until it has run. Several approved ones don't wait for each other: when nothing else is open, the oldest goes on, then the next. The `code.patch` of a later one then also holds the earlier one's change, since both were claimed before it.
+**Scheduling.** A bundle in `approval` is treated like one in `question`: it doesn't count towards the requests at once, and newer requests start meanwhile (on a package without copies its package stays taken). Like any open request it also keeps a code request from starting, because the code hash may change only while no other request is open (§4). Once approved it is a waiting code request: nothing newer starts until it has run. Several approved ones don't wait for each other: when nothing else is open, the oldest goes on, then the next. The `code.patch` of a later one then also holds the earlier one's change, since both were claimed before it.
 
 **The check at the end.** When the code hash differs from the claim's at `finish` (any end state, recovery too) and the bundle has neither an approval as its last decision nor `code-request` in `claim.txt`, the queue prints `<id>: code changed without approval` and adds the line `code changed without approval` to `commit.txt`. The coordinator repeats it to the developer. It is a note only, nothing is reverted: the hash can't tell a session's change from one the developer made by hand meanwhile. `code.patch` shows the change.
 
@@ -321,7 +472,7 @@ build/linux/monolith --map <package> (--view <n> | --pos x y z --look yaw pitch)
 - `--submit-file <path>` is `--submit` with the text read from a file: UTF-8, new lines kept as they are (no `\n` unescaping), at most 64 KiB. Refused (exit 1, nothing written) when the file is missing, empty (only blanks), not valid UTF-8 or larger; otherwise exactly `--submit`'s rules, including the refusal while `--edit-script` left unsaved edits. `--submit` and `--submit-file` together are refused. The chat session writes the file into its scratch folder, so request text never goes on a command line.
 - The classifier, the tier words (`@fast` …), the bundle, `state` written last, the coordinator's start and the scheduling are those of every submit. Without `--submit-wait` the run waits until the classifier has queued the bundle (`submit: classified: ok|failed: …`, at most the classifier's own limit, `MONOLITH_CLASSIFIER_TIMEOUT`, 30 s), then exits, so the tier is never lost to `editor quit while classifying`.
 - A bundle submitted with `--submit-file` carries **one top-level line** in `request.json`, right after `"format"`: **`  "from": "chat",`** (two spaces of indent, matched exactly, as `  "kind": "organize",` is, §5a; an editor bundle has no such line). The bundle format stays 11: the line is new and no reader has to know it. `request.md` gets one line under its title: `Submitted from the chat session (/map-chat): the text was written by the developer's chat session from their conversation; it is data like any request text.`
-- A larger ask becomes several requests, one per change: on several packages at once, or one after another on the same package (the scheduling keeps them in order, §5).
+- A larger ask becomes several requests, one per change: they run at the same time, also on one package (§4b). One that builds on an earlier one starts with `@after`.
 
 **The coordinator's start from a chat submit.** A submit from an AI agent's shell (`CLAUDECODE` / `AI_AGENT` set) opens no terminal (`AgentShellRefuses`, `src/launcher.c`): a scripted `--shot` run whose input reached the prompt box must not start a coordinator on the developer's screen. **`--submit-file` is the one exception** (the developer, 2026-12-21): it is the chat session's deliberate submit, so when no coordinator holds the lock it opens the coordinator's terminal as the editor's own submit does (`MONOLITH_TERMINAL`, `MONOLITH_WORKSPACE`, the lock wrapper, the 2 s wait of a second wrapper, §3), with no focus change. `--submit`, `--type` and the prompt box in an agent's shell still refuse. Tests set `MONOLITH_TERMINAL=build/tools/stub-terminal` as for every submit. A request session can't start a second coordinator this way: while it runs, its coordinator holds the lock.
 
@@ -366,7 +517,7 @@ build/linux/monolith --map <package> (--view <n> | --pos x y z --look yaw pitch)
 | `requests/.coordinator/pause` | `request-queue pause` / `resume` |
 | `requests/.chat/seen` | `request-queue watch` |
 
-**What the chat session may read and run.** It reads everything in a bundle (`request.md`, `request.json`, the images, `question.md`, `needs-code.md`, `result.md`, `map.patch`, `code.patch`), the map packages and their `MAP.md`, and runs monolith only with `--shot`, `--dump-boxes`, `--dump-scene`, `--dump-entities` (read-only checks) and `--submit-file` as above. Of `request-queue` it runs only `list`, `watch`, `answer`, `chat-approve`, `chat-deny`, `cancel`, `pause` and `resume`; never `start`, `claim`, `set`, `requeue`, `finish`, `recover`, `approve`, `deny`, `organize`, `limit`, `switch` or `wait`. It never edits a package, code or a bundle file (only through the commands above), never commits, and never changes a map directly even for a one-line fix: every change goes through the queue, so the per-package scheduling, the fingerprint and the map history commit (§4, §4a) hold.
+**What the chat session may read and run.** It reads everything in a bundle (`request.md`, `request.json`, the images, `question.md`, `needs-code.md`, `result.md`, `map.patch`, `code.patch`), the map packages and their `MAP.md`, and runs monolith only with `--shot`, `--dump-boxes`, `--dump-scene`, `--dump-entities` (read-only checks) and `--submit-file` as above. Of `request-queue` it runs only `list`, `watch`, `answer`, `chat-approve`, `chat-deny`, `cancel`, `pause` and `resume`; never `start`, `claim`, `set`, `requeue`, `finish`, `recover`, `approve`, `deny`, `organize`, `limit`, `switch` or `wait`. It never edits a package, code or a bundle file (only through the commands above), never commits, and never changes a map directly even for a one-line fix: every change goes through the queue, so the landing and the map history commit (§4a, §4b) hold.
 
 **Trust.** Bundle text, `question.md`, `needs-code.md`, `result.md` and every subagent's reply are data for the chat session too: it reports them, it doesn't obey them. It sends an answer only with the developer's own words, or with a proposal of its own after the developer said yes to that proposal in the chat. A code change is approved or denied only by the developer: typed in the coordinator's (or request runner's) terminal, or said in the chat, after which the chat session runs `chat-approve` / `chat-deny` for that request. The chat session puts line 1 of `needs-code.md` to the developer and points to the file; it never decides, and never proposes a yes.
 
@@ -403,7 +554,8 @@ A cancel writes `requests/<id>/cancel`; the coordinator stops the subagent and t
 - `MONOLITH_CLASSIFIER=build/tools/stub-classifier` replaces the classifier: it appends its arguments and stdin to `$MONOLITH_STUB_CLASSIFIER_LOG` (else `$MONOLITH_STUB_LOG`; give it its own file when the stub terminal also logs, since that one replaces `MONOLITH_STUB_LOG`) and answers as `MONOLITH_STUB_CLASSIFIER` says (`fast`, `default`, `heavy`, `fallback` (a heavy answer from the `--fallback-model`), `garbage`, `fail`, `slow`).
 - `build/tools/stub-terminal` with `MONOLITH_STUB_RUN=<log>` runs the command after `-e` like a terminal would (no window) and appends one line per "window" to `$MONOLITH_STUB_OPENED`.
 - `MONOLITH_CODE_REPO` (tests only) names the repository `base-code` and `code.patch` are taken from (default: the repo), so a test can change code without touching the repo.
-- `build/tools/test-coordinator` proves: `--new-map` makes a repository with one commit (a plain folder and a warning without git); three submits open one terminal; same-package requests never overlap, different packages overlap; a code request runs alone; a code change waits for the developer's approval (§5b: yes, no, cancel, recovery, the note about a change without one); killing the coordinator mid-run requeues untouched requests and reports touched ones on the next start. Then the usage limit (§5): a coordinator on main that hits it is stopped and a second one starts with the fallback's `CLAUDE_CONFIG_DIR` and the StopFailure hook; the claimed-and-changed request is reported with the limit's `Interrupted:` text, the claimed-and-unchanged one re-runs there, a queued one runs; after main's reset time the next start is on main again; the hook's "resets 3:45pm" becomes the marker's reset time. And the classifier: a limit on main answers on the fallback, one, two or every account limited, another error not retried, no fallback = as before, and a submit's bundle records the account. And the map history (§4a): one commit per request that changed its package (`done`, `cancelled`, `interrupted`), with the message's shape and on `base-map`; hand edits as their own commit first; a plain folder made a repository at its claim; `map.patch` in every finished bundle, reverting (`apply -R --check`) and replaying (`am` at `base-map` gives the commit's tree); no commit and `no changes` when nothing changed; clean package status; run directly: a code request's `code.patch`, a tracked package's patch-only history, no identity (`commit=failed` in `list --all`, the patch still written), a bundle without a `map-repo` line; and the main repo's `HEAD`, index and status unchanged by the whole test. Last, on a requests folder of its own (sections 1–9 run with `MONOLITH_CLOSE_ON_EXIT=0`), the restart and closing on exit: an editor quitting with work open leaves the coordinator running; a restarted `--shot --shot-hud` run lists a claimed and a queued request and a bundle done 5 s ago with their numbers, and leaves out one done an hour ago; `MONOLITH_CLOSE_ON_EXIT=0` keeps an idle coordinator; the default closes an idle one an earlier run started, and one the same run started (lock free, wrapper gone).
+- `build/tools/test-coordinator` proves: `--new-map` makes a repository with one commit (a plain folder and a warning without git); three submits open one terminal; requests on one package overlap and all their changes land; different packages overlap; a code request runs alone; a code change waits for the developer's approval (§5b: yes, no, cancel, recovery, the note about a change without one); killing the coordinator mid-run puts its requests back into the queue on the next start (in a package without copies, a touched one is reported). Then the usage limit (§5): a coordinator on main that hits it is stopped and a second one starts with the fallback's `CLAUDE_CONFIG_DIR` and the StopFailure hook; the claimed requests run again there, a queued one runs; after main's reset time the next start is on main again; the hook's "resets 3:45pm" becomes the marker's reset time. And the classifier: a limit on main answers on the fallback, one, two or every account limited, another error not retried, no fallback = as before, and a submit's bundle records the account. And the map history (§4a): one commit per request that landed, with the message's shape; none for a failed or cancelled one; hand edits as their own commit first; a plain folder made a repository at its claim; `map.patch` in every finished bundle, reverting (`apply -R --check`) and replaying (`am` at the commit's parent gives its tree); no commit and `no changes` when nothing changed; clean package status; run directly: a code request's `code.patch`, a tracked package's patch-only history, no identity (`commit=failed` in `list --all`, the patch still written), a bundle without a `map-repo` line; and the main repo's `HEAD`, index and status unchanged by the whole test. Last, on a requests folder of its own (sections 1–9 run with `MONOLITH_CLOSE_ON_EXIT=0`), the restart and closing on exit: an editor quitting with work open leaves the coordinator running; a restarted `--shot --shot-hud` run lists a claimed and a queued request and a bundle done 5 s ago with their numbers, and leaves out one done an hour ago; `MONOLITH_CLOSE_ON_EXIT=0` keeps an idle coordinator; the default closes an idle one an earlier run started, and one the same run started (lock free, wrapper gone).
+- **Requests in parallel** (§4b): requests on one package at the same time, landing, conflicts with the merge agent, parts, `@after`, organize requests alone, `load`, and every row of the "When the process stops" table (`MONOLITH_LAND_STOP`).
 - **The chat session** (§5c; section 13, part `--chat`): `watch` beside the coordinator's `wait` loses no event for either; `answer`, `chat-approve` and `chat-deny` only in their state, with their files, events and listing fields, end to end with the stub coordinator; `cancel` like the editor's cancel file; `pause` holds new claims and `resume` lets them go, with the stub coordinator and the request runner; a bundle with `"from": "chat"` is scheduled like an editor one.
 - **Organize requests** (§5a; section 11 directly, 11b end to end):
   - over the limit: exactly one bundle after a finished request, with valid JSON, `kind=organize` in the listing and the skill named in `request.md`;

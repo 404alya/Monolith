@@ -109,9 +109,9 @@ static const KeyRow ROWS[] = {
     { S_SELECT, "Requests", "{SHIFT+K}", SH, KM_ANY_VIEW | KM_VOLUME, KF_REQUESTS, 0, KB_EDITING, 0, "clear all done",
       "Take every finished request off the list." },
     { S_SELECT, "Requests", "{CTRL+K}", CT, KM_ANY_VIEW | KM_VOLUME, KF_REQUESTS, 0, KB_EDITING, 0, "close request n",
-      "Close one request: press CTRL+K, then its number in the request list within 3 seconds (0 is 10). A queued "
-      "request is cancelled and a finished one leaves the list; a running one stops when you press its number once "
-      "more.",
+      "Close one request: press CTRL+K, then its number in the request list within 3 seconds (0 alone is 10; type "
+      "all digits of a longer number, ENTER ends it early). A queued request is cancelled and a finished one leaves "
+      "the list; a running one stops when you type its number once more.",
       NULL, 0, "cancel" },
     { S_SELECT, "Requests", "{CTRL+SHIFT+K}", CT | SH, KM_ANY_VIEW | KM_VOLUME, 0, 0, KB_EDITING, 0, "close coordinator",
       "Close the coordinator's terminal, the session that works through the requests. With requests still open, "

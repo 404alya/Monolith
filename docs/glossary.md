@@ -54,6 +54,10 @@ Terms used across these pages, in alphabetical order.
 
 **Import, part:** a map's text can be split over several files: the main `<name>.map` names the others with `import "parts/<name>.map"`, and each is read in place of its import line. An imported file is a *part*; it starts with its own `monolith N` line, with no `use` and no `group`, and may not hold `env`, `spawn` or `viewpoint` lines. Edits land in the file that holds the line, and the compiled map is still one `<name>.mapb`. Only the AI splits a map, with the edit script's `move-to-file` ([map-format.md](map-format.md) §2.10)
 
+**Landing:** moving a finished request's change (or a finished part of a long one) from its work copy into the real map package, merged with what landed meanwhile, as one commit, and only when the merged map loads ([request-queue.md](request-queue.md) §4b).
+
+**Merge agent:** a subagent that merges a request with those that landed meanwhile when git can't, or when the merged map doesn't load. It never chooses between requests that contradict each other: it asks.
+
 **Organize request:** a bundle the request queue makes by itself, not the developer. When a request on a map package finishes and one of the package's map-text files has more than 1 500 lines and more than one group, the queue asks a subagent to split the map into parts by area (`move-to-file`) and to prove that nothing changed. `MONOLITH_ORGANIZE_LINES` sets the limit (`0` turns it off), and a `.organize-off` file in the package opts it out ([request-queue.md](request-queue.md) §5a).
 
 **Map package:** a folder `maps/<name>/` with the `.map` file, `MAP.md`, `ASSETS.md` and the map's shaders, models and textures. Paths inside it are relative, so it can be copied or exported as a whole.
@@ -94,7 +98,7 @@ Terms used across these pages, in alphabetical order.
 
 **SSAO, SSIL, SSGI, SSR:** screen-space ambient occlusion (contact shadows in corners), indirect lighting (light bouncing off nearby surfaces), global illumination and reflections. Computed per frame from what is on screen.
 
-**Subagent:** a helper Claude Code agent the coordinator starts for one request. It edits the map, checks the result with screenshots and writes `result.md`.
+**Subagent:** a helper Claude Code agent the coordinator starts for one request. It edits its own work copy of the map, checks the result with screenshots and writes `result.md`.
 
 **Task lists:** the repo's two lists of open bugs and future work, one entry per line, titles starting `bug:`, `task:` or `idea:`: the maintainer's `TODOs` (`build/tools/todo`) and the AI's `.claude/TODOs` (`build/tools/ai-todo`), where Claude Code sessions note what they found or deferred ([CONTRIBUTING.md](../CONTRIBUTING.md#bugs-and-tasks)).
 
@@ -109,3 +113,5 @@ Terms used across these pages, in alphabetical order.
 **Volumetric fog:** fog that is lit by the sun and lights, so light shafts show through gaps. Distance fog is the plain haze that fades far geometry.
 
 **Work plane:** the horizontal plane a volume corner, barrier click or new shape lands on when nothing is under the cursor (the sky) or **Alt** is held: at the first corner's height, else the last volume's base or the camera's feet; **PgUp / PgDn** move it by the snap step ([user-guide.md](user-guide.md), [editor-tools.md](editor-tools.md) §1).
+
+**Work copy:** a request's own copy of the map package (a git worktree in `<scratch folder>/request-work/<id>/`), so that several requests can work on one map at the same time ([request-queue.md](request-queue.md) §4b).

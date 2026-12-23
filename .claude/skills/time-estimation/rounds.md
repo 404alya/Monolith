@@ -12,8 +12,8 @@ What tasks really took, on the developer's machine, for the `time-estimator` sub
 | `./build.sh --win` + `./build.sh examples` | ~2–3 min | |
 | `./build.sh test` (all 12–18 unit tests) | ~10–35 min (11 min for 16 on 2026-12-11; 24 min once; 33 min for 18 on 2026-12-17) | the paint-grid test is most of it; run single tests (`./build.sh test parse_error`) while working |
 | `--export` of a small package + `./build.sh` in it | ~2 min | prebuilt libraries |
-| `build/tools/leakcheck` | ~9 min | once, at the end |
-| `build/tools/test-coordinator` | ~80–100 s with its parts side by side; ~6–7 min in one run | 2026-12-19; not beside a map regression or the leak check: the GPU load makes its timing cases fail |
+| `build/tools/leakcheck` | ~9–13 min | once, at the end; first update its cases when a tool's rules changed |
+| `build/tools/test-coordinator` | ~14–15 min in one run; a single part 1–6 min | 2026-12-22 (2026-12-19: 6–7 min); not beside a map regression or the leak check: the GPU load makes its timing cases fail |
 | Independent verifier agent (dumps, shots, scripts, export) | ~5–20 min | it re-renders its own baseline; 18 min with a worktree build, 2 regressions and 20 scripts (2026-12-17) |
 | Writing code for a new map statement end to end (parser, dumps, drawing, edit ops, keys) | ~15–20 min | the edit-mode keys and `mapedit.c` ops were the largest part |
 | Agent stream: ~500–1000 lines of C plus tests and docs, in a worktree | ~20 min | 2026-12-11, streams A and B |
@@ -305,3 +305,24 @@ Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-21_flashlight-night-visio
 | **Total** | **~1 h 45 min – 2 h 15 min** | **~1 h** (17:44–18:42) | |
 
 Why it was off: the writing steps were shorter than estimated again (one module, one file of wiring), the verifier found nothing to fix, and the leak check ran beside it. What cost time was not on the plan: the regression flaked on `liminal_voxel` and `hysteria-whitespace` because R3D's `TIME` is the wall clock; the cure was a scratch copy of the maps with `TIME` frozen in their two shaders, which every later regression should use from the start.
+
+## 2026-12-22: requests on one map in parallel (work copies, landing, merge agent, parts; the editor's request list)
+
+Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-22_parallel-requests-per-map.md`. Plan: the lead (design note, skills, docs, merges, checks), stream A (`opus`: queue, runner, stub, tests), stream B (`sonnet`: editor), two `sonnet` verifiers.
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| 0, 1: reproduction, design note, GPU measurement, briefs | 30–43 min | ~9 min (20:31–20:40) | build, shots < 1 min each |
+| Stream A | 75–130 min | ~59 min (20:39–21:38) | full `test-coordinator` 15 min, single parts 1–6 min |
+| Stream B | 25–45 min | ~18 min | pickup test 2 min |
+| 4: skills and docs (beside the streams) | 40–55 min | ~5 min for the first version, corrections later | none |
+| Baseline of every map (116 shots, `liminal_voxel` 80 of them) | 5–10 min | 14 min beside the streams, 11 min alone (new build) | |
+| Merges and three builds | 8–15 min | ~2 min | builds ~20 s |
+| Verifier 1 | 25–45 min | ~17 min | full test 14 min beside its own attempts |
+| Verifier 2 (read-only) | 1–5 min | ~3 min | none |
+| Fixes (2 faults from verifier 2, 5 from verifier 1), cases for them, failing parts again | 25–60 min | ~30 min (21:57–22:27) | `--parallel` 5–6 min, three times; the full run was stopped by low memory, the rest of its parts 11 min |
+| Final: every map, leak check | 21–31 min | ~41 min (22:27–23:08) | shots 11 min; leak check 13 min, twice (its own case expected the old rule) |
+| Merge into the main checkout, builds, `run_sh` | 5 min | ~1 min | |
+| **Total** | **3 h 30 – 5 h 45, likely 4 h 30** | **~2 h 40 min** (20:31–23:08, and a few minutes on 12-23), without the wait for a paused queue (7 h, overnight) | |
+
+Why it was off: writing took far less than estimated again, the lead's part most of all. The independent tester was worth its time: the whole suite had passed, and it still found five ways to lose work. What cost time: a tool change that alters a rule also has to go through `tools/leakcheck.c`'s cases before the leak check starts (13 min lost), and two baseline shots were wrong because they were rendered beside the streams (render a baseline alone, or render differing views again with the old code first).
