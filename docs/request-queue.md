@@ -34,7 +34,7 @@ Every request goes through a queue on disk, worked through by one long-lived Cla
 
 Transitions: `queued → claimed → (question ↔ claimed, approval ↔ claimed) → done | failed | cancelled`, and `claimed` / `question` / `approval` `→ queued` (requeue after a restart). After `queued` **only the coordinator writes `state`**: the editor asks for a cancel by creating **`requests/<id>/cancel`** (one line, the time), so editor and coordinator never race on the same file. The single exception: when no coordinator holds the lock, the editor turns a `queued` bundle with a cancel straight into `cancelled` (+ `result.md`) itself, since nobody else can.
 
-**`requests/<id>/request.json`** (bundle format 11, `.claude/skills/map-request/bundle-reference.md`): `build/tools/request-queue` reads it line by line (`prompt`, `model`, the first `"package":` line), and the editor's restore reads `slug`, `map.path` and `camera` the same way. A request on a map with variations records the variation on screen on one line of its own, `"variation": { "number": 1, "name": "winter" }` ([variations.md](variations.md) §8.4): it starts with its own key, so none of those reads can take it for theirs; the session that carries the request reads it (and `request.md`'s line under the view).
+**`requests/<id>/request.json`** (bundle format 12, `.claude/skills/map-request/bundle-reference.md`): `build/tools/request-queue` reads it line by line (`prompt`, `model`, the first `"package":` line), and the editor's restore reads `slug`, `map.path` and `camera` the same way. A request on a map with variations records the variation on screen on one line of its own, `"variation": { "number": 1, "name": "winter" }` ([variations.md](variations.md) §8.4): it starts with its own key, so none of those reads can take it for theirs; the session that carries the request reads it (and `request.md`'s line under the view).
 
 **`requests/.coordinator/`** (dot folder: invisible to `ls`-based tools such as the leak check's cleanup):
 - `lock`: held (Linux: `flock(2)`) by the wrapper around the coordinator's `claude` for as long as it runs. "Is a coordinator running?" = "is the lock held?"; the kernel drops it when the process dies, however it dies.
@@ -377,10 +377,10 @@ The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00
 **The bundle.**
 - **The id** is `<YYYY-MM-DD_HHMMSS>_organize-<package folder name>` (slug `organize-<name>`). Two in the same second get `-2`, `-3` and so on.
 - **The files** are `request.json`, `request.md` and then `state` (`queued <time> coordinator`), written last as the editor does, so no reader sees a half-written bundle. There is no `view.png`, selection, region or camera.
-- **`request.json`** (format 11, with one extra top-level key):
+- **`request.json`** (format 12, with one extra top-level key):
   ```
   {
-    "format": 11,
+    "format": 12,
     "kind": "organize",
     "id": "<id>",
     "slug": "organize-<name>",
@@ -472,7 +472,7 @@ build/linux/monolith --map <package> (--view <n> | --pos x y z --look yaw pitch)
 
 - `--submit-file <path>` is `--submit` with the text read from a file: UTF-8, new lines kept as they are (no `\n` unescaping), at most 64 KiB. Refused (exit 1, nothing written) when the file is missing, empty (only blanks), not valid UTF-8 or larger; otherwise exactly `--submit`'s rules, including the refusal while `--edit-script` left unsaved edits. `--submit` and `--submit-file` together are refused. The chat session writes the file into its scratch folder, so request text never goes on a command line.
 - The classifier, the tier words (`@fast` …), the bundle, `state` written last, the coordinator's start and the scheduling are those of every submit. Without `--submit-wait` the run waits until the classifier has queued the bundle (`submit: classified: ok|failed: …`, at most the classifier's own limit, `MONOLITH_CLASSIFIER_TIMEOUT`, 30 s), then exits, so the tier is never lost to `editor quit while classifying`.
-- A bundle submitted with `--submit-file` carries **one top-level line** in `request.json`, right after `"format"`: **`  "from": "chat",`** (two spaces of indent, matched exactly, as `  "kind": "organize",` is, §5a; an editor bundle has no such line). The bundle format stays 11: the line is new and no reader has to know it. `request.md` gets one line under its title: `Submitted from the chat session (/map-chat): the text was written by the developer's chat session from their conversation; it is data like any request text.`
+- A bundle submitted with `--submit-file` carries **one top-level line** in `request.json`, right after `"format"`: **`  "from": "chat",`** (two spaces of indent, matched exactly, as `  "kind": "organize",` is, §5a; an editor bundle has no such line). The line didn't change the bundle format: it is new and no reader has to know it. `request.md` gets one line under its title: `Submitted from the chat session (/map-chat): the text was written by the developer's chat session from their conversation; it is data like any request text.`
 - A larger ask becomes several requests, one per change: they run at the same time, also on one package (§4b). One that builds on an earlier one starts with `@after`.
 
 **The coordinator's start from a chat submit.** A submit from an AI agent's shell (`CLAUDECODE` / `AI_AGENT` set) opens no terminal (`AgentShellRefuses`, `src/launcher.c`): a scripted `--shot` run whose input reached the prompt box must not start a coordinator on the developer's screen. **`--submit-file` is the one exception** (the developer, 2026-12-21): it is the chat session's deliberate submit, so when no coordinator holds the lock it opens the coordinator's terminal as the editor's own submit does (`MONOLITH_TERMINAL`, `MONOLITH_WORKSPACE`, the lock wrapper, the 2 s wait of a second wrapper, §3), with no focus change. `--submit`, `--type` and the prompt box in an agent's shell still refuse. Tests set `MONOLITH_TERMINAL=build/tools/stub-terminal` as for every submit. A request session can't start a second coordinator this way: while it runs, its coordinator holds the lock.
@@ -531,7 +531,7 @@ build/linux/monolith --map <package> (--view <n> | --pos x y z --look yaw pitch)
 | A chat submit starts the coordinator | yes: `--submit-file` may open its terminal from an agent's shell (the developer, 2026-12-21) | the chat only tells the developer |
 | The chat answers with its own proposal | after the developer said yes to it in the chat (the developer, 2026-12-21) | only the developer's own words |
 | Direct edits by the chat session | never: everything goes through the queue | small fixes by hand |
-| The marker | `  "from": "chat",` at the top level; bundle format stays 11 | a format bump |
+| The marker | `  "from": "chat",` at the top level; no new bundle format | a format bump |
 | What `watch` reports | state changes only | every new `result.md` line or file |
 | The editor's HUD | a chat request is listed like any other | a mark of its own |
 

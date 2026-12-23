@@ -4272,10 +4272,10 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     size_t overCount = 0;
     for (size_t i = 0; i < files->count; i++) overCount += files->items[i].over;
 
-    // request.json: format 11 with the top-level "kind" line (exactly ORGANIZE_KIND_LINE); one key per line,
+    // request.json: format 12 with the top-level "kind" line (exactly ORGANIZE_KIND_LINE); one key per line,
     // as the queue and the editor read it
     Nob_String_Builder js = {0};
-    nob_sb_append_cstr(&js, "{\n  \"format\": 11,\n");
+    nob_sb_append_cstr(&js, "{\n  \"format\": 12,\n");
     nob_sb_appendf(&js, "%s\n  \"id\": ", ORGANIZE_KIND_LINE);
     JsonEscape(&js, id);
     nob_sb_append_cstr(&js, ",\n  \"slug\": ");

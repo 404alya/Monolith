@@ -272,6 +272,9 @@ static const char *KeyText(long long key, int *len)
     return KeyLine(key) > 0 ? MS_LineText(scene, KeyFile(key), KeyLine(key), len) : NULL;
 }
 static int ObjGroup(MS_ObjRef o) { return MS_ObjectRef(scene, o)->group; }
+// The group of `group` statement g as one unit: every statement of a name, in any file, is one group
+// (a group over the line limit goes on over several files), so tables per group count it once
+static int GroupRecord(int g) { return scene->groupRecordOf ? scene->groupRecordOf[g] : g; }
 // Material name (models: their override material; NULL = the model's own materials, or a barrier: none)
 static const char *ObjMaterial(MS_ObjRef o)
 {
@@ -1325,15 +1328,18 @@ static bool BuildBundle(Bundle *B, const DesignRequest *req)
 
     // Nearby groups around the hit point (or the eye if the crosshair points at the sky)
     B->nearbyCenter = B->hit ? req->hit.point : req->eye;
+    // (one row per group name, however many statements and files it has; the last row: no group)
     for (int g = 0; g <= scene->groupCount; g++)
-        B->nearby[g] = (Nearby){ g < scene->groupCount ? g : -1, 1e30f, 0, LLONG_MAX, 0 };
+        B->nearby[g] = (Nearby){ -1, 1e30f, 0, LLONG_MAX, 0 };
     // (boxes, models and shapes: a model or shape counts by its bounds)
     for (int i = 0; i < scene->boxCount + scene->modelCount + scene->shapeCount; i++) {
         MS_ObjRef o = i < scene->boxCount ? (MS_ObjRef){ MS_OBJ_BOX, i }
                     : i < scene->boxCount + scene->modelCount ? (MS_ObjRef){ MS_OBJ_MODEL, i - scene->boxCount }
                     : (MS_ObjRef){ MS_OBJ_SHAPE, i - scene->boxCount - scene->modelCount };
         int g = ObjGroup(o);
-        Nearby *n = &B->nearby[(g >= 0 && g < scene->groupCount) ? g : scene->groupCount];
+        bool grouped = g >= 0 && g < scene->groupCount;
+        Nearby *n = &B->nearby[grouped ? GroupRecord(g) : scene->groupCount];
+        if (grouped) n->group = g;
         float d = DistToBox(B->nearbyCenter, ObjBounds(o));
         if (d < n->dist) n->dist = d;
         if (d <= NEARBY_RADIUS) n->nearCount++;
@@ -1786,7 +1792,7 @@ static VolumeTally *VolumeTallies(const DesignVolumeInfo *v, bool byGroup, int *
     for (int k = 0; k < v->objectCount; k++) {
         MS_ObjRef o = v->objects[k].obj;
         if (!ObjValid(o)) continue;
-        t[n++] = (VolumeTally){ byGroup ? ObjGroup(o) : ObjKey(o), o, 1, v->objects[k].fullyInside, v->objects[k].shareOfVolume };
+        t[n++] = (VolumeTally){ byGroup ? (ObjGroup(o) >= 0 ? GroupRecord(ObjGroup(o)) : -1) : ObjKey(o), o, 1, v->objects[k].fullyInside, v->objects[k].shareOfVolume };
     }
     // (first: any object of the key; one map line makes one kind of object)
     if (n > 1) qsort(t, n, sizeof(t[0]), CompareTallyKey);
@@ -1851,7 +1857,7 @@ static void WriteVolumesMd(FILE *f, const Bundle *B)
         if (groups && groupCount > 0) {
             fprintf(f, "Groups it touches: ");
             for (int k = 0; k < groupCount; k++)
-                fprintf(f, "%s\"%s\" (%d object%s, %d inside)", k ? ", " : "", GroupName(groups[k].key), groups[k].objects,
+                fprintf(f, "%s\"%s\" (%d object%s, %d inside)", k ? ", " : "", GroupName(ObjGroup(groups[k].first)), groups[k].objects,
                         groups[k].objects == 1 ? "" : "s", groups[k].inside);
             fprintf(f, ".\n\n");
         }
@@ -1915,65 +1921,173 @@ static char *MapFileAbs(const Bundle *B, int file)
     return MonoStrf("%s/%s", B->package, F->path);
 }
 
-// The Map section's list of map-text files for a map with imports (docs/map-format.md 2.10): each
-// file with its own FNV-1a 64 and the import line that reached it, a command that prints each file's
-// hash and one that recomputes the combined scene->hash by its formula (FNV-1a 64 over, per file in
-// order, its path, NUL, its size in decimal, NUL, its bytes). Commands are heap text: a map can
-// import any number of files.
+// The bundle's file with every map-text file of a map with imports (docs/map-format.md 2.10): a map
+// can be split into hundreds of files, so request.md names only the few the request points at and the
+// hash check reads the rest from here
+#define MAP_FILES_NAME "map-files.txt"
+#define MD_FILE_ROWS 20         // files request.md's table names at most (map-files.txt lists them all)
+#define MD_GROUP_FILES 4        // a group over more further files than this is named in one line instead
+#define MD_GROUP_LINES 8        // ... and such lines at most
+
+// One line per file, in the map's file order, tab-separated: its own FNV-1a 64, bytes, path, importer
+static void WriteMapFilesList(FILE *f, const Bundle *B)
+{
+    fprintf(f, "# Map-text files of request %s at submit, in the map's file order (paths relative to the package).\n"
+               "# FNV-1a 64\tbytes\tpath\timported by\n", B->id);
+    for (int i = 0; i < MS_MapFileCount(scene); i++) {
+        const MS_MapFile *F = MS_MapFileAt(scene, i);
+        fprintf(f, "%016llx\t%lld\t%s\t", F->hash, F->size, F->path);
+        const MS_MapFile *by = F->importFile >= 0 ? MS_MapFileAt(scene, F->importFile) : NULL;
+        if (by) fprintf(f, "%s:%d\n", by->path, F->importLine);
+        else fprintf(f, "-\n");
+    }
+}
+
+// The objects a request points at, heap array in order of weight: the hit, the selection, then what
+// the regions, sketches and volumes hold
+typedef struct {
+    MS_ObjRef *items;
+    int count, cap;
+} ObjList;
+
+static void AddObj(ObjList *l, MS_ObjRef o)
+{
+    if (o.kind == MS_OBJ_NONE || !ObjValid(o)) return;
+    if (!MS_RESERVE(l->items, l->cap, l->count + 1)) return;
+    l->items[l->count++] = o;
+}
+
+static void AddRegionObjs(ObjList *l, const DesignRegionInfo *g)
+{
+    AddObj(l, g->centerObj);
+    for (int i = 0; i < g->objectCount; i++) AddObj(l, g->objects[i].obj);
+    for (int i = 0; i < g->edgeCount; i++) AddObj(l, g->edges[i].obj);
+}
+
+static ObjList RequestObjects(const Bundle *B)
+{
+    const DesignRequest *r = B->req;
+    ObjList l = { 0 };
+    if (B->hit) AddObj(&l, r->hit.obj);
+    for (int i = 0; i < B->selCount; i++) AddObj(&l, B->sel[i]);
+    for (int i = 0; i < r->regionCount; i++) AddRegionObjs(&l, &r->regions[i]);
+    for (int i = 0; i < r->sketchCount; i++) {
+        const DesignSketchInfo *s = &r->sketchInfos[i];
+        AddObj(&l, s->start.obj);
+        AddObj(&l, s->end.obj);
+        for (int k = 0; k < s->objectCount; k++) AddObj(&l, s->objects[k].obj);
+        if (s->hasRegion) AddRegionObjs(&l, &s->region);
+    }
+    for (int i = 0; i < r->volumeCount; i++) {
+        for (int k = 0; k < r->volumes[i].objectCount; k++) AddObj(&l, r->volumes[i].objects[k].obj);
+        AddObj(&l, r->volumes[i].floor.obj);
+    }
+    return l;
+}
+
+// Appends file `file` to the rows once
+static void AddFileRow(int file, bool *listed, int *rows, int *rowCount)
+{
+    if (file < 0 || listed[file]) return;
+    listed[file] = true;
+    rows[(*rowCount)++] = file;
+}
+
+// The Map section's part for a map with imports: a table of the main file and the files that hold the
+// request's objects and their groups, and one command that checks hashes against map-files.txt.
+// Its length doesn't grow with the number of files the map is split into.
 static void WriteMapFilesMd(FILE *f, const Bundle *B)
 {
-    int count = MS_MapFileCount(scene);
+    int count = MS_MapFileCount(scene), groupCount = scene->groupCount;
     fprintf(f, "This map's text is split over %d files with `import` (`docs/map-format.md` section 2.10). A line "
                "named `<file>:<line>` in this bundle (`parts/lake.map:41`) is in that file; a plain line number is "
                "in the main map file. Edit the file that holds the line. The hash above is the combined hash of "
-               "every file below, in this order: FNV-1a 64 over each file's path as listed, a NUL byte, its size "
-               "in bytes in decimal, a NUL byte and its bytes.\n\n", count);
+               "every file.\n\n", count);
+
+    ObjList objs = RequestObjects(B);
+    bool *listed = calloc(count, sizeof(*listed));
+    int *rows = malloc(count * sizeof(*rows));
+    int *groups = malloc((groupCount + 1) * sizeof(*groups));       // the request's groups, by weight
+    int *slot = calloc(groupCount + 1, sizeof(*slot));              // group -> index in groups[] + 1
+    int rowCount = 0, used = 0;
+    bool ok = listed && rows && groups && slot;
+    if (ok) {
+        AddFileRow(0, listed, rows, &rowCount);
+        for (int i = 0; i < objs.count; i++) {
+            AddFileRow(KeyFile(ObjKey(objs.items[i])), listed, rows, &rowCount);
+            int g = ObjGroup(objs.items[i]);
+            if (g >= 0 && g < groupCount && !slot[GroupRecord(g)]) { groups[used] = g; slot[GroupRecord(g)] = ++used; }
+        }
+    }
+    // Which files each of those groups has objects in (one pass over every object)
+    bool *in = ok && used ? calloc((size_t)used * count, sizeof(*in)) : NULL;
+    if (in) {
+        const MS_ObjKind kinds[] = { MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE };
+        const int kindCounts[] = { scene->boxCount, scene->modelCount, scene->barrierCount, scene->shapeCount };
+        for (int k = 0; k < 4; k++) {
+            for (int i = 0; i < kindCounts[k]; i++) {
+                const MS_Ref *ref = MS_ObjectRef(scene, (MS_ObjRef){ kinds[k], i });
+                if (!ref || ref->group < 0 || ref->group >= groupCount || ref->file < 0 || ref->file >= count) continue;
+                int at = slot[GroupRecord(ref->group)];
+                if (at) in[(size_t)(at - 1) * count + ref->file] = true;
+            }
+        }
+    }
+    int *wide = in ? malloc(used * sizeof(*wide)) : NULL;           // groups named in a line: their file counts
+    for (int g = 0; wide && g < used; g++) {
+        const bool *files = in + (size_t)g * count;
+        int all = 0, more = 0;
+        for (int i = 0; i < count; i++) { all += files[i]; more += files[i] && !listed[i]; }
+        wide[g] = more > MD_GROUP_FILES ? all : 0;
+        for (int i = 0; i < count && !wide[g]; i++) if (files[i]) AddFileRow(i, listed, rows, &rowCount);
+    }
+
+    fprintf(f, "The main file and the files that hold this request's objects and their groups; every file is in "
+               "`requests/%s/" MAP_FILES_NAME "` (read it, or search it, only when you need a file not named here):\n\n", B->id);
     fprintf(f, "| file | bytes | FNV-1a 64 at submit | imported by |\n|---|---|---|---|\n");
-    for (int i = 0; i < count; i++) {
-        const MS_MapFile *F = MS_MapFileAt(scene, i);
-        fprintf(f, "| `%s`%s | %lld | `%016llx` | ", F->path, i == 0 ? " (main)" : "", F->size, F->hash);
+    for (int r = 0; ok && r < rowCount && r < MD_FILE_ROWS; r++) {
+        const MS_MapFile *F = MS_MapFileAt(scene, rows[r]);
+        fprintf(f, "| `%s`%s | %lld | `%016llx` | ", F->path, rows[r] == 0 ? " (main)" : "", F->size, F->hash);
         const MS_MapFile *by = F->importFile >= 0 ? MS_MapFileAt(scene, F->importFile) : NULL;
         if (by) fprintf(f, "`%s:%d` |\n", by->path, F->importLine);
         else fprintf(f, "- |\n");
     }
-    fprintf(f, "\nSeveral requests can run at once. Before editing a file, check that it still has its hash; "
-               "if not, it changed since this request was submitted (maybe another request edited it): "
-               "re-read it, the line numbers above may have moved. Each file's hash:\n\n");
-
-    char *cmd = NULL, *sum = NULL;
-    size_t cmdSize = 0, sumSize = 0;
-    FILE *c = open_memstream(&cmd, &cmdSize);
-    FILE *t = open_memstream(&sum, &sumSize);
-    if (c && t) {
-        fprintf(c, "python3 -c \"import sys,functools as f;[print('%%016x'%%f.reduce(lambda h,b:((h^b)*0x100000001b3)"
-                   "&(2**64-1),open(p,'rb').read(),0xcbf29ce484222325),p) for p in sys.argv[1:]]\"");
-        fprintf(t, "python3 -c \"import sys,functools as f;r=sys.argv[1];print('%%016x'%%f.reduce(lambda h,b:((h^b)"
-                   "*0x100000001b3)&(2**64-1),b''.join(p.encode()+b'\\0'+str(len(d)).encode()+b'\\0'+d for p in "
-                   "sys.argv[2:] for d in [open(r+p,'rb').read()]),0xcbf29ce484222325))\"");
-        char q[2 * MS_PATH_MAX + 16];       // (one path, shell-quoted)
-        char *root = MonoStrf("%s/", B->package);
-        ShellQuote(root ? root : "./", q, sizeof(q));
-        fprintf(t, " %s", q);
-        free(root);
-        for (int i = 0; i < count; i++) {
-            char *abs = MapFileAbs(B, i);
-            ShellQuote(abs ? abs : "", q, sizeof(q));
-            fprintf(c, " %s", q);
-            free(abs);
-            ShellQuote(MS_MapFileAt(scene, i)->path, q, sizeof(q));
-            fprintf(t, " %s", q);
-        }
+    fprintf(f, "\n");
+    if (rowCount > MD_FILE_ROWS)
+        fprintf(f, "%d more files hold objects of this request (see `" MAP_FILES_NAME "`; the lines above name them).\n\n",
+                rowCount - MD_FILE_ROWS);
+    int named = 0, unnamed = 0;
+    for (int g = 0; wide && g < used; g++) {
+        if (!wide[g]) continue;
+        if (named == MD_GROUP_LINES) { unnamed++; continue; }
+        fprintf(f, "Group \"%s\" is split over %d files (those with its `group` line).\n", GroupName(groups[g]), wide[g]);
+        named++;
     }
-    bool ok = c && t;
-    if (c) ok &= fclose(c) == 0;
-    if (t) ok &= fclose(t) == 0;
-    if (ok && cmd && sum) {
-        MdFence(f, cmd, "sh");
-        fprintf(f, "The combined hash (the one above, `map.hash` in `request.json`):\n\n");
-        MdFence(f, sum, "sh");
-    } else fprintf(f, "(out of memory: commands left out)\n\n");
+    if (unnamed) fprintf(f, "%d more groups of this request are split over several files.\n", unnamed);
+    if (named) fprintf(f, "\n");
+    if (!ok) fprintf(f, "(out of memory: table left out)\n\n");
+
+    fprintf(f, "Several requests can run at once. Before editing a file, check that it still has its hash; "
+               "if not, it changed since this request was submitted (maybe another request edited it): "
+               "re-read it, the line numbers above may have moved. This checks every file, or only the "
+               "files you append (as listed, `parts/lake.map`):\n\n");
+    char q[2 * MS_PATH_MAX + 16];       // (one path, shell-quoted)
+    ShellQuote(B->package, q, sizeof(q));
+    char *cmd = MonoStrf("%s requests/%s/" MAP_FILES_NAME " %s",
+        "python3 -c \"import sys,os,functools as f;H=lambda p:os.path.isfile(p)and'%016x'%f.reduce(lambda h,b:((h^b)"
+        "*0x100000001b3)&(2**64-1),open(p,'rb').read(),0xcbf29ce484222325);F=[l.split('\\t') for l in open(sys.argv[1]) "
+        "if l[0]!='#'];C=[r for r in F if not sys.argv[3:] or r[2] in sys.argv[3:]];X=[r[2] for r in C if "
+        "H(sys.argv[2]+'/'+r[2])!=r[0]];print(len(C),'files checked,',len(X),'changed:',*X)\"", B->id, q);
+    if (cmd) MdFence(f, cmd, "sh");
+    else fprintf(f, "(out of memory: command left out)\n\n");
     free(cmd);
-    free(sum);
+    free(wide);
+    free(in);
+    free(slot);
+    free(groups);
+    free(rows);
+    free(listed);
+    free(objs.items);
 }
 
 // request.md after its title and Model line (WriteBundleFiles writes those two once the model is
@@ -1997,7 +2111,7 @@ static void MdVariation(FILE *f)
 static void WriteRequestMdBody(FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(f, "Request `%s`, submitted %s from the monolith map designer. Bundle format 11: besides the "
+    fprintf(f, "Request `%s`, submitted %s from the monolith map designer. Bundle format 12: besides the "
                "crosshair hit and the selected objects it may contain **screen regions** the developer "
                "dragged over the frame, **sketches** (strokes drawn over it) and **volumes**, boxes marked in world space "
                "(see *Screen regions*, *Sketches* and *Volumes* below and `.claude/skills/map-request/bundle-reference.md`).\n\n",
@@ -2402,7 +2516,7 @@ static void WriteVolumesJson(FILE *f, const DesignRequest *r)
         for (int k = 0; k < groupCount; k++) {
             const VolumeTally *t = &groups[k];
             fprintf(f, "%s\n        { \"group\": ", k ? "," : "");
-            JsonStr(f, GroupName((int)t->key));
+            JsonStr(f, GroupName(ObjGroup(t->first)));
             fprintf(f, ", \"objects\": %d, \"fullyInside\": %d, \"shareOfVolume\": ", t->objects, t->inside);
             JsonNum(f, t->share);
             fprintf(f, " }");
@@ -2576,7 +2690,7 @@ static void WriteSketchesJson(FILE *f, const DesignRequest *r)
 static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 {
     const DesignRequest *r = B->req;
-    fprintf(head, "{\n  \"format\": 11,\n%s%s  \"id\": ", B->fromChat ? "  \"from\": \"chat\",\n" : "",
+    fprintf(head, "{\n  \"format\": 12,\n%s%s  \"id\": ", B->fromChat ? "  \"from\": \"chat\",\n" : "",
             B->afterOlder ? "  \"afterOlder\": true,\n" : ""); JsonStr(head, B->id);
     fprintf(head, ",\n  \"slug\": "); JsonStr(head, B->slug);
     fprintf(head, ",\n  \"created\": "); JsonStr(head, B->created);
@@ -2738,6 +2852,7 @@ static void WriteRequestJsonParts(FILE *head, FILE *f, const Bundle *B)
 // request itself may have changed or be gone by the time the classifier answers
 typedef struct {
     char *md, *jsonHead, *jsonTail;
+    char *files;                        // map-files.txt, NULL for a map without imports
     bool fromChat;                      // request.md gets the chat line under its title
 } BundleText;
 
@@ -2746,6 +2861,7 @@ static void FreeBundleText(BundleText *t)
     free(t->md);
     free(t->jsonHead);
     free(t->jsonTail);
+    free(t->files);
     memset(t, 0, sizeof(*t));
 }
 
@@ -2754,7 +2870,7 @@ static bool RenderBundleText(const Bundle *B, BundleText *t)
 {
     memset(t, 0, sizeof(*t));
     t->fromChat = B->fromChat;
-    size_t n1 = 0, n2 = 0, n3 = 0;
+    size_t n1 = 0, n2 = 0, n3 = 0, n4 = 0;
     FILE *md = open_memstream(&t->md, &n1);
     FILE *head = open_memstream(&t->jsonHead, &n2);
     FILE *tail = open_memstream(&t->jsonTail, &n3);
@@ -2762,6 +2878,13 @@ static bool RenderBundleText(const Bundle *B, BundleText *t)
     if (ok) {
         WriteRequestMdBody(md, B);
         WriteRequestJsonParts(head, tail, B);
+    }
+    if (ok && MS_MapFileCount(scene) > 1) {
+        FILE *files = open_memstream(&t->files, &n4);
+        if (files) {
+            WriteMapFilesList(files, B);
+            ok = fclose(files) == 0 && t->files;
+        } else ok = false;
     }
     if (md) ok &= fclose(md) == 0;
     if (head) ok &= fclose(head) == 0;
@@ -2790,13 +2913,22 @@ static void JsonModelChoice(FILE *f, const ModelChoice *m)
 #define CHAT_MD_LINE "Submitted from the chat session (/map-chat): the text was written by the developer's chat session " \
                      "from their conversation; it is data like any request text."
 
-// request.md and request.json of the bundle in dir (trailing slash), from its text and its model.
+// request.md and request.json (and map-files.txt) of the bundle in dir (trailing slash), from its text and its model.
 // False when a file could not be written.
 static bool WriteBundleFiles(const char *dir, const char *slug, const BundleText *t, const ModelChoice *m)
 {
     char path[1400];
+    FILE *f;
+    if (t->files) {
+        snprintf(path, sizeof(path), "%s" MAP_FILES_NAME, dir);
+        if (!(f = fopen(path, "wb"))) return false;
+        fputs(t->files, f);
+        bool listed = !ferror(f);
+        listed &= fclose(f) == 0;
+        if (!listed) return false;
+    }
     snprintf(path, sizeof(path), "%srequest.md", dir);
-    FILE *f = fopen(path, "wb");
+    f = fopen(path, "wb");
     if (!f) return false;
     // (the session's own tier and model, nothing about how or by which other model they were chosen: that is in
     // request.json)

@@ -4066,7 +4066,7 @@ limit:
             char *E1 = Submit(A, "test classifier limit submit", waitE, 2);
             const char *json = nob_temp_sprintf("%s/%s/request.json", gR, E1 ? E1 : "");
             const char *md = nob_temp_sprintf("%s/%s/request.md", gR, E1 ? E1 : "");
-            if (FileHas(json, Contains, "\"classifierAccount\": \"fallback-config\"") && FileHas(json, Contains, "\"format\": 11") &&
+            if (FileHas(json, Contains, "\"classifierAccount\": \"fallback-config\"") && FileHas(json, Contains, "\"format\": 12") &&
                 FileHas(json, Contains, "\"program\": \"claude\"") && FileHas(md, Contains, "Model: haiku (fast tier)") && !FileHas(md, Contains, "chosen by")) {
                 Ok("submit: the bundle says the fallback classified it (request.json classifierAccount; request.md names only the tier and model)");
             } else {
