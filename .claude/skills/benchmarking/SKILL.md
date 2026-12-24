@@ -84,6 +84,36 @@ Add a `notes.md` to the folder: the command, map, settings, binary (commit + cha
 - **Intel GPUs (Mesa iris, Gen8+): nsys has no GPU times there** (`OPENGL_WORKLOAD` is NVIDIA-only, and with the API loaded through `glXGetProcAddress` it traces only `glFinish`). Use Mesa instead, in a headless bench like any other: `INTEL_MEASURE=draw,file=<abs path>.csv,start=40` (GPU time of every draw, clear and resolve, with the 32-bit hash of its vs/fs; `buffer_size` is capped at 1M) and, in a separate `--shot` run, `MESA_SHADER_DUMP_PATH=<dir>` (every compiled shader as `FS_<blake3>.glsl`; the CSV's hash is the first 4 bytes of the blake3, little-endian). Match the dumped sources against the package's `.glsl` files and R3D's uniform names to name each program. INTEL_MEASURE adds its own overhead: quote shares, take pass times from the bench report. Ubuntu's nsys 2022.4 package may also fail to import its own capture: run `/usr/lib/nsight-systems/host-linux-x64/QdstrmImporter -i <capture>.qdstrm`, then `nsys export --type sqlite`.
 - **Windowed captures** include presentation and the compositor, and run at the window's size and the developer's settings file. Re-capture headless before quoting any share of the frame. Load-time work (`glCopyBufferSubData`, `glGenerateMipmap`, shader compiles) sits in the first frames: leave them out.
 
+## Testing on weaker hardware
+
+`build/tools/weakpc` (`docs/code/weakpc.md`) runs a bench or shot under limits; `--limit-gpu` / `--limit-vram` (`docs/code/hwlimit.md`) are monolith's own and go on any headless bench. Set `__GL_YIELD=USLEEP` on **both** sides of a comparison (weakpc sets it), and give both sides the same flags: the limits are a stress test, not a model of a particular computer, so compare base and change under the same limits.
+
+```bash
+__GL_SYNC_TO_VBLANK=0 __GL_YIELD=USLEEP ./build/linux/monolith --bench --headless --limit-gpu 2 --note "slow GPU"
+__GL_SYNC_TO_VBLANK=0 build/tools/weakpc --profile low -- ./build/linux/monolith --bench --headless --bench-fly --note "weak PC"
+```
+
+| Limit | Simulates | Does not |
+|---|---|---|
+| `--limit-gpu f` | longer GPU time per frame: (f - 1) x the scene's time as extra fragment work | less memory bandwidth or a smaller cache: each pass keeps its speed, so a pass can't become relatively worse; lower clocks of the CPU side |
+| `--limit-vram MB` | less free VRAM: the driver moves resources to system memory when the program needs more | allocation failures; a narrow memory bus |
+| `--cpu p`, `--cores n` | less CPU time; fewer threads | a slower core (instructions per clock, cache sizes): a throttled core runs at full speed and then waits, so frame times also get uneven; the driver's code paths of older hardware |
+| `--ram MB` | less memory, no swap (killed over it) | slow memory |
+
+Proof it works (GTX 1660 Ti, i5-10400F, driver 620.85.02, caravan-game, 60 frames, views 1 and 2; other work was running on the machine, so read them as rough):
+
+| Run | Frame time ms | CPU ms per frame | GPU total (R3D) ms |
+|---|---:|---:|---:|
+| no limit | 8.1 | 4.7 | 3.4 |
+| `--limit-gpu 2` (+2.9 ms load) | 11.6 | 4.7 | 3.4 |
+| `--limit-gpu 4` (+8.9 ms load) | 19.0 | 5.1 | 3.5 |
+| no limit, `__GL_YIELD=USLEEP` | 12.8 | 8.0 | |
+| `--cpu 100` | 12.8 | 7.8 | |
+| `--cpu 50` | 19.2 | 13.8 | |
+| `--cpu 25` | 38.7 | 32.7 | |
+
+The image is pixel-identical with `--limit-gpu 4 --limit-vram 1500` (two views) and under weakpc.
+
 ## 3. Reporting
 
 The machine (GPU, driver, CPU, and laptop or desktop), before/after tables from full runs with the relative change, the number of interleaved pairs and their paired differences, the bench report paths, and the look: every change is either pixel-identical (prove it with `--shot` diffs) or presented as a trade-off with before/after images (`AGENTS.md`).

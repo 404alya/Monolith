@@ -313,6 +313,8 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--bench-frames <n>` | timed frames per viewpoint (at least 10, default 600); fewer = quick screening runs (the camera spins faster, so the shadow map updates more) |
 | `--bench-views <list>` | with `--bench`: only these viewpoints, 1-based, comma-separated, in this order (e.g. `1,3,4`; default every viewpoint); exit 1 on a bad list |
 | `--bench-still` | like `--bench`, but the camera doesn't spin (the still-camera ideal: no shadow-map re-renders); the report gets a `_still` suffix |
+| `--bench-fly [m/s]` | with `--bench --headless`: fly a path through the viewpoints at constant speed (default 40), same frames every run; reports worst frame and its position ([../command-line.md](../command-line.md)) |
+| `--limit-gpu <factor>`, `--limit-vram <MB>` | with `--shot` or `--bench --headless`: temporary GPU / VRAM limits ([hwlimit.md](hwlimit.md)) |
 | `--bench-window <samples>` | with `--bench --headless`: render into an offscreen stand-in for the visible window (a framebuffer with `<samples>` samples per pixel: 4 = the window's `FLAG_MSAA_4X_HINT`, 0 = single-sample), draw the spectator HUD and overlay on top and resolve it like the swap does (`windowemu.c`), to time the window-only costs without a visible window |
 | `--no-profile` | with `--bench`: no per-pass GPU timings (R3D profiler, on by default when R3D is built with `R3D_GPU_PROFILER`, as `build.sh` does) |
 | `--note "text"` | free-form note added to the benchmark report |

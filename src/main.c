@@ -12,6 +12,7 @@
 #include "spectator.h"
 #include "atmosphere.h"
 #include "bench.h"
+#include "hwlimit.h"
 #include "designer.h"
 #include "launcher.h"
 #include "newmap.h"
@@ -902,6 +903,8 @@ static int Run(int argc, char **argv)
     bool bench = false;
     bool headless = false;      // --bench without a visible window
     int benchWindowSamples = -1;    // --bench-window <samples>; -1 = off
+    double limitGpu = 0.0;      // --limit-gpu <factor>; 0 = not given (hwlimit.c)
+    int limitVram = 0;          // --limit-vram <MB>; 0 = not given
     // Graphics flags: each one, when given, overrides that graphics setting for this run (the
     // settings file, if read, or the defaults; -1 / NULL = not given)
     int windowMsaa = -1;        // --window-msaa
@@ -1044,6 +1047,20 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--bench") == 0) bench = true;
         else if (strcmp(a, "--bench-still") == 0) bench = benchStill = true;
         else if (strcmp(a, "--no-profile") == 0) benchProfile = false;
+        else if (strcmp(a, "--limit-gpu") == 0) { NEED(1); NUM(1, 1.0, HWLIMIT_GPU_MAX, limitGpu); i++; }
+        else if (strcmp(a, "--limit-vram") == 0) {
+            NEED(1);
+            INT(1, limitVram);
+            if (limitVram < HWLIMIT_VRAM_MIN) {
+                fprintf(stderr, "monolith: --limit-vram: at least %d MB\n", HWLIMIT_VRAM_MIN);
+                return 1;
+            }
+            i++;
+        }
+        else if (strcmp(a, "--bench-fly") == 0) {
+            bench = benchFly = true;
+            if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) { NUM(1, 0.1, 1000.0, benchFlySpeed); i++; }
+        }
         else if (strcmp(a, "--headless") == 0) headless = true;
         else if (strcmp(a, "--window-msaa") == 0) windowMsaa = 1;
         else if (strcmp(a, "--quality") == 0) { NEED(1); qualityName = argv[++i]; }
@@ -1168,6 +1185,7 @@ static int Run(int argc, char **argv)
             NEED(1);
             INT(1, benchFrames);
             benchFrames = benchFrames < 10 ? 10 : benchFrames > BENCH_FRAMES_LIMIT ? BENCH_FRAMES_LIMIT : benchFrames;
+            benchFlyCap = benchFrames;      // (--bench-fly: the cap of the flight's frames)
             i++;
         }
         else if (strcmp(a, "--note") == 0) { NEED(1); benchNote = argv[++i]; }
@@ -1532,6 +1550,15 @@ static int Run(int argc, char **argv)
     }
     if (flattenArg)
         return FlattenVariation(mapPath, flattenArg, flattenOut, flattenGroup, flattenGroupVar, flattenEntity, flattenEntityVar) == 0 ? 0 : 1;
+    // --limit-gpu / --limit-vram (hwlimit.c) and --bench-fly: hidden-window runs only
+    if ((limitGpu > 0.0 || limitVram > 0) && !shotPath && !(bench && headless)) {
+        fprintf(stderr, "monolith: --limit-gpu / --limit-vram run with --shot or --bench --headless: give one of them\n");
+        return 1;
+    }
+    if (benchFly && (!headless || shotPath || benchStill)) {
+        fprintf(stderr, "monolith: --bench-fly runs with --bench --headless (not with --shot or --bench-still)\n");
+        return 1;
+    }
     bool editDump = editScriptPath && (dumpPath || dumpScenePath || dumpEntitiesPath);
     if (editScriptPath && !shotPath && !editDump) {
         fprintf(stderr, "monolith: --edit-script runs before --shot or --dump-boxes / --dump-scene(-diff) / --dump-entities: give one of them\n");
@@ -1850,6 +1877,11 @@ static int Run(int argc, char **argv)
                bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath)
                      ? "monolith-shot" : "monolith");
     SetTargetFPS(hidden || bench ? 0 : FpsTarget(gfx.fpsCap));
+    // The hardware limits and the VRAM baseline: before R3D and the scene allocate anything
+    if ((shotPath || headlessBench) && !HwLimitInit(limitGpu, limitVram)) {
+        CloseWindow();
+        return 1;
+    }
     // Esc closes the prompt box, snip mode, the panel and request-close prompts; it no longer
     // quits (the window's close button ends WindowShouldClose()). Raylib's default Esc exit
     // would quit even while those are open, so the exit key stays off.
@@ -2700,11 +2732,14 @@ static int Run(int argc, char **argv)
                 SpectatorJumpTo(&spec, benchViewList[benchView]);
                 benchFrame = -BENCH_WARMUP;
             }
-            const MS_Viewpoint *vp = &scene->viewpoints[benchViewList[benchView]];
-            float baseYaw, basePitch;
-            LookAngles(vp->eye, vp->target, &baseYaw, &basePitch);
-            spec.yaw = baseYaw;
-            if (!benchStill) spec.yaw += 2.0f * PI * (float)(benchFrame > 0 ? benchFrame : 0) / benchFrames;
+            if (benchFly) spec.pos = BenchFlyPose(benchFrame, &spec.yaw, &spec.pitch);
+            else {
+                const MS_Viewpoint *vp = &scene->viewpoints[benchViewList[benchView]];
+                float baseYaw, basePitch;
+                LookAngles(vp->eye, vp->target, &baseYaw, &basePitch);
+                spec.yaw = baseYaw;
+                if (!benchStill) spec.yaw += 2.0f * PI * (float)(benchFrame > 0 ? benchFrame : 0) / benchFrames;
+            }
             R3D_SetProfilerTag(benchFrame >= 0 ? BENCH_TAG(benchView, benchFrame) : -1);
         }
         // (a scripted --draw-mode / --draw-panel shot goes through the draw mode's own input; its keys
@@ -2920,6 +2955,7 @@ static int Run(int argc, char **argv)
             // A hidden window has no visible pixels, so reading back the default
             // framebuffer is undefined: render --shot frames into a texture instead.
             bool shadowUpdated = false;
+            HwLimitSceneBegin();
             if (unchanged) {
                 if (!reuse.cacheValid) {
                     // first unchanged frame: render once more, into the cache
@@ -2940,6 +2976,7 @@ static int Run(int argc, char **argv)
             } else {
                 shadowUpdated = DrawScene(camera, shotTarget, (drawUi && designerUi) || inspectUi || barriersShown || varShown, &vision);   // overlays depth-test
             }
+            HwLimitSceneEnd(!reused);       // (--limit-gpu's load, outside R3D's passes)
             if (bench && shadowUpdated && benchFrame >= 0 && benchFrame < benchFrames) benchShadowUpdates[benchView]++;
             // The screen eyedropper (docs/painting.md 18.8): the scene is in its target and nothing is
             // drawn over it yet (overlays, the brush cursor, the HUD come next), so the pixel is the
@@ -3110,6 +3147,7 @@ static int Run(int argc, char **argv)
         if (bench) {
             if (benchFrame >= 0) BenchAddCpuTime(benchView, GetTime() - frameStart, lastR3DEndTime);
             BenchCollectProfile(false);
+            BenchFrameHook(benchView, benchFrame);
         }
         // A hidden window presents nothing, so swaps don't pace the frames; wait for the
         // GPU instead, or the bench would time how fast commands are queued.
@@ -3259,6 +3297,7 @@ static int Run(int argc, char **argv)
     if (reuse.composite.id) UnloadShader(reuse.composite);
     MS_Unload(scene);
     VisionUnload(&vision);
+    HwLimitShutdown();
     R3D_Close();
     UiClose();
     CloseWindow();
