@@ -19750,8 +19750,9 @@ static void RainCells(float lo, float hi, float origin, float cell, int n, int *
     *last = b < (float)(n - 1) ? (b >= 0.0f ? (int)b : -1) : n - 1;
 }
 
-// Raises the cells a solid covers. t NULL: the axis-aligned box. Else the turned box t (box: its
-// bounds): per cell, the highest point of the drop path through it that is inside t.
+// Raises the cells a solid covers: per cell, to the highest point of the drop path through it that is
+// inside the solid. t NULL: the axis-aligned box; else the turned box t (box: its bounds). (The box's top
+// for every cell of the sheared bounds would be wrong: a tall thin pole would keep a roof beside it dry.)
 static void RainSplat(RainGrid *G, const BoundingBox *box, const MS_TurnedBox *t)
 {
     float k[2] = { G->shear.x, G->shear.y };
@@ -19788,6 +19789,18 @@ static void RainSplat(RainGrid *G, const BoundingBox *box, const MS_TurnedBox *t
                 }
                 if (!(out >= in) || out <= *top) continue;
                 y = out;
+            } else {
+                // the same path against the box's own sides; the tolerance keeps flat boxes and shared edges closed
+                const float q[2] = { G->x0 + ((float)x + 0.5f) * G->cell, G->z0 + ((float)z + 0.5f) * G->cell };
+                const float side[2][2] = { { box->min.x, box->max.x }, { box->min.z, box->max.z } };
+                float in = box->min.y;
+                for (int a = 0; a < 2; a++) {
+                    if (fabsf(k[a]) < 1e-6f) continue;
+                    float ta = (q[a] - side[a][0]) / k[a], tb = (q[a] - side[a][1]) / k[a];
+                    in = fmaxf(in, fminf(ta, tb));
+                    y = fminf(y, fmaxf(ta, tb));
+                }
+                if (y < in - 0.001f || y <= *top) continue;
             }
             *top = y;
         }
