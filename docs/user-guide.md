@@ -321,6 +321,8 @@ The panel has a preset selector, rows for display, shadows, ambient occlusion, f
 
 **The map is the source of the look.** Every setting is relative to the map: **ultra** shows exactly what the map describes, and an effect the map turns off stays off. The one exception is **LOD pixels** (display rows; 1 px in ultra and high, 1.5 in medium, 2 in low): far from the camera, the merged boxes are drawn from coarser meshes that leave out what is too small to be seen there (under that many pixels on screen). Nothing else disappears with distance, and shadows come from the full geometry. A larger value switches earlier and draws less; off always draws every box. It needs the patched R3D; `draw_distance` in a map has no effect any more.
 
+**Streaming** (display rows; on in every preset): the full geometry is kept in video memory only near the camera, and built a few meshes a frame as you move; further away the coarser levels draw, so there are never holes. It changes no picture you can see, saves video memory and shortens the load on large maps; off keeps everything. **Stream budget** caps that memory in MB (auto: by distance only); too small a budget draws the coarse levels closer than they should be. An edit loads everything until the map is loaded again.
+
 | Preset | What it trades |
 |---|---|
 | ultra | nothing: the map exactly (its sun cascades, 16 shadow taps) |

@@ -621,6 +621,13 @@ int main(int argc, char **argv)
         struct stat st;
         if (stat("maps/pine_forest", &st) == 0 && S_ISDIR(st.st_mode)) {
             RUN("shot-pine-forest", 0, M, "--shot", T("pine.png"), "--view", "1", "--map", "maps/pine_forest");
+            // Level 0 streaming: a budget too small for it, off, and a variation switch (the other set's meshes go)
+            RUN("shot-stream-budget", 0, M, "--shot", T("pine-budget.png"), "--view", "1", "--map", "maps/pine_forest",
+                "--settings-set", "stream_budget=1");
+            RUN("shot-stream-off", 0, M, "--shot", T("pine-off.png"), "--view", "1", "--map", "maps/pine_forest",
+                "--settings-set", "streaming=off");
+            RUN("shot-stream-switch", 0, M, "--shot", T("pine-switch.png"), "--view", "1", "--map", "maps/pine_forest",
+                "--switch-variation", "1@12");
         }
     }
     RUN("shot-render-scale", 0, M, "--shot", T("scale.png"), "--view", "2", "--render-scale", "0.5", "--upscale",

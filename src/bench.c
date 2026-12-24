@@ -177,11 +177,24 @@ Vector3 BenchFlyPose(int frame, float *yaw, float *pitch)
     return FlyAt(d);
 }
 
+// Level 0 streaming over the timed frames (the peak: over all of them)
+static double streamPeakMB, streamMsMax;
+static int streamPendingMax, streamPendingFrames;
+static long long streamBuilt, streamReleased;
+
 void BenchFrameHook(int view, int frame)
 {
     (void)view;
     (void)frame;
     HwVramSample();
+    MS_StreamStats st = MS_GetStreamStats(scene);
+    if (st.residentMB[0] > streamPeakMB) streamPeakMB = st.residentMB[0];
+    if (frame < 0) return;
+    if (st.pending > streamPendingMax) streamPendingMax = st.pending;
+    if (st.ms > streamMsMax) streamMsMax = st.ms;
+    streamBuilt += st.built;
+    streamReleased += st.released;
+    streamPendingFrames += st.pending > 0;
 }
 
 // Column / row name of bench view v
@@ -396,6 +409,13 @@ static void WriteRunSummary(FILE *f, bool md, const double *times, int frames)
              fminf(FlyFrameDist(frames - 1), flyDist[flyCount - 1]), flyDist[flyCount - 1]);
         LINE("Worst frame", "%.2f ms, frame %d at (%.1f, %.1f, %.1f)", times[worst] * 1000.0, worst, at.x, at.y, at.z);
         LINE("Frames over", "16.7 ms: %d, 33.3 ms: %d", over16, over33);
+    }
+    {
+        MS_StreamStats st = MS_GetStreamStats(scene);
+        LINE("Streaming", "%s: level 0 %.1f MB at the end, peak %.1f MB, levels %.1f + %.1f MB; %lld meshes built, %lld released, "
+             "build time at most %.2f ms a frame, pending in %d frames (at most %d)", st.on ? "on" : "off (all resident)",
+             st.residentMB[0], streamPeakMB, st.residentMB[1], st.residentMB[2], streamBuilt, streamReleased, streamMsMax,
+             streamPendingFrames, streamPendingMax);
     }
     if (haveVram) LINE("VRAM used", "%.0f MB at the end, peak %.0f MB (whole GPU, since before the scene load)", vramNow, vramPeak);
     else LINE("VRAM used", "%s", "unknown (no GL memory-info extension)");

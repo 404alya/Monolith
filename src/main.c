@@ -263,6 +263,7 @@ typedef struct {
     int variation;                  // the map's variation on screen (MS_GetVariation; varview.c)
     unsigned int variationGeneration;   // +1 on every map or group variation switch that took (VarView)
     VisionKey vision;               // the flashlight and night vision, their parameters (zero while off)
+    unsigned int streamGeneration;  // what level 0 streaming has in video memory (MS_GetStreamStats)
 } FrameKey;
 
 typedef struct {
@@ -293,6 +294,7 @@ static void MakeFrameKey(FrameKey *k, Camera3D camera, const GfxSettings *gfx, c
     k->variation = MS_GetVariation(scene);
     k->variationGeneration = vv->generation;
     VisionKeyFill(&vision, &k->vision);
+    k->streamGeneration = MS_GetStreamStats(scene).generation;
 }
 
 // --pick / --pick-at: where on the surface the ray hits (MS_RaycastSurface: the face or the model
@@ -2933,7 +2935,8 @@ static int Run(int argc, char **argv)
         if (reuse.enabled) {
             FrameKey key;
             MakeFrameKey(&key, camera, &gfx, &inspector, &varView);
-            unchanged = reuse.keyValid && memcmp(&key, &reuse.key, sizeof(key)) == 0;
+            // (meshes still to be streamed in are built by drawing)
+            unchanged = reuse.keyValid && memcmp(&key, &reuse.key, sizeof(key)) == 0 && MS_GetStreamStats(scene).pending == 0;
             reuse.key = key;
             reuse.keyValid = true;
             if (!unchanged) reuse.cacheValid = false;
@@ -2957,6 +2960,8 @@ static int Run(int argc, char **argv)
             // A hidden window has no visible pixels, so reading back the default
             // framebuffer is undefined: render --shot frames into a texture instead.
             bool shadowUpdated = false;
+            // A --shot's picture and a standing bench view have all their meshes: built at once
+            if ((shotPath && frame + 3 >= pickerShotFrame) || (bench && benchFrame == -BENCH_WARMUP)) MS_StreamSettle(scene);
             HwLimitSceneBegin();
             if (unchanged) {
                 if (!reuse.cacheValid) {

@@ -29,7 +29,7 @@ extern int benchFlyCap;             // --bench-frames when given, else BENCH_FLY
 Vector3 BenchFlyPose(int frame, float *yaw, float *pitch);
 
 // Once per frame of the bench loop (view, frame: frame < 0 in warmup): the place for per-frame
-// counters (VRAM peak now; chunk streaming later)
+// counters (VRAM peak, level 0 streaming)
 void BenchFrameHook(int view, int frame);
 
 // The viewpoints the bench visits, in order: indices into scene->viewpoints (BenchInit).

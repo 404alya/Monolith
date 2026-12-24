@@ -181,7 +181,8 @@ R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target })
                                // mesh, or unit cubes with `instanced on`) / R3D_DrawModelInstancedEx (per model file, slot materials,
                                // shadow flag); fog / AO bakes once per load. Far from the camera the merged meshes
                                // are drawn from coarser levels (MS_RenderSettings.lodPixels; region "Levels of the merged box
-                               // meshes"); a frame that draws a shadow map casts from the full geometry (R3D patch 30)
+                               // meshes"), and only the near meshes are in video memory (.streaming; region "Streaming of
+                               // level 0"); a frame that draws a shadow map casts from the full geometry where resident (patch 30)
 VisionApply(aids, true, bufferView);   // night vision (SHIFT+L), if on: its screen shader in R3D's POST stage for this render
 R3D_End();
 VisionApply(aids, false, false);       // (the chain empty again: no other render sees it)
@@ -295,7 +296,8 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 | Sky-visibility volume (`env skyLight.*`) | `BakeSkyVisibility` → `R3D_SetSkyVisibility` (patch 52) | R8 3D texture, capped by `SKY_VOLUME_BUDGET` (32 MiB); CPU scratch while baking: 6 B per voxel + the box grid | Per load and box change, only with `skyLight.enabled on`; freed on clear |
 | Map textures | `GetTexture` → `R3D_LoadTextureEx` | the file's channels × w × h, + ⅓ for mips (trilinear) | Per load; cached within one load by (path, colour space, wrap) |
 | Model files | `LoadModelFiles` → `R3D_LoadModelEx` | 36 B per vertex, 4 B per index, plus **every** material texture in the file | Per load |
-| Merged box meshes | `BuildBoxMesh` | 168 B per visible face (4 vertices + 6 indices) | Per load |
+| Merged box meshes (level 0) | `BuildBoxMesh` | 168 B per visible face (4 vertices + 6 indices) | Streamed by distance (`MS_RenderSettings.streaming`, `streamBudgetMB`); off: per load |
+| Levels 1 and 2 of the merged boxes | `LodUpload` | 24 B per visible face of the boxes a level keeps (40 B per turned box; painted + 16 B) | Per load |
 | Box and model instances | `R3D_LoadInstanceBuffer` | 24 B per box (position, scale), 40 B per model instance | Per load |
 | Global vertex / index buffers | R3D `r3d_render.c` | 2.25 MiB + 0.5 MiB at init, doubled when full | Never shrink |
 | Editor UI atlas | `ui.c` | one 1024 × 1047 gray-alpha texture (2.1 MB; 1024 × 808 before Pixelify and the halo) | Loaded on first UI use |

@@ -824,6 +824,11 @@ typedef struct {
     // of the last MS_PushLights). Shadows are always cast by the full geometry. 1 = default, 0 = always
     // the full geometry. Needs R3D patch 30 (MS_PATCHED_R3D): upstream R3D always draws it all.
     float lodPixels;
+    // Level 0 of the merged boxes streamed (true): only what is near enough to be drawn or to cast into
+    // the sun's shadows is in video memory, built a few a frame as the camera moves; the levels draw the
+    // rest. false: all of it. streamBudgetMB > 0 caps what is kept (0: by distance only)
+    bool streaming;
+    int streamBudgetMB;
 } MS_RenderSettings;
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
@@ -897,6 +902,8 @@ typedef struct {
     bool depthPrepass;
     // Detail
     float lodPixels;                // level of detail error in pixels (MS_RenderSettings), 0 = off
+    bool streaming;                 // level 0 streamed (MS_RenderSettings)
+    int streamBudgetMB;             //   and its cap, 0 = none
 } MS_Quality;
 
 // Low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
@@ -1068,6 +1075,21 @@ typedef struct {
     double variationRebuildMs;  //   ... their time (the stalls), summed
 } MS_CacheStats;
 MS_CacheStats MS_GetCacheStats(const MS_Scene *scene);
+
+// Streaming of level 0 (MS_RenderSettings.streaming), as of the last MS_PushLights
+typedef struct {
+    bool on;                        // streaming: false when everything is kept (off, or after an edit)
+    int nodes, nodesResident;       // level 1 nodes, and those whose level 0 meshes are all in video memory
+    double residentMB[3];           // merged box geometry in video memory: level 0, level 1, level 2
+    int pending;                    // meshes wanted and not built yet, and lights to draw again
+    int built, released;            // meshes, this frame
+    double ms;                      // time the builds took this frame
+    unsigned int generation;        // changes whenever what is in video memory does
+} MS_StreamStats;
+MS_StreamStats MS_GetStreamStats(const MS_Scene *scene);
+// The next MS_PushLights builds all that is wanted at once (a screenshot, a measured view); a load's
+// first frame does so by itself
+void MS_StreamSettle(MS_Scene *scene);
 
 // ======================================================================================
 // Variations (monolith's docs/variations.md)
