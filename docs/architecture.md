@@ -67,6 +67,7 @@ monolith/
 ├── tools/                       # fetch_asset.py, normalize_model.py, record_asset.py (models and licences);
 │                                #   embed_font.py (resources/fonts -> src/font_outfit.h, src/font_pixelify.h);
 │                                #   leakcheck.c + lsan.supp + lsan_report.py (build and run); request-queue.c (the coordinator's queue);
+│                                #   map-lines.c + mapsize.h (the line limit of map-text files);
 │                                #   profile.c (CPU profiles with perf of ./build.sh profile, which builds it: build/linux-profile/profile);
 │                                #   stub-terminal.c, stub-coordinator.c, test-coordinator.c (launcher tests);
 │                                #   bench-export-ab.c (A/B bench pairs of two exports, through the harness's bench mode);
@@ -109,6 +110,7 @@ monolith/
 │   ├── inspect.c, dumpscene.c, trireport.c, runtimepaint.c   # --inspect-model, --dump-scene, --dump-entities, --tri-report, --runtime-paint-script
 │   ├── bake.c                   # --bake-surface: a material's surface shader baked into a tile (R3D's G-buffer)
 │   ├── bench.c, windowemu.c     # --bench report; --bench-window stand-in
+│   ├── shotcheck.c              # hidden runs: GPU slots, what fails a --shot
 │   ├── settings.c, settingspanel.c   # graphics settings + file; F2 panel
 │   ├── ui.c, font_*.h           # editor UI: embedded fonts, type scale, colour tokens, text / panel / key-hint helpers (look: ui-design.md)
 │   ├── png.c                    # PNG writer for --shot and request images (zlib level 1, ~4x faster than ExportImage)
@@ -294,12 +296,13 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 | Sun fog visibility volume | `R3D_BakeFogSunVisibility`; R3D `r3d_light.c` | R8 3D texture, capped by `FOG_CACHE_BUDGET` (64 MiB) | Rebuilt when its dimensions change; freed only at `R3D_Close` |
 | Baked AO volume | `BakeOcclusionVolume` → `R3D_SetWorldOcclusion` | R8 3D texture, capped by `AO_VOLUME_BUDGET` (32 MiB) | Per load and AO setting; freed on clear |
 | Sky-visibility volume (`env skyLight.*`) | `BakeSkyVisibility` → `R3D_SetSkyVisibility` (patch 52) | R8 3D texture, capped by `SKY_VOLUME_BUDGET` (32 MiB); CPU scratch while baking: 6 B per voxel + the box grid | Per load and box change, only with `skyLight.enabled on`; freed on clear |
-| Map textures | `GetTexture` → `R3D_LoadTextureEx` | the file's channels × w × h, + ⅓ for mips (trilinear) | Per load; cached within one load by (path, colour space, wrap). From 128 px on stored as BC7 (R3D patch 57, compressed on the GPU at load): 1 B per texel + ⅓, unless `MS_LoadOptions.uncompressedTextures`, `filter nearest`, a data sampler, paint, or a one- or two-channel file |
+| Rain cover height map (`env rain.*`) | `BakeRainCover` → the rain screen shader | R16F texture, at most 4096 x 4096 (32 MiB) | Per load and box change, only when the map rains; freed with the scene |
+| Map textures | `GetTexture` → `R3D_LoadTextureEx` | the file's channels × w × h, + ⅓ for mips (trilinear) | Per load; cached within one load by (path, colour space, wrap). From 128 px on stored as BC7 (R3D patch 58, compressed on the GPU at load): 1 B per texel + ⅓, unless `MS_LoadOptions.uncompressedTextures`, `filter nearest`, a data sampler, paint, or a one- or two-channel file |
 | Model files | `LoadModelFiles` → `R3D_LoadModelEx` | 36 B per vertex, 4 B per index, plus **every** material texture in the file (BC7 as the map textures) | Per load |
 | Merged box meshes (level 0) | `BuildBoxMesh` | 168 B per visible face (4 vertices + 6 indices) | Streamed by distance (`MS_RenderSettings.streaming`, `streamBudgetMB`); off: per load |
 | Levels 1 and 2 of the merged boxes | `LodUpload` | 24 B per visible face of the boxes a level keeps (40 B per turned box; painted + 16 B) | Per load |
 | Box and model instances | `R3D_LoadInstanceBuffer` | 24 B per box (position, scale), 40 B per model instance | Per load |
-| Global vertex / index buffers | R3D `r3d_render.c` | 2.25 MiB + 0.5 MiB at init, doubled when full up to 1 Mi vertices (36 MiB) / 1 Mi indices (4 MiB), then grown by an eighth (R3D patch 56) | Never shrink |
+| Global vertex / index buffers | R3D `r3d_render.c` | 2.25 MiB + 0.5 MiB at init, doubled when full up to 1 Mi vertices (36 MiB) / 1 Mi indices (4 MiB), then grown by an eighth (R3D patch 57) | Never shrink |
 | Editor UI atlas | `ui.c` | one 1024 × 1047 gray-alpha texture (2.1 MB; 1024 × 808 before Pixelify and the halo) | Loaded on first UI use |
 | Model picker thumbnails | `modelpicker.c` (`LoadColorTarget`) | 128² RGBA8, colour only (no depth buffer): **64 KiB each**, one per listed model (`maps/pine_forest`: 15 = 960 KiB) | Made while the picker is open, the first time after a load; freed when `scene->loadVersion` changes, on a renderer restart and at exit. A model file the scene doesn't use is loaded for its thumbnail and unloaded right after |
 | Frame-reuse cache | `LoadSceneCache` in `main.c` | RGBA8 + depth at window size (~8 MiB + depth at 1080p) | Created on first unchanged frame; kept until exit |
@@ -350,6 +353,7 @@ The repo's small programs are C11 on the vendored nob.h, one file each, like the
 | `tools/todo.sh`, `tools/ai-todo.sh` | `tools/todo.c`, `tools/ai-todo.c` | `build/tools/todo`, `build/tools/ai-todo` | the developer; `task-tracker` |
 | `tools/stub-terminal.sh` | `tools/stub-terminal.c` | `build/tools/stub-terminal` | `MONOLITH_TERMINAL` in launcher tests; `test-coordinator`; the leak check |
 | `tools/request-queue.sh` | `tools/request-queue.c` | `build/tools/request-queue` | the coordinator session (`coordinator` skill), `src/launcher.c`'s start prompt, `stub-coordinator` |
+| — | `tools/map-lines.c` (with `tools/mapsize.h`) | `build/tools/map-lines` | request sessions (`map-request`, `map-editing`, `organize-map`), `test-coordinator` |
 | `tools/stub-coordinator.sh` | `tools/stub-coordinator.c` | `build/tools/stub-coordinator` | `MONOLITH_CLAUDE` in `test-coordinator` |
 | (new) | `tools/stub-classifier.c` | `build/tools/stub-classifier` | `MONOLITH_CLASSIFIER` in launcher tests and the leak check |
 | `tools/test-coordinator.sh` | `tools/test-coordinator.c` | `build/tools/test-coordinator` | `engine-code`, `large-engine-work`, `CONTRIBUTING.md` |

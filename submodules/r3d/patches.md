@@ -6737,7 +6737,95 @@ index 6f09368..33ee88b 100644
 
 **Verification.** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh`, `./build.sh --win`, `./build.sh examples` zero warnings; `./build.sh --web` not run (no Emscripten on this machine). With no fill set, old build against new: every map in `maps/` and `tests/models` has identical box dumps and pixel-identical shots (viewpoints and yaw sweeps, every third viewpoint of liminal_voxel; the views with animated water or TV shaders compared with `TIME` frozen, as they differ between two runs of one build). liminal_voxel with `env light.fill 0.08`: compiled map and `--reload-test` shots equal the text's, an export's runtime renders it as monolith does, unlit places stay black. `build/tools/leakcheck`: OK, zero leaks of ours.
 
-## Patch 56: large mesh pools grow by an eighth, not by doubling (2026-12-24)
+## Patch 56: model textures failed to load at random; a failed one is an error (2026-12-23)
+
+**Symptom.** Now and then a model texture was missing: `FILEIO: [/textures/x.jpg] Failed to open file` (the model's folder gone from the path), `[] Failed to open file`, `IMAGE: Invalid file data`. 9 of 150 shots of liminal_voxel under load, exit 0.
+
+**Cause.** `r3d_importer_load_texture_cache` loads images on several threads, and `load_image_base` called raylib's `GetDirectoryPath`, which clears and fills a static buffer, and `LoadImage`, whose `IsFileExtension` splits and lowers into static buffers.
+
+**Fix.** The model's folder is cut from its name in the caller's own buffer, and the file is read with `LoadFileData` + `LoadImageFromMemory` (no static buffers). The three "failed to load / compose" messages are `LOG_ERROR` now, so that a shot with a missing texture fails.
+
+**Verification.** 150 shots at 4 parallel afterwards: no such message.
+
+Files: `src/importer/r3d_importer_texture.c`.
+
+```diff
+diff --git a/src/importer/r3d_importer_texture.c b/src/importer/r3d_importer_texture.c
+index c817d80..c96f0ac 100644
+--- a/src/importer/r3d_importer_texture.c
++++ b/src/importer/r3d_importer_texture.c
+@@ -273,19 +273,33 @@ static bool load_image_base(Image* outImage, bool* outOwned, const R3D_Importer*
+             if (*p == '\\') *p = '/';
+         }
+ 
+-        // Prepend base directory if path is relative
++        // Prepend base directory if path is relative. This runs on the loader threads, so no
++        // raylib helper that answers from a static buffer (GetDirectoryPath): another thread
++        // clears it meanwhile, and the texture was then looked for at "/textures/..."
+         if (!r3d_is_absolute_path(fullPath))
+         {
+-            const char* baseDir = GetDirectoryPath(importer->name);
+-            // Shift the relative path to the right to make room for baseDir
+-            size_t baseDirLen = strlen(baseDir);
++            const char* slash = strrchr(importer->name, '/');
++            const char* backslash = strrchr(importer->name, '\\');
++            if (!slash || (backslash && backslash > slash)) slash = backslash;
++            size_t baseDirLen = slash ? (size_t)(slash - importer->name) : 0;
+             size_t pathLen = strlen(fullPath);
+-            memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
+-            memcpy(fullPath, baseDir, baseDirLen);
+-            fullPath[baseDirLen] = '/';
++            if (slash && baseDirLen + 1 + pathLen < sizeof(fullPath))
++            {
++                memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
++                memcpy(fullPath, importer->name, baseDirLen);
++                fullPath[baseDirLen] = '/';
++            }
+         }
+ 
+-        *outImage = LoadImage(fullPath);
++        // Not LoadImage: its IsFileExtension() splits and lowers into static buffers as well
++        int dataSize = 0;
++        unsigned char* fileData = LoadFileData(fullPath, &dataSize);
++        *outImage = (Image){0};
++        if (fileData != NULL)
++        {
++            *outImage = LoadImageFromMemory(GetFileExtension(fullPath), fileData, dataSize);
++            UnloadFileData(fileData);
++        }
+         *outOwned = (outImage->data != NULL);
+     }
+ 
+@@ -298,7 +312,7 @@ static bool load_image_simple(texture_slot_t* slot, const R3D_Importer* importer
+     bool success = load_image_base(&slot->image, &slot->ownsImageData, importer, job->paths[0]);
+     if (!success)
+     {
+-        R3D_TRACELOG(LOG_WARNING, "Failed to load texture: %s", job->paths[0]);
++        R3D_TRACELOG(LOG_ERROR, "Failed to load texture: %s", job->paths[0]);
+     }
+     return success;
+ }
+@@ -317,7 +331,7 @@ static bool load_image_orm(texture_slot_t* slot, const R3D_Importer* importer, c
+         {
+             if (!load_image_base(&sources[i], &owned[i], importer, job->paths[i]))
+             {
+-                R3D_TRACELOG(LOG_WARNING, "Failed to load ORM component %d: %s", i, job->paths[i]);
++                R3D_TRACELOG(LOG_ERROR, "Failed to load ORM component %d: %s", i, job->paths[i]);
+             }
+             if (i == ROUGHNESS_IDX && job->isShininessORM && sources[i].data)
+             {
+@@ -351,7 +365,7 @@ static bool load_image_orm(texture_slot_t* slot, const R3D_Importer* importer, c
+     bool success = (slot->image.data != NULL);
+     if (!success)
+     {
+-        R3D_TRACELOG(LOG_WARNING, "Failed to compose ORM texture");
++        R3D_TRACELOG(LOG_ERROR, "Failed to compose ORM texture");
+     }
+ 
+     return success;
+```
+
+## Patch 57: large mesh pools grow by an eighth, not by doubling (2026-12-24)
 
 **Symptom.** liminal_voxel's global vertex pool took 144 MiB for 102 MiB of vertices.
 
@@ -6745,7 +6833,7 @@ index 6f09368..33ee88b 100644
 
 **Fix.** `src/modules/r3d_render.c`: `pool_capacity()`, doubling up to 1 Mi vertices (36 MiB) or 1 Mi indices (4 MiB), then an eighth more at a time. More copies on the way (all on the GPU), at most ~11 % left empty past that size.
 
-**Verification.** Below, with patch 57.
+**Verification.** Below, with patch 58.
 
 Files: `src/modules/r3d_render.c`.
 
@@ -6766,11 +6854,11 @@ index 37ee380..28afc4d 100644
      }
  }
  
-+// Local patch 56: the size from which the pools stop doubling (1 Mi vertices = 36 MiB, 1 Mi indices = 4 MiB)
++// Local patch 57: the size from which the pools stop doubling (1 Mi vertices = 36 MiB, 1 Mi indices = 4 MiB)
 +#define POOL_DOUBLING_MAX (1 << 20)
 +
 +/*
-+ * Local patch 56: the capacity a full pool grows to: twice as much while it is small, then an eighth
++ * Local patch 57: the capacity a full pool grows to: twice as much while it is small, then an eighth
 + * more. A pool never shrinks, so doubling a large one kept up to half of it empty.
 + */
 +static int pool_capacity(int capacity, int minCapacity)
@@ -6805,7 +6893,7 @@ index 37ee380..28afc4d 100644
      glGenBuffers(1, &newEbo);
 ```
 
-## Patch 57: textures compressed to BC7 on the GPU at load (2026-12-24)
+## Patch 58: textures compressed to BC7 on the GPU at load (2026-12-24)
 
 **Symptom.** Every texture was stored as the file's 8-bit RGB(A): 5.3 MiB for 1024 x 1024 with its mipmaps, 169 MiB in liminal_voxel.
 
@@ -6839,7 +6927,7 @@ index 8d8787f..989685c 100644
  R3DAPI Texture2D R3D_LoadTextureFromMemoryEx(const char* fileType, const void* fileData, int dataSize, TextureWrap wrap, TextureFilter filter, bool isColor);
  
 +/**
-+ * @brief Stores the textures loaded from now on compressed (local patch 57; off by default).
++ * @brief Stores the textures loaded from now on compressed (local patch 58; off by default).
 + *
 + * An uncompressed 8-bit RGB or RGBA image of at least 128 x 128 texels, loaded with a filter other than
 + * TEXTURE_FILTER_POINT (by the functions above or with a model), is compressed on the GPU to BC7: a
@@ -6851,7 +6939,7 @@ index 8d8787f..989685c 100644
 +R3DAPI bool R3D_GetTextureCompression(void);
 +
 +/**
-+ * @brief Gives a texture new pixels, stored uncompressed, with a new mipmap chain (local patch 57).
++ * @brief Gives a texture new pixels, stored uncompressed, with a new mipmap chain (local patch 58).
 + *
 + * The texture keeps its id, wrap and filter.
 + */
@@ -6873,7 +6961,7 @@ index 26183b5..739d8a7 100644
  #include "../common/r3d_helper.h"
 +#include "../r3d_core_state.h"
 +
-+// The smallest side worth compressing: below it a texture takes under 100 KB (local patch 57)
++// The smallest side worth compressing: below it a texture takes under 100 KB (local patch 58)
 +#define BC7_MIN_SIZE 128
  
  // ========================================
@@ -6899,7 +6987,7 @@ index 26183b5..739d8a7 100644
 +    upload_levels(image, isColor, mipmaps);
  
 -    for (int i = 0; i < image->mipmaps; i++)
-+    // Local patch 57: the finished levels, compressed into a texture that takes this one's place
++    // Local patch 58: the finished levels, compressed into a texture that takes this one's place
 +    if (R3D.textureCompression && filter != TEXTURE_FILTER_POINT
 +        && (image->format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8 || image->format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
 +        && image->width >= BC7_MIN_SIZE && image->height >= BC7_MIN_SIZE)
@@ -6977,7 +7065,7 @@ index 26183b5..739d8a7 100644
 +#endif
 +
 +/*
-+ * Local patch 57: a BC7 copy of the first `levels` levels of a texture, compressed on the GPU: each level
++ * Local patch 58: a BC7 copy of the first `levels` levels of a texture, compressed on the GPU: each level
 + * is drawn into an RGBA32UI target with one texel per 4x4 block (texture_bc7.frag), read into a pixel
 + * buffer and uploaded from it, so no pixel passes through the CPU. Wrap and filter are left to the caller.
 + * Returns 0 when the GPU can't (the caller keeps the source).
@@ -7190,7 +7278,7 @@ index 891b6d8..67f4a44 100644
      bool outputDepth;                   //< R3D_End copies the scene depth into the target (local patch 24)
      TextureFilter textureFilter;        //< Default texture filter for model loading
      TextureWrap textureWrap;            //< Default texture wrap for material map loading
-+    bool textureCompression;            //< Textures loaded from now on are stored as BC7 (local patch 57)
++    bool textureCompression;            //< Textures loaded from now on are stored as BC7 (local patch 58)
      Matrix matCubeViews[6];             //< Pre-computed view matrices for cubemap faces
      r3d_hint_t hints[R3D_HINT_COUNT];   //< User-configurable hints, resolved at R3D_Init()
      r3d_stack_t* stack;                 //< Main thread stack allocator
@@ -7224,72 +7312,3 @@ index 14901ff..3c4feb7 100644
 ```
 
 `shaders/prepare/texture_bc7.frag` is a new file (354 lines): see the file itself.
-
-## Patch 58: model textures no longer go missing now and then (2026-12-24)
-
-**Symptom.** Rarely, a model with its textures in files of their own (a .gltf) was drawn without one: `FILEIO: [/textures/<name>.jpg] Failed to open file` (once in 24 loads of liminal_voxel; the old code in a loop: 1 of ~2500 textures).
-
-**Cause.** The importer loads textures on several threads, and `load_image_base` called raylib's `GetDirectoryPath`, which clears and fills one static buffer: a thread could read it while another had just cleared it. The joined path was also written into 256 bytes without a check.
-
-**Fix.** `src/importer/r3d_importer_texture.c`: the folder is taken from the model's name on the thread's own stack, the path joined with a length check.
-
-**Verification.** 400 loads of a model with 4 texture files and 194 of one with 13: none missing (the old code lost one in the second loop). The fault is a race, so the proof is that no shared buffer is left in the function.
-
-Files: `src/importer/r3d_importer_texture.c`.
-
-```diff
-diff --git a/src/importer/r3d_importer_texture.c b/src/importer/r3d_importer_texture.c
-index c817d80..e2698f1 100644
---- a/src/importer/r3d_importer_texture.c
-+++ b/src/importer/r3d_importer_texture.c
-@@ -45,6 +45,7 @@
- // ========================================
- 
- #define MAX_PATH_LENGTH 256
-+#define MAX_FILE_LENGTH 4096     // A model's folder and a texture's path in it
- 
- // ========================================
- // INTERNAL ALIASES
-@@ -263,26 +264,26 @@ static bool load_image_base(Image* outImage, bool* outOwned, const R3D_Importer*
-     }
-     else
-     {
--        char fullPath[MAX_PATH_LENGTH];
--
--        // Standardize the separators (MTL can have Windows backslashes)
--        strncpy(fullPath, path, sizeof(fullPath) - 1);
--        fullPath[sizeof(fullPath) - 1] = '\0';
--        for (char* p = fullPath; *p; p++)
-+        // Local patch 58: the model's folder is read from its name here, not with raylib's
-+        // GetDirectoryPath: that returns one static buffer, and every loading thread is in this function
-+        // (now and then a thread saw it cleared, and its texture was missing)
-+        const char* name = importer->name;
-+        int dirLen = 0;
-+        for (int i = 0; name[i] != '\0'; i++)
-         {
--            if (*p == '\\') *p = '/';
-+            if (name[i] == '/' || name[i] == '\\') dirLen = i + 1;
-         }
- 
-         // Prepend base directory if path is relative
--        if (!r3d_is_absolute_path(fullPath))
-+        char fullPath[MAX_FILE_LENGTH];
-+        if (r3d_is_absolute_path(path)) dirLen = 0;
-+        int length = snprintf(fullPath, sizeof(fullPath), "%.*s%s", dirLen, name, path);
-+        if (length < 0 || length >= (int)sizeof(fullPath)) return false;
-+
-+        // Standardize the separators (MTL can have Windows backslashes)
-+        for (char* p = fullPath; *p; p++)
-         {
--            const char* baseDir = GetDirectoryPath(importer->name);
--            // Shift the relative path to the right to make room for baseDir
--            size_t baseDirLen = strlen(baseDir);
--            size_t pathLen = strlen(fullPath);
--            memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
--            memcpy(fullPath, baseDir, baseDirLen);
--            fullPath[baseDirLen] = '/';
-+            if (*p == '\\') *p = '/';
-         }
- 
-         *outImage = LoadImage(fullPath);
-```

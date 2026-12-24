@@ -1,0 +1,4 @@
+# A group split over files (with-comments, a line range): the headings of the moved lines go with them,
+# the `group` line and what stays keep theirs
+select line 48-52
+move-to-file "parts/piers-2.map" with-comments

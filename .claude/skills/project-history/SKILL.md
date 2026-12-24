@@ -437,6 +437,12 @@ Request subagents spent much of their time reading and rewriting one large map t
 - **`move-to-file` now takes a whole group's comments along**, so the main file isn't left with descriptions of groups it no longer holds. First only the block above the `group` line moved. The first split of hysteria-whitespace then left ~17 section comments from inside groups stranded next to the import lines, so the developer had the comments and blank lines inside the group move too, and the split was redone.
 - **Parts are contiguous runs of the text:** the import line takes the place of the first moved line, so the order of objects and materials, and with it the box dump, stays byte-identical.
 
+**2026-12-23: the limit became strict** (the developer: "Make it strict rule, apply global monolith rules, code changes. Then do splitting."). The reason is the context a session needs to read and edit a map.
+- **Every file counts.** A single group over the limit goes on over several files that stay one group (same name; id, pivot and order kept), by sub-area, else in numbered runs; `move-to-file … with-comments` and `select line <a>-<b>` were added for it. The earlier worry, renamed groups, doesn't arise: no name changes. The scene dump lists every `group` statement, so the proof ignores repeats.
+- **Generators keep to the limit themselves**, or their next run undoes a split; scripts moved out of `parts/` into `gen/`, and `MAP.md` got a cap (400 lines / 40 KB) with `brief/<topic>.md`.
+- **A check for sessions**, `build/tools/map-lines`, because a session never runs `request-queue`.
+- **Cost of many files** (a scratch liminal_voxel split into 674 files, RTX 4050 laptop, Ryzen 7 7435HS): `--dump-boxes` wall median 1.52 s against 1.51 s with 208 files, no difference. A request bundle grew with the file count (`request.md` listed every file and two hash commands, about 230 bytes a file: 144 KB for one box at 674 files), so bundle format 12 names only the files the request points at and puts the full table into `map-files.txt` (8 KB for that box).
+
 The same day, **the time estimate moved into `/task-prompt`**: the developer wanted it before starting a round, so the drafting session runs the `time-estimator` and writes the table into the draft's last section. The session that runs the prompt shows that section and records the real times. A task without such a section still runs the estimator when it starts.
 
 ## Web export: WebGL 2, one set of sources (2026-12-12)

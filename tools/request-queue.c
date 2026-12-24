@@ -5,9 +5,10 @@
 // copy (docs/request-queue.md section 4b), which goes when the request ends.
 // Reference: docs/code/request-queue.md
 
-#define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h",
+#define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h", "tools/mapsize.h",
 #include "tool.h"
 #include "../src/aiprogram.c"
+#include "mapsize.h"
 
 #include <dirent.h>
 #include <fnmatch.h>
@@ -4108,45 +4109,6 @@ static void PauseCommand(bool pause)
 
 // #region Organize requests: map files that grow too large (docs/request-queue.md section 5a)
 
-// The lines a map-text file may have before it counts (MONOLITH_ORGANIZE_LINES; 0 turns the check off).
-#define ORGANIZE_LINES_DEFAULT 1500L
-
-// One measured map-text file: its path as the output and the bundle name it (package-relative; as given
-// when it lies outside the package), its lines (`wc -l`, plus a last line without a newline), its group
-// statements, and whether it is over (more lines than the limit and more than one group statement).
-typedef struct {
-    char *path;
-    long lines, groups;
-    bool over;
-} MeasuredFile;
-
-typedef struct {
-    MeasuredFile *items;
-    size_t count, capacity;
-} MeasuredFiles;
-
-// The files read so far (device and inode), so each is read once however it is named or imported.
-typedef struct {
-    struct { dev_t dev; ino_t ino; } *items;
-    size_t count, capacity;
-} FileIds;
-
-// The limit from MONOLITH_ORGANIZE_LINES: a whole number >= 0 (unset or empty: the default; anything else
-// is said on stderr and the default used).
-static long OrganizeLimit(void)
-{
-    const char *v = ToolEnv("MONOLITH_ORGANIZE_LINES", "");
-    if (!*v) return ORGANIZE_LINES_DEFAULT;
-    char *end;
-    errno = 0;
-    long n = strtol(v, &end, 10);
-    if (end == v || *end || n < 0 || errno) {
-        ToolErr("MONOLITH_ORGANIZE_LINES=%s is not a whole number >= 0; using %ld", v, ORGANIZE_LINES_DEFAULT);
-        return ORGANIZE_LINES_DEFAULT;
-    }
-    return n;
-}
-
 // The package folder as an absolute, lexically normalised path (a relative one is relative to the repo
 // root), so the organize bundle's package and the open-bundle check compare equal strings. Heap string.
 static char *PackageAbs(const char *pkg)
@@ -4155,120 +4117,6 @@ static char *PackageAbs(const char *pkg)
     char *norm = ToolNormalize(joined);
     free(joined);
     return norm;
-}
-
-// The next word of a map line in [*p, end): blanks (space, tab, CR) skipped; *p moves past it. Returns its
-// start and its length in *len (0 at the line's end).
-static const char *NextWord(const char **p, const char *end, size_t *len)
-{
-    const char *s = *p;
-    while (s < end && (*s == ' ' || *s == '\t' || *s == '\r')) s++;
-    const char *w = s;
-    while (s < end && *s != ' ' && *s != '\t' && *s != '\r') s++;
-    *len = (size_t)(s - w);
-    *p = s;
-    return w;
-}
-
-// Whether the word [w, w + len) is exactly `want`.
-static bool WordIs(const char *w, size_t len, const char *want)
-{
-    return strlen(want) == len && memcmp(w, want, len) == 0;
-}
-
-// Whether an import path can't be followed: empty, absolute, or with a ".." part (it would leave the package;
-// the map's loader refuses it with a line error of its own).
-static bool OutsidePackage(const char *path)
-{
-    if (!*path || path[0] == '/') return true;
-    for (const char *p = path; *p;) {
-        size_t n = strcspn(p, "/");
-        if (n == 2 && p[0] == '.' && p[1] == '.') return true;
-        p += n;
-        if (*p == '/') p++;
-    }
-    return false;
-}
-
-// Measures one map-text file and, recursively, every file it imports (`import "<package-relative path>"`,
-// in their order): one "size <path> lines=<n> groups=<n> over=yes|no" line per file read, appended to
-// `files`. A file already read (seen) is skipped silently; a missing or unreadable one, or an import that
-// would leave the package, is named in a "skip <path> (<why>)" line. `full` is its path on disk, `shown`
-// the path printed.
-static void MeasureFile(const char *pkg, const char *full, const char *shown, long limit, MeasuredFiles *files,
-                        FileIds *seen)
-{
-    struct stat st;
-    if (stat(full, &st) != 0) {
-        printf("skip %s (%s)\n", shown, strerror(errno));
-        return;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        printf("skip %s (not a file)\n", shown);
-        return;
-    }
-    for (size_t i = 0; i < seen->count; i++) {
-        if (seen->items[i].dev == st.st_dev && seen->items[i].ino == st.st_ino) return;
-    }
-    nob_da_reserve(seen, seen->count + 1);
-    seen->items[seen->count].dev = st.st_dev;
-    seen->items[seen->count].ino = st.st_ino;
-    seen->count++;
-    Nob_String_Builder sb = {0};
-    if (!ReadFile(full, &sb)) {
-        printf("skip %s (%s)\n", shown, errno ? strerror(errno) : "cannot be read");
-        nob_sb_free(sb);
-        return;
-    }
-
-    // every line: count it, and look at its first words (group, id <n> group, import "...")
-    long lines = 0, groups = 0;
-    Nob_File_Paths imports = {0};
-    for (size_t i = 0; i < sb.count;) {
-        size_t lineEnd = i;
-        while (lineEnd < sb.count && sb.items[lineEnd] != '\n') lineEnd++;
-        lines++;
-        const char *p = sb.items + i, *end = sb.items + lineEnd;
-        size_t n;
-        const char *w = NextWord(&p, end, &n);
-        if (WordIs(w, n, "id")) {
-            NextWord(&p, end, &n);  // the id's number
-            w = NextWord(&p, end, &n);
-        }
-        if (WordIs(w, n, "group")) {
-            groups++;
-        } else if (WordIs(w, n, "import")) {
-            while (p < end && (*p == ' ' || *p == '\t')) p++;
-            const char *close = p < end && *p == '"' ? memchr(p + 1, '"', (size_t)(end - p - 1)) : NULL;
-            if (close) nob_da_append(&imports, strndup(p + 1, (size_t)(close - p - 1)));
-        }
-        i = lineEnd + 1;
-    }
-    nob_sb_free(sb);
-
-    bool over = lines > limit && groups > 1;
-    printf("size %s lines=%ld groups=%ld over=%s\n", shown, lines, groups, over ? "yes" : "no");
-    nob_da_append(files, ((MeasuredFile){strdup(shown), lines, groups, over}));
-
-    for (size_t i = 0; i < imports.count; i++) {
-        const char *imp = imports.items[i];
-        if (OutsidePackage(imp)) {
-            printf("skip %s (outside the package)\n", imp);
-            continue;
-        }
-        char *child = strdup(nob_temp_sprintf("%s/%s", pkg, imp));
-        MeasureFile(pkg, child, imp, limit, files, seen);
-        free(child);
-    }
-    FreeNames(&imports);
-}
-
-// Frees the measured files and the list.
-static void FreeMeasured(MeasuredFiles *files)
-{
-    for (size_t i = 0; i < files->count; i++) free(files->items[i].path);
-    nob_da_free(*files);
-    *files = (MeasuredFiles){0};
 }
 
 static void JsonEscape(Nob_String_Builder *sb, const char *s);
@@ -4424,10 +4272,10 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     size_t overCount = 0;
     for (size_t i = 0; i < files->count; i++) overCount += files->items[i].over;
 
-    // request.json: format 10 with the top-level "kind" line (exactly ORGANIZE_KIND_LINE); one key per line,
+    // request.json: format 12 with the top-level "kind" line (exactly ORGANIZE_KIND_LINE); one key per line,
     // as the queue and the editor read it
     Nob_String_Builder js = {0};
-    nob_sb_append_cstr(&js, "{\n  \"format\": 11,\n");
+    nob_sb_append_cstr(&js, "{\n  \"format\": 12,\n");
     nob_sb_appendf(&js, "%s\n  \"id\": ", ORGANIZE_KIND_LINE);
     JsonEscape(&js, id);
     nob_sb_append_cstr(&js, ",\n  \"slug\": ");
@@ -4452,13 +4300,14 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     if (after) JsonEscape(&js, after);
     else nob_sb_append_cstr(&js, "null");
     nob_sb_appendf(&js, ",\n  \"organize\": { \"limit\": %ld, \"files\": [", limit);
-    for (size_t i = 0; i < files->count; i++) {
+    for (size_t i = 0, listed = 0; i < files->count; i++) {
         const MeasuredFile *f = &files->items[i];
-        nob_sb_append_cstr(&js, i ? ", { \"path\": " : " { \"path\": ");
+        if (!f->over) continue;
+        nob_sb_append_cstr(&js, listed++ ? ", { \"path\": " : " { \"path\": ");
         JsonEscape(&js, f->path);
         nob_sb_appendf(&js, ", \"lines\": %ld, \"groups\": %ld, \"over\": %s }", f->lines, f->groups, f->over ? "true" : "false");
     }
-    nob_sb_append_cstr(&js, files->count ? " ] }" : "] }");
+    nob_sb_append_cstr(&js, overCount ? " ] }" : "] }");
     nob_sb_append_cstr(&js, ",\n  \"map\": {\n    \"path\": ");
     JsonEscape(&js, mainAbs);
     nob_sb_append_cstr(&js, ",\n    \"package\": ");
@@ -4491,19 +4340,21 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
                             "**First** read `AGENTS.md` and the organize-map skill `.claude/skills/organize-map/SKILL.md` in the "
                             "repository root (if they are not loaded already), then follow that skill exactly: it says how to "
                             "split the files with the edit language's `move-to-file` and how to prove that nothing changed.\n\n");
-    nob_sb_appendf(&md, "## Task\n\nSplit the map-text files of this package that are over the limit (marked `over=yes` below, "
-                        "%zu of %zu) into parts by area, whole `group`s at a time (a group over the limit by its own sub-areas, as the skill says). Nothing the map shows may change.\n\n",
+    nob_sb_appendf(&md, "## Task\n\nSplit the map-text files of this package that are over the limit (all listed below, "
+                        "%zu of %zu) into parts by area, whole `group`s at a time (a group over the limit is split over "
+                        "several files that stay one group, as the skill says). Nothing the map shows may change.\n\n",
                    overCount, files->count);
     nob_sb_appendf(&md, "**The limit:** %ld lines per map-text file (`MONOLITH_ORGANIZE_LINES`). A file is over when it has "
-                        "more lines than that and more than one `group` statement.\n\n", limit);
+                        "more lines than that, however many `group` statements it holds.\n\n", limit);
     nob_sb_appendf(&md, "## The package\n\nFolder and main file:\n\n%s\n", fence);
     MdText(&md, pkg);
     nob_da_append(&md, '\n');
     MdText(&md, mainAbs);
-    nob_sb_appendf(&md, "\n%s\n\nThe main file and every file it imports, as measured (paths relative to the package folder):\n\n%s\n",
+    nob_sb_appendf(&md, "\n%s\n\nThe files over the limit, as measured (paths relative to the package folder):\n\n%s\n",
                    fence, fence);
     for (size_t i = 0; i < files->count; i++) {
         const MeasuredFile *f = &files->items[i];
+        if (!f->over) continue;
         MdText(&md, f->path);
         nob_sb_appendf(&md, "  lines=%ld groups=%ld over=%s\n", f->lines, f->groups, f->over ? "yes" : "no");
     }
@@ -4589,7 +4440,7 @@ static int OrganizeCommand(int nargs, char **args)
         size_t plen = strlen(pkg);
         const char *shown = strncmp(mainAbs, pkg, plen) == 0 && mainAbs[plen] == '/' ? mainAbs + plen + 1 : mainAbs;
         FileIds seen = {0};
-        MeasureFile(pkg, mainAbs, shown, limit, &files, &seen);
+        MeasureFile(pkg, mainAbs, shown, limit, &files, &seen, true);
         nob_da_free(seen);
         bool anyOver = false;
         for (size_t i = 0; i < files.count; i++) anyOver |= files.items[i].over;
@@ -4711,9 +4562,8 @@ static void Usage(void)
           "                                                 after `finish <id> done`: when a map-text file\n"
           "                                                 of its package has more than\n"
           "                                                 MONOLITH_ORGANIZE_LINES lines (1500; 0 = off)\n"
-          "                                                 and more than one group statement, queue an\n"
-          "                                                 organize bundle for the package (none while one\n"
-          "                                                 is open, none with <package>/.organize-off);\n"
+          "                                                 queue an organize bundle for the package (none\n"
+          "                                                 while one is open, none with <package>/.organize-off);\n"
           "                                                 prints one size line per file, then\n"
           "                                                 \"organize: <new-id> <package>\" or\n"
           "                                                 \"organize: not needed (<why>)\"\n"

@@ -70,7 +70,7 @@ Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubl
 
 **`map history: none: git not found (no commit, no patch; install git)`.** Without git the requests run as before, with no commit and no patch. Install git.
 
-**A request's screenshot is black or far too dark, the editor shows the place correctly.** Seen once (2026-12-22) while many shots were rendered at the same time on a 6 GB GPU; the same view rendered again was right. Let fewer requests run at once: `MONOLITH_AI_PARALLEL=2`.
+**A request's screenshot is black or far too dark, or parts are missing, while the editor shows the place correctly.** The video memory ran out while several programs drew at once: the driver then loses content without any error. Hidden runs take turns (2 at once), which ended it on a 6 GB card; with less memory or other programs using the GPU set `MONOLITH_SHOT_SLOTS=1` (or `MONOLITH_AI_PARALLEL=2` for fewer requests). A `video memory is nearly full` warning in the shot's output means: look at that picture before trusting it. `journalctl -k | grep NVRM` shows the out-of-memory lines. Details: [shotcheck](code/shotcheck.md).
 
 **A request shows `merging` or `landing` for a while.** Its work is done, and its change is on the way into the map. `merging`: it conflicts with another request that landed meanwhile, or the merged map doesn't load, and a merge agent works on it (`landing.md` in its bundle says what collided). `landing`: it waits for another request's merge on the same map. The map doesn't change until that is through.
 

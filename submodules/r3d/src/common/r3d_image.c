@@ -21,7 +21,7 @@
 #include "../common/r3d_helper.h"
 #include "../r3d_core_state.h"
 
-// The smallest side worth compressing: below it a texture takes under 100 KB (local patch 57)
+// The smallest side worth compressing: below it a texture takes under 100 KB (local patch 58)
 #define BC7_MIN_SIZE 128
 
 // ========================================
@@ -243,7 +243,7 @@ Texture2D r3d_image_upload(const Image* image, TextureWrap wrap, TextureFilter f
     bool mipmaps = image->mipmaps == 1 && filter >= TEXTURE_FILTER_TRILINEAR;
     upload_levels(image, isColor, mipmaps);
 
-    // Local patch 57: the finished levels, compressed into a texture that takes this one's place
+    // Local patch 58: the finished levels, compressed into a texture that takes this one's place
     if (R3D.textureCompression && filter != TEXTURE_FILTER_POINT
         && (image->format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8 || image->format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
         && image->width >= BC7_MIN_SIZE && image->height >= BC7_MIN_SIZE)
@@ -316,7 +316,7 @@ static bool has_bc7(void)
 #endif
 
 /*
- * Local patch 57: a BC7 copy of the first `levels` levels of a texture, compressed on the GPU: each level
+ * Local patch 58: a BC7 copy of the first `levels` levels of a texture, compressed on the GPU: each level
  * is drawn into an RGBA32UI target with one texel per 4x4 block (texture_bc7.frag), read into a pixel
  * buffer and uploaded from it, so no pixel passes through the CPU. Wrap and filter are left to the caller.
  * Returns 0 when the GPU can't (the caller keeps the source).

@@ -121,11 +121,11 @@ static void vao_configure(bool rebindVbo, bool configInstances)
     }
 }
 
-// Local patch 56: the size from which the pools stop doubling (1 Mi vertices = 36 MiB, 1 Mi indices = 4 MiB)
+// Local patch 57: the size from which the pools stop doubling (1 Mi vertices = 36 MiB, 1 Mi indices = 4 MiB)
 #define POOL_DOUBLING_MAX (1 << 20)
 
 /*
- * Local patch 56: the capacity a full pool grows to: twice as much while it is small, then an eighth
+ * Local patch 57: the capacity a full pool grows to: twice as much while it is small, then an eighth
  * more. A pool never shrinks, so doubling a large one kept up to half of it empty.
  */
 static int pool_capacity(int capacity, int minCapacity)

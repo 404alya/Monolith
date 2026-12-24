@@ -48,6 +48,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [leakcheck.md](leakcheck.md) | `tools/leakcheck.c`: the leak check: what it runs, how leaks are classified |
 | [tool.md](tool.md) | `tools/tool.h`: what every tool shares |
 | [request-queue.md](request-queue.md) | `tools/request-queue.c`: the request queue on disk |
+| [request-queue.md §5a](../request-queue.md#5a-organize-requests-map-files-that-grow-too-large) | `tools/map-lines.c`, `tools/mapsize.h`: the line limit of map-text files |
 | [request-runner.md](request-runner.md) | `tools/request-runner.c`: runs the queue for every AI program but Claude Code |
 | [agent-run.md](agent-run.md) | `tools/agent-run.c`: helper agents for OpenCode and Codex sessions: start, wait, resume, stop; and its test `tools/test-agent-run.c` |
 | [agentproc.md](agentproc.md) | `tools/agentproc.h`: one session of an AI program: start, read, resume, stop |
@@ -61,6 +62,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [stub-terminal.md](stub-terminal.md) | `tools/stub-terminal.c`: a fake terminal |
 | [profile.md](profile.md) | `tools/profile.c`: CPU profile of a monolith run |
 | [bench-export-ab.md](bench-export-ab.md) | `tools/bench-export-ab.c`: A/B benchmark of two exports |
+| [shotcheck.md](shotcheck.md) | `src/shotcheck.c`: hidden runs take turns on the GPU; what fails a `--shot` |
 | [web-shot.md](web-shot.md) | `tools/web-shot.c`: pictures of a web export from a headless browser |
 | [weakpc.md](weakpc.md) | `tools/weakpc.c`: a bench or shot run under CPU, memory, GPU and VRAM limits |
 | [old-monolith.md](old-monolith.md) | `tools/old-monolith.c`: build an older monolith |

@@ -39,6 +39,7 @@
 #include "ui.h"
 #include "png.h"
 #include "vision.h"
+#include "shotcheck.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -142,6 +143,7 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
     R3D_SetOutputDepth(depth);
     R3D_End();
     lastR3DEndTime = GetTime() - r3dEndStart;   // CPU side of R3D_End, for the bench report
+    MS_RainEnd(scene);      // (R3D's other renders, thumbnails and reads, have no rain)
     if (aids) VisionApply(aids, false, false);
     return update;
 }
@@ -898,6 +900,7 @@ static int Run(int argc, char **argv)
     const char *shotPath = NULL;
     int shotW = 1600, shotH = 900;  // --shot-size
     const char *offKeys = "";
+    double rainTime = -1.0;     // --rain-time; below 0: the wall clock (a --shot: 0)
     VisionInit(&vision);        // (both aids off; --flashlight / --night-vision turn them on)
     int startView = 0;
     int shadowSize = 0;         // --shadow; 0 = not given (the map's env shadow.size / sun.range)
@@ -1045,6 +1048,7 @@ static int Run(int argc, char **argv)
             i += 2;
         }
         else if (strcmp(a, "--off") == 0) { NEED(1); offKeys = argv[++i]; }
+        else if (strcmp(a, "--rain-time") == 0) { NEED(1); rainTime = atof(argv[++i]); }
         else if (strcmp(a, "--view") == 0) { NEED(1); INT(1, startView); i++; }
         else if (strcmp(a, "--ao") == 0) { NEED(1); aoMode = argv[++i]; }
         else if (strcmp(a, "--bloom") == 0) { NEED(1); bloomMode = argv[++i]; }
@@ -1566,6 +1570,7 @@ static int Run(int argc, char **argv)
         return 1;
     }
     bool editDump = editScriptPath && (dumpPath || dumpScenePath || dumpEntitiesPath);
+    if (shotPath) ShotCheckBegin();     // (every error logged from here on fails the shot)
     if (editScriptPath && !shotPath && !editDump) {
         fprintf(stderr, "monolith: --edit-script runs before --shot or --dump-boxes / --dump-scene(-diff) / --dump-entities: give one of them\n");
         return 1;
@@ -1880,6 +1885,12 @@ static int Run(int argc, char **argv)
     // Headless benches use the size the tiled bench window gets on a 1080p screen, so
     // their numbers line up with the visible runs.
     bool headlessBench = bench && headless;
+    // Hidden runs take turns on the GPU (src/shotcheck.h; a benchmark is run alone anyway)
+    if (hidden && !bench && ShotSlotAcquire() != 0) {
+        fprintf(stderr, "monolith: %s\n", MS_LastError());
+        MS_Unload(peek);
+        return 1;
+    }
     InitWindow(headlessBench ? 1920 : shotPath ? shotW : 1600, headlessBench ? 1006 : shotPath ? shotH : 900,
                bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath)
                      ? "monolith-shot" : "monolith");
@@ -1916,6 +1927,7 @@ static int Run(int argc, char **argv)
     // geometry closer than the 1 cm near plane is clamped rather than cut away.
     // (glEnable(GL_DEPTH_CLAMP), in the runtime so every program that draws a scene gets it.)
     MS_InitRenderer();
+    if (shotPath) ShotCheckGL();
 
     // --- The scene (runtime/monolith_scene.c): boxes as one instanced draw per material,
     // materials and their shaders, sky + ambient map, lights, sun shadow tiles
@@ -1928,6 +1940,8 @@ static int Run(int argc, char **argv)
             CloseWindow();
             return 1;
         }
+        // (a shot is repeatable: the rain stands at one time; the editor runs on the wall clock)
+        MS_SetRainTime(scene, rainTime >= 0.0 || !shotPath ? rainTime : 0.0);
         if (!ApplyPoses(scene, poseArgs, poseArgCount) || !ApplyVariationArgs(scene, varArgs, varArgCount, -1)) {
             MS_Unload(scene);
             R3D_Close();
@@ -2936,7 +2950,8 @@ static int Run(int argc, char **argv)
         // Frame reuse (see its region): same key as the last frame -> composite the cache
         bool reused = false;
         bool unchanged = false;
-        if (reuse.enabled) {
+        if (reuse.enabled && MS_RainActive(scene)) reuse.keyValid = reuse.cacheValid = false;  // (rain moves)
+        else if (reuse.enabled) {
             FrameKey key;
             MakeFrameKey(&key, camera, &gfx, &inspector, &varView);
             // (meshes still to be streamed in are built by drawing)
@@ -3163,13 +3178,25 @@ static int Run(int argc, char **argv)
         // A hidden window presents nothing, so swaps don't pace the frames; wait for the
         // GPU instead, or the bench would time how fast commands are queued.
         if (headlessBench) glFinish();
+        if (shotPath) ShotCheckPoll();
 
         // (--model-picker: the shot waits for every listed thumbnail and for --model-picker-key)
         if (shotPath && ++frame >= pickerShotFrame && !(picker.open && ModelPickerPending(&picker) > 0) &&
             !(modelPickerKey && !pickerKeyDone && picker.open)) {
+            // A picture that isn't complete is not written: exit 1 (src/shotcheck.h)
+            if (ShotCheckResult(shotTarget.id) != 0) {
+                fprintf(stderr, "monolith: %s not saved: the picture could not be drawn completely: %s\n",
+                        shotPath, MS_LastError());
+                exitStatus = 1;
+                break;
+            }
             Image img = ReadTarget(shotTarget);
-            if (!PngWrite(img, shotPath)) TraceLog(LOG_ERROR, "monolith: failed to save %s", shotPath);
+            if (!PngWrite(img, shotPath)) {
+                TraceLog(LOG_ERROR, "monolith: failed to save %s", shotPath);
+                exitStatus = 1;
+            }
             UnloadImage(img);
+            ShotSlotRelease();      // (what follows, a submit, may take long and draws nothing more)
             if (pickFlag) {
                 DesignerPrintHit(designer.hit);
                 Camera3D cam = spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player);

@@ -180,7 +180,7 @@ Guard rails (you run without approval prompts, so these hold without exception):
 - Work only inside the repo, plus your own scratch folders under `~/tmp-work`.
 - Never run rm (or rmdir, unlink, find -delete) in the repo: move things to the trash with gio trash. Your own scratch folders under ~/tmp-work may be deleted with rm when you are done.
 - Never open a visible window: run monolith only with --shot (hidden window), --dump-boxes, --dump-scene / --dump-scene-diff / --dump-entities and --apply-edits. Never work around it with `MONOLITH_ALLOW_WINDOW`.
-- Change the map text only with an edit script (select / also / move-to-file) run by --apply-edits; never hand-edit a .map file. Never commit.
+- Change the map text only with an edit script (select / also / move-to-file) run by --apply-edits, or, for a generated file, by the package's own generator changed as the organize-map skill says; never hand-edit a .map file. Never commit.
 
 Your copy: you edit your own copy of the map package, <copy>, never the real one. The request's files name the real package, <package>: wherever they give a path or a command with it, use <copy> instead (--map <copy>), also for the package's own scripts, which you run from the copy. Read and write only there: MAP.md, ASSETS.md, models and textures too. When you are done, the queue merges your change with what others changed meanwhile and puts it into the real map.
 

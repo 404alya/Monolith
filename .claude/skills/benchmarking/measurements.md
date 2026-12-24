@@ -735,6 +735,16 @@ Setup: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS,
 
 Per pass (full pair, on vs off): flashlight shadow map 0.22 ms, lights +0.07 ms, bloom +0.04 ms (its composite is no longer fused into the tonemap pass while a POST screen shader runs, patch 10), untimed rest +0.09 ms (the night-vision pass). One pair only: a screening-level result.
 
+
+## A lamp-heavy city map got slower: where it went (2026-12-24, machine A)
+
+Machine A (RTX 4050 Laptop, driver 615.71.09, Ryzen 7 7435HS), `--bench --headless`, 1920 x 1006, ultra; `maps/liminal_voxel` against its own map of three days earlier (both on one binary, the old map given today's viewpoints: **8 viewpoints had been moved**, so the old reports' columns aren't comparable). Other programs kept the CPU busy (load 2-25). Screening, all 88 views: 6.80 -> 8.30 ms (+22 %): geometry +0.26 GPU ms (facade shader about 0.18 against a flat one, grass blades 0.05), rain +0.51 ("untimed rest"), SSAO + SSIL + ambient +0.10 (more surfaces, less sky), CPU in `R3D_End` +0.5.
+
+- **The volumetric fog did not grow** (1.29 -> 1.31 ms). About 2 ms of it in the heavy views is the sun's march (`sun.fogEnergy 0`: 2.02 -> 0.02 ms); all lamps' fog together is below 0.05 ms.
+- **Skipping lamps beyond `fadeEnd` in the fog pass** (up to 190 of 200 visible; exact): no measurable gain (their fragments exit early, the draws are cheap). Not kept.
+- **Rain's cost:** falling bands about 0.55 ms, wet surfaces about 0.2 (with the stage's copy), drips nothing measurable.
+- **Kept (pixel-identical):** `Band` doesn't look up a column whose cell the ray passes too far from, and the two `OpenSoft` calls share their four cover texels: untimed rest 0.838 -> 0.735 ms (-12 %) in 3 interleaved full-run pairs on 6 views (-0.11, -0.09, -0.11); in one full pair over all 88 views only -0.04 ms (most views see less rain work), frame time within noise.
+
 ## Levels of detail, chunk streaming, joined cells (2026-12-24, machine B)
 
 Setup: GTX 1660 Ti, driver 620.85.02, i5-10400F, Linux 7.3.8-1-cachyos, 1920 x 1006 headless; other programs held 2.7 GB of video memory during the runs. "Before": commit 0c738de, which cut the view at 1000 m and hid small or far objects. "After" draws everything. Full runs, 2 interleaved pairs, 3 viewpoints each, camera spinning.
@@ -780,7 +790,7 @@ liminal_voxel with `--uncompressed-textures`: 1090 MB, so the textures give 128 
 
 **A switch with one set of sun tiles** (caravan-game day / night, `--switch-every 40`): worst frame 39-54 ms before (each variation with its own tiles), 10-17 ms after (one run and a repeat of each).
 
-**Loss of the BC7 encoder** (R3D patch 57) on the 50 textures of liminal_voxel, level 0, errors in 8-bit steps:
+**Loss of the BC7 encoder** (R3D patch 58) on the 50 textures of liminal_voxel, level 0, errors in 8-bit steps:
 
 | | Textures | PSNR mean / worst, dB | rms mean / worst | Texels off by more than 8, mean / worst |
 |---|---:|---:|---:|---:|

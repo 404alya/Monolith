@@ -3419,13 +3419,15 @@ static char *TargetPath(const char *s)
 //     the next line of its block that is no comment, blank line or `use` line, when that line moves. So
 //     the comment and blank lines at the block's end (the next group's header) and those before a
 //     statement that stays (a `note`, a `material`, a `paint` line) stay;
+//     With `split` (move-to-file ... with-comments) the same holds inside a block that only partly moves,
+//     so the headings of a group split over files go with their lines;
 //   runTo: the blank lines between two such blocks (a run moved in one call: after a line that goes of
 //     the first block, before the second's `group` line or the comments directly above it), the second
 //     block's `group` line: they go in front of that block in the target, so the source keeps no run of
 //     blank lines where the run was.
 // False: out of memory
 static bool CarriedLines(const PFile *F, Stmt *st, const bool *moved, const int *movedIn, const int *otherIn,
-                         int **carryOut, int **runOut)
+                         bool split, int **carryOut, int **runOut)
 {
     int *carryTo = malloc(sizeof(int) * (size_t)(F->lineCount + 1));
     int *runTo = malloc(sizeof(int) * (size_t)(F->lineCount + 1));
@@ -3441,7 +3443,7 @@ static bool CarriedLines(const PFile *F, Stmt *st, const bool *moved, const int 
     }
 #define GONE(l) (movedIn[l] > 0 && otherIn[l] == 0)
     for (int gl = 0; gl < F->lineCount; gl++) {
-        if (kind[gl] != 1 || !GONE(gl)) continue;
+        if (kind[gl] != 1 || !(GONE(gl) || (split && movedIn[gl] > 0))) continue;
         int end = gl + 1;
         while (end < F->lineCount && kind[end] != 1) end++;
         int next = -1;      // (the next line of the block that is none of those, -1 for none)
@@ -3450,6 +3452,7 @@ static bool CarriedLines(const PFile *F, Stmt *st, const bool *moved, const int 
             else if (kind[k] != 2) next = k;
         }
         // A run: the blank lines above this block's header after a line that goes of a block that goes
+        if (!GONE(gl)) { gl = end - 1; continue; }
         int h = CommentsAbove(F, gl), p = h - 1;
         while (p >= 0 && BlankLine(F, p)) p--;
         if (p >= 0 && p < h - 1 && groupAt[p] >= 0 && GONE(groupAt[p]) &&
@@ -3593,7 +3596,7 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         }
         free(objLine);
     }
-    if (!CarriedLines(F, st, moved, movedIn, otherIn, &carryTo, &runTo)) { Refuse(C, "out of memory"); goto done; }
+    if (!CarriedLines(F, st, moved, movedIn, otherIn, op->withComments, &carryTo, &runTo)) { Refuse(C, "out of memory"); goto done; }
     // The source in order: the scope at each moved line, written before it where the target's differs. A
     // `group` statement that goes (no other object in its scope) and writes an id or a pivot is written
     // whole, so the group keeps them (docs/movable-objects.md 1.3). The comment block directly above a
@@ -7859,6 +7862,22 @@ static bool ScriptLine(const char *s, int *file, long *line)
     return true;
 }
 
+// ScriptLine, or the range `[<file>:]<a>-<b>` (lines a to b, b >= a): *line .. *last
+static bool ScriptLineRange(const char *s, int *file, long *line, long *last)
+{
+    const char *colon = strrchr(s, ':');
+    const char *dash = strchr(colon ? colon + 1 : s, '-');
+    if (!dash || dash == (colon ? colon + 1 : s)) {
+        if (!ScriptLine(s, file, line)) return false;
+        *last = *line;
+        return true;
+    }
+    char *head = MS_StrNDup(s, (size_t)(dash - s));
+    bool ok = head && ScriptLine(head, file, line) && ScriptInt(dash + 1, last) && *last >= *line;
+    free(head);
+    return ok;
+}
+
 // The pivot words of a script line, w[from .. n): `<x> <y> <z>`, `center`, `face <±a>`, `edge <±a> <±b>`,
 // `corner <±x> <±y> <±z>` or `remove`, into op's pivotForm / pivotSign / pivot. False: not one
 static bool ScriptPivot(char **w, int from, int n, EditOp *op)
@@ -7989,14 +8008,15 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
         } else if (strcmp(w[0], "select") == 0 || strcmp(w[0], "also") == 0) {
             if (strcmp(w[0], "select") == 0) sel.n = 0;
             noteSel = -1;
-            long a = 0, b = -1;
+            long a = 0, b = -1, last = 0;
             int file = 0;
             bool noFile = false;        // (a line of a file the map doesn't have: its own message)
             if (n == 2 && strcmp(w[1], "none") == 0) { sel.n = 0; ok = true; }
-            else if (n >= 3 && strcmp(w[1], "line") == 0 && ScriptLine(w[2], &file, &a) &&
+            else if (n >= 3 && strcmp(w[1], "line") == 0 && ScriptLineRange(w[2], &file, &a, &last) &&
                      (n == 3 || (n == 5 && strcmp(w[3], "copy") == 0 && ScriptInt(w[4], &b)))) {
                 for (int e = 0; file >= 0 && e < scene->entityCount; e++)
-                    if (scene->entitySources[e].line == a && scene->entitySources[e].file == file &&
+                    if (scene->entitySources[e].line >= a && scene->entitySources[e].line <= last &&
+                        scene->entitySources[e].file == file &&
                         (b < 0 || scene->entitySources[e].copy == b))
                         ListAdd(&sel, scene->entityObjects[e]);
                 ok = file >= 0;
@@ -8025,7 +8045,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                 }
             }
             if (!ok && !noFile)
-                MsgSetStatic(&msg, "select line [<file>:]<n> [copy <c>] | group \"<name>\" | id <n> [index <i>] | entity <hex> <index> | none");
+                MsgSetStatic(&msg, "select line [<file>:]<n>[-<m>] [copy <c>] | group \"<name>\" | id <n> [index <i>] | entity <hex> <index> | none");
             else if (ok) MsgSetf(&msg, "%d object%s selected", sel.n, sel.n == 1 ? "" : "s");
         } else if (strcmp(w[0], "note-add") == 0) {
             // note-add "<text>" <x> <y> <z> [size <px>] [color <r> <g> <b>]: after the selected note's line,
@@ -8213,9 +8233,10 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
         } else if (strcmp(w[0], "move-to-file") == 0) {
             // move-to-file "<path>.map": the selection's lines into that part (an edit-script command only)
             op.kind = EDIT_MOVE_TO_FILE;
-            op.filePath = n == 2 ? w[1] : "";
-            isEdit = n == 2 && w[1][0];
-            if (!isEdit) MsgSetStatic(&msg, "move-to-file \"<path>.map\" (a part of the map, or a new one; relative to the package)");
+            op.filePath = n >= 2 ? w[1] : "";
+            op.withComments = n == 3 && strcmp(w[2], "with-comments") == 0;
+            isEdit = (n == 2 || op.withComments) && w[1][0];
+            if (!isEdit) MsgSetStatic(&msg, "move-to-file \"<path>.map\" [with-comments] (a part of the map, or a new one; relative to the package)");
         } else if (strcmp(w[0], "pivot") == 0) {
             // pivot <x> <y> <z> | center | face <±a> | edge <±a> <±b> | corner <±x> <±y> <±z> | remove
             op.kind = EDIT_PIVOT;

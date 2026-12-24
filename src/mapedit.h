@@ -133,6 +133,7 @@ typedef struct {
                             // (R = Ry Rx Rz)
     const char *modelPath;  // EDIT_ADD: package-relative model file
     const char *filePath;   // EDIT_MOVE_TO_FILE: the package-relative map-text file the lines go to
+    bool withComments;      // EDIT_MOVE_TO_FILE: the comments of a partly moved group go with their lines
     double pos[3];          // EDIT_ADD: where it stands (origin bottom)
     MS_ObjRef anchor;       // EDIT_ADD, EDIT_BARRIER_ADD: the new line goes right after this object's line
                             // (its group); EDIT_BARRIER_ADD with kind MS_OBJ_NONE: the main file's `# barriers`

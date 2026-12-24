@@ -1,0 +1,8 @@
+monolith 3
+group "piers"
+
+  # the second pier (indented, then a use line)
+use "stone"
+id 11 box 4 0 20 5 1 21
+# the last pier
+id 12 box 6 0 20 7 1 21

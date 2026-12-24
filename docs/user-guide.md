@@ -323,6 +323,8 @@ The panel has a preset selector, rows for display, shadows, ambient occlusion, f
 
 **Streaming** (display rows; on in every preset): the full geometry is kept in video memory only near the camera, and built a few meshes a frame as you move; further away the coarser levels draw, so there are never holes. It changes no picture you can see, saves video memory and shortens the load on large maps; off keeps everything. **Stream budget** caps that memory in MB (auto: by distance only); too small a budget draws the coarse levels closer than they should be. An edit loads everything until the map is loaded again.
 
+**Rain detail** (display rows, 1 to 3) sets how much of a raining map's weather is drawn: 1 the two near layers of drops and the wet surfaces (preset low), 2 adds the far layer, splashes and rings (medium), 3 adds drips from edges (high and ultra). A map without rain is not affected.
+
 | Preset | What it trades |
 |---|---|
 | ultra | nothing: the map exactly (its sun cascades, 16 shadow taps) |

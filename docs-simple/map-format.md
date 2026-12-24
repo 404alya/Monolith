@@ -75,6 +75,8 @@ env color.contrast 1                            # keep at 1 in dark maps
 
 Keys cover the sky, the sun, ambient light, fog, bloom, exposure and more. `shadow.cascades` (1 to 4, default 4) splits the sun's shadow into shells around the eye: finer shadow texels near the camera, the same soft edges as one map; `1` is the old single shadow map. Like `shadow.size`, it is read at start-up. A `fogzone x0 y0 z0 x1 y1 z1 fade 25 fog.density 0.015` line changes the fog while the camera is inside a box; with `sun.color` or `sun.energy` it changes the sun's colour or strength there too (`fogzone … fade 1 sun.color 255 40 28`: a red sun while you are in that room). A dusk or night map copies a similar map's `env` block and changes colours. Dark maps: keep contrast at 1, lower exposure instead, and keep the ambient sky brighter than the visible sky or shadows go black. `env skyLight.enabled on` makes places that see no sky dark: the sky's ambient light is dimmed by how much sky each spot sees (directly or through a window), so closed rooms and deep corridors go dark while the street stays as it was; `skyLight.floor` (default 0.1) is how much is left with no sky, `skyLight.full` (default 0.5) the visibility that keeps all of it. It is computed when the map loads and after every box edit (about a second on a very large map).
 
+`env rain.strength` (0 to 1, how much rain) makes it rain where the sky is open, `rain.slant` and `rain.heading` lean the drops, `rain.wetness` (0 to 1) wets open surfaces. All are 0 (off) by default.
+
 **Lights, spawn, viewpoints:**
 
 ```
@@ -114,7 +116,7 @@ One line of text in double quotes (no `"` inside), then the point. `size` is the
 import "parts/lake.map"                         # read in place of this line
 ```
 
-When a map's text grows over 1 500 lines, the request queue splits it into parts by area by itself (see [how it works](how-it-works.md)). A part starts with its own `monolith 3` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn` or `viewpoint`. A file is read once; ids stay unique across all files. Errors name the file and line.
+No file of a map's text should have more than 1 500 lines. When one grows longer, the request queue splits it into parts by area by itself (see [how it works](how-it-works.md)). A part starts with its own `monolith 3` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn` or `viewpoint`. A file is read once; ids stay unique across all files. Errors name the file and line.
 
 **Variations** are other looks of the same map (a winter, a night) in the same lines: `variation 1 "winter"`, then `in "winter" env …` / `swap …` for map-wide changes, `variant "winter" …` at the end of an object line for what differs on it, `only "winter"` / `except "winter"` before a line for objects only some variations have. The full rules: [the map format](../docs/map-format.md) §2.12. **Edits while a variation is on screen** change what you see: a value that variation writes in a `variant` (its winter position, its winter `rot`) is edited there; anything else is edited on the line itself, which every variation without its own value follows (the edit's message says so). Removing or duplicating a line does it in every variation; to leave an object out of one variation only, use `except "<name>"` on its line.
 

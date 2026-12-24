@@ -1162,6 +1162,7 @@ static const char *TOOLS[] = {
     "ai-todo",           // the AI's task list, .claude/TODOs
     "stub-terminal",     // MONOLITH_TERMINAL stand-in for launcher tests: no window
     "request-queue",     // the request queue on disk, run by the coordinator session
+    "map-lines",         // lists a package's map-text files over the line limit (request sessions run it)
     "request-runner",    // runs the queue for every AI program but Claude Code (docs/ai-programs.md)
     "agent-run",         // helper agents for an OpenCode or Codex session: start, wait, resume, stop
     "stub-agent",        // an AI program stand-in: answers in either program's output format, no model
@@ -2445,7 +2446,7 @@ static void ToolCommand(Nob_Cmd *cmd, const char *source, const char *binary)
 // that this source includes newer than its binary?
 static bool SharedNewer(const char *source, const char *binary)
 {
-    static const char *const SHARED[] = { "src/aiprogram.c", "src/aiprogram.h", "tools/agentproc.h" };
+    static const char *const SHARED[] = { "src/aiprogram.c", "src/aiprogram.h", "tools/agentproc.h", "tools/mapsize.h" };
     Nob_String_Builder text = {0};
     bool newer = false;
     if (nob_read_entire_file(source, &text)) {

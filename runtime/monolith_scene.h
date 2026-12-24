@@ -835,6 +835,8 @@ typedef struct {
     // rest. false: all of it. streamBudgetMB > 0 caps what is kept (0: by distance only)
     bool streaming;
     int streamBudgetMB;
+    int rainDetail;         // rain (env rain.*): 1 two distance bands, wet surfaces; 2 three bands, rings and
+                            // splashes; 3 (default) drips from roof edges too
 } MS_RenderSettings;
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
@@ -910,6 +912,7 @@ typedef struct {
     float lodPixels;                // level of detail error in pixels (MS_RenderSettings), 0 = off
     bool streaming;                 // level 0 streamed (MS_RenderSettings)
     int streamBudgetMB;             //   and its cap, 0 = none
+    int rainDetail;                 // 1..3 (MS_RenderSettings.rainDetail), 0 = 3
 } MS_Quality;
 
 // Low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
@@ -941,6 +944,16 @@ void MS_ApplyRenderResolution(const MS_Scene *scene, int outW, int outH);
 // A whole frame into `target` (zero = the current framebuffer): R3D_BeginPro, lights,
 // geometry, R3D_End. Returns true when a sun shadow map was (re)rendered this frame.
 bool MS_Draw(MS_Scene *scene, Camera3D camera, RenderTexture target);
+
+// Rain (a map with env rain.strength or rain.wetness above 0). It is a screen shader in R3D's SCENE
+// stage: MS_DrawGeometry puts it into the chain (replacing what the program had there) and MS_Draw
+// takes it out again after R3D_End. A program that calls MS_DrawGeometry inside its own R3D_Begin /
+// R3D_End and renders other things with R3D calls MS_RainEnd after its R3D_End.
+bool MS_RainActive(const MS_Scene *scene);      // the map rains: its image moves while the camera is still
+// The rain's clock, in seconds: the same time gives the same image (screenshots, replays, a paused
+// game). Below 0: the wall clock again (the default).
+void MS_SetRainTime(MS_Scene *scene, double seconds);
+void MS_RainEnd(MS_Scene *scene);
 
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,
