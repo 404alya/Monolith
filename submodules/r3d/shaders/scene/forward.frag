@@ -72,6 +72,9 @@ uniform float uMetalness;
 uniform float uSpecular;
 
 uniform vec3 uViewPosition;
+#if defined(FORWARD)
+uniform vec2 uFade;     //< The band of distances a blended draw fades over (local patch 58, see geometry.frag); y = 0: none
+#endif
 
 #if defined(PROBE)
 uniform bool uProbeInterior;
@@ -226,6 +229,14 @@ void main()
 #endif
 
     /* Compute the final fragment color */
+
+#if defined(FORWARD)
+    if (uFade.y > 0.0)
+    {
+        float gone = clamp((distance(vPosition, uViewPosition) - uFade.x) * uFade.y, 0.0, 1.0);
+        ALPHA *= 1.0 - gone;
+    }
+#endif
 
     FragColor = vec4(ALBEDO * diff + spec + EMISSION, ALPHA);
     FragColor = FogColorMix(FragColor, vLinearDepth);

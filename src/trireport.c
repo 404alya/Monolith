@@ -6,19 +6,24 @@
 //   map "<path>"
 //   total boxes <n> box_triangles <t> models <n> model_triangles <t> triangles <t> ranges <n>
 //   detail_distance <x> factor <MS_DETAIL_FACTOR>
-//   viewpoint <i> "<name>" drawn <t> of <t> (<p>%) far_ranges <n>
-//       (the triangles of the draw ranges within their draw distance of its eye; distance only,
-//       no frustum: what the camera could draw from there)
+//   viewpoint <i> "<name>" near <t> of <t> (<p>%) far_ranges <n>
+//       (near: the triangles of the draw ranges within their draw distance of its eye; the rest may be in
+//       far draws, the same triangles without those that look away; distance only, no frustum)
 //   group "<name>" boxes <n> models <n> triangles <t> (<p>%)
 //   material "<name>" boxes <n> triangles <t> (<p>%) draw_distance <auto|off|m> ranges <n> distance <min>..<max>
 //   line <l> boxes <n> models <n> triangles <t> group "<name>" material "<name>"     (the first 60; a line
 //                                       of an imported file: line <path>:<l>)
 //   range <r> <merged|instanced|models> "<material or model file>" objects <n> triangles <t>
-//         distance <m|always> bounds <x0 y0 z0 x1 y1 z1>       (distance: at detail_distance 1)
+//         distance <m|always> far <yes|no> object <m> gone <m|never> bounds <x0 y0 z0 x1 y1 z1>
+//         (at detail_distance 1: from `distance` on it may be drawn by a far draw, if it has one; object: how
+//         large what it draws is; gone: where that is 1 pixel high, for 1080 rows and a 60 degree view)
 //   shapes <n> shape_triangles <t>                             (only with shapes, after total; not in
 //   shape <kind> "<material>" shapes <n> triangles <t>          the counts above: their own draws)
 #include "trireport.h"
 #include <math.h>
+
+// Pixels per metre at 1 m: 1080 rows, 60 degrees
+#define GONE_PIXELS (1080.0f / (2.0f * 0.57735027f))
 
 // One row of a section: a name's counts
 typedef struct { long long tris; int boxes, models, ranges; float dMin, dMax; } Count;
@@ -166,7 +171,7 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
                 if (near) drawn += info[r].triangles;
                 else far++;
             }
-            fprintf(f, "viewpoint %d \"%s\" drawn %lld of %lld (%.1f%%) far_ranges %d\n", v + 1, V->name, drawn, rangeTris,
+            fprintf(f, "viewpoint %d \"%s\" near %lld of %lld (%.1f%%) far_ranges %d\n", v + 1, V->name, drawn, rangeTris,
                     Pct(drawn, rangeTris), far);
         }
 
@@ -224,6 +229,9 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
                     I->objectCount, I->triangles);
             if (isfinite(I->drawDistance)) fprintf(f, "%.0f", I->drawDistance);
             else fprintf(f, "always");
+            fprintf(f, " far %s object %.2f gone ", I->farDraw ? "yes" : "no", isfinite(I->objectSize) ? I->objectSize : 0.0f);
+            if (isfinite(I->objectSize)) fprintf(f, "%.0f", I->objectSize * GONE_PIXELS);
+            else fprintf(f, "never");
             fprintf(f, " bounds %.2f %.2f %.2f %.2f %.2f %.2f\n", b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
         }
         free(order);

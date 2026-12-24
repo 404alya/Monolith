@@ -269,6 +269,10 @@ typedef struct R3D_Material {
     bool unlit;                             ///< If true, material does not participate in lighting (default: false)
     bool noDepthPrepass;                    ///< If true, never drawn in the depth pre-pass: one shading draw, depth-tested normally (default: false) (local patch 28)
 
+    float fadeStart;                        ///< Distance from the camera in metres where the draw starts to fade out (local patch 58, see fadeEnd)
+    float fadeEnd;                          ///< Distance where nothing is left of it; no fade while this is not above fadeStart (default: 0, none).
+                                            ///< Opaque draws dissolve by a fixed pixel pattern, blended ones by their alpha
+
     int priority;                           ///< Render order priority; lower values are drawn first (default: 0)
     R3D_SurfaceShader* shader;              ///< Custom shader applied to the material (default: NULL)
 

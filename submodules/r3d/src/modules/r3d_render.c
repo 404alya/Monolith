@@ -927,7 +927,11 @@ static int compare_materials_only(const void* a, const void* b)
     const r3d_render_sort_t* aEntry = &R3D_LIST_GET(R3D_MOD_RENDER.sortCache, r3d_render_sort_t, *(const int*)(a));
     const r3d_render_sort_t* bEntry = &R3D_LIST_GET(R3D_MOD_RENDER.sortCache, r3d_render_sort_t, *(const int*)(b));
 
-    return compare_material(aEntry, bEntry);
+    int cmp = compare_material(aEntry, bEntry);
+    if (cmp != 0) return cmp;
+
+    // Local patch 59: equal ones in the order they were queued (a stable qsort did that; not every libc's is)
+    return compare_i32(*(const int*)a, *(const int*)b);
 }
 
 // ========================================
@@ -955,6 +959,11 @@ bool r3d_render_init(void)
     R3D_MOD_RENDER.calls        = R3D_LIST_CREATE(r3d_render_call_t, cap);
     R3D_MOD_RENDER.groupIndices = R3D_LIST_CREATE(int, cap);
     R3D_MOD_RENDER.sortCache    = R3D_LIST_CREATE(r3d_render_sort_t, cap);
+    R3D_MOD_RENDER.runs         = R3D_LIST_CREATE(R3D_IndexRun, cap);
+    R3D_MOD_RENDER.late         = R3D_LIST_CREATE(r3d_render_late_t, 4);
+    R3D_MOD_RENDER.multiCounts  = R3D_LIST_CREATE(GLsizei, cap);
+    R3D_MOD_RENDER.multiStarts  = R3D_LIST_CREATE(const void*, cap);
+    R3D_MOD_RENDER.multiBases   = R3D_LIST_CREATE(GLint, cap);
 
     R3D_MOD_RENDER.activeCluster = -1;
 
@@ -1010,6 +1019,11 @@ void r3d_render_quit(void)
     R3D_LIST_DESTROY(R3D_MOD_RENDER.groupIndices);
     R3D_LIST_DESTROY(R3D_MOD_RENDER.callIndices);
     R3D_LIST_DESTROY(R3D_MOD_RENDER.sortCache);
+    R3D_LIST_DESTROY(R3D_MOD_RENDER.runs);
+    R3D_LIST_DESTROY(R3D_MOD_RENDER.late);
+    R3D_LIST_DESTROY(R3D_MOD_RENDER.multiCounts);
+    R3D_LIST_DESTROY(R3D_MOD_RENDER.multiStarts);
+    R3D_LIST_DESTROY(R3D_MOD_RENDER.multiBases);
     R3D_LIST_DESTROY(R3D_MOD_RENDER.clusters);
     R3D_LIST_DESTROY(R3D_MOD_RENDER.groups);
     R3D_LIST_DESTROY(R3D_MOD_RENDER.calls);
@@ -1018,6 +1032,23 @@ void r3d_render_quit(void)
 
     R3D_LIST_DESTROY(R3D_MOD_RENDER.freeVertices);
     R3D_LIST_DESTROY(R3D_MOD_RENDER.freeElements);
+}
+
+static int free_list_total(r3d_list_t* list)
+{
+    const r3d_render_range_t* data = (const r3d_render_range_t*)list->elements;
+    int total = 0;
+    for (size_t i = 0; i < R3D_LIST_LENGTH(list); i++) total += data[i].count;
+    return total;
+}
+
+void r3d_render_reserve(int vertices, int elements)
+{
+    int needed = R3D_MOD_RENDER.globalVertexCount + vertices - free_list_total(R3D_MOD_RENDER.freeVertices);
+    if (vertices > 0 && needed > R3D_MOD_RENDER.globalVertexCapacity) vbo_grow(needed);
+
+    needed = R3D_MOD_RENDER.globalElementCount + elements - free_list_total(R3D_MOD_RENDER.freeElements);
+    if (elements > 0 && needed > R3D_MOD_RENDER.globalElementCapacity) ebo_grow(needed);
 }
 
 bool r3d_render_alloc_vertices(int count, int* outOffset)
@@ -1289,6 +1320,8 @@ void r3d_render_clear(void)
     R3D_LIST_CLEAR(R3D_MOD_RENDER.calls);
     R3D_LIST_CLEAR(R3D_MOD_RENDER.groupIndices);
     R3D_LIST_CLEAR(R3D_MOD_RENDER.sortCache);
+    R3D_LIST_CLEAR(R3D_MOD_RENDER.runs);
+    R3D_LIST_CLEAR(R3D_MOD_RENDER.late);
 
     R3D_MOD_RENDER.groupCulled = false;
 }
@@ -1446,6 +1479,111 @@ void r3d_render_cull_groups(const R3D_Frustum* frustum)
             if (r3d_render_has_instances(group)) visibility->visible = R3D_RENDER_VISIBILITY_TRUE;
             else visibility->visible = is_obb_visible(frustum, group->obb);
         }
+    }
+}
+
+void r3d_render_late_push(void (*draw)(void* user), void* user)
+{
+    r3d_render_late_t late = {draw, user};
+    R3D_LIST_PUSH(R3D_MOD_RENDER.late, late);
+}
+
+void r3d_render_late_run(void)
+{
+    size_t count = R3D_LIST_LENGTH(R3D_MOD_RENDER.late);
+    for (size_t i = 0; i < count; i++)
+    {
+        r3d_render_late_t late = R3D_LIST_GET(R3D_MOD_RENDER.late, r3d_render_late_t, i);
+        late.draw(late.user);
+    }
+}
+
+int r3d_render_runs_push(const R3D_IndexRun* runs, int count)
+{
+    int first = (int)R3D_LIST_LENGTH(R3D_MOD_RENDER.runs);
+    for (int i = 0; i < count; i++) R3D_LIST_PUSH(R3D_MOD_RENDER.runs, runs[i]);
+    return first;
+}
+
+bool r3d_render_multi_joins(const r3d_render_call_t* prev, const r3d_render_call_t* call)
+{
+    const r3d_render_group_t* b = r3d_render_get_call_group(call);
+
+    // (one instance: a plain multi-draw reads instance 0 of each attribute)
+    if (b->instanceCount != 1 || call->mesh.instance.indexCount <= 0) return false;
+    if (prev == NULL) return true;
+
+    const r3d_render_group_t* a = r3d_render_get_call_group(prev);
+    return prev->mesh.material.shader == call->mesh.material.shader
+        && prev->mesh.instance.primitiveType == call->mesh.instance.primitiveType
+        && a->instanceOffset == b->instanceOffset
+        && a->skinTexture == b->skinTexture
+        && memcmp(&prev->mesh.material, &call->mesh.material, sizeof(R3D_Material)) == 0
+        && memcmp(&a->instances, &b->instances, sizeof(a->instances)) == 0
+        && memcmp(&a->transform, &b->transform, sizeof(a->transform)) == 0;
+}
+
+void r3d_render_multi_add(const r3d_render_call_t* call)
+{
+    const R3D_Mesh* mesh = &call->mesh.instance;
+
+    if (R3D_LIST_EMPTY(R3D_MOD_RENDER.multiCounts))
+    {
+        const r3d_render_group_t* group = r3d_render_get_call_group(call);
+        instances_enable(group->instances.buffers, group->instances.layout, group->instanceOffset);
+        R3D_MOD_RENDER.multiPrimitive = get_opengl_primitive(mesh->primitiveType);
+    }
+
+    R3D_IndexRun whole = {0, mesh->indexCount};
+    int count = call->mesh.runCount;
+    for (int i = 0; i < (count > 0 ? count : 1); i++)
+    {
+        R3D_IndexRun run = count > 0 ? R3D_LIST_GET(R3D_MOD_RENDER.runs, R3D_IndexRun, call->mesh.firstRun + i) : whole;
+        GLsizei indices = run.count;
+        const void* start = (const void*)((size_t)(mesh->indexOffset + run.offset) * sizeof(GLuint));
+        GLint base = mesh->vertexOffset;
+        R3D_LIST_PUSH(R3D_MOD_RENDER.multiCounts, indices);
+        R3D_LIST_PUSH(R3D_MOD_RENDER.multiStarts, start);
+        R3D_LIST_PUSH(R3D_MOD_RENDER.multiBases, base);
+    }
+}
+
+void r3d_render_multi_flush(void)
+{
+    GLsizei draws = (GLsizei)R3D_LIST_LENGTH(R3D_MOD_RENDER.multiCounts);
+    if (draws == 0) return;
+
+    const GLsizei* counts = R3D_MOD_RENDER.multiCounts->elements;
+    const void* const* starts = R3D_MOD_RENDER.multiStarts->elements;
+#ifdef R3D_WEB
+    for (GLsizei i = 0; i < draws; i++)
+    {
+        glDrawElementsInstanced(R3D_MOD_RENDER.multiPrimitive, counts[i], GL_UNSIGNED_INT, starts[i], 1);
+    }
+#else
+    const GLint* bases = R3D_MOD_RENDER.multiBases->elements;
+    if (draws == 1) glDrawElementsInstancedBaseVertex(R3D_MOD_RENDER.multiPrimitive, counts[0], GL_UNSIGNED_INT, starts[0], 1, bases[0]);
+    else glMultiDrawElementsBaseVertex(R3D_MOD_RENDER.multiPrimitive, counts, GL_UNSIGNED_INT, starts, draws, bases);
+#endif
+
+    R3D_LIST_CLEAR(R3D_MOD_RENDER.multiCounts);
+    R3D_LIST_CLEAR(R3D_MOD_RENDER.multiStarts);
+    R3D_LIST_CLEAR(R3D_MOD_RENDER.multiBases);
+}
+
+void r3d_render_keep_visible(const R3D_Frustum* frustum)
+{
+    for (int l = 0; l < R3D_RENDER_LIST_COUNT; l++)
+    {
+        r3d_list_t* list = R3D_MOD_RENDER.list[l];
+        size_t count = R3D_LIST_LENGTH(list), kept = 0;
+        for (size_t i = 0; i < count; i++)
+        {
+            int index = R3D_LIST_GET(list, int, i);
+            const r3d_render_call_t* call = &R3D_LIST_GET(R3D_MOD_RENDER.calls, r3d_render_call_t, index);
+            if (r3d_render_call_is_visible(call, frustum)) R3D_LIST_GET(list, int, kept++) = index;
+        }
+        list->elemCount = kept;
     }
 }
 

@@ -76,13 +76,31 @@ static inline int32_t r3d_log2i_fast(uint32_t value)
 // COLOR FUNCTIONS
 // ========================================
 
+// Local patch 58: a colour uniform is converted on every change of material (3 powf each); the 256
+// results are kept, the same values
+static inline float r3d_srgb8_to_linear(unsigned char c)
+{
+    static float table[256];
+    static bool made = false;
+    if (!made)
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            float v = (float)i / 255.0f;
+            table[i] = (v < 0.04045f) ? v * (1.0f / 12.92f) : powf((v + 0.055f) * (1.0f / 1.055f), 2.4f);
+        }
+        made = true;
+    }
+    return table[c];
+}
+
 static inline Vector3 r3d_color_srgb_to_linear_vec3(Color color)
 {
     Vector4 linear = ColorNormalize(color);
 
-    linear.x = (linear.x < 0.04045f) ? linear.x * (1.0f / 12.92f) : powf((linear.x + 0.055f) * (1.0f / 1.055f), 2.4f);
-    linear.y = (linear.y < 0.04045f) ? linear.y * (1.0f / 12.92f) : powf((linear.y + 0.055f) * (1.0f / 1.055f), 2.4f);
-    linear.z = (linear.z < 0.04045f) ? linear.z * (1.0f / 12.92f) : powf((linear.z + 0.055f) * (1.0f / 1.055f), 2.4f);
+    linear.x = r3d_srgb8_to_linear(color.r);
+    linear.y = r3d_srgb8_to_linear(color.g);
+    linear.z = r3d_srgb8_to_linear(color.b);
 
     return (Vector3) {linear.x, linear.y, linear.z};
 }
@@ -91,9 +109,9 @@ static inline Vector4 r3d_color_srgb_to_linear_vec4(Color color)
 {
     Vector4 linear = ColorNormalize(color);
 
-    linear.x = (linear.x < 0.04045f) ? linear.x * (1.0f / 12.92f) : powf((linear.x + 0.055f) * (1.0f / 1.055f), 2.4f);
-    linear.y = (linear.y < 0.04045f) ? linear.y * (1.0f / 12.92f) : powf((linear.y + 0.055f) * (1.0f / 1.055f), 2.4f);
-    linear.z = (linear.z < 0.04045f) ? linear.z * (1.0f / 12.92f) : powf((linear.z + 0.055f) * (1.0f / 1.055f), 2.4f);
+    linear.x = r3d_srgb8_to_linear(color.r);
+    linear.y = r3d_srgb8_to_linear(color.g);
+    linear.z = r3d_srgb8_to_linear(color.b);
 
     return linear;
 }

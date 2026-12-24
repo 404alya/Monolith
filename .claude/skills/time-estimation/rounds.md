@@ -326,3 +326,24 @@ Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-22_parallel-requests-per-
 | **Total** | **3 h 30 – 5 h 45, likely 4 h 30** | **~2 h 40 min** (20:31–23:08, and a few minutes on 12-23), without the wait for a paused queue (7 h, overnight) | |
 
 Why it was off: writing took far less than estimated again, the lead's part most of all. The independent tester was worth its time: the whole suite had passed, and it still found five ways to lose work. What cost time: a tool change that alters a rule also has to go through `tools/leakcheck.c`'s cases before the leak check starts (13 min lost), and two baseline shots were wrong because they were rendered beside the streams (render a baseline alone, or render differing views again with the old code first).
+
+## 2026-12-24: loading time, draw distance, `main-cap`
+
+Task prompt: `~/tmp-work/monolith-task-prompts/2026-12-24_load-time-draw-distance.md`. Plan: the lead (baseline, sky light, merges, timings, checks), streams A (loading), B (far objects, then work per frame) and C (`main-cap`) on `opus`, two `sonnet` verifiers.
+
+| Phase | Estimated | Measured (clock) | Tool waits in it |
+|---|---|---|---|
+| Waiting for a running request (it set the baseline) | not in it | ~1 h (07:55-08:56) | - |
+| 0, 1: baseline, profile, design note | 85 min | ~19 min (08:56-09:15) | shots, walks < 1 min each |
+| Stream A, beside it the sky light (lead) and stream C (18.5 min) | 75 min | ~47 min | |
+| Merge of A, phase 3 | 15 min and more | to ~10:15 | builds ~1 min |
+| Verifier 1, beside stream B | 20 min | ~30 min | `test variations` ran with it |
+| Phase 4: far objects | not split here | ~2 h 35 (to 12:50) | |
+| Merge, look pictures, approval | 15 min | ~1 h 10 (to 14:03), most of it the developer's walk | builds ~3 min |
+| Phase 5: work per frame | 30 min | ~1 h 20 (to 15:23) | noisy pairs on a busy machine |
+| Quiet-machine timings | 35 min | 9 min (15:35-15:44) | one script |
+| `test-coordinator` | ~15 min | 14 min | alone |
+| Leak check, beside verifier 2 | 9-17 min | 15 min | run twice: fixes came after the first |
+| Verifier 2 | 20 min | ~45 min | |
+
+Why it was off: planning and merging were much shorter than estimated, the two parts of stream B longer. Pairs on a busy machine spread from -21 to +46 % and settled nothing; nine quiet minutes did (within 2.5 points). Ask for the quiet machine once, with one script ready.

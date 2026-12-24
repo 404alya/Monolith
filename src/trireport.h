@@ -1,4 +1,4 @@
-// --tri-report: where a map's triangles are, and what the draw distance leaves out (trireport.c)
+// --tri-report: where a map's triangles are, and from where on far draws may show them (trireport.c)
 #ifndef MONOLITH_TRIREPORT_H
 #define MONOLITH_TRIREPORT_H
 

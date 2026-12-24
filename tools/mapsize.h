@@ -1,7 +1,8 @@
 // tools/mapsize.h: the line limit of map-text files (docs/request-queue.md section 5a), shared by
 // request-queue (organize) and map-lines (the check a request session runs). A map-text file (the main file
-// and every file it imports) is over when it has more than the limit's lines, however many `group`
-// statements it holds. Include after tool.h.
+// and every file it imports) is over when it has more than its limit's lines, however many `group`
+// statements it holds. The limit is one for every file, except that a `main-cap <number>` line in the main
+// file multiplies it for that file (docs/map-format.md section 2.10). Include after tool.h.
 
 #ifndef MONOLITH_MAPSIZE_H
 #define MONOLITH_MAPSIZE_H
@@ -11,10 +12,11 @@
 
 // One measured map-text file: its path as the output and the bundle name it (package-relative; as given
 // when it lies outside the package), its lines (`wc -l`, plus a last line without a newline), its group
-// statements, and whether it is over (more lines than the limit).
+// statements, its limit (the normal one, or the main file's raised by `main-cap`), and whether it is over
+// (more lines than that).
 typedef struct {
     char *path;
-    long lines, groups;
+    long lines, groups, limit;
     bool over;
 } MeasuredFile;
 
@@ -91,13 +93,85 @@ static bool MapRead(const char *path, Nob_String_Builder *sb)
     return ok;
 }
 
+// floor(limit x number) for a `main-cap` number [s, s + len), computed from its digits (no rounding errors;
+// LONG_MAX when it doesn't fit). False when it isn't digits [ . digits ] or is below 1.
+static bool CapProduct(const char *s, size_t len, long limit, long *out)
+{
+    size_t dot = 0;
+    long whole = 0;
+    bool wholeOver = false, atLeastOne = false;
+    while (dot < len && s[dot] >= '0' && s[dot] <= '9') {
+        int digit = s[dot] - '0';
+        atLeastOne |= digit != 0;
+        if (whole > (LONG_MAX - digit) / 10) wholeOver = true;
+        else whole = whole * 10 + digit;
+        dot++;
+    }
+    if (dot == 0 || !atLeastOne) return false;
+    if (dot < len) {
+        if (s[dot] != '.' || dot + 1 == len) return false;
+        for (size_t i = dot + 1; i < len; i++) if (s[i] < '0' || s[i] > '9') return false;
+    }
+    // the fraction's part, from its last digit: (limit * d + part) / 10, split so that nothing overflows
+    long part = 0;
+    for (size_t i = len; i > dot + 1; i--) {
+        long d = s[i - 1] - '0';
+        part = limit / 10 * d + (limit % 10 * d + part) / 10;
+    }
+    if (limit > 0 && (wholeOver || whole > (LONG_MAX - part) / limit)) *out = LONG_MAX;
+    else *out = whole * limit + part;
+    return true;
+}
+
+// The main file's limit: the `main-cap <number>` line in its text, else `limit`. The tools have no map
+// parser, so this reads that line by the loader's rules (runtime/monolith_scene.c, ParseMainCap: change
+// both together); for one the loader would refuse, one line on stderr and `limit`.
+static long MainCapLimit(const char *text, size_t size, const char *shown, long limit)
+{
+    long raised = limit, line = 0, firstCap = 0, badLine = 0;
+    bool statement = false;
+    const char *why = NULL;
+    size_t i = size >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+    while (i < size && !why) {
+        size_t lineEnd = i;
+        while (lineEnd < size && text[lineEnd] != '\n') lineEnd++;
+        line++;
+        // the line up to its comment (a quoted '#' can't be part of a main-cap line that loads)
+        const char *p = text + i, *hash = memchr(p, '#', lineEnd - i), *end = hash ? hash : text + lineEnd;
+        i = lineEnd + 1;
+        size_t n;
+        const char *w = NextWord(&p, end, &n);
+        if (n == 0) continue;
+        if (!WordIs(w, n, "main-cap")) {
+            statement = true;
+            continue;
+        }
+        const char *value = NextWord(&p, end, &n);
+        size_t extra;
+        NextWord(&p, end, &extra);
+        long at1500, product;
+        badLine = line;
+        if (!statement) why = "it comes before the format line";
+        else if (firstCap) why = "a second one";
+        else if (n == 0 || extra != 0) why = "it takes one number";
+        else if (!CapProduct(value, n, 1500, &at1500)) why = "not a number of at least 1 written as 2 or 1.5";
+        else if (at1500 > INT32_MAX) why = "the number is too large";
+        else if (CapProduct(value, n, limit, &product)) raised = product;
+        firstCap = line;
+    }
+    if (!why) return raised;
+    ToolErr("%s:%ld: main-cap: %s; using the normal limit of %ld lines", shown, badLine, why, limit);
+    return limit;
+}
+
 // Measures one map-text file and, recursively, every file it imports (`import "<package-relative path>"`,
 // in their order): one "size <path> lines=<n> groups=<n> over=yes|no" line per file read, appended to
 // `files` (with `sizes` false the size lines are not printed). A file already read (seen) is skipped silently; a missing or unreadable one, or an import that
 // would leave the package, is named in a "skip <path> (<why>)" line. `full` is its path on disk, `shown`
-// the path printed.
-static void MeasureFile(const char *pkg, const char *full, const char *shown, long limit, MeasuredFiles *files,
-                        FileIds *seen, bool sizes)
+// the path printed. `limit` is the normal limit; `isMain` (the main file only) lets its `main-cap` line raise
+// that file's, and its size line then has " limit=<n>" before " over=".
+static void MeasureFile(const char *pkg, const char *full, const char *shown, long limit, bool isMain,
+                        MeasuredFiles *files, FileIds *seen, bool sizes)
 {
     struct stat st;
     if (stat(full, &st) != 0) {
@@ -145,11 +219,16 @@ static void MeasureFile(const char *pkg, const char *full, const char *shown, lo
         }
         i = lineEnd + 1;
     }
+    long own = isMain ? MainCapLimit(sb.items, sb.count, shown, limit) : limit;
     nob_sb_free(sb);
 
-    bool over = lines > limit;
-    if (sizes) printf("size %s lines=%ld groups=%ld over=%s\n", shown, lines, groups, over ? "yes" : "no");
-    nob_da_append(files, ((MeasuredFile){strdup(shown), lines, groups, over}));
+    bool over = lines > own;
+    if (sizes) {
+        printf("size %s lines=%ld groups=%ld", shown, lines, groups);
+        if (own != limit) printf(" limit=%ld", own);
+        printf(" over=%s\n", over ? "yes" : "no");
+    }
+    nob_da_append(files, ((MeasuredFile){strdup(shown), lines, groups, own, over}));
 
     for (size_t i = 0; i < imports.count; i++) {
         const char *imp = imports.items[i];
@@ -158,11 +237,30 @@ static void MeasureFile(const char *pkg, const char *full, const char *shown, lo
             continue;
         }
         char *child = strdup(nob_temp_sprintf("%s/%s", pkg, imp));
-        MeasureFile(pkg, child, imp, limit, files, seen, sizes);
+        MeasureFile(pkg, child, imp, limit, false, files, seen, sizes);
         free(child);
     }
     for (size_t i = 0; i < imports.count; i++) free((char *)imports.items[i]);
     nob_da_free(imports);
+}
+
+// The main file's limit (the first file measured), or `limit` when none was.
+static long MainLimit(const MeasuredFiles *files, long limit)
+{
+    return files->count > 0 ? files->items[0].limit : limit;
+}
+
+// The limit the files that are over share, or 0 when they have different ones; `limit` when none is over.
+static long OverLimit(const MeasuredFiles *files, long limit)
+{
+    long shared = -1;
+    for (size_t i = 0; i < files->count; i++) {
+        const MeasuredFile *f = &files->items[i];
+        if (!f->over) continue;
+        if (shared >= 0 && shared != f->limit) return 0;
+        shared = f->limit;
+    }
+    return shared >= 0 ? shared : limit;
 }
 
 // Frees the measured files and the list.

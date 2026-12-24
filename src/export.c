@@ -781,14 +781,14 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "```c\n"
         "#include \"monolith_scene.h\"\n\n"
         "InitWindow(1280, 720, \"game\");\n"
-        "// The sun's shadow map size is an R3D init hint: read the package once without the GPU first\n"
-        "MS_Scene *peek = MS_Load(\"%s\", &(MS_LoadOptions){ .noGpu = true });\n"
-        "if (peek) { MS_SetInitHints(peek); MS_Unload(peek); }\n"
+        "// The sun's shadow map size is an R3D init hint: read the package first, upload it after R3D_Init\n"
+        "MS_Scene *scene = MS_Load(\"%s\", &(MS_LoadOptions){ .noGpu = true });\n"
+        "if (!scene) { puts(MS_LastError()); return 1; }\n"
+        "MS_SetInitHints(scene);\n"
         "R3D_Init(GetScreenWidth(), GetScreenHeight());\n"
         "R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);   // what monolith uses\n"
         "MS_InitRenderer();          // GL state the scene needs (depth clamp), see \"Sun shadow\" below\n\n"
-        "MS_Scene *scene = MS_Load(\"%s\", NULL);\n"
-        "if (!scene) { puts(MS_LastError()); return 1; }\n"
+        "if (!MS_Upload(scene, NULL)) { puts(MS_LastError()); return 1; }   // (or MS_Load without noGpu, in one step)\n"
         "MS_ApplyEnvironment(scene);         // sky, ambient light, fog, SSAO/SSIL, bloom, tonemap ...\n\n"
         "while (!WindowShouldClose()) {\n"
         "    // ... your input, physics and camera ...\n"
@@ -827,7 +827,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "through barriers, `MS_RaycastBarriers` finds them), "
         "`MS_ObjectRef` / `MS_ObjectBounds` for what a ray hit. `MS_InitRenderer` calls `glEnable` from libGL / "
         "opengl32, so link against it (as every raylib program does).\n\n",
-        name, name, name);
+        name, name);
 
     fprintf(f,
         "### Building it into your project\n\n"
@@ -867,8 +867,8 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "R3D's camera-fitted map, re-rendered when it no longer covers the view (`R3D_PushLightEx`) |\n"
         "| Depth pre-pass | on (`MS_RenderSettings.depthPrepass`, patch 6): expensive surface shaders run once per pixel | "
         "not available: same image, more GPU time with overdraw |\n"
-        "| Draw distance (`MS_RenderSettings.detailDistance`) | small objects beyond their draw distance are skipped by "
-        "the camera and keep their shadows (patch 30) | they are drawn as before (the image of `detailDistance` 0) |\n"
+        "| Draw distance (`MS_RenderSettings.detailDistance`) | objects dissolve as they get under two pixels high for "
+        "the camera and keep their shadows (patches 30, 58) | they are drawn as before (the image of `detailDistance` 0) |\n"
         "| Fog cache (`fogCacheVoxel`) | optional baked fog sun visibility (patch 8) | not available (off) |\n"
         "| Occlusion volume (`aoVolumeVoxel`) | optional baked world-space AO for the ambient light (patch 11) | not available (off) |\n"
         "| Sky light (`env skyLight.*`) | the ambient light dimmed where little sky is seen, a volume baked at load (patch 52) | not available (the ambient light is the same everywhere) |\n"

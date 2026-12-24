@@ -445,6 +445,11 @@ Request subagents spent much of their time reading and rewriting one large map t
 
 The same day, **the time estimate moved into `/task-prompt`**: the developer wanted it before starting a round, so the drafting session runs the `time-estimator` and writes the table into the draft's last section. The session that runs the prompt shows that section and records the real times. A task without such a section still runs the estimator when it starts.
 
+**2026-12-24: `main-cap`** (the developer). `main-cap <number>` in a map's main file multiplies that file's line limit; imported files keep 1 500.
+- **A line in the map text** (the developer's choice), not a file in the package or an environment variable: it travels with the map and is read where the limit is checked.
+- **It can only raise the limit** (at least 1), and only the developer writes it, so a session can't get out of a split by raising it.
+- **The loader checks it and ignores it:** the limit stays a rule for editing. It is not compiled (like `note`), and the format number stayed 3, so an older monolith refuses the line with a line error.
+
 ## Web export: WebGL 2, one set of sources (2026-12-12)
 
 The developer wanted a level that opens from a link. The design and the numbers are in `docs/web-export.md`, the R3D side in patch 38; the choices behind them:
@@ -511,6 +516,26 @@ The developer sends many requests for one map, and they ran one after another: 1
 - **The coordinator decides how many run** (the developer, instead of a fixed number). One `--shot` of the largest map takes up to 1.4 GB of a 6 GB GPU that the editor uses too; `request-queue load` measures and suggests.
 - **Found on the way:** the editor's list drew only 6 rows, newest first, so with 18 open requests the running one was never shown.
 - **What the independent test found** (the whole `test-coordinator` had passed): a conflict git can't mark (a binary file, a deletion) looks merged, so repeating the command dropped a request's change without a word; a killed git's `.lock` on an index with a fixed name blocked a bundle for good, and `finish failed` then removed a copy it could not read; `git add -A` ended the developer's own half-done merge, markers included; two endings at once both succeeded, since the state was read before the lock. The rules that came out of it: a change that can't be read is never deleted, `own-change.patch` keeps what a merge starts from, a file without markers must be named in `merge.md`, state is read again under the lock.
+
+## Loading a map faster (2026-12-24)
+
+Opening the largest map read it twice (a `noGpu` peek for R3D's init hints, then the load) and did most CPU work on one thread.
+- **`MS_Upload` instead of a cache:** the peek becomes the scene. A new function rather than a hidden reuse inside `MS_Load`, because the caller owns the peek and the options may differ. Another variation, or a scene changed since, simply reads again.
+- **Threads only where the result can't depend on them:** the BVH has the same nodes in the same order as the one-thread build, sorting uses a total order, textures and meshes are uploaded in the old order (their places in R3D's buffers follow it).
+- **Half of the merged meshes' time was R3D's vertex buffer growing** (each growth copies everything): R3D patch 57 makes room once, to the same capacity.
+- **Dropped:** importing model files on threads. It takes about 15 ms on that map, and assimp writes a failed import's message to one static string.
+
+## Far objects that don't pop (2026-12-24)
+
+Small objects used to go at their draw distance (400 x their size), still several pixels high, so window frames and railings appeared while walking. Now `draw_distance` hides nothing: an object goes when it is a pixel or two high, dissolving.
+- **Far draws show the real triangles.** The cost of drawing everything was the number of draws, not the triangles, so the far version only joins draws. A coarser mesh per cell would have been a second look to match, with files, hashes and a fallback; there is nothing to store or to get stale now.
+- **Prepared images on cards were not built:** their size alone was over the limit for one street.
+- **A fixed pixel pattern, not one that changes per frame:** there is no temporal filter to smooth it, and a reused frame must equal a fresh one.
+- **No depth pre-pass and no cross-fade for far draws:** the picture is the same on both sides of the switch except where faces of two materials lie in one plane (the first one drawn wins there).
+- **Shaders that end their objects themselves** (`EndsItself`) are recognised by the draw distance standing in their vertex() as a number. The first test (it moves its vertices by the camera's place) also matched an ivy shader that only shifts its depth. A miss costs draws; a wrong match would make objects vanish.
+- **Then only what the camera sees is queued.** Lights may be pushed after the scene's draws (the flashlight), so the runtime can't know whether a shadow map needs the rest: R3D asks for it at its end (patch 59). The alternative, an API that wants all lights first, would have broken existing programs.
+- **The real meshes keep their boxes' order.** Sorting their faces by direction as well would have saved triangles, but it changed the pictures: at a distance, which face wins is a matter of the order they are drawn in.
+- **Found on the way:** a live edit of a map with variations and a surface shader (and no paint) crashed: the other sets asked the set they borrowed shaders from, which was freed already. Each entry now knows what it borrowed.
 
 ## The instruction files
 

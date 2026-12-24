@@ -204,7 +204,7 @@ typedef struct {
     R3D_Material material;  // ready to draw (shader, textures loaded)
     const char *shader;     // package-relative shader path, NULL = none
     float drawDistance;     // m (`draw_distance`): 0 = automatic (from the size of its boxes),
-                            // < 0 = `off` (always drawn); see MS_RenderSettings.detailDistance
+                            // < 0 = `off` (always drawn as it is); see MS_RenderSettings.detailDistance
     bool noCollide;         // `collide off`: its boxes don't block (MS_Collides / MS_FirstCollision skip
                             // them); they stay in boxes[] and colliders[], are drawn, picked and cast shadows
     bool noShadow;          // `shadow off`: its boxes cast no shadow (the sun's, nor any light's); they still
@@ -331,7 +331,7 @@ typedef struct {
     int formatVersion;              // MS_FORMAT_VERSION (the only map format a scene loads from)
     const char *path;               // the map file
     const char *root;               // package root (folder of the map file), trailing '/'
-    unsigned int version;           // 1 after MS_Load (the runtime's caches key on it)
+    unsigned int version;           // 1 after MS_Load, + 1 by MS_Upload (the runtime's caches key on it)
 #ifdef MONOLITH_EDITOR
     // editor: version is +1 on every successful reload, live edit (MS_EditSetText) and preview
     // step (MS_EditPreviewSet); loadVersion only on a load or reload from disk
@@ -509,7 +509,8 @@ typedef struct {
                             // Model files are parsed on the CPU (assimp, no GL) so a broken one
                             // fails the load like a GPU load would, then dropped; their bounds are
                             // unknown (zero box, loaded = false), so model bounds, colliders and
-                            // origin bottom/center shifts are not final.
+                            // origin bottom/center shifts are not final. MS_Upload makes such a scene
+                            // the drawable one without reading the map again.
     int shadowSizeOverride; // > 0: overrides env shadow.size
     int shadowCascadesOverride; // 1..4: overrides env shadow.cascades (0 = the map's)
     int shadowTaps;         // 8, 16 or 32: the most PCF taps of a sun cascade whose soft edge is wide in its
@@ -549,10 +550,28 @@ typedef struct {
 MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt);
 void MS_Unload(MS_Scene *scene);
 
+// Gives a scene loaded with noGpu its GPU resources: it is then what MS_Load(path, opt) would have
+// returned, without reading the map a second time (the parsed map, the entities and the collision
+// tree carry over). Needs R3D_Init first. opt: as for MS_Load (noGpu is ignored; NULL: the defaults);
+// the options may differ from the first read's. With another variation than the scene shows, or when
+// the scene was changed since its load (poses, groups made movable, variations), the map is read
+// again: those changes are gone, as after MS_Load. The scene's version goes up; pointers into the
+// scene's arrays taken before the call are not valid after it.
+//     MS_Scene *scene = MS_Load(path, &(MS_LoadOptions){ .noGpu = true });   // errors before a window
+//     if (!scene) { puts(MS_LastError()); return 1; }
+//     InitWindow(...); MS_SetInitHints(scene); R3D_Init(...); MS_InitRenderer();
+//     if (!MS_Upload(scene, NULL)) { puts(MS_LastError()); MS_Unload(scene); ... }
+// False on failure, the reason in MS_LastError(), worded as MS_Load's: then only MS_Unload the scene
+// (before R3D_Close). A scene that is on the GPU already: false, and it stays as it is.
+bool MS_Upload(MS_Scene *scene, const MS_LoadOptions *opt);
+
 // R3D hints that only take effect before R3D_Init (today: the sun's shadow map size, from
 // env shadow.size or MS_LoadOptions.shadowSizeOverride, its cascade count, env shadow.cascades or
 // MS_LoadOptions.shadowCascadesOverride, and the taps of a wide cascade, MS_LoadOptions.shadowTaps).
-// Call it after InitWindow (R3D_SetHint queries GL) and before R3D_Init, e.g. with a noGpu scene.
+// Call it after InitWindow (R3D_SetHint queries GL) and before R3D_Init, e.g. with a noGpu scene
+// (which MS_Upload then turns into the one to draw). With such a scene it also starts baking the map's
+// sky-visibility volume (env skyLight.*, seconds on a large map) on threads of its own, so that it is ready, or
+// nearly, when the first frame wants it; MS_Unload ends that.
 void MS_SetInitHints(const MS_Scene *scene);
 
 // GL state the scene needs that R3D doesn't set. Call once right after R3D_Init (before or
@@ -751,7 +770,10 @@ typedef struct {
     long long triangles;        // per pass (a merged mesh: its visible faces)
     bool castShadow;
     float drawDistance;         // m at detailDistance 1: farther from the camera than this (to its
-                                // bounds) the camera skips it, its shadows stay; INFINITY = always
+                                // bounds) a far draw may show it; INFINITY = never (`draw_distance off`)
+    bool farDraw;               // it has one: boxes of many materials in one draw, the same picture
+    float objectSize;           // m, the largest extent of what it draws as an object: the camera sees it
+                                // until that is 1 pixel high; INFINITY = always
 } MS_DrawRangeInfo;
 
 // The runtime's draws in MS_DrawGeometry order: box ranges, then model ranges. Valid until the
@@ -815,12 +837,12 @@ typedef struct {
                             // layer of VRAM, drawn once per load). false: no sun shadows past the range
     float shadowRange;      // > 0: shadow distance in m (10..2000) instead of the map's sun.range; 0 = the map's
     float shadowSoftness;   // > 0: PCF softness instead of the map's sun.softness; 0 = the map's
-    // Draw distance of small objects (a trade-off, on by default): a draw (a material's boxes in
-    // one map cell, a model file's instances in one cell) that is farther from the camera than
-    // its draw distance x detailDistance is skipped by the camera and still casts its shadows.
-    // The draw distance is the material's `draw_distance`, or automatic: MS_DETAIL_FACTOR x the
-    // size of its largest object (the square root of the largest face of its bounds). Uses the
-    // camera of the last MS_PushLights. 1 = default, 0 = draw everything.
+    // Far objects (on by default). An object is drawn until it is 2 to 1 pixels high and dissolves
+    // over that; its shadows stay. Farther than its draw distance (the material's `draw_distance`, or
+    // MS_DETAIL_FACTOR x the size of its largest object, the square root of the largest face of its
+    // bounds) a material's boxes in a map cell may be drawn together with other materials' (a far draw:
+    // the same triangles, fewer draws). This multiplies both distances. With R3D patch 58; without it
+    // everything is drawn. Uses the camera of the last MS_PushLights. 1 = default, 0 = every object as it is.
     float detailDistance;
     int rainDetail;         // rain (env rain.*): 1 two distance bands, wet surfaces; 2 three bands, rings and
                             // splashes; 3 (default) drips from roof edges too
@@ -837,14 +859,14 @@ void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
 // ======================================================================================
 // The map stays the source of the look: every setting is relative to the map's environment
 // (0 / 1 / "the map's" = unchanged), so MS_QUALITY_ULTRA renders exactly what the map
-// describes (only small objects beyond their draw distance are skipped in every preset:
+// describes (only objects under two pixels high are left out in every preset:
 // detailDistance 1; 0 draws them), and an effect the map turns off stays off. Lower presets
 // scale the cost down:
 //     MS_Quality q = MS_QualityPreset(MS_QUALITY_MEDIUM);
 //     MS_LoadOptions opt = { 0 };
 //     MS_QualityLoadOptions(&q, &opt);             // shadow size, cascades, taps: R3D init hints
-//     ... peek with opt + .noGpu, MS_SetInitHints(peek), R3D_Init, MS_InitRenderer ...
-//     MS_Scene *scene = MS_Load(path, &opt);
+//     ... scene = MS_Load with opt + .noGpu, MS_SetInitHints(scene), R3D_Init, MS_InitRenderer ...
+//     MS_Upload(scene, &opt);
 //     MS_ApplyEnvironment(scene);
 //     MS_ApplyQuality(scene, &q);                  // right after every MS_ApplyEnvironment
 //     MS_ApplyRenderResolution(scene, w, h);
@@ -900,7 +922,7 @@ typedef struct {
     // Performance (same image)
     bool depthPrepass;
     // Detail
-    float detailDistance;           // x the draw distance of small objects (MS_RenderSettings), 0 = off
+    float detailDistance;           // x the distances of far objects (MS_RenderSettings), 0 = off
     int rainDetail;                 // 1..3 (MS_RenderSettings.rainDetail), 0 = 3
 } MS_Quality;
 
@@ -947,6 +969,8 @@ void MS_RainEnd(MS_Scene *scene);
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,
 // so R3D frustum-culls the level): don't call it between your own BeginCluster and EndCluster.
+// It queues what the camera sees; R3D_End asks for the rest when a shadow map needs it (patched R3D),
+// so load, reload or unload the scene only after R3D_End.
 // MS_PushLights also sets the distance fog for the camera's position when the map has `fogzone`
 // lines (MS_FogZone): change R3D's fog after MS_ApplyEnvironment as usual; the zones blend from it.
 // A zone's sun keys change only the sun light it pushes that frame (from MS_Scene.sun.light).

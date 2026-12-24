@@ -137,6 +137,105 @@ static unsigned long long Fnv(unsigned long long h, const void *data, size_t n)
     return h;
 }
 
+// A loaded map's boxes and hashes, for the main-cap cases: true if `path` loads and has the two boxes
+// of `want` (any order of loads); *look gets the look hash
+static bool SameBoxes(const char *path, const BoundingBox *want, unsigned long long *hash)
+{
+    loads++;
+    MS_Scene *s = MS_Load(path, &(MS_LoadOptions){ .noGpu = true });
+    if (!s) { printf("FAIL main-cap: refused: %s\n", MS_LastError()); return false; }
+    bool same = s->boxCount == 2 && memcmp(s->boxes, want, sizeof(BoundingBox) * 2) == 0;
+    if (hash) *hash = s->hash;
+    MS_Unload(s);
+    return same;
+}
+
+// The whole file (heap; *size its length)
+static unsigned char *Bytes(const char *path, size_t *size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("FAIL cannot read %s\n", path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    rewind(f);
+    unsigned char *b = malloc((size_t)n + 1);
+    if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { printf("FAIL cannot read %s\n", path); exit(1); }
+    fclose(f);
+    *size = (size_t)n;
+    return b;
+}
+
+// `main-cap <number>` (docs/map-format.md 2.10): each refused form with its file and line, and an
+// accepted line that changes nothing, loaded from text and from the compiled map
+static void MainCapCases(void)
+{
+#define TAKES "main-cap takes one number: main-cap <number> (at least 1, such as 2 or 1.5)"
+#define BOX "box 0 0 0 1 1 1\n"
+    ExpectExact("cap-missing", "monolith 3\nmain-cap\n" BOX, 2, TAKES);
+    ExpectExact("cap-extra", "monolith 3\nmain-cap 2 3\n" BOX, 2, TAKES);
+    ExpectExact("cap-string", "monolith 3\nmain-cap \"2\"\n" BOX, 2, TAKES);
+    static const char *const bad[] = { "0.5", "0", "0.999", "-2", "+2", "two", "1e3", "0x2", "inf", "nan", "2.", ".5", "1.5.1", "1,5" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char what[32], text[128], message[128];
+        snprintf(what, sizeof(what), "cap-bad-%zu", i);
+        snprintf(text, sizeof(text), "monolith 3\nmain-cap %s\n" BOX, bad[i]);
+        snprintf(message, sizeof(message), "main-cap: \"%s\" is not a number of at least 1 written as 2 or 1.5", bad[i]);
+        ExpectExact(what, text, 2, message);
+    }
+    ExpectExact("cap-large", "monolith 3\nmain-cap 1431656\n" BOX, 2,
+                "main-cap: 1431656 is too large (the line limit would overflow)");
+    ExpectExact("cap-huge", "monolith 3\nmain-cap 99999999999999999999999999\n" BOX, 2,
+                "main-cap: 99999999999999999999999999 is too large (the line limit would overflow)");
+    ExpectExact("cap-twice", "monolith 3\nmain-cap 2\n" BOX "main-cap 2\n", 4,
+                "main-cap is written once per map (the first is on line 2)");
+    ExpectExact("cap-id", "monolith 3\nid 4 main-cap 2\n" BOX, 2, "main-cap takes no id or repeat prefix: main-cap <number>");
+    ExpectExact("cap-repeat", "monolith 3\nrepeat 2 1 0 0 main-cap 2\n" BOX, 2,
+                "main-cap takes no id or repeat prefix: main-cap <number>");
+
+    // before the format line: the format line must come first
+    char path[1100], head[1200];
+    WriteMap("cap-first", "main-cap 2\nmonolith 3\n" BOX, path, sizeof(path));
+    snprintf(head, sizeof(head), "%s:1: map format 1 is older", path);
+    bool refused = Refused(path) && strncmp(MS_LastError(), head, strlen(head)) == 0;
+    if (refused) printf("ok   cap-first: %s\n", MS_LastError());
+    else { printf("FAIL cap-first: %s\n", MS_LastError()); fails++; }
+
+    // in an imported file
+    WritePart("parts/cap.map", "monolith 3\nmain-cap 2\n" BOX);
+    ExpectIn("cap-part", "monolith 3\nimport \"parts/cap.map\"\n", "parts/cap.map", 2,
+             "main-cap lines belong in the main map file (cap-part.map)");
+
+    // Accepted: the same scene as with a comment of the same length in its place, from the text and from
+    // the compiled map, which differs only in the text's two hashes (header and source record, 8 bytes each)
+    const char *boxes = "box 0 0 0 1 1 1\nbox 2 0 0 3 1 1\n";
+    const BoundingBox two[2] = { { { 0, 0, 0 }, { 1, 1, 1 } }, { { 2, 0, 0 }, { 3, 1, 1 } } };
+    static const char *const good[] = { "main-cap 1", "main-cap 2", "main-cap 1.5", "main-cap 1431655.7" };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        unsigned char *bytes[2] = { NULL, NULL };
+        size_t size[2] = { 0, 0 }, differ = 0;
+        unsigned long long hash[2] = { 0, 0 };
+        bool ok = true;
+        for (int with = 0; ok && with < 2; with++) {
+            char comment[32], text[256], compiled[1200];
+            snprintf(comment, sizeof(comment), "#%*s", (int)strlen(good[i]) - 1, "");
+            snprintf(text, sizeof(text), "monolith 3\n%s\n%s", with ? good[i] : comment, boxes);
+            WriteMap("cap-ok", text, path, sizeof(path));
+            snprintf(compiled, sizeof(compiled), "%s/cap-ok.mapb", dir);
+            ok = SameBoxes(path, two, &hash[with]) && MS_Compile(path, compiled) && SameBoxes(compiled, two, NULL);
+            if (ok) bytes[with] = Bytes(compiled, &size[with]);
+        }
+        for (size_t k = 0; ok && k < size[0] && k < size[1]; k++) differ += bytes[0][k] != bytes[1][k];
+        ok = ok && size[0] == size[1] && differ > 0 && differ <= 16 && hash[0] != hash[1];
+        if (ok) printf("ok   cap-ok %s: two boxes from text and compiled; %zu of %zu compiled bytes differ\n",
+                       good[i], differ, size[0]);
+        else { printf("FAIL cap-ok %s: %zu bytes differ, sizes %zu / %zu: %s\n", good[i], differ, size[0], size[1], MS_LastError()); fails++; }
+        free(bytes[0]);
+        free(bytes[1]);
+    }
+#undef TAKES
+#undef BOX
+}
+
 // A check of the live-edit cases: prints ok / FAIL with what
 static void Check(bool ok, const char *what)
 {
@@ -578,6 +677,7 @@ int main(int argc, char **argv)
 #undef V
 #undef B
 
+    MainCapCases();
     LiveEditCases();
 
     // A bad token of 300 'é' (600 bytes) and 400 'x': longer than the parser's old message buffers

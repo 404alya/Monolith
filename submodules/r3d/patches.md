@@ -6824,3 +6824,915 @@ index c817d80..c96f0ac 100644
  
      return success;
 ```
+
+## Patch 57: room for many meshes at once (2026-12-24)
+
+**Symptom.** Loading a map with 6 400 merged box meshes (4.9 million vertices) spent about 140 of 250 ms not on the meshes but on buffers growing.
+
+**Cause.** All meshes share one vertex and one index buffer, which double when full: seven new buffers, each with a GPU copy of everything loaded so far that the next upload waits for.
+
+**Fix.** `R3D_ReserveMeshBuffers(vertices, indices)` (`r3d_render_reserve`) grows both once before the meshes come, to the capacity the doubling would reach. Freed ranges count as room, so a reload that fits into them grows nothing. Without the call nothing changes.
+
+**Verification.** Meshes get the same offsets. The map's 88 viewpoints are pixel-identical, from text and compiled.
+
+Files: `include/r3d/r3d_mesh.h`, `src/r3d_mesh.c`, `src/modules/r3d_render.h`, `src/modules/r3d_render.c`.
+
+```diff
+diff --git a/include/r3d/r3d_mesh.h b/include/r3d/r3d_mesh.h
+index fae0f97..2b85c79 100644
+--- a/include/r3d/r3d_mesh.h
++++ b/include/r3d/r3d_mesh.h
+@@ -87,6 +87,14 @@ extern "C" {
+  */
+ R3DAPI R3D_Mesh R3D_LoadMesh(R3D_PrimitiveType type, R3D_MeshData data, const BoundingBox* aabb);
+ 
++/**
++ * @brief Makes room for meshes about to be loaded (local patch 57).
++ * @param vertexCount Vertices of all those meshes together.
++ * @param indexCount Indices of all those meshes together.
++ * @note Optional: without it the shared buffers grow (a copy of all their data) as the meshes come.
++ */
++R3DAPI void R3D_ReserveMeshBuffers(int vertexCount, int indexCount);
++
+ /**
+  * @brief Destroys a 3D mesh and frees its resources.
+  * @param mesh R3D_Mesh to destroy.
+diff --git a/src/modules/r3d_render.c b/src/modules/r3d_render.c
+index 37ee380..5bc0418 100644
+--- a/src/modules/r3d_render.c
++++ b/src/modules/r3d_render.c
+@@ -1020,6 +1020,23 @@ void r3d_render_quit(void)
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.freeElements);
+ }
+ 
++static int free_list_total(r3d_list_t* list)
++{
++    const r3d_render_range_t* data = (const r3d_render_range_t*)list->elements;
++    int total = 0;
++    for (size_t i = 0; i < R3D_LIST_LENGTH(list); i++) total += data[i].count;
++    return total;
++}
++
++void r3d_render_reserve(int vertices, int elements)
++{
++    int needed = R3D_MOD_RENDER.globalVertexCount + vertices - free_list_total(R3D_MOD_RENDER.freeVertices);
++    if (vertices > 0 && needed > R3D_MOD_RENDER.globalVertexCapacity) vbo_grow(needed);
++
++    needed = R3D_MOD_RENDER.globalElementCount + elements - free_list_total(R3D_MOD_RENDER.freeElements);
++    if (elements > 0 && needed > R3D_MOD_RENDER.globalElementCapacity) ebo_grow(needed);
++}
++
+ bool r3d_render_alloc_vertices(int count, int* outOffset)
+ {
+     R3D_ASSERT(outOffset != NULL);
+diff --git a/src/modules/r3d_render.h b/src/modules/r3d_render.h
+index 2ea0363..c8fb413 100644
+--- a/src/modules/r3d_render.h
++++ b/src/modules/r3d_render.h
+@@ -311,6 +311,12 @@ bool r3d_render_init(void);
+  */
+ void r3d_render_quit(void);
+ 
++/*
++ * Grows the global VBO and EBO once for 'vertices' and 'elements' slots to come (local patch 57), to the
++ * capacity they would reach step by step. What the free lists hold counts as room.
++ */
++void r3d_render_reserve(int vertices, int elements);
++
+ /*
+  * Allocates 'count' vertex slots from the global VBO; returns their offset via 'outOffset'.
+  * Reuses a free block when possible, otherwise extends the buffer (growing it if needed).
+diff --git a/src/r3d_mesh.c b/src/r3d_mesh.c
+index 0d49b66..48874f9 100644
+--- a/src/r3d_mesh.c
++++ b/src/r3d_mesh.c
+@@ -20,6 +20,11 @@
+ // PUBLIC API
+ // ========================================
+ 
++void R3D_ReserveMeshBuffers(int vertexCount, int indexCount)
++{
++    r3d_render_reserve(vertexCount, indexCount);
++}
++
+ R3D_Mesh R3D_LoadMesh(R3D_PrimitiveType type, R3D_MeshData data, const BoundingBox* aabb)
+ {
+     R3D_Mesh mesh = {0};
+```
+
+## Patch 58: draws that dissolve with the distance, and draws over loaded meshes (2026-12-24)
+
+**Symptom.** Small objects vanished at once at their draw distance while they were still many pixels high: walking down a street, up to 3 142 pixels changed in one step of a quarter of a metre or so.
+
+**Cause.** R3D could draw a mesh or leave it out, nothing between. And drawing everything as long as it can be seen costs one draw per material and cell, thousands of them.
+
+**Fix.**
+- `R3D_Material.fadeStart` / `fadeEnd`: over that band of distances from the camera an opaque draw loses its pixels in a fixed pattern (interleaved gradient noise of the pixel: the same every frame), a blended one its alpha (an unlit one, blended or not, loses its pixels in the pattern). The opaque ones use a geometry shader variant of their own (`GEOMETRY_FADE`, compiled at its first draw), so other draws pay nothing; it discards, so such a draw stays out of the depth pre-pass. Shadows don't fade. Both 0 (the default): as before.
+- `R3D_LoadMeshIndices(indices, count, aabb)`: a mesh of indices only, over vertices that other meshes own. One draw can so show triangles of many meshes without a second copy of their vertices.
+- An 8-bit colour becomes linear by a table of 256 instead of three `powf` per colour uniform that changes (the same values; about 0.15 ms of CPU time a frame on a map with hundreds of materials).
+
+**Verification.** `check_r3d_shaders.py` passes, also with `--es`. With no fade set every picture is as before (89 viewpoints of one map; seven other maps).
+
+Files: `include/r3d/r3d_material.h`, `include/r3d/r3d_mesh.h`, `shaders/scene/geometry.frag`, `shaders/scene/forward.frag`, `shaders/scene/unlit.frag`, `src/common/r3d_math.h`, `src/modules/r3d_shader.c`, `src/modules/r3d_shader.h`, `src/r3d_draw.c`, `src/r3d_mesh.c`.
+
+```diff
+--- a/include/r3d/r3d_material.h
++++ b/include/r3d/r3d_material.h
+@@ -269,6 +269,10 @@
+     bool unlit;                             ///< If true, material does not participate in lighting (default: false)
+     bool noDepthPrepass;                    ///< If true, never drawn in the depth pre-pass: one shading draw, depth-tested normally (default: false) (local patch 28)
+ 
++    float fadeStart;                        ///< Distance from the camera in metres where the draw starts to fade out (local patch 58, see fadeEnd)
++    float fadeEnd;                          ///< Distance where nothing is left of it; no fade while this is not above fadeStart (default: 0, none).
++                                            ///< Opaque draws dissolve by a fixed pixel pattern, blended ones by their alpha
++
+     int priority;                           ///< Render order priority; lower values are drawn first (default: 0)
+     R3D_SurfaceShader* shader;              ///< Custom shader applied to the material (default: NULL)
+ 
+--- a/include/r3d/r3d_mesh.h
++++ b/include/r3d/r3d_mesh.h
+@@ -9,6 +9,7 @@
+ #ifndef R3D_MESH_H
+ #define R3D_MESH_H
+ 
++#include <stdint.h>
+ #include "./r3d_mesh_data.h"
+ #include "./r3d_platform.h"
+ #include "./r3d_camera.h"
+@@ -96,6 +97,15 @@
+ R3DAPI void R3D_ReserveMeshBuffers(int vertexCount, int indexCount);
+ 
+ /**
++ * @brief Triangles over the vertices of meshes that are already loaded (local patch 58).
++ *
++ * `indices` count from the start of the shared vertex buffer: vertex v of a mesh is
++ * `mesh.vertexOffset + v`. The mesh owns its indices, not the vertices: the meshes it was made from
++ * must outlive it. An empty mesh when there is no room.
++ */
++R3DAPI R3D_Mesh R3D_LoadMeshIndices(const uint32_t *indices, int indexCount, BoundingBox aabb);
++
++/**
+  * @brief Destroys a 3D mesh and frees its resources.
+  * @param mesh R3D_Mesh to destroy.
+  */
+--- a/shaders/scene/forward.frag
++++ b/shaders/scene/forward.frag
+@@ -72,6 +72,9 @@
+ uniform float uSpecular;
+ 
+ uniform vec3 uViewPosition;
++#if defined(FORWARD)
++uniform vec2 uFade;     //< The band of distances a blended draw fades over (local patch 58, see geometry.frag); y = 0: none
++#endif
+ 
+ #if defined(PROBE)
+ uniform bool uProbeInterior;
+@@ -227,6 +230,14 @@
+ 
+     /* Compute the final fragment color */
+ 
++#if defined(FORWARD)
++    if (uFade.y > 0.0)
++    {
++        float gone = clamp((distance(vPosition, uViewPosition) - uFade.x) * uFade.y, 0.0, 1.0);
++        ALPHA *= 1.0 - gone;
++    }
++#endif
++
+     FragColor = vec4(ALBEDO * diff + spec + EMISSION, ALPHA);
+     FragColor = FogColorMix(FragColor, vLinearDepth);
+ }
+--- a/shaders/scene/geometry.frag
++++ b/shaders/scene/geometry.frag
+@@ -13,6 +13,9 @@
+ // ================================
+ 
+ #include <ubo/frame.glsl>
++#if defined(GEOMETRY_FADE)
++#include <ubo/view.glsl>
++#endif
+ #include <lib/math.glsl>
+ 
+ // ================================
+@@ -63,6 +66,13 @@
+ uniform bool uDepthOnly;
+ #endif
+ 
++#if defined(GEOMETRY_FADE)
++// Local patch 58: a draw that dissolves over a band of distances from the camera: x = where the
++// band starts, y = 1 / its length. The pattern is the pixel's own (interleaved gradient noise), so
++// it is the same every frame.
++uniform vec2 uFade;
++#endif
++
+ // ================================
+ // User Override
+ // ================================
+@@ -79,6 +89,12 @@
+     if (uDepthOnly) return;
+ #endif
+ 
++#if defined(GEOMETRY_FADE)
++    float gone = clamp((distance(vPosition, uView.position) - uFade.x) * uFade.y, 0.0, 1.0);
++    float pattern = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
++    if (pattern < gone) discard;
++#endif
++
+     SceneFragment(vTexCoord, vTBN, uAlphaCutoff, 1.0);
+ 
+     mat3 TBN = mat3(TANGENT, BITANGENT, NORMAL);
+--- a/src/common/r3d_math.h
++++ b/src/common/r3d_math.h
+@@ -76,13 +76,31 @@
+ // COLOR FUNCTIONS
+ // ========================================
+ 
++// Local patch 58: a colour uniform is converted on every change of material (3 powf each); the 256
++// results are kept, the same values
++static inline float r3d_srgb8_to_linear(unsigned char c)
++{
++    static float table[256];
++    static bool made = false;
++    if (!made)
++    {
++        for (int i = 0; i < 256; i++)
++        {
++            float v = (float)i / 255.0f;
++            table[i] = (v < 0.04045f) ? v * (1.0f / 12.92f) : powf((v + 0.055f) * (1.0f / 1.055f), 2.4f);
++        }
++        made = true;
++    }
++    return table[c];
++}
++
+ static inline Vector3 r3d_color_srgb_to_linear_vec3(Color color)
+ {
+     Vector4 linear = ColorNormalize(color);
+ 
+-    linear.x = (linear.x < 0.04045f) ? linear.x * (1.0f / 12.92f) : powf((linear.x + 0.055f) * (1.0f / 1.055f), 2.4f);
+-    linear.y = (linear.y < 0.04045f) ? linear.y * (1.0f / 12.92f) : powf((linear.y + 0.055f) * (1.0f / 1.055f), 2.4f);
+-    linear.z = (linear.z < 0.04045f) ? linear.z * (1.0f / 12.92f) : powf((linear.z + 0.055f) * (1.0f / 1.055f), 2.4f);
++    linear.x = r3d_srgb8_to_linear(color.r);
++    linear.y = r3d_srgb8_to_linear(color.g);
++    linear.z = r3d_srgb8_to_linear(color.b);
+ 
+     return (Vector3) {linear.x, linear.y, linear.z};
+ }
+@@ -91,9 +109,9 @@
+ {
+     Vector4 linear = ColorNormalize(color);
+ 
+-    linear.x = (linear.x < 0.04045f) ? linear.x * (1.0f / 12.92f) : powf((linear.x + 0.055f) * (1.0f / 1.055f), 2.4f);
+-    linear.y = (linear.y < 0.04045f) ? linear.y * (1.0f / 12.92f) : powf((linear.y + 0.055f) * (1.0f / 1.055f), 2.4f);
+-    linear.z = (linear.z < 0.04045f) ? linear.z * (1.0f / 12.92f) : powf((linear.z + 0.055f) * (1.0f / 1.055f), 2.4f);
++    linear.x = r3d_srgb8_to_linear(color.r);
++    linear.y = r3d_srgb8_to_linear(color.g);
++    linear.z = r3d_srgb8_to_linear(color.b);
+ 
+     return linear;
+ }
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -940,10 +940,12 @@
+ 
+ // Monolith patch: `prepass` builds the depth pre-pass variant (see geometry.frag).
+ // Its vertex shader is the same source with the same defines as the base variant.
+-static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass)
++// Local patch 58: `fade` builds the one that dissolves over a distance band (never with `prepass`).
++static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass, bool fade)
+ {
+     const char* VS_DEFINES[] = {"STAGE_VERT", "GEOMETRY"};
+     const char* FS_DEFINES[] = {"STAGE_FRAG", "GEOMETRY", "GEOMETRY_PREPASS", "R3D_NO_ALPHA_TEST"};
++    const char* FADE_DEFINES[] = {"STAGE_FRAG", "GEOMETRY", "GEOMETRY_FADE"};
+ 
+     const char* userCode = custom ? custom->program->userCode : NULL;
+ 
+@@ -952,14 +954,14 @@
+         .vsDefines     = VS_DEFINES,
+         .vsDefineCount = R3D_ARRAY_SIZE(VS_DEFINES),
+         .fsTemplate    = GEOMETRY_FRAG,
+-        .fsDefines     = FS_DEFINES,
+-        .fsDefineCount = prepass ? R3D_ARRAY_SIZE(FS_DEFINES) : 2,
++        .fsDefines     = fade ? FADE_DEFINES : FS_DEFINES,
++        .fsDefineCount = prepass ? R3D_ARRAY_SIZE(FS_DEFINES) : fade ? R3D_ARRAY_SIZE(FADE_DEFINES) : 2,
+         .userCode      = userCode,
+     };
+ 
+     r3d_shader_scene_geometry_t* geometry = (custom == NULL)
+-        ? (prepass ? &R3D_MOD_SHADER.scene.geometryPrepass : &R3D_MOD_SHADER.scene.geometry)
+-        : (prepass ? &custom->program->scene.geometryPrepass : &custom->program->scene.geometry);
++        ? (prepass ? &R3D_MOD_SHADER.scene.geometryPrepass : fade ? &R3D_MOD_SHADER.scene.geometryFade : &R3D_MOD_SHADER.scene.geometry)
++        : (prepass ? &custom->program->scene.geometryPrepass : fade ? &custom->program->scene.geometryFade : &custom->program->scene.geometry);
+     LOAD_SHADER_EX(geometry, desc);
+ 
+     SET_UNIFORM_BUFFER(geometry, FrameBlock, R3D_SHADER_BLOCK_SLOT_FRAME);
+@@ -987,6 +989,7 @@
+     GET_LOCATION(geometry, uMetalness);
+     GET_LOCATION(geometry, uSpecular);
+     GET_LOCATION(geometry, uDepthOnly);
++    GET_LOCATION(geometry, uFade);
+ 
+     USE_SHADER(geometry);
+ 
+@@ -1006,12 +1009,17 @@
+ 
+ bool r3d_shader_load_scene_geometry(r3d_shader_custom_t* custom)
+ {
+-    return load_scene_geometry(custom, false);
++    return load_scene_geometry(custom, false, false);
+ }
+ 
+ bool r3d_shader_load_scene_geometry_prepass(r3d_shader_custom_t* custom)
+ {
+-    return load_scene_geometry(custom, true);
++    return load_scene_geometry(custom, true, false);
++}
++
++bool r3d_shader_load_scene_geometry_fade(r3d_shader_custom_t* custom)
++{
++    return load_scene_geometry(custom, false, true);
+ }
+ 
+ // Local patch 38: forward.frag reads up to 13 textures besides the material's own samplers, and
+@@ -1091,6 +1099,7 @@
+     GET_LOCATION(forward, uMetalness);
+     GET_LOCATION(forward, uSpecular);
+     GET_LOCATION(forward, uViewPosition);
++    GET_LOCATION(forward, uFade);
+ 
+     USE_SHADER(forward);
+ 
+@@ -2137,6 +2146,7 @@
+ 
+     UNLOAD_SHADER(scene.geometry);
+     UNLOAD_SHADER(scene.geometryPrepass);
++    UNLOAD_SHADER(scene.geometryFade);
+     UNLOAD_SHADER(scene.forward);
+     UNLOAD_SHADER(scene.unlit);
+     UNLOAD_SHADER(scene.background);
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -971,6 +971,7 @@
+   r3d_shader_uniform_float_t uMetalness;
+   r3d_shader_uniform_float_t uSpecular;
+   r3d_shader_uniform_int_t uDepthOnly;
++  r3d_shader_uniform_vec2_t uFade;
+ } r3d_shader_scene_geometry_t;
+ 
+ typedef struct {
+@@ -1007,6 +1008,7 @@
+   r3d_shader_uniform_float_t uMetalness;
+   r3d_shader_uniform_float_t uSpecular;
+   r3d_shader_uniform_vec3_t uViewPosition;
++  r3d_shader_uniform_vec2_t uFade;
+ } r3d_shader_scene_forward_t;
+ 
+ typedef struct {
+@@ -1373,6 +1375,7 @@
+     struct {
+       r3d_shader_scene_geometry_t geometry;
+       r3d_shader_scene_geometry_t geometryPrepass;
++      r3d_shader_scene_geometry_t geometryFade;     //< Dissolving over a distance band (local patch 58)
+       r3d_shader_scene_forward_t forward;
+       r3d_shader_scene_unlit_t unlit;
+       r3d_shader_scene_depth_t depth;
+@@ -1471,6 +1474,7 @@
+   struct {
+     r3d_shader_scene_geometry_t geometry;
+     r3d_shader_scene_geometry_t geometryPrepass;
++    r3d_shader_scene_geometry_t geometryFade;       //< Dissolving over a distance band (local patch 58)
+     r3d_shader_scene_forward_t forward;
+     r3d_shader_scene_unlit_t unlit;
+     r3d_shader_scene_background_t background;
+@@ -1571,6 +1575,7 @@
+ bool r3d_shader_load_prepare_cubemap_custom_sky(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_geometry(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_geometry_prepass(r3d_shader_custom_t *custom);
++bool r3d_shader_load_scene_geometry_fade(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_forward(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_background(r3d_shader_custom_t *custom);
+@@ -1648,6 +1653,7 @@
+   struct {
+     r3d_shader_loader_func geometry;
+     r3d_shader_loader_func geometryPrepass;
++    r3d_shader_loader_func geometryFade;
+     r3d_shader_loader_func forward;
+     r3d_shader_loader_func unlit;
+     r3d_shader_loader_func background;
+@@ -1748,6 +1754,7 @@
+         {
+             .geometry = r3d_shader_load_scene_geometry,
+             .geometryPrepass = r3d_shader_load_scene_geometry_prepass,
++            .geometryFade = r3d_shader_load_scene_geometry_fade,
+             .forward = r3d_shader_load_scene_forward,
+             .unlit = r3d_shader_load_scene_unlit,
+             .background = r3d_shader_load_scene_background,
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -1731,6 +1731,13 @@
+ // Stencil bit that marks "this pixel has been shaded" in the GL_EQUAL pass, cleared after it
+ #define GEOMETRY_PREPASS_STENCIL_BIT 0x80
+ 
++// Local patch 58: the band a draw fades over, as the shaders take it (y = 0: none)
++static Vector2 material_fade(const R3D_Material* material)
++{
++    if (!(material->fadeEnd > material->fadeStart)) return (Vector2) {0};
++    return (Vector2) {material->fadeStart, 1.0f / (material->fadeEnd - material->fadeStart)};
++}
++
+ bool geometry_call_prepassable(const r3d_render_call_t* call)
+ {
+     // A pre-passed draw must produce exactly the depth the shading pass will produce:
+@@ -1742,7 +1749,9 @@
+     R3D_StencilState stencil = material->stencil;
+     // Local patch 28: a material may opt out (cheap shader, many triangles: the pre-pass would
+     // only double its vertex cost); it is then drawn once, as any non-prepassable draw
++    // Local patch 58: a dissolving draw discards
+     return !material->noDepthPrepass
++        && !(material->fadeEnd > material->fadeStart)
+         && material->alphaCutoff <= 0.0f
+         && (depthMode == R3D_COMPARE_LESS || depthMode == R3D_COMPARE_LEQUAL)
+         && stencil.mode == R3D_COMPARE_ALWAYS
+@@ -1764,7 +1773,14 @@
+     // no alpha test); everything else uses the regular geometry program.
+     R3D_SurfaceShader* shader = call->mesh.material.shader;
+     r3d_shader_scene_geometry_t* program = NULL;
+-    if (mode == GEOMETRY_RASTER_FULL)
++    Vector2 fade = material_fade(material);
++    if (mode == GEOMETRY_RASTER_FULL && fade.y > 0.0f)
++    {
++        R3D_SHADER_USE_SELECT(scene.geometryFade, shader);
++        program = R3D_SHADER_SELECT(scene.geometryFade, shader);
++        R3D_SHADER__SET_VEC2_IMPL(program, uFade, fade);
++    }
++    else if (mode == GEOMETRY_RASTER_FULL)
+     {
+         R3D_SHADER_USE_SELECT(scene.geometry, shader);
+         program = R3D_SHADER_SELECT(scene.geometry, shader);
+@@ -1987,6 +2003,7 @@
+ 
+     // NOTE: We don't use the UBO view position because this shader is reused by probes with their own view position
+     R3D_SHADER_SET_VEC3_SELECT(scene.forward, shader, uViewPosition, R3D.viewState.camera.position);
++    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uFade, material_fade(material));
+ 
+     /* --- Send matrices --- */
+ 
+--- a/src/r3d_mesh.c
++++ b/src/r3d_mesh.c
+@@ -65,6 +65,23 @@
+     return mesh;
+ }
+ 
++R3D_Mesh R3D_LoadMeshIndices(const uint32_t* indices, int indexCount, BoundingBox aabb)
++{
++    R3D_Mesh mesh = {0};
++
++    if (indexCount <= 0 || !r3d_render_alloc_elements(indexCount, &mesh.indexOffset)) return mesh;
++    r3d_render_upload_elements(mesh.indexOffset, indices, indexCount, 0);
++
++    mesh.vertexCount = indexCount;
++    mesh.indexCount = mesh.indexCapacity = indexCount;
++    mesh.shadowCastMode = R3D_SHADOW_CAST_ON_AUTO;
++    mesh.layerMask = R3D_LAYER_01;
++    mesh.primitiveType = R3D_PRIMITIVE_TRIANGLES;
++    mesh.aabb = aabb;
++
++    return mesh;
++}
++
+ void R3D_UnloadMesh(R3D_Mesh mesh)
+ {
+     if (mesh.vertexCapacity > 0)
+```
+
+## Patch 59: less CPU work per draw: joined draws, draws left for later, parts of a mesh (2026-12-24)
+
+**Symptom.** A map with thousands of merged meshes spent about 3 ms of CPU time a frame on submitting them, though the camera saw a quarter: every draw was queued, culled and sorted, and each visible one was a GL call of its own.
+
+**Cause.** The shadow maps may need what the camera can't see, and lights can be pushed after the draws, so the caller can't know whether to leave it out. The sort compared all calls, visible or not. Draws in a row that differ only in their mesh had all their state set again.
+
+**Fix.**
+- `R3D_PushLateDraws(draw, user)`: the caller queues what the camera sees and leaves the rest to this function, which `R3D_End` calls first thing, only when the frame draws a shadow map, a probe or the fog's sun volume.
+- `r3d_render_keep_visible`: after the views that need everything, only the visible calls stay in the lists and are sorted. A tie in the opaque material sort is broken by the order of queueing, as a stable `qsort` did.
+- The geometry pass (depth pre-pass too) joins indexed one-instance draws in a row with the same material and instances into one `glMultiDrawElementsBaseVertex`; the state is set for the first. The order of the triangles is the same. WebGL 2 has no multi-draw: there each is a draw, still without setting the state again.
+- `R3D_DrawMeshRuns`: a mesh of which the geometry pass draws only some runs of indices (those that can't be seen left out); every other pass draws all of it.
+
+**Verification.** Pictures of 89 viewpoints of one map and all viewpoints of the other maps are identical to those before, with detail distance 0 and with the default. `R3D_End` on that map's four heavy views: see `.claude/skills/benchmarking/measurements.md`.
+
+Files: `include/r3d/r3d_draw.h`, `include/r3d/r3d_mesh.h`, `src/modules/r3d_render.c`, `src/modules/r3d_render.h`, `src/r3d_draw.c`.
+
+```diff
+--- a/include/r3d/r3d_draw.h
++++ b/include/r3d/r3d_draw.h
+@@ -374,6 +374,26 @@
+ R3DAPI void R3D_DrawMeshInstancedEx(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count);
+ 
+ /**
++ * @brief As R3D_DrawMeshInstancedEx, but the camera draws only parts of the mesh (local patch 59).
++ *
++ * For a caller that knows which triangles can't be seen, e.g. those facing away. The geometry pass draws
++ * the runs, in their order; every other pass (shadow maps, probes, unlit and blended draws) the whole mesh.
++ * `runs` is copied. No runs: the whole mesh everywhere.
++ */
++R3DAPI void R3D_DrawMeshRuns(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count,
++                             const R3D_IndexRun* runs, int runCount);
++
++/**
++ * @brief Leaves draws the camera can't see for later (local patch 59).
++ *
++ * `draw(user)` is called at the start of R3D_End, and only when this frame renders something the camera's
++ * frustum doesn't bound: a shadow map, a probe or the fog's sun volume. It then queues the draws the
++ * caller left out (R3D_Draw*, clusters), at that frame's camera: those outside R3D_GetFrustum() and those
++ * that only cast shadows. Lights and probes may be pushed before or after this call.
++ */
++R3DAPI void R3D_PushLateDraws(void (*draw)(void* user), void* user);
++
++/**
+  * @brief Queues an instanced mesh draw command with an instance range and an additional transform.
+  *
+  * Draws 'count' instances starting at 'offset' in the instance buffer.
+--- a/include/r3d/r3d_mesh.h
++++ b/include/r3d/r3d_mesh.h
+@@ -70,6 +70,15 @@
+ 
+ } R3D_Mesh;
+ 
++/**
++ * @brief A part of a mesh's indices: `count` of them from `offset` on (counted from the mesh's first index;
++ * local patch 59, R3D_DrawMeshRuns).
++ */
++typedef struct R3D_IndexRun {
++    int offset;
++    int count;
++} R3D_IndexRun;
++
+ // ========================================
+ // PUBLIC API
+ // ========================================
+--- a/src/modules/r3d_render.c
++++ b/src/modules/r3d_render.c
+@@ -927,7 +927,11 @@
+     const r3d_render_sort_t* aEntry = &R3D_LIST_GET(R3D_MOD_RENDER.sortCache, r3d_render_sort_t, *(const int*)(a));
+     const r3d_render_sort_t* bEntry = &R3D_LIST_GET(R3D_MOD_RENDER.sortCache, r3d_render_sort_t, *(const int*)(b));
+ 
+-    return compare_material(aEntry, bEntry);
++    int cmp = compare_material(aEntry, bEntry);
++    if (cmp != 0) return cmp;
++
++    // Local patch 59: equal ones in the order they were queued (a stable qsort did that; not every libc's is)
++    return compare_i32(*(const int*)a, *(const int*)b);
+ }
+ 
+ // ========================================
+@@ -955,6 +959,11 @@
+     R3D_MOD_RENDER.calls        = R3D_LIST_CREATE(r3d_render_call_t, cap);
+     R3D_MOD_RENDER.groupIndices = R3D_LIST_CREATE(int, cap);
+     R3D_MOD_RENDER.sortCache    = R3D_LIST_CREATE(r3d_render_sort_t, cap);
++    R3D_MOD_RENDER.runs         = R3D_LIST_CREATE(R3D_IndexRun, cap);
++    R3D_MOD_RENDER.late         = R3D_LIST_CREATE(r3d_render_late_t, 4);
++    R3D_MOD_RENDER.multiCounts  = R3D_LIST_CREATE(GLsizei, cap);
++    R3D_MOD_RENDER.multiStarts  = R3D_LIST_CREATE(const void*, cap);
++    R3D_MOD_RENDER.multiBases   = R3D_LIST_CREATE(GLint, cap);
+ 
+     R3D_MOD_RENDER.activeCluster = -1;
+ 
+@@ -1010,6 +1019,11 @@
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.groupIndices);
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.callIndices);
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.sortCache);
++    R3D_LIST_DESTROY(R3D_MOD_RENDER.runs);
++    R3D_LIST_DESTROY(R3D_MOD_RENDER.late);
++    R3D_LIST_DESTROY(R3D_MOD_RENDER.multiCounts);
++    R3D_LIST_DESTROY(R3D_MOD_RENDER.multiStarts);
++    R3D_LIST_DESTROY(R3D_MOD_RENDER.multiBases);
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.clusters);
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.groups);
+     R3D_LIST_DESTROY(R3D_MOD_RENDER.calls);
+@@ -1306,6 +1320,8 @@
+     R3D_LIST_CLEAR(R3D_MOD_RENDER.calls);
+     R3D_LIST_CLEAR(R3D_MOD_RENDER.groupIndices);
+     R3D_LIST_CLEAR(R3D_MOD_RENDER.sortCache);
++    R3D_LIST_CLEAR(R3D_MOD_RENDER.runs);
++    R3D_LIST_CLEAR(R3D_MOD_RENDER.late);
+ 
+     R3D_MOD_RENDER.groupCulled = false;
+ }
+@@ -1466,6 +1482,111 @@
+     }
+ }
+ 
++void r3d_render_late_push(void (*draw)(void* user), void* user)
++{
++    r3d_render_late_t late = {draw, user};
++    R3D_LIST_PUSH(R3D_MOD_RENDER.late, late);
++}
++
++void r3d_render_late_run(void)
++{
++    size_t count = R3D_LIST_LENGTH(R3D_MOD_RENDER.late);
++    for (size_t i = 0; i < count; i++)
++    {
++        r3d_render_late_t late = R3D_LIST_GET(R3D_MOD_RENDER.late, r3d_render_late_t, i);
++        late.draw(late.user);
++    }
++}
++
++int r3d_render_runs_push(const R3D_IndexRun* runs, int count)
++{
++    int first = (int)R3D_LIST_LENGTH(R3D_MOD_RENDER.runs);
++    for (int i = 0; i < count; i++) R3D_LIST_PUSH(R3D_MOD_RENDER.runs, runs[i]);
++    return first;
++}
++
++bool r3d_render_multi_joins(const r3d_render_call_t* prev, const r3d_render_call_t* call)
++{
++    const r3d_render_group_t* b = r3d_render_get_call_group(call);
++
++    // (one instance: a plain multi-draw reads instance 0 of each attribute)
++    if (b->instanceCount != 1 || call->mesh.instance.indexCount <= 0) return false;
++    if (prev == NULL) return true;
++
++    const r3d_render_group_t* a = r3d_render_get_call_group(prev);
++    return prev->mesh.material.shader == call->mesh.material.shader
++        && prev->mesh.instance.primitiveType == call->mesh.instance.primitiveType
++        && a->instanceOffset == b->instanceOffset
++        && a->skinTexture == b->skinTexture
++        && memcmp(&prev->mesh.material, &call->mesh.material, sizeof(R3D_Material)) == 0
++        && memcmp(&a->instances, &b->instances, sizeof(a->instances)) == 0
++        && memcmp(&a->transform, &b->transform, sizeof(a->transform)) == 0;
++}
++
++void r3d_render_multi_add(const r3d_render_call_t* call)
++{
++    const R3D_Mesh* mesh = &call->mesh.instance;
++
++    if (R3D_LIST_EMPTY(R3D_MOD_RENDER.multiCounts))
++    {
++        const r3d_render_group_t* group = r3d_render_get_call_group(call);
++        instances_enable(group->instances.buffers, group->instances.layout, group->instanceOffset);
++        R3D_MOD_RENDER.multiPrimitive = get_opengl_primitive(mesh->primitiveType);
++    }
++
++    R3D_IndexRun whole = {0, mesh->indexCount};
++    int count = call->mesh.runCount;
++    for (int i = 0; i < (count > 0 ? count : 1); i++)
++    {
++        R3D_IndexRun run = count > 0 ? R3D_LIST_GET(R3D_MOD_RENDER.runs, R3D_IndexRun, call->mesh.firstRun + i) : whole;
++        GLsizei indices = run.count;
++        const void* start = (const void*)((size_t)(mesh->indexOffset + run.offset) * sizeof(GLuint));
++        GLint base = mesh->vertexOffset;
++        R3D_LIST_PUSH(R3D_MOD_RENDER.multiCounts, indices);
++        R3D_LIST_PUSH(R3D_MOD_RENDER.multiStarts, start);
++        R3D_LIST_PUSH(R3D_MOD_RENDER.multiBases, base);
++    }
++}
++
++void r3d_render_multi_flush(void)
++{
++    GLsizei draws = (GLsizei)R3D_LIST_LENGTH(R3D_MOD_RENDER.multiCounts);
++    if (draws == 0) return;
++
++    const GLsizei* counts = R3D_MOD_RENDER.multiCounts->elements;
++    const void* const* starts = R3D_MOD_RENDER.multiStarts->elements;
++#ifdef R3D_WEB
++    for (GLsizei i = 0; i < draws; i++)
++    {
++        glDrawElementsInstanced(R3D_MOD_RENDER.multiPrimitive, counts[i], GL_UNSIGNED_INT, starts[i], 1);
++    }
++#else
++    const GLint* bases = R3D_MOD_RENDER.multiBases->elements;
++    if (draws == 1) glDrawElementsInstancedBaseVertex(R3D_MOD_RENDER.multiPrimitive, counts[0], GL_UNSIGNED_INT, starts[0], 1, bases[0]);
++    else glMultiDrawElementsBaseVertex(R3D_MOD_RENDER.multiPrimitive, counts, GL_UNSIGNED_INT, starts, draws, bases);
++#endif
++
++    R3D_LIST_CLEAR(R3D_MOD_RENDER.multiCounts);
++    R3D_LIST_CLEAR(R3D_MOD_RENDER.multiStarts);
++    R3D_LIST_CLEAR(R3D_MOD_RENDER.multiBases);
++}
++
++void r3d_render_keep_visible(const R3D_Frustum* frustum)
++{
++    for (int l = 0; l < R3D_RENDER_LIST_COUNT; l++)
++    {
++        r3d_list_t* list = R3D_MOD_RENDER.list[l];
++        size_t count = R3D_LIST_LENGTH(list), kept = 0;
++        for (size_t i = 0; i < count; i++)
++        {
++            int index = R3D_LIST_GET(list, int, i);
++            const r3d_render_call_t* call = &R3D_LIST_GET(R3D_MOD_RENDER.calls, r3d_render_call_t, index);
++            if (r3d_render_call_is_visible(call, frustum)) R3D_LIST_GET(list, int, kept++) = index;
++        }
++        list->elemCount = kept;
++    }
++}
++
+ bool r3d_render_call_is_visible(const r3d_render_call_t* call, const R3D_Frustum* frustum)
+ {
+     // Get the draw call's parent group and its visibility state
+--- a/src/modules/r3d_render.h
++++ b/src/modules/r3d_render.h
+@@ -204,6 +204,7 @@
+ typedef struct {
+     R3D_Material material;
+     R3D_Mesh instance;
++    int firstRun, runCount;     //< What the geometry pass draws of it (local patch 59; 0 runs: all)
+ } r3d_render_call_mesh_t;
+ 
+ /*
+@@ -227,6 +228,14 @@
+ } r3d_render_call_t;
+ 
+ /*
++ * A caller's function that queues the draws the camera can't see (local patch 59).
++ */
++typedef struct {
++    void (*draw)(void* user);
++    void* user;
++} r3d_render_late_t;
++
++/*
+  * Sort key derived from a rendering state.
+  * Fields are declared in priority order: the first differing field
+  * encountered during comparison determines the sort result.
+@@ -290,6 +299,13 @@
+     r3d_list_t* sortCache;                              //< Draw call sorting data cache array (list<r3d_render_sort_t>)
+     r3d_list_t* calls;                                  //< Array of draw calls (list<r3d_render_call_t>)
+     r3d_list_t* groupIndices;                           //< Array of group indices for each draw call (list<int>, automatically managed)
++    r3d_list_t* runs;                                   //< Index runs of the draw calls that have some (list<R3D_IndexRun>, local patch 59)
++    r3d_list_t* late;                                   //< Draws left for later (list<r3d_render_late_t>, local patch 59)
++
++    r3d_list_t* multiCounts;                            //< The joined draw being gathered: index counts (list<GLsizei>, local patch 59),
++    r3d_list_t* multiStarts;                            //< where they start in the EBO (list<const void*>)
++    r3d_list_t* multiBases;                             //< and their base vertices (list<GLint>)
++    GLenum multiPrimitive;                              //< Its primitive
+ 
+     bool groupCulled;                                   //< Indicates if groups already culled (controls visibility reset)
+ 
+@@ -414,6 +430,31 @@
+ void r3d_render_cull_groups(const R3D_Frustum* frustum);
+ 
+ /*
++ * Queues a caller's function for the draws it left out; '_run' calls them all once (local patch 59).
++ */
++void r3d_render_late_push(void (*draw)(void* user), void* user);
++void r3d_render_late_run(void);
++
++/*
++ * Copies index runs for a draw call about to be pushed; returns the first one's place (local patch 59).
++ */
++int r3d_render_runs_push(const R3D_IndexRun* runs, int count);
++
++/*
++ * Joined draws of the geometry pass (local patch 59). '_joins': may 'call' be drawn with the state the call
++ * before it set up ('prev', NULL: none)? '_add' queues its indices, '_flush' draws what is queued, in order.
++ */
++bool r3d_render_multi_joins(const r3d_render_call_t* prev, const r3d_render_call_t* call);
++void r3d_render_multi_add(const r3d_render_call_t* call);
++void r3d_render_multi_flush(void);
++
++/*
++ * Leaves only what the last r3d_render_cull_groups found visible in the draw lists (local patch 59).
++ * For the camera's passes, after every other view is rendered.
++ */
++void r3d_render_keep_visible(const R3D_Frustum* frustum);
++
++/*
+  * Returns true if the draw call is visible within the given frustum.
+  * Uses both per-call culling and the results produced by `r3d_render_cull_groups()`
+  * Make sure to compute visible groups with the same frustum before calling this function.
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -306,6 +306,11 @@
+ {
+     PROF_FRAME_BEGIN();
+ 
++    // Local patch 59: what the camera can't see, for the passes with other views
++    bool otherViews = r3d_light_has_shadow_job() || R3D_MOD_LIGHT.fogSunVol.request.pending || r3d_env_has_any_probe_jobs();
++    bool hasLate = !R3D_LIST_EMPTY(R3D_MOD_RENDER.late);
++    if (otherViews) r3d_render_late_run();
++
+     r3d_render_prepare_drawing(); // bind global VAO
+ 
+     /* --- Invalidates OpenGL cache and save some infos --- */
+@@ -357,7 +362,11 @@
+ 
+     /* --- Cull groups and sort all draw calls before rendering --- */
+ 
++    // Local patch 59: only the visible calls are sorted (every pass from here on is the camera's). A frame
++    // that shows no opaque draw takes the deferred path all the same when some are queued or left out
++    bool hasOpaque = hasLate || r3d_render_has_opaque();
+     r3d_render_cull_groups(&R3D.viewState.frustum);
++    r3d_render_keep_visible(&R3D.viewState.frustum);
+ 
+     r3d_render_sort_list(R3D_RENDER_LIST_OPAQUE, R3D.viewState.camera.position, R3D_RENDER_SORT_FRONT_TO_BACK);
+     r3d_render_sort_list(R3D_RENDER_LIST_BLEND, R3D.viewState.camera.position, R3D_RENDER_SORT_BACK_TO_FRONT);
+@@ -382,7 +391,7 @@
+     r3d_target_t ssgiSource  = R3D_TARGET_INVALID;
+     r3d_target_t ssrSource   = R3D_TARGET_INVALID;
+ 
+-    if (r3d_render_has_opaque())
++    if (hasOpaque)
+     {
+         PROF_PASS(R3D_PROFILER_GEOMETRY, pass_scene_geometry());
+ 
+@@ -803,6 +812,36 @@
+     R3D_DrawMeshInstancedPro(mesh, material, instances, offset, count, R3D_MATRIX_IDENTITY);
+ }
+ 
++void R3D_DrawMeshRuns(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count,
++                      const R3D_IndexRun* runs, int runCount)
++{
++    if (count <= 0 || !IS_MESH_VALID(mesh)) return;
++
++    r3d_render_group_t drawGroup = {0};
++    drawGroup.transform = R3D_MATRIX_IDENTITY;
++    drawGroup.instances = instances;
++    drawGroup.instanceOffset = R3D_CLAMP(offset, 0, instances.capacity);
++    drawGroup.instanceCount = R3D_CLAMP(count, 0, instances.capacity - offset);
++    r3d_render_group_push(&drawGroup);
++
++    r3d_render_call_t drawCall = {0};
++    drawCall.type = R3D_RENDER_CALL_MESH;
++    drawCall.mesh.material = material;
++    drawCall.mesh.instance = mesh;
++    // (the runs are drawn by the joined draws alone: one instance, indexed)
++    if (runCount > 0 && drawGroup.instanceCount == 1 && mesh.indexCount > 0)
++    {
++        drawCall.mesh.firstRun = r3d_render_runs_push(runs, runCount);
++        drawCall.mesh.runCount = runCount;
++    }
++    r3d_render_call_push(&drawCall);
++}
++
++void R3D_PushLateDraws(void (*draw)(void* user), void* user)
++{
++    if (draw != NULL) r3d_render_late_push(draw, user);
++}
++
+ void R3D_DrawMeshInstancedPro(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count, Matrix transform)
+ {
+     if (count <= 0) return;
+@@ -1907,7 +1946,8 @@
+     if (r3d_render_has_instances(group))
+     {
+         R3D_SHADER__SET_INT_IMPL(program, uInstancing, true);
+-        r3d_render_draw_instanced(call);
++        if (r3d_render_multi_joins(NULL, call)) r3d_render_multi_add(call);     // (drawn by geometry_flush)
++        else r3d_render_draw_instanced(call);
+     }
+     else
+     {
+@@ -1916,6 +1956,28 @@
+     }
+ }
+ 
++// Local patch 59: draws in a row with the same state (a material's meshes, one per place) go to GL as one
++// multi-draw, in their order. raster_geometry sets the state for the first one and queues it here
++static const r3d_render_call_t* geometryRow;
++
++static void geometry_flush(void)
++{
++    r3d_render_multi_flush();
++    geometryRow = NULL;
++}
++
++static void geometry_draw(const r3d_render_call_t* call, geometry_raster_mode_t mode)
++{
++    if (geometryRow != NULL && r3d_render_multi_joins(geometryRow, call))
++    {
++        r3d_render_multi_add(call);
++        return;
++    }
++    geometry_flush();
++    raster_geometry(call, mode);
++    if (r3d_render_has_instances(r3d_render_get_call_group(call)) && r3d_render_multi_joins(NULL, call)) geometryRow = call;
++}
++
+ void raster_decal(const r3d_render_call_t* call)
+ {
+     R3D_ASSERT(call->type == R3D_RENDER_CALL_DECAL); //< Paranoid assert, should be fine
+@@ -2474,8 +2536,9 @@
+         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+         R3D_RENDER_FOR_EACH(call, COND && geometry_call_prepassable(call), &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
+         {
+-            raster_geometry(call, GEOMETRY_RASTER_DEPTH_ONLY);
++            geometry_draw(call, GEOMETRY_RASTER_DEPTH_ONLY);
+         }
++        geometry_flush();
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     }
+ 
+@@ -2483,9 +2546,10 @@
+     R3D_RENDER_FOR_EACH(call, COND, &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
+     {
+         bool prepassed = R3D.depthPrepass && geometry_call_prepassable(call);
+-        raster_geometry(call, prepassed ? GEOMETRY_RASTER_EQUAL : GEOMETRY_RASTER_FULL);
++        geometry_draw(call, prepassed ? GEOMETRY_RASTER_EQUAL : GEOMETRY_RASTER_FULL);
+         anyPrepassed |= prepassed;
+     }
++    geometry_flush();
+     #undef COND
+ 
+     if (anyPrepassed)
+```

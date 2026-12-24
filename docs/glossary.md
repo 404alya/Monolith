@@ -58,7 +58,9 @@ Terms used across these pages, in alphabetical order.
 
 **Merge agent:** a subagent that merges a request with those that landed meanwhile when git can't, or when the merged map doesn't load. It never chooses between requests that contradict each other: it asks.
 
-**Organize request:** a bundle the request queue makes by itself, not the developer. When a request on a map package finishes and one of the package's map-text files has more than 1 500 lines, the queue asks a subagent to split the map into parts by area, or one group over several files (`move-to-file`), and to prove that nothing changed. `MONOLITH_ORGANIZE_LINES` sets the limit (`0` turns it off), and a `.organize-off` file in the package opts it out ([request-queue.md](request-queue.md) §5a).
+**Organize request:** a bundle the request queue makes by itself, not the developer. When a request on a map package finishes and one of the package's map-text files has more than 1 500 lines (for the main file: more than its `main-cap` allows), the queue asks a subagent to split the map into parts by area, or one group over several files (`move-to-file`), and to prove that nothing changed. `MONOLITH_ORGANIZE_LINES` sets the limit (`0` turns it off), and a `.organize-off` file in the package opts it out ([request-queue.md](request-queue.md) §5a).
+
+**`main-cap`:** a line the developer writes in a map's main file that multiplies that file's line limit (`main-cap 2`: 3 000 lines instead of 1 500). Imported files keep 1 500 ([map-format.md](map-format.md) §2.10).
 
 **Map package:** a folder `maps/<name>/` with the `.map` file, `MAP.md`, `ASSETS.md` and the map's shaders, models and textures. Paths inside it are relative, so it can be copied or exported as a whole.
 

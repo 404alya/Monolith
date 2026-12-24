@@ -940,10 +940,12 @@ bool r3d_shader_load_prepare_cubemap_custom_sky(r3d_shader_custom_t* custom)
 
 // Monolith patch: `prepass` builds the depth pre-pass variant (see geometry.frag).
 // Its vertex shader is the same source with the same defines as the base variant.
-static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass)
+// Local patch 58: `fade` builds the one that dissolves over a distance band (never with `prepass`).
+static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass, bool fade)
 {
     const char* VS_DEFINES[] = {"STAGE_VERT", "GEOMETRY"};
     const char* FS_DEFINES[] = {"STAGE_FRAG", "GEOMETRY", "GEOMETRY_PREPASS", "R3D_NO_ALPHA_TEST"};
+    const char* FADE_DEFINES[] = {"STAGE_FRAG", "GEOMETRY", "GEOMETRY_FADE"};
 
     const char* userCode = custom ? custom->program->userCode : NULL;
 
@@ -952,14 +954,14 @@ static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass)
         .vsDefines     = VS_DEFINES,
         .vsDefineCount = R3D_ARRAY_SIZE(VS_DEFINES),
         .fsTemplate    = GEOMETRY_FRAG,
-        .fsDefines     = FS_DEFINES,
-        .fsDefineCount = prepass ? R3D_ARRAY_SIZE(FS_DEFINES) : 2,
+        .fsDefines     = fade ? FADE_DEFINES : FS_DEFINES,
+        .fsDefineCount = prepass ? R3D_ARRAY_SIZE(FS_DEFINES) : fade ? R3D_ARRAY_SIZE(FADE_DEFINES) : 2,
         .userCode      = userCode,
     };
 
     r3d_shader_scene_geometry_t* geometry = (custom == NULL)
-        ? (prepass ? &R3D_MOD_SHADER.scene.geometryPrepass : &R3D_MOD_SHADER.scene.geometry)
-        : (prepass ? &custom->program->scene.geometryPrepass : &custom->program->scene.geometry);
+        ? (prepass ? &R3D_MOD_SHADER.scene.geometryPrepass : fade ? &R3D_MOD_SHADER.scene.geometryFade : &R3D_MOD_SHADER.scene.geometry)
+        : (prepass ? &custom->program->scene.geometryPrepass : fade ? &custom->program->scene.geometryFade : &custom->program->scene.geometry);
     LOAD_SHADER_EX(geometry, desc);
 
     SET_UNIFORM_BUFFER(geometry, FrameBlock, R3D_SHADER_BLOCK_SLOT_FRAME);
@@ -987,6 +989,7 @@ static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass)
     GET_LOCATION(geometry, uMetalness);
     GET_LOCATION(geometry, uSpecular);
     GET_LOCATION(geometry, uDepthOnly);
+    GET_LOCATION(geometry, uFade);
 
     USE_SHADER(geometry);
 
@@ -1006,12 +1009,17 @@ static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass)
 
 bool r3d_shader_load_scene_geometry(r3d_shader_custom_t* custom)
 {
-    return load_scene_geometry(custom, false);
+    return load_scene_geometry(custom, false, false);
 }
 
 bool r3d_shader_load_scene_geometry_prepass(r3d_shader_custom_t* custom)
 {
-    return load_scene_geometry(custom, true);
+    return load_scene_geometry(custom, true, false);
+}
+
+bool r3d_shader_load_scene_geometry_fade(r3d_shader_custom_t* custom)
+{
+    return load_scene_geometry(custom, false, true);
 }
 
 // Local patch 38: forward.frag reads up to 13 textures besides the material's own samplers, and
@@ -1091,6 +1099,7 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
     GET_LOCATION(forward, uMetalness);
     GET_LOCATION(forward, uSpecular);
     GET_LOCATION(forward, uViewPosition);
+    GET_LOCATION(forward, uFade);
 
     USE_SHADER(forward);
 
@@ -1156,6 +1165,8 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
     GET_LOCATION(unlit, uBillboard);
     GET_LOCATION(unlit, uAlphaCutoff);
     GET_LOCATION(unlit, uCutoffSign);
+    GET_LOCATION(unlit, uFade);
+    GET_LOCATION(unlit, uViewPosition);
 
     USE_SHADER(unlit);
 
@@ -2137,6 +2148,7 @@ void r3d_shader_quit(void)
 
     UNLOAD_SHADER(scene.geometry);
     UNLOAD_SHADER(scene.geometryPrepass);
+    UNLOAD_SHADER(scene.geometryFade);
     UNLOAD_SHADER(scene.forward);
     UNLOAD_SHADER(scene.unlit);
     UNLOAD_SHADER(scene.background);

@@ -40,7 +40,7 @@ Set these before starting the editor.
 | `MONOLITH_AI` | the AI program: `claude`, `opencode` or `codex` ([other AI models](ai-programs.md)) |
 | `MONOLITH_CLAUDE` | path of the `claude` program (else `PATH`, then `~/.local/bin/claude`) |
 | `MONOLITH_CLAUDE_FALLBACK` | a second Claude account for when the first hits its usage limit, e.g. `CLAUDE_CONFIG_DIR=~/.claude-personal` (several accounts separated by `;`) |
-| `MONOLITH_ORGANIZE_LINES` | the line limit per map-text file above which the queue organizes a map into parts (default 1500; `0` turns it off) |
+| `MONOLITH_ORGANIZE_LINES` | the line limit per map-text file above which the queue organizes a map into parts (default 1500; `0` turns it off; `main-cap` in a map raises it for the main file) |
 | `MONOLITH_LAUNCH` | `coordinator` (default) or `per-request` (one terminal per request) |
 | `MONOLITH_MODEL` | one model for every request (no automatic choice) |
 | `MONOLITH_WORKSPACE` | i3 / sway workspace for the terminal (default `10`; empty stays where it is) |

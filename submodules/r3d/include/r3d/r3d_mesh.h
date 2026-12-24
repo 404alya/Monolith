@@ -9,6 +9,7 @@
 #ifndef R3D_MESH_H
 #define R3D_MESH_H
 
+#include <stdint.h>
 #include "./r3d_mesh_data.h"
 #include "./r3d_platform.h"
 #include "./r3d_camera.h"
@@ -69,6 +70,15 @@ typedef struct R3D_Mesh {
 
 } R3D_Mesh;
 
+/**
+ * @brief A part of a mesh's indices: `count` of them from `offset` on (counted from the mesh's first index;
+ * local patch 59, R3D_DrawMeshRuns).
+ */
+typedef struct R3D_IndexRun {
+    int offset;
+    int count;
+} R3D_IndexRun;
+
 // ========================================
 // PUBLIC API
 // ========================================
@@ -86,6 +96,23 @@ extern "C" {
  * @note The function copies all vertex and index data into GPU buffers.
  */
 R3DAPI R3D_Mesh R3D_LoadMesh(R3D_PrimitiveType type, R3D_MeshData data, const BoundingBox* aabb);
+
+/**
+ * @brief Makes room for meshes about to be loaded (local patch 57).
+ * @param vertexCount Vertices of all those meshes together.
+ * @param indexCount Indices of all those meshes together.
+ * @note Optional: without it the shared buffers grow (a copy of all their data) as the meshes come.
+ */
+R3DAPI void R3D_ReserveMeshBuffers(int vertexCount, int indexCount);
+
+/**
+ * @brief Triangles over the vertices of meshes that are already loaded (local patch 58).
+ *
+ * `indices` count from the start of the shared vertex buffer: vertex v of a mesh is
+ * `mesh.vertexOffset + v`. The mesh owns its indices, not the vertices: the meshes it was made from
+ * must outlive it. An empty mesh when there is no room.
+ */
+R3DAPI R3D_Mesh R3D_LoadMeshIndices(const uint32_t *indices, int indexCount, BoundingBox aabb);
 
 /**
  * @brief Destroys a 3D mesh and frees its resources.

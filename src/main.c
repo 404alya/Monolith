@@ -39,6 +39,7 @@
 #include "png.h"
 #include "vision.h"
 #include "shotcheck.h"
+#include "shotwalk.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -146,6 +147,15 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
     return update;
 }
 
+// --shot-walk's draw (shotwalk.h): the shot's own scene render from another place
+typedef struct { RenderTexture target; Vision *aids; } WalkDrawCtx;
+
+static void WalkDraw(Camera3D camera, void *user)
+{
+    const WalkDrawCtx *c = user;
+    DrawScene(camera, c->target, false, c->aids);
+}
+
 // ======================================================================================
 // #region Environment: the map's, then the command line overrides, then the 1-6 toggles
 // ======================================================================================
@@ -195,6 +205,7 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
     MS_LoadOptions peekOpt = *opt;
     peekOpt.noGpu = true;
     MS_QualityLoadOptions(q, &peekOpt);
+    peekOpt.variationBuild = MS_VARIATIONS_ON_SWITCH;   // (the upload builds the sets)
     MS_Scene *peek = MS_Load(path, &peekOpt);
     if (!peek) return 1;
     MS_Unload(scene);
@@ -202,14 +213,16 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
     VisionUnload(&vision);      // (its shadow map and shader are R3D's: loaded again below)
     R3D_Close();
     MS_SetInitHints(peek);
-    MS_Unload(peek);
     R3D_Init(GetScreenWidth(), GetScreenHeight());
     R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);
     MS_InitRenderer();
     MS_QualityLoadOptions(q, opt);
     opt->noGpu = false;
-    scene = MS_Load(path, opt);
-    if (!scene) return 2;
+    if (!MS_Upload(peek, opt)) {
+        MS_Unload(peek);        // (leaves the last error as it is)
+        return 2;
+    }
+    scene = peek;
     VisionLoad(&vision);
     return 0;
 }
@@ -893,6 +906,8 @@ static int Run(int argc, char **argv)
     bool posSet = false;
 
     const char *shotPath = NULL;
+    ShotWalk shotWalk = { 0 };          // --shot-walk (steps 0: none)
+    bool shotViews = false;             // --shot-views
     int shotW = 1600, shotH = 900;  // --shot-size
     const char *offKeys = "";
     double rainTime = -1.0;     // --rain-time; below 0: the wall clock (a --shot: 0)
@@ -1038,6 +1053,22 @@ static int Run(int argc, char **argv)
             shotW = shotW < 64 ? 64 : shotW > 8192 ? 8192 : shotW;
             shotH = shotH < 64 ? 64 : shotH > 8192 ? 8192 : shotH;
             i += 2;
+        }
+        else if (strcmp(a, "--shot-views") == 0) shotViews = true;
+        else if (strcmp(a, "--shot-walk") == 0) {
+            NEED(7);
+            NUM(1, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.from.x);
+            NUM(2, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.from.y);
+            NUM(3, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.from.z);
+            NUM(4, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.to.x);
+            NUM(5, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.to.y);
+            NUM(6, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.to.z);
+            INT(7, shotWalk.steps);
+            if (shotWalk.steps < 1 || shotWalk.steps > 10000) {
+                fprintf(stderr, "monolith: --shot-walk takes 1 to 10000 steps, not '%s'\n", argv[i + 7]);
+                return 1;
+            }
+            i += 7;
         }
         else if (strcmp(a, "--off") == 0) { NEED(1); offKeys = argv[++i]; }
         else if (strcmp(a, "--rain-time") == 0) { NEED(1); rainTime = atof(argv[++i]); }
@@ -1538,6 +1569,10 @@ static int Run(int argc, char **argv)
         return FlattenVariation(mapPath, flattenArg, flattenOut, flattenGroup, flattenGroupVar, flattenEntity, flattenEntityVar) == 0 ? 0 : 1;
     bool editDump = editScriptPath && (dumpPath || dumpScenePath || dumpEntitiesPath);
     if (shotPath) ShotCheckBegin();     // (every error logged from here on fails the shot)
+    if ((shotWalk.steps > 0 || shotViews) && !shotPath) {
+        fprintf(stderr, "monolith: %s goes with --shot <file>\n", shotViews ? "--shot-views" : "--shot-walk");
+        return 1;
+    }
     if (editScriptPath && !shotPath && !editDump) {
         fprintf(stderr, "monolith: --edit-script runs before --shot or --dump-boxes / --dump-scene(-diff) / --dump-entities: give one of them\n");
         return 1;
@@ -1700,9 +1735,12 @@ static int Run(int argc, char **argv)
                            : automated ? MS_VARIATIONS_PREBUILD : MS_VARIATIONS_ON_SWITCH;
     if (variationCaches >= 0) loadOpt.variationCaches = (MS_VariationCaches)variationCaches;
     bool variationDump = variationArg || varArgCount > 0;   // (dumps list the scene as its flattened text would)
-    MS_Scene *peek;     // parsed only (no GPU); gives the R3D init hints once a GL context exists
+    MS_Scene *peek;     // parsed only (no GPU); gives the R3D init hints once a GL context exists, and
+                        // becomes the scene (MS_Upload)
+    MS_LoadOptions peekOpt = loadOpt;
+    peekOpt.variationBuild = MS_VARIATIONS_ON_SWITCH;   // (sets built here would be built again by the upload)
     {
-        peek = MS_Load(mapPath, &loadOpt);
+        peek = MS_Load(mapPath, &peekOpt);
         if (!peek) {
             fprintf(stderr, "monolith: cannot load the map\n%s\n", MS_LastError());
             return 1;
@@ -1721,10 +1759,10 @@ static int Run(int argc, char **argv)
                 MS_Unload(peek);
                 return 1;
             }
-            loadOpt.variation = v;
+            loadOpt.variation = peekOpt.variation = v;
             if (v != 0) {
                 MS_Unload(peek);
-                if (!(peek = MS_Load(mapPath, &loadOpt))) {
+                if (!(peek = MS_Load(mapPath, &peekOpt))) {
                     fprintf(stderr, "monolith: cannot load the map\n%s\n", MS_LastError());
                     return 1;
                 }
@@ -1873,7 +1911,6 @@ static int Run(int argc, char **argv)
     // 16-bit depth, R3D allocates 2 layers (with C sun cascades 2C layers of 1/sqrt(C) the side: the
     // same memory) -> 8192^2 * 2 B * 2 = 256 MB (each cascade's two tiles use two of them), plus the min/max tiles (2 x 512^2 RG32F, 4 MB).
     MS_SetInitHints(peek);
-    MS_Unload(peek);
 
     R3D_Init(GetScreenWidth(), GetScreenHeight());
     R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);
@@ -1894,13 +1931,14 @@ static int Run(int argc, char **argv)
     // materials and their shaders, sky + ambient map, lights, sun shadow tiles
     {
         loadOpt.noGpu = false;
-        scene = MS_Load(mapPath, &loadOpt);
-        if (!scene) {
+        if (!MS_Upload(peek, &loadOpt)) {
             fprintf(stderr, "monolith: cannot load the map\n%s\n", MS_LastError());
+            MS_Unload(peek);
             R3D_Close();
             CloseWindow();
             return 1;
         }
+        scene = peek;
         // (a shot is repeatable: the rain stands at one time; the editor runs on the wall clock)
         MS_SetRainTime(scene, rainTime >= 0.0 || !shotPath ? rainTime : 0.0);
         if (!ApplyPoses(scene, poseArgs, poseArgCount) || !ApplyVariationArgs(scene, varArgs, varArgCount, -1)) {
@@ -3147,6 +3185,17 @@ static int Run(int argc, char **argv)
                 exitStatus = 1;
             }
             UnloadImage(img);
+            // --shot-views, --shot-walk: after the picture, with the shot's settings (the walk: its view direction)
+            if (shotViews || shotWalk.steps > 0) {
+                WalkDrawCtx walkCtx = { .target = shotTarget, .aids = &vision };
+                Camera3D walkCam = spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player);
+                if ((shotViews && ShotViewsRun(shotPath, walkCam, shotTarget, WalkDraw, &walkCtx) != 0) ||
+                    (shotWalk.steps > 0 && ShotWalkRun(&shotWalk, walkCam, shotTarget, WalkDraw, &walkCtx) != 0) ||
+                    (ShotCheckPoll(), ShotCheckResult(shotTarget.id)) != 0) {
+                    fprintf(stderr, "monolith: %s: %s\n", shotViews ? "--shot-views" : "--shot-walk", MS_LastError());
+                    exitStatus = 1;
+                }
+            }
             ShotSlotRelease();      // (what follows, a submit, may take long and draws nothing more)
             if (pickFlag) {
                 DesignerPrintHit(designer.hit);

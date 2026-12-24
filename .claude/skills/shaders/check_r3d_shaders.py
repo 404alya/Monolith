@@ -49,7 +49,8 @@ VARIANTS = {
     'scene/scene.vert': [['STAGE_VERT', v] for v in ('GEOMETRY', 'UNLIT', 'DEPTH', 'DEPTH_CUBE', 'DECAL')]
                         + [['STAGE_VERT', 'FORWARD', 'LIGHTS'], ['STAGE_VERT', 'PROBE', 'PROBE_FORWARD', 'LIGHTS'],
                            ['STAGE_VERT', 'PROBE', 'PROBE_UNLIT']],
-    'scene/geometry.frag': [['STAGE_FRAG', 'GEOMETRY'], ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_PREPASS', 'R3D_NO_ALPHA_TEST']],
+    'scene/geometry.frag': [['STAGE_FRAG', 'GEOMETRY'], ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_PREPASS', 'R3D_NO_ALPHA_TEST'],
+                            ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_FADE']],
     'scene/forward.frag': [['STAGE_FRAG', 'FORWARD', 'LIGHTS'], ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'R3D_NO_BRDF_LUT'], ['STAGE_FRAG', 'PROBE', 'PROBE_FORWARD', 'LIGHTS']],
     'scene/unlit.frag': [['STAGE_FRAG', 'UNLIT'], ['STAGE_FRAG', 'PROBE', 'PROBE_UNLIT']],
     'scene/depth.frag': [['STAGE_FRAG', 'DEPTH']],

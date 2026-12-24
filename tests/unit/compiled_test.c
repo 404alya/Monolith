@@ -9,7 +9,8 @@
 // the cases that need tests/models' uniforms, lights and model paths; one with two or more barriers
 // (section 21, tests/barrier) the barrier cases; one with two or more shapes (section 22, tests/shapes)
 // the shape cases, their paint entries among them. tests/variations (sections 25-39) gets the
-// truncations, flips and random damage over its variations' records.
+// truncations, flips and random damage over its variations' records; tests/skylight (sections 40, 41) its
+// stored volume's record.
 #include "monolith_scene.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,7 +24,7 @@ enum { H_VERSION = 8, H_SIZE = 12, H_ORDER = 16, H_FORMAT = 20, H_COUNT = 24, H_
 enum { S_STRINGS = 1, S_BOXES = 2, S_MATERIALS = 4, S_LIGHTS = 7, S_MODEL_FILES = 9, S_STATEMENTS = 13, S_ENV = 14,
        S_BOX_TURNS = 17, S_PAINT = 18, S_SOURCES = 19, S_FOG_ZONES = 20, S_BARRIERS = 21, S_SHAPES = 22,
        S_VARIATIONS = 25, S_VAR_LISTS = 26, S_VAR_ENV = 27, S_VAR_MATERIALS = 28, S_VAR_SWAPS = 29, S_VAR_GROUP_KEYS = 30,
-       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SECTIONS = 39 };
+       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SKY = 40, S_SKY_BYTES = 41, S_SECTIONS = 41 };
 // A material record and its line files, face layout, filter and padding bytes, its paint atlas path,
 // paint filter and padding, noPrepass, drawDistance, paintGrid, the paint key's line and file, noShadow,
 // paintRuntime and its padding
@@ -291,6 +292,29 @@ int main(int argc, char **argv)
     Section(orig, 1, &e0);
     Section(orig, 2, &e1);
     CASE("section id twice", Wr32(c, e1, Rd32(c, e0)));
+
+    // A map with a stored sky-visibility volume (tests/skylight): its record { u32 dim[3], outBytes, edgeBytes,
+    // pad; u64 key, hash; } and the packed bytes, then done. (Damage inside the packed bytes is found when the
+    // volume is unpacked for the GPU, by their hash: such a file loads and bakes the volume again.)
+    uint32_t skyE, sky = Section(orig, S_SKY, &skyE), skyBytesE;
+    Section(orig, S_SKY_BYTES, &skyBytesE);
+    if (Rd32(orig, skyE + 8) > 0) {
+        CASE("sky light: width 0", Wr32(c, sky, 0));
+        CASE("sky light: height 0xFFFFFFFF", Wr32(c, sky + 4, 0xFFFFFFFFu));
+        CASE("sky light: more voxels than the cap", { for (int k = 0; k < 3; k++) Wr32(c, sky + 4 * k, 16384); });
+        CASE("sky light: longer than the limit", Wr32(c, sky, 16385));
+        CASE("sky light: value bytes past the section", Wr32(c, sky + 12, 0xFFFFFFFFu));
+        CASE("sky light: edge bytes one too few", Wr32(c, sky + 16, Rd32(c, sky + 16) - 1));
+        CASE("sky light: key 0", { Wr32(c, sky + 24, 0); Wr32(c, sky + 28, 0); });
+        CASE("sky light: two records", Wr32(c, skyE + 8, 2));
+        CASE("sky light: bytes without a record", Wr32(c, skyE + 8, 0));
+        CASE("sky light: record without bytes", Wr32(c, skyBytesE + 8, 0));
+        printf("%s: %d loads, %d valid scenes, %d failures\n", fails ? "FAILED" : "PASSED", loads, accepted, fails);
+        free(orig);
+        remove(fuzzPath);
+        MS_ClearError();
+        return fails ? 1 : 0;
+    }
 
     // A map with variations (tests/variations): the parser's guarantees on the variations' sections,
     // then done (the package-specific cases below are other packages')
