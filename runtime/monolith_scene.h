@@ -203,8 +203,8 @@ typedef struct {
     int file;               // the map-text file of that line (MS_Ref.file)
     R3D_Material material;  // ready to draw (shader, textures loaded)
     const char *shader;     // package-relative shader path, NULL = none
-    float drawDistance;     // m (`draw_distance`): 0 = automatic (from the size of its boxes),
-                            // < 0 = `off` (always drawn); see MS_RenderSettings.detailDistance
+    float drawDistance;     // m (`draw_distance`, obsolete: nothing is hidden by distance; parsed and
+                            // written back as before): 0 = not set, < 0 = `off`
     bool noCollide;         // `collide off`: its boxes don't block (MS_Collides / MS_FirstCollision skip
                             // them); they stay in boxes[] and colliders[], are drawn, picked and cast shadows
     bool noShadow;          // `shadow off`: its boxes cast no shadow (the sun's, nor any light's); they still
@@ -750,8 +750,6 @@ typedef struct {
     BoundingBox bounds;
     long long triangles;        // per pass (a merged mesh: its visible faces)
     bool castShadow;
-    float drawDistance;         // m at detailDistance 1: farther from the camera than this (to its
-                                // bounds) the camera skips it, its shadows stay; INFINITY = always
 } MS_DrawRangeInfo;
 
 // The runtime's draws in MS_DrawGeometry order: box ranges, then model ranges. Valid until the
@@ -761,6 +759,11 @@ bool MS_GetDrawRange(const MS_Scene *scene, int range, MS_DrawRangeInfo *out);
 // Triangles box `box` draws per pass: 2 per face no other box hides (a merged material), else 12;
 // 0 without the GPU upload
 int MS_BoxTriangles(const MS_Scene *scene, int box);
+// The box, model and shape draws of one view (the camera's passes only, frustum-culled; movable
+// units not counted): all at level 0, and with the mesh levels MS_DrawGeometry would choose there at
+// a render height of renderHeight pixels and the current lodPixels
+typedef struct { long long draws, triangles, levelDraws, levelTriangles; } MS_ViewCost;
+MS_ViewCost MS_ViewDrawCost(MS_Scene *scene, Camera3D camera, float aspect, int renderHeight);
 // hidden[r] true: range r is not drawn (camera and shadow passes). Copied; NULL / count 0 = off.
 // A change redraws the sun shadow tiles and light shadows; fog cache and AO volume keep everything.
 void MS_SetDrawFilter(MS_Scene *scene, const bool *hidden, int count);
@@ -815,17 +818,13 @@ typedef struct {
                             // layer of VRAM, drawn once per load). false: no sun shadows past the range
     float shadowRange;      // > 0: shadow distance in m (10..2000) instead of the map's sun.range; 0 = the map's
     float shadowSoftness;   // > 0: PCF softness instead of the map's sun.softness; 0 = the map's
-    // Draw distance of small objects (a trade-off, on by default): a draw (a material's boxes in
-    // one map cell, a model file's instances in one cell) that is farther from the camera than
-    // its draw distance x detailDistance is skipped by the camera and still casts its shadows.
-    // The draw distance is the material's `draw_distance`, or automatic: MS_DETAIL_FACTOR x the
-    // size of its largest object (the square root of the largest face of its bounds). Uses the
-    // camera of the last MS_PushLights. 1 = default, 0 = draw everything.
-    float detailDistance;
+    // Level of detail of the merged box meshes (and, later, of models): far from the camera a map's
+    // boxes are drawn from coarser meshes that leave out boxes too small to be seen. Nothing is left
+    // out whose size on screen is more than this many pixels (the render height and the camera's fovy
+    // of the last MS_PushLights). Shadows are always cast by the full geometry. 1 = default, 0 = always
+    // the full geometry. Needs R3D patch 30 (MS_PATCHED_R3D): upstream R3D always draws it all.
+    float lodPixels;
 } MS_RenderSettings;
-
-// The automatic draw distance per metre of object size (MS_RenderSettings.detailDistance)
-#define MS_DETAIL_FACTOR 400.0f
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
 void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
@@ -835,9 +834,8 @@ void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
 // ======================================================================================
 // The map stays the source of the look: every setting is relative to the map's environment
 // (0 / 1 / "the map's" = unchanged), so MS_QUALITY_ULTRA renders exactly what the map
-// describes (only small objects beyond their draw distance are skipped in every preset:
-// detailDistance 1; 0 draws them), and an effect the map turns off stays off. Lower presets
-// scale the cost down:
+// describes (only what the level of detail cannot show is left out: lodPixels), and an effect the
+// map turns off stays off. Lower presets scale the cost down:
 //     MS_Quality q = MS_QualityPreset(MS_QUALITY_MEDIUM);
 //     MS_LoadOptions opt = { 0 };
 //     MS_QualityLoadOptions(&q, &opt);             // shadow size, cascades, taps: R3D init hints
@@ -898,11 +896,11 @@ typedef struct {
     // Performance (same image)
     bool depthPrepass;
     // Detail
-    float detailDistance;           // x the draw distance of small objects (MS_RenderSettings), 0 = off
+    float lodPixels;                // level of detail error in pixels (MS_RenderSettings), 0 = off
 } MS_Quality;
 
-// Low / medium / high / ultra (= the map exactly, but for detailDistance 1 in every preset);
-// MS_QUALITY_CUSTOM returns ultra
+// Low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
+// 1.5, low 2); MS_QUALITY_CUSTOM returns ultra
 MS_Quality MS_QualityPreset(MS_QualityLevel level);
 // "low" .. "ultra", "custom"; a level outside the enum is a bug: an assert, NULL under NDEBUG
 const char *MS_QualityName(MS_QualityLevel level);
@@ -939,6 +937,12 @@ bool MS_Draw(MS_Scene *scene, Camera3D camera, RenderTexture target);
 // A zone's sun keys change only the sun light it pushes that frame (from MS_Scene.sun.light).
 bool MS_PushLights(MS_Scene *scene, Camera3D camera, float aspect);
 void MS_DrawGeometry(MS_Scene *scene);
+
+// raylib's far plane is 1000 m: a larger map is cut off. This sets the clip planes (rlSetClipPlanes)
+// to the smallest of 1000 x 2^n m (at most 32000) that reaches the whole scene from the camera. R3D
+// reads them when a frame begins, so call it before R3D_Begin*: MS_Draw does, and MS_PushLights does
+// for the next frame. A far plane the program set itself is left alone; MS_Unload puts 1000 m back.
+void MS_FitClipPlanes(MS_Scene *scene, Camera3D camera);
 
 // ======================================================================================
 // Queries

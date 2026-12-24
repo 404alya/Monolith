@@ -179,10 +179,9 @@ R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target })
         // then the map's point / spot / dir lights
     MS_DrawGeometry(scene);    // per 32 m cell: R3D cluster + R3D_DrawMeshInstancedEx (boxes, per material: the faces no box hides as one
                                // mesh, or unit cubes with `instanced on`) / R3D_DrawModelInstancedEx (per model file, slot materials,
-                               // shadow flag); fog / AO bakes once per load. A draw farther from the camera than
-                               // its draw distance (the material's `draw_distance`, else 400 x the size of its
-                               // largest object) x detailDistance goes in as SHADOW_CAST_ONLY: the camera skips
-                               // it (R3D patch 30), the shadow maps keep it
+                               // shadow flag); fog / AO bakes once per load. Far from the camera the merged meshes
+                               // are drawn from coarser levels (MS_RenderSettings.lodPixels; region "Levels of the merged box
+                               // meshes"); a frame that draws a shadow map casts from the full geometry (R3D patch 30)
 VisionApply(aids, true, bufferView);   // night vision (SHIFT+L), if on: its screen shader in R3D's POST stage for this render
 R3D_End();
 VisionApply(aids, false, false);       // (the chain empty again: no other render sees it)

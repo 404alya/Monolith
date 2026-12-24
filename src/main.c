@@ -131,6 +131,7 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
 {
     float aspect = target.id ? (float)target.texture.width / target.texture.height
                              : (float)GetRenderWidth() / GetRenderHeight();
+    MS_FitClipPlanes(scene, camera);
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
         bool update = MS_PushLights(scene, camera, aspect);
         if (aids) VisionPushLights(aids, camera, scene->version);
@@ -440,6 +441,7 @@ static void RenderSnips(DesignRequest *req)
         uncut = u > uncut ? u : uncut;
         for (int k = 0; k < SNIP_VIEW_COUNT; k++) {
             Camera3D cam = v->views[k].camera;
+            MS_FitClipPlanes(scene, cam);
             R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(cam), .target = rt });
                 MS_PushLights(scene, cam, (float)w / h);
                 // (after MS_PushLights: a map's fog zones set the distance fog there)
@@ -1978,7 +1980,7 @@ static int Run(int argc, char **argv)
             return ok ? 0 : 1;
         }
         if (triReportPath) {
-            bool ok = WriteTriReport(scene, triReportPath, gfx.q.detailDistance);
+            bool ok = WriteTriReport(scene, triReportPath);
             fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the triangle report to %s\n" : "monolith: cannot write %s\n",
                     triReportPath);
             MS_Unload(scene);

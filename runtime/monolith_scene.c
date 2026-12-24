@@ -39,6 +39,10 @@
 // Models get coarser cells: their instances are few and cheap (a tree is ~100-200 triangles),
 // so a cluster per 32 m cell cost more in draw calls than the culling saved (pine_forest)
 #define MS_MODEL_CELL_SIZE  128.0f
+
+// The far plane MS_FitClipPlanes last set (raylib's is one global: so is this), 0 = none
+static double fitFar;
+
 #ifdef MONOLITH_EDITOR
 #define MS_POLL_INTERVAL    0.5f
 // After an mtime change, keep re-reading for this long: GetFileModTime has 1 s resolution,
@@ -294,9 +298,43 @@ typedef struct {
 // One draw: instances [first, first + count) of a buffer (group = the material for boxes, the
 // ModelGroup for models), bounds = the union of their boxes. Clustered and instanced, except a
 // merged box range (MatDef.merge): its draw is `mesh`, the visible faces of its boxes (empty: none).
-// size: its largest object's ObjectSize (the automatic draw distance, RangeDrawDistance)
 // shared: a merged box range's mesh is another set's (region "Variations: sets": never freed here)
-typedef struct { int group, first, count; BoundingBox bounds; R3D_Mesh mesh; float size; bool shared; } DrawRange;
+typedef struct { int group, first, count; BoundingBox bounds; R3D_Mesh mesh; bool shared; } DrawRange;
+
+// Levels of the merged box meshes (region "Levels of the merged box meshes"). Level 0 is the box
+// ranges; a level 1 node is 4 x 4 of their 32 m cells (128 m), a level 2 node 4 x 4 level 1 nodes
+// (512 m), one mesh per node and material that leaves small boxes out.
+typedef struct {
+    int level;                  // 1 or 2
+    BoundingBox bounds;         // of its boxes (the ones a level leaves out too): the selection distance
+    int parent;                 // level 1: its level 2 node; level 2: -1
+    int meshFirst, meshCount;   // its meshes, one per material
+    bool far, shown;            // selection: far enough for its level (hysteresis) / drawn this frame
+} LodNode;
+
+typedef struct {
+    int group, node;            // material and node
+    int emit;                   // the node's first box range of the material: drawn in that place
+    int range;                  // >= 0: the same geometry as this box range (no mesh of its own)
+    int first, count;           // the boxes it keeps: BoxLevels.boxes[first .. first + count)
+    BoundingBox bounds;
+    R3D_Mesh mesh;
+} LodMesh;
+
+typedef struct BoxLevels {
+    LodNode *nodes;             // the level 2 nodes, then the level 1 nodes (grouped by their parent)
+    int nodeCount, nodeCap;
+    LodMesh *meshes;
+    int meshCount, meshCap;
+    int *boxes;
+    int boxTotal, boxCap;
+    unsigned char *keep;        // per box: the coarsest level that keeps it
+    unsigned char *hidden[3];   // per box its hidden faces at each level
+    struct LodRange { int node, mesh1, mesh2; } *ranges;    // per box range: level 1 node (-1: in no level)
+    int rangeCount;
+    int dropped[2];             // boxes level 1 / 2 leave out
+    int refs;                   // sets of a map with variations that share these (LodShare)
+} BoxLevels;
 
 // An object to sort into cells: group, then big (wider than a cell in x or z: one cluster per
 // group), then turned (a turned box: ranges of their own after the axis-aligned ones), then cell,
@@ -320,7 +358,6 @@ typedef struct {
     int *slotMat;               // per material slot of the file: materials[] index, -1 = the file's own
     R3D_Model model;            // shallow copy of the file's model with its own materials[] (and meshes[] if shadow off)
     bool ownMeshes;
-    R3D_Mesh *farMeshes;        // castShadow: model.meshes casting shadows only (beyond the draw distance)
     R3D_InstanceBuffer inst;
     bool instLoaded;            // inst exists (a failed BuildModelGroups may stop before it)
     bool painted;               // inst carries the paint keys (R3D_INSTANCE_CUSTOM)
@@ -742,6 +779,9 @@ typedef struct SceneData {
     MS_PaintEntry *paintPub;            // MS_PaintEntryAt's view of paints[] (filled by PaintResolve)
     struct MS_Private *live;            // MS_EditSetText: the scene whose provided textures it may use
 #endif
+    BoxLevels *lod;                     // the levels of the merged meshes (NULL: none built yet, or none)
+    bool lodTried;                      // the levels were built (or tried) for these box draws
+    unsigned char *lodHidden;           // the upload's hidden faces, kept for them where the draw index isn't
 } SceneData;
 
 typedef struct {
@@ -988,7 +1028,12 @@ struct MS_Private {
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
     unsigned int frameVersion;                  // scene version MS_PushLights last saw
-    Vector3 viewPos;                            // its camera position (MS_DrawGeometry's draw distances)
+    Vector3 viewPos;                            // its camera position (MS_DrawGeometry's level selection)
+    // Level of detail (region "Levels of the merged box meshes"), from the camera of the last MS_PushLights:
+    // pixels per metre of size at 1 m (ortho: at any distance), 0 = none this frame; whether that call
+    // rendered a shadow map (then MS_DrawGeometry casts with the full geometry)
+    float lodScale;
+    bool lodOrtho, shadowFrame;
     double frameStart;                          // time of its last call
     // Fog zones (ApplyFogZones): the fog values the zones blend from and the ones they last wrote
     // into R3D's environment. When the environment no longer holds what was written, something
@@ -1016,6 +1061,7 @@ static void UnitsRestContent(const SceneData *d, BoundingBox *r);
 static bool UnitsRecords(SceneData *d, int first);
 static bool UnitsGpu(SceneData *d, int first);
 static void UnitsFreeGpu(SceneData *d);
+static void LodFree(SceneData *d, bool retire);
 static void UnitsFreeOverlays(SceneData *d);
 static void UnitsFree(SceneData *d);
 
@@ -11832,37 +11878,6 @@ static int CompareCellItems(const void *pa, const void *pb)
     return a->index < b->index ? -1 : a->index > b->index;
 }
 
-// How big an object looks from afar: the square root of the largest face of its bounds (a 2 m
-// strip of moss 4 cm high counts like a 28 cm tuft, a 1 m post 10 cm thick like a 32 cm one)
-static float ObjectSize(BoundingBox b)
-{
-    float x = b.max.x - b.min.x, y = b.max.y - b.min.y, z = b.max.z - b.min.z;
-    return sqrtf(fmaxf(x * y, fmaxf(y * z, x * z)));
-}
-
-// The mesh as a draw beyond its draw distance: it casts the shadows it cast (R3D patch 30 makes
-// the camera passes skip SHADOW_CAST_ONLY_*; without it the mesh is drawn as before)
-static R3D_Mesh ShadowOnlyMesh(R3D_Mesh m)
-{
-    switch (m.shadowCastMode) {
-    case R3D_SHADOW_CAST_ON_AUTO: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_AUTO; break;
-    case R3D_SHADOW_CAST_ON_DOUBLE_SIDED: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_DOUBLE_SIDED; break;
-    case R3D_SHADOW_CAST_ON_FRONT_SIDE: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_FRONT_SIDE; break;
-    case R3D_SHADOW_CAST_ON_BACK_SIDE: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_BACK_SIDE; break;
-    default: break;     // already shadow-only, or no shadow (the caller skips the draw)
-    }
-    return m;
-}
-
-// Range R's draw distance at detailDistance 1 (boxes: the material's `draw_distance`, else
-// automatic; models: automatic); INFINITY = always drawn
-static float RangeDrawDistance(const SceneData *d, const DrawRange *R, bool box)
-{
-    float m = box ? d->materials[R->group].drawDistance : 0.0f;
-    if (m < 0.0f) return INFINITY;
-    return m > 0.0f ? m : MS_DETAIL_FACTOR * R->size;
-}
-
 // Appends the ranges of items[0..count) (one group, sorted): a new one wherever the cell changes
 static bool AddRanges(DrawRange **ranges, int *n, int *cap, int group, const CellItem *items, int count)
 {
@@ -11878,7 +11893,6 @@ static bool AddRanges(DrawRange **ranges, int *n, int *cap, int group, const Cel
         r->count++;
         r->bounds.min = Vector3Min(r->bounds.min, it->bounds.min);
         r->bounds.max = Vector3Max(r->bounds.max, it->bounds.max);
-        r->size = fmaxf(r->size, ObjectSize(it->bounds));
     }
     return true;
 }
@@ -11891,7 +11905,6 @@ static void FreeModelGroups(SceneData *d)
         free(G->slotMat);
         free(G->model.materials);
         if (G->ownMeshes) free(G->model.meshes);
-        free(G->farMeshes);
     }
     free(d->modelGroups);
     d->modelGroups = NULL;
@@ -12091,10 +12104,6 @@ static bool BuildModelGroups(SceneData *d)
                 G->model.meshes[k] = src[k];
                 G->model.meshes[k].shadowCastMode = R3D_SHADOW_CAST_DISABLED;
             }
-        } else {
-            G->farMeshes = malloc(sizeof(R3D_Mesh) * F->model.meshCount);
-            if (!G->farMeshes && F->model.meshCount > 0) { ok = false; break; }
-            for (int k = 0; k < F->model.meshCount; k++) G->farMeshes[k] = ShadowOnlyMesh(G->model.meshes[k]);
         }
         int count = G->count;
         G->painted = painted;
@@ -12285,6 +12294,9 @@ static void FreePaintMeshes(SceneData *d);
 
 static void FreeGpu(SceneData *d)
 {
+    LodFree(d, false);
+    free(d->lodHidden);
+    d->lodHidden = NULL;
     if (!d->gpu) return;
     FreeModelGroups(d);
     FreeShapeGroups(d);
@@ -12478,6 +12490,13 @@ typedef struct {
     const Box6 *gbox;                   // their boxes, in the same order
     int axis[6], dir[6];
     unsigned char *hidden;
+    // Levels (level > 0): only the boxes level keeps, hidden by the ones it keeps in the same node
+    // (or kept at every level). pin: no hidden faces are written, the occluders of the hidden0 faces
+    // in another node are marked instead. node: per box its node, -1 in none
+    int level;
+    const unsigned char *keep, *hidden0;
+    const int *node;
+    atomic_uchar *pin;
     atomic_int next;                    // first box of the next chunk to take
 } HideJob;
 
@@ -12501,6 +12520,8 @@ static void HideRange(HideJob *J, int from, int to, int *nb, int *stamp, Rect *p
     for (int i = from; i < to; i++) {
         int m = d->boxRefs[i].material, nbCount = 0, lo[3], hi[3], cell[3];
         if (m < 0 || m >= d->materialCount || !d->matDefs[m].merge || TurnedOf(d, i)) continue;   // (a turned box shows every face)
+        if (J->level > 0 && (J->keep[i] < J->level || J->node[i] < 0)) continue;
+        if (J->pin && (!J->hidden0[i] || Gone(d->boxGone, i) || (d->boxOut && d->boxOut[i]))) continue;
         const Box6 *A = &J->bx[i];
         // Neighbours: the occluders in A's cells (a touching box shares a cell with A), once
         // each, and the big ones. A box in too many cells only has the big ones.
@@ -12525,6 +12546,26 @@ static void HideRange(HideJob *J, int from, int to, int *nb, int *stamp, Rect *p
             if (J->big[k] == i || B->mn[0] > A->mx[0] || B->mx[0] < A->mn[0] || B->mn[1] > A->mx[1] || B->mx[1] < A->mn[1] ||
                 B->mn[2] > A->mx[2] || B->mx[2] < A->mn[2]) continue;
             nb[nbCount++] = J->big[k];
+        }
+        if (J->pin) {
+            for (int k = 0; k < nbCount; k++) {
+                if (J->node[i] >= 0 && J->node[nb[k]] == J->node[i]) continue;
+                for (int f = 0; f < 6; f++) {
+                    if (!(J->hidden0[i] >> f & 1)) continue;
+                    int a = J->axis[f], u = a == 0 ? 1 : 0, v = a == 2 ? 1 : 2;
+                    float at = J->dir[f] > 0 ? A->mx[a] : A->mn[a];
+                    Rect face = { A->mn[u], A->mn[v], A->mx[u], A->mx[v] };
+                    if (Covers(&J->bx[nb[k]], a, J->dir[f], at, u, v, &face))
+                        atomic_store_explicit(&J->pin[nb[k]], 1, memory_order_relaxed);
+                }
+            }
+            continue;
+        }
+        if (J->level > 0) {
+            int n = 0;
+            for (int k = 0; k < nbCount; k++)
+                if (J->keep[nb[k]] == 2 || (J->keep[nb[k]] >= J->level && J->node[nb[k]] == J->node[i])) nb[n++] = nb[k];
+            nbCount = n;
         }
         for (int f = 0; f < 6; f++)
             if (FaceHidden(J->bx, nb, nbCount, i, J->axis[f], J->dir[f], piece)) J->hidden[i] |= (unsigned char)(1u << f);
@@ -12663,26 +12704,32 @@ static void HideJobInit(HideJob *J, const SceneData *d, const HideGrid *g, const
     }
 }
 
+// J over every box, on up to HIDE_THREADS threads. Done when every chunk was taken: a worker does
+// each chunk it takes, and one that is out of memory takes none
+static bool HideRun(HideJob *J)
+{
+    int count = J->d->boxCount;
+    atomic_store(&J->next, 0);
+    pthread_t thread[HIDE_THREADS - 1];
+    int threads = 0;
+    while (threads < HIDE_THREADS - 1 && count > (threads + 1) * HIDE_CHUNK &&
+           pthread_create(&thread[threads], NULL, HideThread, J) == 0) threads++;
+    HideWork(J);
+    for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
+    return atomic_load(&J->next) >= count;
+}
+
 // hidden[b] bit f: face f of box b (R3D's cube face order) is hidden; only for boxes of merged
 // materials. Each box's faces depend only on the boxes, so threads take boxes in chunks and the
 // result is the same as one thread's. False when out of memory.
 static bool FindHiddenFaces(const SceneData *d, const R3D_MeshData *cube, unsigned char *hidden)
 {
-    int count = d->boxCount;
     HideGrid g;
     bool ok = HideGridBuild(d, NULL, &g);
     if (ok && g.slots) {
         HideJob J;
         HideJobInit(&J, d, &g, cube, hidden);
-        pthread_t thread[HIDE_THREADS - 1];
-        int threads = 0;
-        while (threads < HIDE_THREADS - 1 && count > (threads + 1) * HIDE_CHUNK &&
-               pthread_create(&thread[threads], NULL, HideThread, &J) == 0) threads++;
-        HideWork(&J);
-        for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
-        // Done when every chunk was taken: a worker does each chunk it takes, and one that is out
-        // of memory takes none
-        ok = atomic_load(&J.next) >= count;
+        ok = HideRun(&J);
     }
     HideGridFree(&g);
     return ok;
@@ -12912,11 +12959,427 @@ static bool UploadBoxes(SceneData *d)
     }
     R3D_UnloadMeshData(cube);
     if (ok && KeepDrawIndex(d)) KeepBoxIndex(d, items, n, &hidden);
-    free(hidden);
+    free(d->lodHidden);
+    d->lodHidden = hidden;      // (NULL once the draw index took them)
     free(items);
     if (!ok) ErrSet("%s: out of memory (box meshes)", d->path);
     return ok;
 }
+
+// #region Levels of the merged box meshes
+//
+// Far from the camera a small box can't be seen, but it still costs its vertices and, with its
+// neighbours, its cell's draw call. So the merged materials' boxes also get two coarser levels: per
+// 128 m node (level 1) and 512 m node (level 2) and material one mesh of the boxes level keeps, with
+// the hidden faces searched again without the dropped ones. A level drops a box whose second largest
+// size is under LOD_SIZE_1 / LOD_SIZE_2, unless it touches others under that size and together they
+// reach it (LodClusters). A level is drawn from the distance where that size is under
+// MS_RenderSettings.lodPixels on screen. Boxes wider than a cell and instanced materials are only in
+// level 0. A box that hides a face of a box outside its level 1 node is kept at every level (nodes
+// are selected one by one: a neighbour's mesh must not rely on a box this node leaves out). Shadows
+// are cast by level 0 always (MS_DrawGeometry), so no cached shadow map depends on the selection.
+
+#define LOD_SIZE_1          0.18f
+#define LOD_SIZE_2          0.70f
+#define LOD_HYSTERESIS      0.9f        // a node drawn coarse stays so down to this x its distance
+
+// Drops d's reference to its levels; the last one frees them. retire: d lives on, so the meshes of a
+// set of a map with variations wait until before the next frame's draws, as its ranges' meshes
+// (not while the scene is being freed: the list they would wait in may be gone)
+static void LodFree(SceneData *d, bool retire)
+{
+    BoxLevels *L = d->lod;
+    d->lod = NULL;
+    d->lodTried = false;
+    if (!L || --L->refs > 0) return;
+    for (int i = 0; i < L->meshCount; i++) {
+        if (L->meshes[i].mesh.vertexCapacity <= 0) continue;
+        R3D_Mesh *slot = retire && d->retireTo ? MS_PUSH(d->retireTo->retired, d->retireTo->retiredCount, d->retireTo->retiredCap) : NULL;
+        if (slot) *slot = L->meshes[i].mesh;
+        else R3D_UnloadMesh(L->meshes[i].mesh);
+    }
+    free(L->nodes);
+    free(L->meshes);
+    free(L->boxes);
+    free(L->keep);
+    for (int k = 0; k < 3; k++) free(L->hidden[k]);
+    free(L->ranges);
+    free(L);
+}
+
+// A set built from another, whose box draws are all its base's (the same boxes, hidden faces and
+// materials' indices): the base's levels are its levels (a day / night pair builds them once)
+static void LodShare(SceneData *d, const SceneData *base)
+{
+    const BoxLevels *L = base->lod;
+    if (!L || d->boxCount != base->boxCount || d->boxRangeCount != base->boxRangeCount || !d->hidden || !base->hidden ||
+        (d->boxCount > 0 && (memcmp(d->hidden, base->hidden, (size_t)d->boxCount) != 0 ||
+                             memcmp(d->boxes, base->boxes, sizeof(*d->boxes) * (size_t)d->boxCount) != 0)))
+        return;
+    for (int b = 0; b < d->boxCount; b++) if (d->boxRefs[b].material != base->boxRefs[b].material) return;
+    for (int r = 0; r < d->boxRangeCount; r++)
+        if (d->matDefs[d->boxRanges[r].group].merge && !d->boxRanges[r].shared && d->boxRanges[r].mesh.vertexCapacity > 0) return;
+    LodFree(d, true);
+    d->lod = base->lod;
+    d->lod->refs++;
+    d->lodTried = true;
+    TraceLog(LOG_INFO, "monolith_scene: mesh levels: the same as the first variation's (the same boxes and faces)");
+}
+
+typedef struct { int x2, z2, x1, z1, group, range; } LodRef;    // a box range in the levels
+
+static int FloorDiv4(int v) { return v >= 0 ? v / 4 : -((3 - v) / 4); }
+
+static int CompareLodRefs1(const void *pa, const void *pb)
+{
+    const LodRef *a = pa, *b = pb;
+    if (a->x2 != b->x2) return a->x2 < b->x2 ? -1 : 1;
+    if (a->z2 != b->z2) return a->z2 < b->z2 ? -1 : 1;
+    if (a->x1 != b->x1) return a->x1 < b->x1 ? -1 : 1;
+    if (a->z1 != b->z1) return a->z1 < b->z1 ? -1 : 1;
+    if (a->group != b->group) return a->group < b->group ? -1 : 1;
+    return a->range - b->range;
+}
+
+static int CompareLodRefs2(const void *pa, const void *pb)
+{
+    const LodRef *a = pa, *b = pb;
+    if (a->x2 != b->x2) return a->x2 < b->x2 ? -1 : 1;
+    if (a->z2 != b->z2) return a->z2 < b->z2 ? -1 : 1;
+    if (a->group != b->group) return a->group < b->group ? -1 : 1;
+    return a->range - b->range;
+}
+
+// What LodBuild works from: the boxes in draw order and each material's first one in it
+typedef struct {
+    const int *order, *at;
+    const R3D_MeshData *cube;
+    CellItem *items;            // scratch: a mesh's boxes
+} LodSource;
+
+// The mesh of node n and one material at level, from the ranges refs[0..count) (in range order)
+static bool LodMeshBuild(SceneData *d, BoxLevels *L, const LodSource *src, int level, int n, const LodRef *refs, int count)
+{
+    int group = refs[0].group, kept = 0, first = L->boxTotal;
+    bool same = count == 1;     // the only range, with nothing dropped and no face changed: its mesh
+    BoundingBox bounds = { 0 };
+    for (int k = 0; k < count; k++) {
+        const DrawRange *R = &d->boxRanges[refs[k].range];
+        for (int j = 0; j < R->count; j++) {
+            int b = src->order[src->at[group] + R->first + j];
+            if (d->boxOut && d->boxOut[b]) continue;
+            if (L->keep[b] < level) { same = false; L->dropped[level - 1]++; continue; }
+            same &= L->hidden[level][b] == L->hidden[0][b];
+            int *slot = MS_PUSH(L->boxes, L->boxTotal, L->boxCap);
+            if (!slot) return false;
+            *slot = b;
+            src->items[kept] = (CellItem){ .index = b };
+            bounds.min = kept ? Vector3Min(bounds.min, d->boxes[b].min) : d->boxes[b].min;
+            bounds.max = kept ? Vector3Max(bounds.max, d->boxes[b].max) : d->boxes[b].max;
+            kept++;
+        }
+        if (level == 1) L->ranges[refs[k].range].mesh1 = L->meshCount;
+        else L->ranges[refs[k].range].mesh2 = L->meshCount;
+    }
+    LodMesh *M = MS_PUSH(L->meshes, L->meshCount, L->meshCap);
+    if (!M) return false;
+    *M = (LodMesh){ .group = group, .node = n, .emit = refs[0].range, .range = same ? refs[0].range : -1,
+                    .first = first, .count = kept, .bounds = bounds };
+    if (L->nodes[n].meshCount++ == 0) L->nodes[n].meshFirst = L->meshCount - 1;
+    if (same || kept == 0) return true;
+    DrawRange t = { .group = group, .count = kept, .bounds = bounds };
+    long long tris = d->boxTrisDrawn;       // (the statistics count level 0)
+    int meshes = d->boxMeshCount;
+    bool ok = BuildBoxMesh(d, &t, src->items, L->hidden[level], src->cube);
+    d->boxTrisDrawn = tris;
+    d->boxMeshCount = meshes;
+    M->mesh = t.mesh;
+    return ok;
+}
+
+static float SecondExtent(Vector3 e)
+{
+    return fmaxf(fminf(e.x, e.y), fminf(fmaxf(e.x, e.y), e.z));
+}
+
+static int LodRoot(int *up, int i)
+{
+    while (up[i] != i) i = up[i] = up[up[i]];
+    return i;
+}
+
+typedef struct { unsigned long long key; int head; } LodCell;   // head: its last entry, -1 free
+typedef struct { int box, next; } LodEntry;
+
+// The cells of box B grown by margin
+static void LodCells(const BoundingBox *B, float cell, float margin, int lo[3], int hi[3])
+{
+    const float mn[3] = { B->min.x, B->min.y, B->min.z }, mx[3] = { B->max.x, B->max.y, B->max.z };
+    for (int a = 0; a < 3; a++) {
+        lo[a] = (int)floorf(Clamp((mn[a] - margin) / cell, -1e9f, 1e9f));
+        hi[a] = (int)floorf(Clamp((mx[a] + margin) / cell, -1e9f, 1e9f));
+    }
+}
+
+// A box under a level's size may be a part of something bigger (a wall of small voxels): the boxes
+// under size that touch each other, or leave gaps under a quarter of it (under a quarter pixel
+// where the level is drawn), count as one thing by their union's second largest extent. Raises
+// keep to level for the boxes of a thing that reaches size. False when out of memory
+static bool LodClusters(const SceneData *d, unsigned char *keep, int level, float size)
+{
+    float cell = fmaxf(4.0f * size, 1.0f), gap = 0.25f * size;
+    int count = d->boxCount, lo[3], hi[3], c[3];
+    long long total = 0;
+    for (int i = 0; i < count && total <= HIDE_ENTRIES_MAX; i++) {
+        if (keep[i] >= level) continue;
+        LodCells(&d->boxes[i], cell, 0.5f * gap, lo, hi);
+        total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+    }
+    if (total == 0) return true;
+    if (total > HIDE_ENTRIES_MAX) {                             // too many to tell: kept
+        for (int i = 0; i < count; i++) if (keep[i] < level) keep[i] = (unsigned char)level;
+        return true;
+    }
+    unsigned int slots = 2;
+    while (slots < 2 * (unsigned long long)total) slots <<= 1;
+    LodCell *table = malloc(sizeof(LodCell) * slots);
+    LodEntry *entries = malloc(sizeof(LodEntry) * (size_t)total);
+    int *up = malloc(sizeof(int) * (size_t)count);
+    BoundingBox *whole = malloc(sizeof(BoundingBox) * (size_t)count);
+    unsigned char *joined = calloc((size_t)count, 1);
+    bool ok = table && entries && up && whole && joined;
+    for (unsigned int h = 0; ok && h < slots; h++) table[h].head = -1;
+    int n = 0;
+    for (int i = 0; ok && i < count; i++) {
+        if (keep[i] >= level) continue;
+        const BoundingBox *A = &d->boxes[i];
+        up[i] = i;
+        whole[i] = *A;
+        LodCells(A, cell, 0.5f * gap, lo, hi);
+        for (c[0] = lo[0]; c[0] <= hi[0]; c[0]++)
+            for (c[1] = lo[1]; c[1] <= hi[1]; c[1]++)
+                for (c[2] = lo[2]; c[2] <= hi[2]; c[2]++) {
+                    unsigned long long key = HideKey(c);
+                    unsigned int h = HideHash(key, slots - 1);
+                    while (table[h].head >= 0 && table[h].key != key) h = (h + 1) & (slots - 1);
+                    for (int e = table[h].head; e >= 0; e = entries[e].next) {
+                        int other = LodRoot(up, entries[e].box), mine = LodRoot(up, i);
+                        if (other == mine) continue;
+                        const BoundingBox *B = &d->boxes[entries[e].box];
+                        if (A->min.x - gap <= B->max.x && A->max.x + gap >= B->min.x && A->min.y - gap <= B->max.y &&
+                            A->max.y + gap >= B->min.y && A->min.z - gap <= B->max.z && A->max.z + gap >= B->min.z)
+                            up[other] = mine;
+                    }
+                    table[h].key = key;
+                    entries[n] = (LodEntry){ i, table[h].head };
+                    table[h].head = n++;
+                }
+    }
+    for (int i = 0; ok && i < count; i++) {
+        if (keep[i] >= level) continue;
+        int r = LodRoot(up, i);
+        if (r == i) continue;
+        joined[r] = 1;
+        whole[r].min = Vector3Min(whole[r].min, d->boxes[i].min);
+        whole[r].max = Vector3Max(whole[r].max, d->boxes[i].max);
+    }
+    for (int i = 0; ok && i < count; i++) {
+        if (keep[i] >= level) continue;
+        int r = LodRoot(up, i);             // (a box on its own goes by its own size, turned or not)
+        if (joined[r] && SecondExtent(Vector3Subtract(whole[r].max, whole[r].min)) >= size) keep[i] = (unsigned char)level;
+    }
+    free(joined);
+    free(whole);
+    free(up);
+    free(entries);
+    free(table);
+    return ok;
+}
+
+// Builds d's levels (the GL thread) from its box draws as they are; logs what it built. Out of
+// memory: no levels (everything stays level 0)
+static void LodBuild(SceneData *d)
+{
+    LodFree(d, true);
+    d->lodTried = true;
+    bool anyMerge = false;
+    for (int r = 0; r < d->boxRangeCount && !anyMerge; r++) anyMerge = d->matDefs[d->boxRanges[r].group].merge;
+    if (!anyMerge || (!d->hidden && !d->lodHidden)) return;
+    double t0 = GetTime();
+    size_t nb = d->boxCount > 0 ? (size_t)d->boxCount : 1, nr = (size_t)d->boxRangeCount;
+    BoxLevels *L = calloc(1, sizeof(BoxLevels));
+    int *at = calloc((size_t)d->materialCount + 1, sizeof(int)), *order = NULL, *node[2] = { NULL, NULL };
+    CellItem *items = malloc(sizeof(CellItem) * nb);
+    LodRef *refs = malloc(sizeof(LodRef) * nr);
+    atomic_uchar *pin = calloc(nb, sizeof(atomic_uchar));
+    R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+    HideGrid g = { 0 };
+    bool ok = L && at && items && refs && pin && cube.vertexCount == 24;
+    if (ok) {
+        L->refs = 1;
+        d->lod = L;
+        L->keep = malloc(nb);
+        for (int k = 0; k < 3; k++) ok &= (L->hidden[k] = calloc(nb, 1)) != NULL;
+        L->ranges = malloc(sizeof(*L->ranges) * nr);
+        L->rangeCount = d->boxRangeCount;
+        node[0] = malloc(sizeof(int) * nb);
+        node[1] = malloc(sizeof(int) * nb);
+        ok &= L->keep && L->ranges && node[0] && node[1];
+    }
+    if (ok) {
+        memcpy(L->hidden[0], d->hidden ? d->hidden : d->lodHidden, (size_t)d->boxCount);
+        for (int m = 0; m < d->materialCount; m++) at[m + 1] = at[m] + d->instCount[m];
+        // the draw order: the draw index's, else the upload's sort again (nothing changed since)
+        const int *drawn = d->boxOrder;
+        if (!drawn) {
+            bool merge;
+            int n = BoxCellItems(d, items, &merge);
+            ok = (order = malloc(sizeof(int) * nb)) != NULL;
+            for (int k = 0; ok && k < n; k++) order[k] = items[k].index;
+            drawn = order;
+        }
+        LodSource src = { .order = drawn, .at = at, .cube = &cube, .items = items };
+
+        // The ranges in the levels (merged, no box wider than a cell) and their nodes' keys
+        int refCount = 0;
+        for (int b = 0; b < d->boxCount; b++) { node[0][b] = node[1][b] = -1; L->keep[b] = 2; }
+        for (int r = 0; ok && r < d->boxRangeCount; r++) {
+            const DrawRange *R = &d->boxRanges[r];
+            L->ranges[r] = (struct LodRange){ -1, -1, -1 };
+            if (!d->matDefs[R->group].merge || R->count == 0) continue;
+            CellItem it = MakeCellItem(R->group, 0, d->boxes[drawn[at[R->group] + R->first]], MS_CELL_SIZE);
+            if (it.big) continue;
+            LodRef *f = &refs[refCount++];
+            *f = (LodRef){ .x1 = FloorDiv4(it.cx), .z1 = FloorDiv4(it.cz), .group = R->group, .range = r };
+            f->x2 = FloorDiv4(f->x1);
+            f->z2 = FloorDiv4(f->z1);
+        }
+        qsort(refs, (size_t)refCount, sizeof(LodRef), CompareLodRefs1);
+
+        // Nodes: level 2 first, then level 1 in the same order
+        for (int level = 2; ok && level >= 1; level--) {
+            int parent = -1, n = -1;
+            for (int k = 0; ok && k < refCount; k++) {
+                const LodRef *f = &refs[k], *prev = k ? &refs[k - 1] : NULL;
+                bool new2 = !prev || f->x2 != prev->x2 || f->z2 != prev->z2;
+                parent += level == 1 && new2;
+                if (new2 || (level == 1 && (f->x1 != prev->x1 || f->z1 != prev->z1))) {
+                    LodNode *N = MS_PUSH(L->nodes, L->nodeCount, L->nodeCap);
+                    if (!(ok = N != NULL)) break;
+                    *N = (LodNode){ .level = level, .parent = level == 1 ? parent : -1,
+                                    .bounds = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } } };
+                    n = L->nodeCount - 1;
+                }
+                const DrawRange *R = &d->boxRanges[f->range];
+                if (level == 1) L->ranges[f->range].node = n;
+                for (int j = 0; j < R->count; j++) {
+                    int b = drawn[at[R->group] + R->first + j];
+                    node[level - 1][b] = n;
+                    if (d->boxOut && d->boxOut[b]) continue;
+                    L->nodes[n].bounds.min = Vector3Min(L->nodes[n].bounds.min, d->boxes[b].min);
+                    L->nodes[n].bounds.max = Vector3Max(L->nodes[n].bounds.max, d->boxes[b].max);
+                    if (level != 1) continue;
+                    // its second largest size decides which levels keep it (LodClusters adds
+                    // the small boxes that are parts of bigger things)
+                    const MS_TurnedBox *t = TurnedOf(d, b);
+                    float second = SecondExtent(t ? t->size : Vector3Subtract(d->boxes[b].max, d->boxes[b].min));
+                    L->keep[b] = second >= LOD_SIZE_2 ? 2 : second >= LOD_SIZE_1 ? 1 : 0;
+                }
+            }
+        }
+
+        for (int level = 1; ok && level <= 2; level++)
+            ok = LodClusters(d, L->keep, level, level == 1 ? LOD_SIZE_1 : LOD_SIZE_2);
+
+        // Kept everywhere: what hides a face across nodes. Then each level's hidden faces
+        ok = ok && HideGridBuild(d, d->boxOut, &g);
+        if (ok && g.slots) {
+            HideJob J;
+            HideJobInit(&J, d, &g, &cube, L->hidden[0]);
+            J.pin = pin;
+            J.hidden0 = L->hidden[0];
+            J.node = node[0];
+            ok = HideRun(&J);
+            for (int b = 0; b < d->boxCount; b++) if (atomic_load(&pin[b])) L->keep[b] = 2;
+            for (int level = 1; ok && level <= 2; level++) {
+                HideJobInit(&J, d, &g, &cube, L->hidden[level]);
+                J.level = level;
+                J.keep = L->keep;
+                J.node = node[level - 1];
+                ok = HideRun(&J);
+            }
+        }
+
+        // The meshes, node by node
+        for (int level = 1; ok && level <= 2; level++) {
+            if (level == 2) qsort(refs, (size_t)refCount, sizeof(LodRef), CompareLodRefs2);
+            for (int k = 0, end; ok && k < refCount; k = end) {
+                int r = refs[k].range;
+                int n = level == 1 ? L->ranges[r].node : L->nodes[L->ranges[r].node].parent;
+                for (end = k + 1; end < refCount && refs[end].group == refs[k].group; end++) {
+                    int q = L->ranges[refs[end].range].node;
+                    if ((level == 1 ? q : L->nodes[q].parent) != n) break;
+                }
+                ok = LodMeshBuild(d, L, &src, level, n, refs + k, end - k);
+            }
+        }
+    }
+    HideGridFree(&g);
+    R3D_UnloadMeshData(cube);
+    free(pin); free(refs); free(items); free(order); free(at); free(node[0]); free(node[1]);
+    free(d->lodHidden);
+    d->lodHidden = NULL;
+    if (!ok) {
+        LodFree(d, true);
+        d->lodTried = true;
+        TraceLog(LOG_WARNING, "monolith_scene: %s: out of memory: no mesh levels", d->path);
+        return;
+    }
+    int nodes[2] = { 0 }, meshes[2] = { 0 };
+    long long verts[2] = { 0 }, bytes[2] = { 0 };
+    for (int i = 0; i < L->nodeCount; i++) nodes[L->nodes[i].level - 1]++;
+    for (int i = 0; i < L->meshCount; i++) {
+        const LodMesh *M = &L->meshes[i];
+        int k = L->nodes[M->node].level - 1;
+        if (M->mesh.vertexCount <= 0) continue;
+        meshes[k]++;
+        verts[k] += M->mesh.vertexCount;
+        bytes[k] += M->mesh.vertexCount * (long long)sizeof(R3D_Vertex) + 4LL * M->mesh.indexCount;
+    }
+    TraceLog(LOG_INFO, "monolith_scene: mesh levels: level 1 %d nodes, %d meshes, %lld vertices, %.1f MB, %d boxes "
+             "dropped; level 2 %d nodes, %d meshes, %lld vertices, %.1f MB, %d boxes dropped; %.0f ms",
+             nodes[0], meshes[0], verts[0], bytes[0] / 1048576.0, L->dropped[0],
+             nodes[1], meshes[1], verts[1], bytes[1] / 1048576.0, L->dropped[1], (GetTime() - t0) * 1000.0);
+}
+
+// Level selection's scale for this camera at a render height: pixels per metre of size at 1 m
+// (orthographic: at any distance) over lodPixels
+static void LodCamera(MS_Private *p, Camera3D camera, int renderHeight)
+{
+    p->lodOrtho = camera.projection == CAMERA_ORTHOGRAPHIC;
+    float view = p->lodOrtho ? camera.fovy : 2.0f * tanf(camera.fovy * DEG2RAD * 0.5f);
+    p->lodScale = p->rs.lodPixels > 0.0f && view > 0.0f ? (float)renderHeight / (view * p->rs.lodPixels) : 0.0f;
+}
+
+// The nodes this frame draws from their levels, by the camera of the last MS_PushLights; false: all
+// level 0 (no levels, lodPixels 0, or the editor's draw filter, 3D snip clip or transform preview)
+static bool LodSelect(const MS_Private *p, BoxLevels *L)
+{
+    if (!L || L->nodeCount == 0 || !(p->lodScale > 0.0f)) return false;
+#ifdef MONOLITH_EDITOR
+    if (p->filterOn || p->clipOn || p->pv) return false;
+#endif
+    for (int n = 0; n < L->nodeCount; n++) {            // (parents come first)
+        LodNode *N = &L->nodes[n];
+        float from = (N->level == 2 ? LOD_SIZE_2 : LOD_SIZE_1) * p->lodScale;
+        float dist = p->lodOrtho ? 1.0f : Vector3Distance(p->viewPos, Vector3Clamp(p->viewPos, N->bounds.min, N->bounds.max));
+        N->far = dist >= (N->far ? LOD_HYSTERESIS * from : from);
+        N->shown = N->far && (N->parent < 0 || !L->nodes[N->parent].shown);
+    }
+    return true;
+}
+
+// #endregion
 
 // Whole-identifier search for `word` in s[0..end)
 static bool HasWord(const char *s, const char *end, const char *word)
@@ -14132,6 +14595,9 @@ static bool UploadGpu(SceneData *d)
         FreeGpu(d);
         return false;
     }
+#ifdef MS_PATCHED_R3D
+    LodBuild(d);    // (after the units left the static draws)
+#endif
     return true;
 }
 
@@ -15219,11 +15685,11 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f };
 #else
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .detailDistance = 1.0f };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f };
 #endif
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
@@ -15321,6 +15787,7 @@ void MS_Unload(MS_Scene *s)
         free(p->watchMtime);
         free(p->error);
 #endif
+        if (fitFar != 0.0 && rlGetCullDistanceFar() == fitFar) rlSetClipPlanes(rlGetCullDistanceNear(), RL_CULL_DISTANCE_FAR);
         free(p);
     }
     free(s);
@@ -16129,9 +16596,11 @@ static void DrawOutUndo(SceneData *d, const struct DrawOut *o)
     d->boxMeshCount = o->meshCount;
 }
 
-// The change stays: the meshes it replaced are unloaded (so it is made between frames), o freed
+// The change stays: the meshes it replaced are unloaded (so it is made between frames), o freed;
+// the mesh levels, which have the boxes taken out, are built again before the next draw
 static void DrawOutKeep(SceneData *d, struct DrawOut *o)
 {
+    LodFree(d, true);
     // (a mesh that was another set's stays: that set frees it; a set of a map with variations retires the
     // others: LiveRetire)
     for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++) {
@@ -17281,6 +17750,13 @@ static void LiveRetire(MS_Private *p, SceneData *old)
         if (!slot) return;
         *slot = old->boxRanges[r].mesh;
         old->boxRanges[r].mesh = (R3D_Mesh){ 0 };
+    }
+    for (int i = 0; old->lod && old->lod->refs == 1 && i < old->lod->meshCount; i++) {
+        if (old->lod->meshes[i].mesh.vertexCapacity <= 0) continue;
+        R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
+        if (!slot) return;
+        *slot = old->lod->meshes[i].mesh;
+        old->lod->meshes[i].mesh = (R3D_Mesh){ 0 };
     }
     for (int c = 0; c < old->faceCubeCount && !old->faceCubesShared; c++) {
         R3D_Mesh *slot = MS_PUSH(p->retired, p->retiredCount, p->retiredCap);
@@ -18952,6 +19428,94 @@ int MS_DrawRangeCount(const MS_Scene *s)
     return d->gpu ? d->boxRangeCount + d->modelRangeCount : 0;
 }
 
+// A view frustum's planes (ax + by + cz + d >= 0 inside), from view x projection
+typedef struct { Vector4 plane[6]; } ViewPlanes;
+
+static ViewPlanes ViewFrustum(Camera3D cam, float aspect)
+{
+    double nr = rlGetCullDistanceNear(), fr = rlGetCullDistanceFar();
+    Matrix proj = cam.projection == CAMERA_ORTHOGRAPHIC
+                ? MatrixOrtho(-cam.fovy * aspect / 2, cam.fovy * aspect / 2, -cam.fovy / 2, cam.fovy / 2, nr, fr)
+                : MatrixPerspective(cam.fovy * DEG2RAD, aspect, nr, fr);
+    Matrix m = MatrixMultiply(MatrixLookAt(cam.position, cam.target, cam.up), proj);
+    Vector4 x = { m.m0, m.m4, m.m8, m.m12 }, y = { m.m1, m.m5, m.m9, m.m13 };
+    Vector4 z = { m.m2, m.m6, m.m10, m.m14 }, w = { m.m3, m.m7, m.m11, m.m15 };
+    return (ViewPlanes){ { Vector4Add(w, x), Vector4Subtract(w, x), Vector4Add(w, y), Vector4Subtract(w, y),
+                           Vector4Add(w, z), Vector4Subtract(w, z) } };
+}
+
+static bool InView(const ViewPlanes *f, BoundingBox b)
+{
+    for (int i = 0; i < 6; i++) {
+        Vector4 P = f->plane[i];
+        float x = P.x > 0 ? b.max.x : b.min.x, y = P.y > 0 ? b.max.y : b.min.y, z = P.z > 0 ? b.max.z : b.min.z;
+        if (P.x * x + P.y * y + P.z * z + P.w < 0) return false;
+    }
+    return true;
+}
+
+MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int renderHeight)
+{
+    MS_Private *p = s->priv;
+    const SceneData *d = p->d;
+    MS_ViewCost c = { 0 };
+    if (!d->gpu) return c;
+    MS_FitClipPlanes(s, camera);
+    ViewPlanes f = ViewFrustum(camera, aspect);
+    // the levels as MS_DrawGeometry chooses them from here, in a fresh selection state
+    Vector3 eye = p->viewPos;
+    float scale = p->lodScale;
+    bool ortho = p->lodOrtho;
+    p->viewPos = camera.position;
+    LodCamera(p, camera, renderHeight);
+    BoxLevels *L = d->lod;
+    for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].shown = false;
+    bool lod = LodSelect(p, L);
+    for (int r = 0; r < d->boxRangeCount; r++) {
+        const DrawRange *R = &d->boxRanges[r];
+        bool merged = d->matDefs[R->group].merge, seen = InView(&f, R->bounds);
+        long long tris = merged ? R->mesh.indexCount / 3 : 12LL * R->count;
+        if (seen && tris > 0) { c.draws++; c.triangles += tris; }
+        const LodMesh *M = NULL;
+        if (lod && r < L->rangeCount && L->ranges[r].node >= 0) {
+            const LodNode *N = &L->nodes[L->ranges[r].node], *P = &L->nodes[N->parent];
+            int m = P->shown ? L->ranges[r].mesh2 : N->shown ? L->ranges[r].mesh1 : -1;
+            M = m >= 0 ? &L->meshes[m] : NULL;
+        }
+        if (!M || M->range == r) {
+            if (seen && tris > 0) { c.levelDraws++; c.levelTriangles += tris; }
+        } else if (M->emit == r && M->mesh.indexCount > 0 && InView(&f, M->bounds)) {
+            c.levelDraws++;
+            c.levelTriangles += M->mesh.indexCount / 3;
+        }
+    }
+    long long draws = 0, tris = 0;      // the models and shapes (the same at every level)
+    for (int r = 0; r < d->modelRangeCount; r++) {
+        const DrawRange *R = &d->modelRanges[r];
+        if (!InView(&f, R->bounds)) continue;
+        const R3D_Model *M = &d->modelGroups[R->group].model;
+        for (int k = 0; k < M->meshCount; k++) {
+            draws++;
+            tris += (long long)(M->meshes[k].indexCount ? M->meshes[k].indexCount : M->meshes[k].vertexCount) / 3 * R->count;
+        }
+    }
+    for (int r = 0; p->shapeMeshLoaded && r < d->shapeRangeCount; r++) {
+        const DrawRange *R = &d->shapeRanges[r];
+        if (!InView(&f, R->bounds)) continue;
+        draws++;
+        tris += (long long)p->shapeMesh[d->shapeGroups[R->group].piece].indexCount / 3 * R->count;
+    }
+    c.draws += draws;
+    c.triangles += tris;
+    c.levelDraws += draws;
+    c.levelTriangles += tris;
+    for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].shown = false;
+    p->viewPos = eye;
+    p->lodScale = scale;
+    p->lodOrtho = ortho;
+    return c;
+}
+
 bool MS_GetDrawRange(const MS_Scene *s, int range, MS_DrawRangeInfo *out)
 {
     MS_Private *p = s->priv;
@@ -18969,7 +19533,6 @@ bool MS_GetDrawRange(const MS_Scene *s, int range, MS_DrawRangeInfo *out)
         out->bounds = R->bounds;
         // (a merged range drawn by a transform preview lacks the selected boxes' faces)
         out->triangles = merged ? R->mesh.indexCount / 3 : 12LL * R->count;
-        out->drawDistance = RangeDrawDistance(d, R, true);
         out->castShadow = !d->materials[R->group].noShadow;
         return true;
     }
@@ -18983,7 +19546,6 @@ bool MS_GetDrawRange(const MS_Scene *s, int range, MS_DrawRangeInfo *out)
     out->bounds = R->bounds;
     out->triangles = (long long)F->triangleCount * R->count;
     out->castShadow = G->castShadow;
-    out->drawDistance = RangeDrawDistance(d, R, false);
     return true;
 }
 
@@ -19525,7 +20087,7 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
     if (!(rs.aoVolumeIntensity >= 0.0f)) rs.aoVolumeIntensity = 1.0f;
     rs.shadowRange = rs.shadowRange > 0.0f ? Clamp(rs.shadowRange, 10.0f, 2000.0f) : 0.0f;
     rs.shadowSoftness = rs.shadowSoftness > 0.0f ? rs.shadowSoftness : 0.0f;
-    rs.detailDistance = rs.detailDistance > 0.0f ? Clamp(rs.detailDistance, 0.1f, 100.0f) : 0.0f;  // (NaN: off)
+    rs.lodPixels = rs.lodPixels > 0.0f ? Clamp(rs.lodPixels, 0.1f, 100.0f) : 0.0f;   // (NaN: off)
     if ((int)rs.upscale < (int)R3D_UPSCALE_NEAREST || (int)rs.upscale > (int)R3D_UPSCALE_LANCZOS) rs.upscale = R3D_UPSCALE_BICUBIC;
     MS_RenderSettings old = p->rs;
     p->rs = rs;
@@ -19562,7 +20124,7 @@ void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
 
 // --- Graphics quality (MS_Quality, monolith_scene.h)
 // Presets from the measured trade-off knobs (.claude/skills/benchmarking/measurements.md "Trade-off knobs" and
-// docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the detail distance and the
+// docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the mesh levels and the
 // sun's far shadow map past its range (R3D patch 50), on in every preset); high trades SSAO + SSIL for the baked
 // occlusion volume and bakes the fog's sun visibility; medium also halves the fog march steps
 // with a 4096 shadow map; low has no AO (SSAO turned back on takes 8 samples), bloom or SSR
@@ -19583,10 +20145,11 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         .bloom = true, .bloomIntensityScale = 1.0f,
         .exposure = 1.0f, .brightness = 1.0f, .contrast = 1.0f, .saturation = 1.0f,
         .depthPrepass = true,
-        .detailDistance = 1.0f,     // (on in every preset, ultra too: the developer's choice, 2026-11-08)
+        .lodPixels = 1.0f,          // (ultra too: under a pixel nothing visible is lost)
     };
     switch (level) {
     case MS_QUALITY_LOW:
+        q.lodPixels = 2.0f;
         q.ao = MS_AO_OFF;
         q.ssaoSamples = 8;          // only when SSAO is turned back on: half the taps of full-res SSAO (patch 48)
         q.bloom = false;
@@ -19598,6 +20161,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.fogStepScale = 2.0f;
         break;
     case MS_QUALITY_MEDIUM:
+        q.lodPixels = 1.5f;
         q.ao = MS_AO_BAKED;
         q.aoVolumeVoxel = 0.5f;
         q.aoVolumeIntensity = 0.6f;
@@ -19650,7 +20214,7 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
            EQ(aoVolumeIntensity) && EQ(ssaoSamples) && EQ(ssilSamples) && EQ(ssaoRadius) && EQ(ssaoIntensity) &&
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
-           EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(detailDistance);
+           EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(lodPixels);
 #undef EQ
 }
 
@@ -19693,7 +20257,7 @@ static int QualitySanitize(MS_Quality *q)
         { "brightness", &q->brightness, ultra.brightness },
         { "contrast", &q->contrast, ultra.contrast },
         { "saturation", &q->saturation, ultra.saturation },
-        { "detailDistance", &q->detailDistance, ultra.detailDistance },
+        { "lodPixels", &q->lodPixels, ultra.lodPixels },
     };
     int n = 0;
     for (int i = 0; i < (int)(sizeof(fields) / sizeof(fields[0])); i++) {
@@ -19721,7 +20285,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.fogCacheVoxel = q->fogCacheVoxel;
     rs.fogCacheSub = q->fogCacheSub;
     rs.depthPrepass = q->depthPrepass;
-    rs.detailDistance = q->detailDistance;
+    rs.lodPixels = q->lodPixels;
     if (q->ao == MS_AO_BAKED) {
         // 0.6 matched the mean brightness of full SSAO + SSIL in views 1-3 within 1.3/255
         rs.aoVolumeVoxel = q->aoVolumeVoxel > 0.0f ? q->aoVolumeVoxel : 0.5f;
@@ -20131,6 +20695,24 @@ static unsigned char LightPushUnits(SceneData *d, int i, R3D_Light light, R3D_Sh
 }
 #endif
 
+// The smallest of 1000 x 2^n m (n <= 5) that reaches the farthest corner of the bounds from the eye
+void MS_FitClipPlanes(MS_Scene *s, Camera3D camera)
+{
+    MS_Private *p = s->priv;
+    const SceneData *d = p->d;
+    double far = rlGetCullDistanceFar();
+    // (a far plane the program set itself is left alone)
+    if (!d || (far != RL_CULL_DISTANCE_FAR && far != fitFar)) return;
+    Vector3 e = camera.position;
+    float x = fmaxf(fabsf(e.x - d->bounds.min.x), fabsf(e.x - d->bounds.max.x));
+    float y = fmaxf(fabsf(e.y - d->bounds.min.y), fabsf(e.y - d->bounds.max.y));
+    float z = fmaxf(fabsf(e.z - d->bounds.min.z), fabsf(e.z - d->bounds.max.z));
+    double reach = sqrt((double)x * x + (double)y * y + (double)z * z), fit = RL_CULL_DISTANCE_FAR;
+    for (int n = 0; n < 5 && fit < reach; n++) fit *= 2.0;
+    if (fit != far) rlSetClipPlanes(rlGetCullDistanceNear(), fit);
+    fitFar = fit;
+}
+
 bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 {
     MS_Private *p = s->priv;
@@ -20155,6 +20737,11 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     }
     p->frameStart = now;
     p->viewPos = camera.position;
+    MS_FitClipPlanes(s, camera);    // (for a program that didn't call it before R3D_Begin: the next frame's)
+    p->shadowFrame = false;
+    int rw = 0, rh = 0;
+    R3D_GetResolution(&rw, &rh);
+    LodCamera(p, camera, rh);
     // Movable units (region "Movable units"). With the patched R3D a map a unit stands in is sampled as an
     // overlay: its static depth (static casters only, drawn when stale as before) plus the units, drawn
     // again only when a unit there moved (SunPushUnits, R3D patch 35). Without it the maps a moved unit
@@ -20189,7 +20776,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
                 if (drawn) {
                     TraceLog(LOG_INFO, "monolith_scene: sun shadow tile %d (cascade %d) drawn (%d so far)", tile, k, p->tiles.renders);
                     p->stats.sunTileRenders++;
-                    update = true;
+                    update = p->shadowFrame = true;
                 }
                 Matrix vp = p->tiles.tile[tile].viewProj;
                 R3D_SetPushCascade(k, g.end);
@@ -20197,7 +20784,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             }
             if (p->rs.sunShadowFar && sun.range > 0.0f && SunPushFar(s, sun)) {
                 p->stats.sunTileRenders++;
-                update = true;
+                update = p->shadowFrame = true;
             }
         }
         else {
@@ -20219,6 +20806,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             R3D_PushLightEx(sun, SunShadowMap(p, 0, -1, sun.range), update);
         }
 #endif
+        p->shadowFrame |= update;
         if (update && byUnits) p->stats.movableShadowDraws++;
         else if (update && !cascaded) p->stats.sunTileRenders++;     // (tiles: counted per cascade above)
         if (over) p->stats.movableShadowDraws++;
@@ -20244,6 +20832,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 #ifdef MS_PATCHED_R3D
         if (u) base.cullMask = R3D_LAYER_01;    // (the static casters: the units go into the overlay)
         unsigned char pushed = dir ? 0 : LightPushUnits(d, i, light, base, draw, byUnit, moved);
+        p->shadowFrame |= pushed == 3 || (pushed != 1 && draw);
         if (pushed != 0) {
             d->lightShadowDrawn[i] = true;
             if (pushed == 3) p->stats.movableShadowDraws++;     // (every caster, for a unit)
@@ -20261,6 +20850,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 #endif
         R3D_PushLightEx(light, base, draw);
         d->lightShadowDrawn[i] = true;
+        p->shadowFrame |= draw;
         if (draw && !dir) {
             if (byUnit) p->stats.movableShadowDraws++;
             else p->stats.lightShadowRenders++;
@@ -20269,11 +20859,6 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     if (moved) UnitsMovedClear(d);
     return update;
 }
-
-// --- Draw distance (MS_RenderSettings.detailDistance)
-// A range farther from the camera than its draw distance is still submitted, as a draw that only
-// casts shadows: the sun's tiles and the light shadows are drawn once and must not lose it, and
-// R3D culls it per shadow view as before. So the image changes only where the camera saw it.
 
 #ifdef MONOLITH_EDITOR
 // #region 3D snip clip (editor)
@@ -20574,34 +21159,37 @@ static void UnitsDraw(const MS_Private *p, SceneData *d)
     }
 }
 
-// Is range R beyond its draw distance from the camera of the last MS_PushLights?
-static bool RangeFar(const MS_Private *p, const SceneData *d, const DrawRange *R, bool box)
+// The mesh as a draw that only casts the shadows it casts (R3D patch 30: the camera passes skip
+// SHADOW_CAST_ONLY_*): the full geometry, submitted with the levels in a frame that renders a shadow map
+static R3D_Mesh ShadowOnlyMesh(R3D_Mesh m)
 {
-    if (!(p->rs.detailDistance > 0.0f)) return false;
-    float limit = RangeDrawDistance(d, R, box) * p->rs.detailDistance;
-    if (!isfinite(limit)) return false;
-    Vector3 c = Vector3Clamp(p->viewPos, R->bounds.min, R->bounds.max);    // nearest point of its bounds
-    return Vector3DistanceSqr(p->viewPos, c) > limit * limit;
+    switch (m.shadowCastMode) {
+    case R3D_SHADOW_CAST_ON_AUTO: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_AUTO; break;
+    case R3D_SHADOW_CAST_ON_DOUBLE_SIDED: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_DOUBLE_SIDED; break;
+    case R3D_SHADOW_CAST_ON_FRONT_SIDE: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_FRONT_SIDE; break;
+    case R3D_SHADOW_CAST_ON_BACK_SIDE: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_BACK_SIDE; break;
+    default: break;     // already shadow-only, or no shadow (the caller skips the draw)
+    }
+    return m;
 }
 
 // One draw per cell and material. Instanced ones are clusters: R3D tests a cluster against
 // each view's frustum (the camera, the shadow maps) and skips its draw when outside
-static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const DrawRange *R)
+static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const DrawRange *R, bool shadowOnly)
 {
     R3D_Material mat = d->materials[R->group].material;
     mat.shader = MatDrawShader(d, R->group);
 #ifdef MONOLITH_EDITOR
     if (p->clipOn && p->clip->mat[R->group]) mat.shader = p->clip->mat[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
-    bool far = RangeFar(p, d, R, true);
     bool noShadow = d->materials[R->group].noShadow;
-    if (far && noShadow) return;                    // (a shadow-only draw of a material without shadows)
+    if (shadowOnly && noShadow) return;             // (a shadow-only draw of a material without shadows)
     if (!d->matDefs[R->group].merge) {
         int c = d->matDefs[R->group].faceCube;     // (a face layout's cube, else R3D's)
         R3D_Mesh cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube;
         if (noShadow) cube.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
         R3D_BeginCluster(R->bounds);
-        R3D_DrawMeshInstancedEx(far ? ShadowOnlyMesh(cube) : cube, mat, d->inst[R->group], R->first, R->count);
+        R3D_DrawMeshInstancedEx(shadowOnly ? ShadowOnlyMesh(cube) : cube, mat, d->inst[R->group], R->first, R->count);
         R3D_EndCluster();
     } else if (R->mesh.vertexCount > 0) {
         // A merged range is its mesh drawn as one instance at the origin: it stays in R3D's
@@ -20610,8 +21198,45 @@ static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const D
         R3D_Mesh mesh = R->mesh;
         if (noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
         R3D_BeginCluster(R->bounds);
-        R3D_DrawMeshInstancedEx(far ? ShadowOnlyMesh(mesh) : mesh, mat, d->unit, 0, 1);
+        R3D_DrawMeshInstancedEx(shadowOnly ? ShadowOnlyMesh(mesh) : mesh, mat, d->unit, 0, 1);
         R3D_EndCluster();
+    }
+}
+
+// A level's mesh in place of its ranges, drawn as a merged range is (a 3D snip draws level 0). It casts
+// no shadow in a frame that renders a shadow map: level 0 is submitted to cast then
+static void DrawLodMesh(const SceneData *d, const LodMesh *M, bool shadows)
+{
+    if (M->mesh.vertexCount <= 0) return;
+    R3D_Material mat = d->materials[M->group].material;
+    mat.shader = MatDrawShader(d, M->group);
+    R3D_Mesh mesh = M->mesh;
+    if (shadows || d->materials[M->group].noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
+    R3D_BeginCluster(M->bounds);
+    R3D_DrawMeshInstancedEx(mesh, mat, d->unit, 0, 1);
+    R3D_EndCluster();
+}
+
+// The box draws with the nodes LodSelect chose drawn from their levels, in the ranges' order (each
+// level mesh where its first range was: where boxes overlap exactly, the draw order shows). shadows:
+// the frame renders a shadow map, so the replaced ranges are submitted to cast only
+static void DrawBoxLevels(const MS_Private *p, const SceneData *d, bool shadows)
+{
+    const BoxLevels *L = d->lod;
+    for (int r = 0; r < d->boxRangeCount; r++) {
+        const DrawRange *R = &d->boxRanges[r];
+        int m = -1;
+        if (r < L->rangeCount && L->ranges[r].node >= 0) {
+            const LodNode *N = &L->nodes[L->ranges[r].node], *P = &L->nodes[N->parent];
+            m = P->shown ? L->ranges[r].mesh2 : N->shown ? L->ranges[r].mesh1 : -1;
+        }
+        const LodMesh *M = m >= 0 ? &L->meshes[m] : NULL;
+        if (!M || M->range == r) {
+            DrawBoxRange(p, d, R, false);
+            continue;
+        }
+        if (M->emit == r) DrawLodMesh(d, M, shadows);
+        if (shadows) DrawBoxRange(p, d, R, true);
     }
 }
 
@@ -20619,34 +21244,24 @@ static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const D
 // too, which are drawn once per map load like for the boxes
 static inline void DrawModelRange(const MS_Private *p, const SceneData *d, const DrawRange *R)
 {
+    (void)p;                        // (only a 3D snip's clip reads it)
     const ModelGroup *G = &d->modelGroups[R->group];
     R3D_Model model = G->model;
 #ifdef MONOLITH_EDITOR
     if (p->clipOn) model.materials = p->clip->groupMats[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
-    if (RangeFar(p, d, R, false)) {
-        if (!G->farMeshes) return;              // (no shadow either: nothing to draw)
-        model.meshes = G->farMeshes;
-    }
     R3D_BeginCluster(R->bounds);
     R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
     R3D_EndCluster();
 }
 
 // Shapes: one cluster per cell and (piece, material), drawn and shadowed as the material's boxes
-// (`shadow off`, the draw distance of a box range of that size or the material's `draw_distance`)
+// (`shadow off`)
 static inline void DrawShapeRange(const MS_Private *p, const SceneData *d, const DrawRange *R)
 {
     const ShapeGroup *G = &d->shapeGroups[R->group];
     const MS_Material *M = &d->materials[G->material];
     if (!p->shapeMeshLoaded) return;
-    bool far = false;
-    if (p->rs.detailDistance > 0.0f && M->drawDistance >= 0.0f) {
-        float limit = (M->drawDistance > 0.0f ? M->drawDistance : MS_DETAIL_FACTOR * R->size) * p->rs.detailDistance;
-        Vector3 c = Vector3Clamp(p->viewPos, R->bounds.min, R->bounds.max);
-        far = isfinite(limit) && Vector3DistanceSqr(p->viewPos, c) > limit * limit;
-    }
-    if (far && M->noShadow) return;                 // (a shadow-only draw of a material without shadows)
     R3D_Mesh mesh = p->shapeMesh[G->piece];
     if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
     R3D_Material mat = M->material;
@@ -20655,7 +21270,7 @@ static inline void DrawShapeRange(const MS_Private *p, const SceneData *d, const
     if (p->clipOn && p->clip->mat[G->material]) mat.shader = p->clip->mat[G->material];    // (a 3D snip: MS_SetClipBox)
 #endif
     R3D_BeginCluster(R->bounds);
-    R3D_DrawMeshInstancedEx(far ? ShadowOnlyMesh(mesh) : mesh, mat, G->inst, R->first, R->count);
+    R3D_DrawMeshInstancedEx(mesh, mat, G->inst, R->first, R->count);
     R3D_EndCluster();
 }
 
@@ -20665,7 +21280,7 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
 {
     int n = p->drawHiddenCount;
     for (int r = 0; r < d->boxRangeCount; r++)
-        if (r >= n || !p->drawHidden[r]) DrawBoxRange(p, d, &d->boxRanges[r]);
+        if (r >= n || !p->drawHidden[r]) DrawBoxRange(p, d, &d->boxRanges[r], false);
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);
     UnitsDraw(p, (SceneData *)d);
     for (int r = 0; r < d->modelRangeCount; r++)
@@ -20682,11 +21297,26 @@ void MS_DrawGeometry(MS_Scene *s)
     // (the meshes replaced since the last frame: this frame draws their successors)
     for (int i = 0; i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
     p->retiredCount = 0;
+    bool fogBake = false;
+#ifdef MS_PATCHED_R3D
+    fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
+#ifdef MONOLITH_EDITOR
+    // (the fog cache keeps every object: its bake waits while the draw filter hides some)
+    if (p->filterOn) fogBake = false;
+#endif
+    // Levels built where the box draws were made without them (a live edit, a variation switch, a unit made)
+    bool build = !d->lodTried && p->lodScale > 0.0f;
+#ifdef MONOLITH_EDITOR
+    build = build && !p->pv;
+#endif
+    if (build) LodBuild(d);
+#endif
 #ifdef MONOLITH_EDITOR
     if (p->filterOn) DrawFiltered(p, d);    // the render inspector's draw filter
     else {
 #endif
-    for (int r = 0; r < d->boxRangeCount; r++) DrawBoxRange(p, d, &d->boxRanges[r]);
+    if (LodSelect(p, d->lod)) DrawBoxLevels(p, d, p->shadowFrame || fogBake);
+    else for (int r = 0; r < d->boxRangeCount; r++) DrawBoxRange(p, d, &d->boxRanges[r], false);
 #ifdef MONOLITH_EDITOR
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);      // the boxes of a transform preview
 #endif
@@ -20713,11 +21343,6 @@ void MS_DrawGeometry(MS_Scene *s)
         p->skyLoaded = false;
         p->skyVersion = 0;
     }
-    bool fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
-#ifdef MONOLITH_EDITOR
-    // (the fog cache keeps every object: its bake waits while the draw filter hides some)
-    if (p->filterOn) fogBake = false;
-#endif
     if (fogBake) {
         // Fog sun visibility, baked once per map load into the shadow layer this frame doesn't sample: the
         // other slot of the last cascade (that tile slot is forgotten: it holds the bake map now)
@@ -20744,6 +21369,7 @@ bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
 {
     float aspect = target.id ? (float)target.texture.width / target.texture.height
                              : (float)GetRenderWidth() / GetRenderHeight();
+    MS_FitClipPlanes(s, camera);
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
         bool update = MS_PushLights(s, camera, aspect);
         MS_DrawGeometry(s);
@@ -21474,6 +22100,9 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
     if (ok) ok = UploadSky(d);
     if (ok) ok = BuildModelGroups(d) && BuildShapeGroups(d);
     if (ok && d->units) ok = SetOwnForUnits(d, d->movableEntityList, d->movableEntityCount) && UnitsGpu(d, 0);
+#ifdef MS_PATCHED_R3D
+    if (ok) LodShare(d, b);
+#endif
 
     // Colliders and their BVH: the base's when they are the same (neither has movable units, which move theirs)
     int nb = 0, nn = 0;
@@ -21993,7 +22622,7 @@ static void VarPrebuild(MS_Scene *s)
 // --- Shader warm-up (MS_VARIATIONS_PREBUILD): R3D compiles a shader variant when it first draws with it.
 // Each prebuilt set whose draws need a variant no set before it needed (a surface shader in a draw kind,
 // blend or shadow pass, a light type, an environment effect: VarVariantKeys) draws one frame at the load,
-// into a 1 x 1 target, from above the map with every draw distance off, so a switch to it never compiles.
+// into a 1 x 1 target, from above the map with no level of detail, so a switch to it never compiles.
 // The scene's frame state, fog zones, environment and counters are as they were after it.
 
 enum { WK_DRAW = 1, WK_SHADOW, WK_LIGHT, WK_ENV };
@@ -22130,7 +22759,7 @@ static void VarWarmUp(MS_Scene *s)
     SceneData *shown = p->d;
     double t0 = GetTime();
     WarmState keep = WarmKeep(p);
-    float detail = p->rs.detailDistance;
+    float detail = p->rs.lodPixels;
 
     unsigned long long *keys = NULL;
     int n = 0, cap = 0, warmed = 0;
@@ -22150,10 +22779,10 @@ static void VarWarmUp(MS_Scene *s)
         R3D_GetEnvironment()->autoExposure.enabled = false;     // (its history would carry into the first frame)
         if (!target.id) target = LoadRenderTexture(1, 1);
         if (!target.id) break;
-        p->rs.detailDistance = 0.0f;
+        p->rs.lodPixels = 0.0f;
         double tf = GetTime();
         VarWarmFrame(s, target);
-        p->rs.detailDistance = detail;
+        p->rs.lodPixels = detail;
         // (the sun tiles it drew are for its eye above the map: forgotten, so the set's first frame picks its
         // tiles as a load would; the light maps, fog cache and occlusion volume don't depend on the eye)
         SunTilesClear(&p->tiles);
@@ -22180,7 +22809,7 @@ static void VarWarmUp(MS_Scene *s)
 // its first draw, so a lazy material's paint alias would compile its variants (depth pre-pass, shadow depth,
 // forward) in the frame after its first region: a stutter at a game's first mark. So the load draws one frame
 // with every lazy material and own atlas bound, as VarWarmUp draws a set (into a 1 x 1 target, from above the
-// map, every draw distance off), then they wait again; the scene's frame state is as it was after it.
+// map, no level of detail), then they wait again; the scene's frame state is as it was after it.
 static void RtWarmUp(MS_Scene *s)
 {
     MS_Private *p = s->priv;
@@ -22194,15 +22823,15 @@ static void RtWarmUp(MS_Scene *s)
     if (!target.id) return;
     double t0 = GetTime();
     WarmState keep = WarmKeep(p);
-    float detail = p->rs.detailDistance;
+    float detail = p->rs.lodPixels;
     // (not MS_ApplyEnvironment: the surface variants don't depend on it, and applying it here changed the
     // image of the frames after it on a map with fog and SSIL; R3D's environment is the one before the load)
     R3D_GetEnvironment()->autoExposure.enabled = false;     // (its history would carry into the first frame)
     unsigned int fogCache = p->fogCacheVersion;
     RtBindAll(d, true);
-    p->rs.detailDistance = 0.0f;
+    p->rs.lodPixels = 0.0f;
     VarWarmFrame(s, target);
-    p->rs.detailDistance = detail;
+    p->rs.lodPixels = detail;
     RtBindAll(d, false);
     SunTilesClear(&p->tiles);       // (drawn for the warm-up eye: the first frame picks its tiles as a load does)
     p->camCache = (SunShadowCache){ 0 };

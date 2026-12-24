@@ -5,23 +5,23 @@
 //   monolith-tri-report 1
 //   map "<path>"
 //   total boxes <n> box_triangles <t> models <n> model_triangles <t> triangles <t> ranges <n>
-//   detail_distance <x> factor <MS_DETAIL_FACTOR>
-//   viewpoint <i> "<name>" drawn <t> of <t> (<p>%) far_ranges <n>
-//       (the triangles of the draw ranges within their draw distance of its eye; distance only,
-//       no frustum: what the camera could draw from there)
+//   lod_pixels <x> render <w> x <h>
+//   viewpoint <i> "<name>" draws <n> triangles <t> levels_draws <n> levels_triangles <t>
+//       (the camera's frustum-culled box, model and shape draws from it at fovy 70: all at level 0,
+//       and with the mesh levels at lod_pixels; movable units not counted)
 //   group "<name>" boxes <n> models <n> triangles <t> (<p>%)
-//   material "<name>" boxes <n> triangles <t> (<p>%) draw_distance <auto|off|m> ranges <n> distance <min>..<max>
+//   material "<name>" boxes <n> triangles <t> (<p>%) ranges <n>
 //   line <l> boxes <n> models <n> triangles <t> group "<name>" material "<name>"     (the first 60; a line
 //                                       of an imported file: line <path>:<l>)
 //   range <r> <merged|instanced|models> "<material or model file>" objects <n> triangles <t>
-//         distance <m|always> bounds <x0 y0 z0 x1 y1 z1>       (distance: at detail_distance 1)
+//         bounds <x0 y0 z0 x1 y1 z1>
 //   shapes <n> shape_triangles <t>                             (only with shapes, after total; not in
 //   shape <kind> "<material>" shapes <n> triangles <t>          the counts above: their own draws)
 #include "trireport.h"
 #include <math.h>
 
 // One row of a section: a name's counts
-typedef struct { long long tris; int boxes, models, ranges; float dMin, dMax; } Count;
+typedef struct { long long tris; int boxes, models, ranges; } Count;
 
 static const Count *sortRows;
 static int ByTrianglesDesc(const void *a, const void *b)
@@ -43,12 +43,6 @@ static int *SortedRows(const Count *rows, int n)
 
 static float Pct(long long part, long long whole) { return whole > 0 ? 100.0f * (float)part / (float)whole : 0.0f; }
 
-// Distance from p to the nearest point of b
-static float BoxDistance(Vector3 p, BoundingBox b)
-{
-    return Vector3Distance(p, Vector3Clamp(p, b.min, b.max));
-}
-
 // Whether object i of a kind is in the scene (a map with variations: `only` / `except` may leave it out:
 // it draws nothing and the report doesn't count it)
 static bool Present(const MS_Scene *s, const int *entities, int i)
@@ -56,7 +50,7 @@ static bool Present(const MS_Scene *s, const int *entities, int i)
     return !s->entityPresent || s->entityPresent[entities[i]];
 }
 
-bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
+bool WriteTriReport(MS_Scene *s, const char *path)
 {
     int nr = MS_DrawRangeCount(s);
     // Line rows: one per (map-text file, line), file f's lines at rowBase[f] + line (one file: the line)
@@ -86,7 +80,7 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
     if (ok) f = fopen(path, "w");
     ok = ok && f;
 
-    // Per object into its group, material and line; per range its triangles and distance
+    // Per object into its group, material and line; per range its triangles
     long long boxTris = 0, modelTris = 0, rangeTris = 0;
     int boxCount = 0, modelCount = 0, shapeCount = 0, shapesPresent = 0;
     for (int i = 0; i < s->shapeCount; i++) shapesPresent += Present(s, s->shapeEntities, i);
@@ -114,16 +108,11 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
         if (row >= 0) { lines[row].tris += t; lines[row].models++; lineGroup[row] = g; lineMat[row] = -1; }
         modelTris += t;
     }
-    for (int m = 0; m < s->materialCount && mats; m++) { mats[m].dMin = INFINITY; mats[m].dMax = 0.0f; }
     for (int r = 0; ok && r < nr; r++) {
         ranges[r].tris = info[r].triangles;
         rangeTris += info[r].triangles;
         int m = info[r].kind != MS_DRAW_MODELS ? info[r].material : -1;
-        if (m >= 0 && m < s->materialCount) {
-            mats[m].ranges++;
-            mats[m].dMin = fminf(mats[m].dMin, info[r].drawDistance);
-            mats[m].dMax = fmaxf(mats[m].dMax, info[r].drawDistance);
-        }
+        if (m >= 0 && m < s->materialCount) mats[m].ranges++;
     }
     long long total = boxTris + modelTris;
 
@@ -133,7 +122,6 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
                 boxCount, boxTris, modelCount, modelTris, total, nr);
         // (the ranges' sum is the same count: a mismatch means this report is wrong)
         if (rangeTris != total) fprintf(f, "warning: the draw ranges hold %lld triangles\n", rangeTris);
-        fprintf(f, "detail_distance %g factor %g\n", detailDistance, MS_DETAIL_FACTOR);
         // Shapes (their own instanced draws, not in the ranges): one row per (kind, material), kinds in
         // order, then materials (a map without shapes reports as before)
         Count *shapeRows = shapesPresent > 0 ? calloc((size_t)MS_SHAPE_KIND_COUNT * (size_t)s->materialCount, sizeof(Count)) : NULL;
@@ -156,18 +144,16 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
         }
         free(shapeRows);
 
+        int width = 0, height = 0;
+        R3D_GetResolution(&width, &height);
+        fprintf(f, "lod_pixels %g render %d x %d\n", MS_GetRenderSettings(s).lodPixels, width, height);
         for (int v = 0; v < s->viewpointCount; v++) {
             const MS_Viewpoint *V = &s->viewpoints[v];
-            long long drawn = 0;
-            int far = 0;
-            for (int r = 0; r < nr; r++) {
-                float limit = info[r].drawDistance * detailDistance;
-                bool near = !(detailDistance > 0.0f) || !isfinite(limit) || BoxDistance(V->eye, info[r].bounds) <= limit;
-                if (near) drawn += info[r].triangles;
-                else far++;
-            }
-            fprintf(f, "viewpoint %d \"%s\" drawn %lld of %lld (%.1f%%) far_ranges %d\n", v + 1, V->name, drawn, rangeTris,
-                    Pct(drawn, rangeTris), far);
+            Camera3D cam = { .position = V->eye, .target = V->target, .up = { 0, 1, 0 }, .fovy = 70.0f,
+                             .projection = CAMERA_PERSPECTIVE };
+            MS_ViewCost c = MS_ViewDrawCost(s, cam, height > 0 ? (float)width / height : 1.0f, height);
+            fprintf(f, "viewpoint %d \"%s\" draws %lld triangles %lld levels_draws %lld levels_triangles %lld\n", v + 1,
+                    V->name, c.draws, c.triangles, c.levelDraws, c.levelTriangles);
         }
 
         int *order = SortedRows(groups, s->groupCount + 1);
@@ -186,13 +172,8 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
             int m = order[k];
             const Count *C = &mats[m];
             if (C->boxes == 0) continue;
-            float dd = s->materials[m].drawDistance;
-            fprintf(f, "material \"%s\" boxes %d triangles %lld (%.1f%%) draw_distance ", s->materials[m].name, C->boxes,
-                    C->tris, Pct(C->tris, total));
-            if (dd < 0.0f) fprintf(f, "off");
-            else if (dd > 0.0f) fprintf(f, "%g", dd);
-            else fprintf(f, "auto");
-            fprintf(f, " ranges %d distance %.0f..%.0f\n", C->ranges, C->ranges ? C->dMin : 0.0f, C->ranges ? C->dMax : 0.0f);
+            fprintf(f, "material \"%s\" boxes %d triangles %lld (%.1f%%) ranges %d\n", s->materials[m].name, C->boxes,
+                    C->tris, Pct(C->tris, total), C->ranges);
         }
         free(order);
 
@@ -220,10 +201,8 @@ bool WriteTriReport(const MS_Scene *s, const char *path, float detailDistance)
             const MS_DrawRangeInfo *I = &info[order[k]];
             const char *name = I->kind == MS_DRAW_MODELS ? s->modelFiles[I->modelFile].path : s->materials[I->material].name;
             BoundingBox b = I->bounds;
-            fprintf(f, "range %d %s \"%s\" objects %d triangles %lld distance ", order[k], KIND[I->kind], name,
+            fprintf(f, "range %d %s \"%s\" objects %d triangles %lld", order[k], KIND[I->kind], name,
                     I->objectCount, I->triangles);
-            if (isfinite(I->drawDistance)) fprintf(f, "%.0f", I->drawDistance);
-            else fprintf(f, "always");
             fprintf(f, " bounds %.2f %.2f %.2f %.2f %.2f %.2f\n", b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z);
         }
         free(order);
