@@ -11,6 +11,7 @@
 #endif
 
 #include "monolith_scene.h"
+#include "monolith_lod.h"
 #include <r3d/r3d_texture.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -293,13 +294,32 @@ typedef struct {
     unsigned int *triAt;        //   and back: per triangle in file order, its place in tri[]
     int *meshTri;               // per mesh + 1: the first triangle of each mesh in file order (meshCount + 1)
     int meshCount;
+    // Levels of the meshes (region "Levels of the model files"); lodPending: not built yet
+    bool lodPending;
+    struct MeshLod *lod;        // per mesh, NULL = no mesh of the file has a level
+    R3D_Mesh *lodScratch;       // meshCount of the model: what one draw call takes
 } ModelPick;
+
+// The levels of one mesh: index ranges after its own in R3D's element buffer, the same vertices
+#define MODEL_LEVELS 4
+typedef struct MeshLod {
+    int levels, at[MODEL_LEVELS], count[MODEL_LEVELS];  // at: indices from the mesh's first
+    float error[MODEL_LEVELS];                          // model units, growing
+} MeshLod;
 
 // One draw: instances [first, first + count) of a buffer (group = the material for boxes, the
 // ModelGroup for models), bounds = the union of their boxes. Clustered and instanced, except a
 // merged box range (MatDef.merge): its draw is `mesh`, the visible faces of its boxes (empty: none).
 // shared: a merged box range's mesh is another set's (region "Variations: sets": never freed here)
-typedef struct { int group, first, count; BoundingBox bounds; R3D_Mesh mesh; bool shared; } DrawRange;
+// scale, lodDist: model ranges: the largest instance scale; the distance their levels are chosen at
+// (with hysteresis)
+typedef struct {
+    int group, first, count;
+    BoundingBox bounds;
+    R3D_Mesh mesh;
+    bool shared;
+    float scale, lodDist;
+} DrawRange;
 
 // Levels of the merged box meshes (region "Levels of the merged box meshes"). Level 0 is the box
 // ranges; a level 1 node is 4 x 4 of their 32 m cells (128 m), a level 2 node 4 x 4 level 1 nodes
@@ -363,6 +383,7 @@ typedef struct {
     bool painted;               // inst carries the paint keys (R3D_INSTANCE_CUSTOM)
     bool instShared;            // inst is another set's (region "Variations: sets": never freed here)
     int count;
+    bool moves;                 // a slot's surface shader reads or writes POSITION: full meshes only
 } ModelGroup;
 
 // A pivot as the map writes it (`pivot …` on an object line or a `group` statement; monolith's
@@ -11571,6 +11592,8 @@ static void FreeModelPick(ModelPick *mp)
     free(mp->triSrc);
     free(mp->triAt);
     free(mp->meshTri);
+    free(mp->lod);
+    free(mp->lodScratch);
     memset(mp, 0, sizeof(*mp));
 }
 
@@ -11613,8 +11636,7 @@ static void BuildModelPickUv(const R3D_Model *m, ModelPick *mp)
 
 // Copies the triangles of a loaded model (R3D_IMPORT_RETAIN_MESH_DATA) into a ModelPick
 // with a BVH (and with `surface` what MS_RaycastSurface needs: BuildModelPickUv), then frees R3D's
-// CPU mesh data unless `keepData` (paint rebuilds the meshes from it)
-static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool keepData, bool surface)
+static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool surface)
 {
     R3D_Model *m = &F->model;
     int verts = 0, tris = 0;
@@ -11644,13 +11666,150 @@ static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool keepData, bool s
         BvhBuild(mp, 0, 0, tris, 0);
         for (int k = 0; mp->triSrc && k < tris; k++) mp->triAt[mp->triSrc[k]] = (unsigned int)k;
     } else if (tris > 0) FreeModelPick(mp);
-    if (m->meshData && !keepData) {
-        for (int i = 0; i < m->meshCount; i++) {
-            R3D_UnloadMeshData(m->meshData[i]);
-            memset(&m->meshData[i], 0, sizeof(m->meshData[i]));
+}
+
+// #region Levels of the model files
+
+#define MODEL_LOD_THREADS 8         // at most (with the calling thread)
+
+typedef struct { int file, mesh, levels; float ms; ML_Level level[MODEL_LEVELS]; } LodJob;
+typedef struct { const SceneData *d; LodJob *jobs; int count; atomic_int next; } LodJobs;
+
+// The levels of one mesh, from its CPU data (on any thread)
+static void ModelLodJob(const SceneData *d, LodJob *J)
+{
+    double start = GetTime();
+    const R3D_MeshData *md = &d->modelFiles[J->file].model.meshData[J->mesh];
+    Vector3 *normals = malloc(sizeof(Vector3) * (size_t)md->vertexCount);
+    Vector2 *uvs = malloc(sizeof(Vector2) * (size_t)md->vertexCount);
+    if (normals && uvs) {
+        for (int v = 0; v < md->vertexCount; v++) {
+            normals[v] = R3D_UnpackNormal(md->vertices[v].normal);
+            uvs[v] = R3D_UnpackTexCoord(md->vertices[v].texcoord);
+        }
+        ML_Mesh mesh = { .positions = &md->vertices[0].position.x, .positionStride = sizeof(R3D_Vertex),
+                         .normals = &normals->x, .normalStride = sizeof(Vector3), .uvs = &uvs->x,
+                         .uvStride = sizeof(Vector2), .vertexCount = md->vertexCount, .indices = md->indices,
+                         .indexCount = md->indexCount };
+        J->levels = ML_BuildLevels(&mesh, NULL, J->level, MODEL_LEVELS);
+    }
+    free(normals);
+    free(uvs);
+    J->ms = (float)((GetTime() - start) * 1000.0);
+}
+
+static void *ModelLodThread(void *arg)
+{
+    LodJobs *L = arg;
+    for (int j; (j = atomic_fetch_add(&L->next, 1)) < L->count;) ModelLodJob(L->d, &L->jobs[j]);
+    return NULL;
+}
+
+// Job J's levels appended to the mesh's indices on the GPU (the vertices stay shared); the mesh
+// draws its own count as before. Nothing changes when out of memory
+static void ModelLodUpload(SceneData *d, LodJob *J)
+{
+    R3D_Model *m = &d->modelFiles[J->file].model;
+    ModelPick *mp = &d->modelPick[J->file];
+    const R3D_MeshData *md = &m->meshData[J->mesh];
+    R3D_Mesh *mesh = &m->meshes[J->mesh];
+    if (!mp->lod) {
+        mp->lod = calloc((size_t)m->meshCount, sizeof(MeshLod));
+        mp->lodScratch = malloc(sizeof(R3D_Mesh) * (size_t)m->meshCount);
+        if (!mp->lod || !mp->lodScratch) {
+            free(mp->lod);
+            free(mp->lodScratch);
+            mp->lod = NULL;
+            mp->lodScratch = NULL;
+            return;
         }
     }
+    int total = md->indexCount;
+    for (int k = 0; k < J->levels; k++) total += J->level[k].indexCount;
+    uint32_t *all = malloc(sizeof(uint32_t) * (size_t)total);
+    if (!all) return;
+    memcpy(all, md->indices, sizeof(uint32_t) * (size_t)md->indexCount);
+    MeshLod L = { .levels = J->levels };
+    for (int k = 0, at = md->indexCount; k < J->levels; k++) {
+        L.at[k] = at;
+        L.count[k] = J->level[k].indexCount;
+        L.error[k] = J->level[k].error;
+        if (L.count[k] > 0) memcpy(all + at, J->level[k].indices, sizeof(uint32_t) * (size_t)L.count[k]);
+        at += L.count[k];
+    }
+    R3D_MeshData data = *md;
+    data.indices = all;
+    data.indexCount = total;
+    if (R3D_UpdateMesh(mesh, data, &mesh->aabb)) {
+        mesh->indexCount = md->indexCount;
+        mp->lod[J->mesh] = L;
+    }
+    free(all);
 }
+
+// Builds the levels of every file loaded since the last call (static triangle meshes; workers build,
+// this thread uploads), then drops the CPU mesh data paint doesn't keep
+static void ModelLevelsBuild(SceneData *d)
+{
+    LodJob *jobs = NULL;
+    int count = 0, cap = 0;
+    for (int f = 0; f < d->modelFileCount; f++) {
+        const R3D_Model *m = &d->modelFiles[f].model;
+        if (!d->modelPick[f].lodPending || !m->meshData || m->skeleton.boneCount > 0) continue;
+        for (int k = 0; k < m->meshCount; k++) {
+            const R3D_MeshData *md = &m->meshData[k];
+            if (m->meshes[k].primitiveType != R3D_PRIMITIVE_TRIANGLES || !md->vertices || !md->indices ||
+                md->indexCount < 3 || md->indexCount != m->meshes[k].indexCount) continue;
+            LodJob *J = MS_PUSH(jobs, count, cap);
+            if (!J) break;              // (out of memory: the rest stays without levels)
+            *J = (LodJob){ .file = f, .mesh = k };
+        }
+    }
+    if (count > 0) {
+        LodJobs L = { .d = d, .jobs = jobs, .count = count };
+        atomic_init(&L.next, 0);
+        pthread_t thread[MODEL_LOD_THREADS - 1];
+        int threads = 0;
+        while (threads < MODEL_LOD_THREADS - 1 && threads + 1 < count &&
+               pthread_create(&thread[threads], NULL, ModelLodThread, &L) == 0) threads++;
+        ModelLodThread(&L);
+        for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
+    }
+    for (int j = 0, f = 0; f < d->modelFileCount; f++) {
+        R3D_Model *m = &d->modelFiles[f].model;
+        if (!d->modelPick[f].lodPending) continue;
+        long long tris[MODEL_LEVELS] = { 0 }, full = d->modelFiles[f].triangleCount;
+        int levels = 0;
+        float ms = 0.0f;
+        for (; j < count && jobs[j].file == f; j++) {
+            LodJob *J = &jobs[j];
+            ms += J->ms;
+            if (J->levels <= 0) continue;
+            ModelLodUpload(d, J);
+            if (J->levels > levels) levels = J->levels;
+        }
+        for (int k = 0; d->modelPick[f].lod && k < levels; k++)
+            for (int i = 0; i < m->meshCount; i++) {
+                const MeshLod *L = &d->modelPick[f].lod[i];
+                tris[k] += (L->levels == 0 ? m->meshes[i].indexCount
+                            : L->count[k < L->levels ? k : L->levels - 1]) / 3;
+            }
+        if (d->modelPick[f].lod)
+            TraceLog(LOG_INFO, "monolith_scene: model %s: %d levels, %lld triangles, level 1 %lld, coarsest %lld, built in %.0f ms",
+                     d->modelFiles[f].path, levels, full, tris[0], levels > 0 ? tris[levels - 1] : full, ms);
+        d->modelPick[f].lodPending = false;
+        if (m->meshData && !(d->filePaint && d->filePaint[f].keepData))
+            for (int i = 0; i < m->meshCount; i++) {
+                R3D_UnloadMeshData(m->meshData[i]);
+                memset(&m->meshData[i], 0, sizeof(m->meshData[i]));
+            }
+    }
+    for (int j = 0; j < count; j++)
+        if (jobs[j].levels > 0) ML_FreeLevels(jobs[j].level, jobs[j].levels);
+    free(jobs);
+}
+
+// #endregion
 
 // A model file R3D / assimp cannot read: "map:line: message"
 #ifdef MONOLITH_EDITOR
@@ -11661,6 +11820,7 @@ static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool keepData, bool s
 #endif
 
 static void PaintLoadUnwrap(SceneData *d, int file);
+static bool MaterialReadsPosition(SceneData *d, int material);
 
 // Loads model file i of `d` (GPU). On failure: "map:line: message"
 static bool LoadModelFile(SceneData *d, int i)
@@ -11680,7 +11840,8 @@ static bool LoadModelFile(SceneData *d, int i)
 #else
     bool surface = d->rtPaint;          // (surface picking on models: only with runtime paint)
 #endif
-    BuildModelPick(F, &d->modelPick[i], d->filePaint && d->filePaint[i].keepData, surface);
+    BuildModelPick(F, &d->modelPick[i], surface);
+    d->modelPick[i].lodPending = true;
     if (d->filePaint) PaintLoadUnwrap(d, i);
     TraceLog(LOG_INFO, "monolith_scene: model %s: %d meshes, %d triangles, %d materials, size %.3f x %.3f x %.3f",
              F->path, F->model.meshCount, F->triangleCount, F->model.materialCount, F->bounds.max.x - F->bounds.min.x,
@@ -11693,6 +11854,7 @@ static bool LoadModelFiles(SceneData *d)
 {
     for (int i = 0; i < d->modelFileCount; i++)
         if (!LoadModelFile(d, i)) return false;
+    ModelLevelsBuild(d);
     return true;
 }
 
@@ -11917,6 +12079,8 @@ static void FreeModelGroups(SceneData *d)
     d->modelSlotOf = d->modelRangeOf = NULL;
 }
 
+static float MaxAbsComponent(Vector3 v) { return fmaxf(fabsf(v.x), fmaxf(fabsf(v.y), fabsf(v.z))); }
+
 // The material of slot s for instance M: material.N, then the instance's override, else -1
 static int SlotMaterial(const SceneData *d, const MS_ModelInstance *M, int s)
 {
@@ -12072,6 +12236,8 @@ static bool BuildModelGroups(SceneData *d)
         // from its paint meshes (slot and paint UV in the bone channels)
         const FilePaint *FP = d->filePaint ? &d->filePaint[G->file] : NULL;
         if (FP && FP->meshes) G->model.meshes = FP->meshes;
+        for (int s = 0; s < F->model.materialCount; s++)
+            G->moves = G->moves || (G->slotMat[s] >= 0 && MaterialReadsPosition(d, G->slotMat[s]));
         bool painted = false;
         for (int s = 0; s < F->model.materialCount; s++) {
             const R3D_Material *own = &F->model.materials[s];
@@ -12136,6 +12302,11 @@ static bool BuildModelGroups(SceneData *d)
         }
         int rangesBefore = d->modelRangeCount;
         if (ok && !AddRanges(&d->modelRanges, &d->modelRangeCount, &d->modelRangeCap, g, items + at, count)) ok = false;
+        for (int r = rangesBefore; r < d->modelRangeCount; r++) {
+            DrawRange *R = &d->modelRanges[r];
+            for (int k = R->first; k < R->first + R->count; k++)
+                R->scale = fmaxf(R->scale, MaxAbsComponent(d->models[items[at + k].index].scale));
+        }
         if (ok) ModelIndexFill(d, items + at, rangesBefore);
     }
     free(items);
@@ -13379,6 +13550,47 @@ static bool LodSelect(const MS_Private *p, BoxLevels *L)
     return true;
 }
 
+// Whether model ranges draw levels now, and the distance theirs are chosen at from the eye
+static bool ModelLevelsOn(const MS_Private *p)
+{
+#ifdef MONOLITH_EDITOR
+    if (p->filterOn || p->clipOn || p->pv) return false;
+#endif
+    return p->lodScale > 0.0f;
+}
+
+static float ModelLevelDistance(const MS_Private *p, const DrawRange *R)
+{
+    return p->lodOrtho ? 1.0f : Vector3Distance(p->viewPos, Vector3Clamp(p->viewPos, R->bounds.min, R->bounds.max));
+}
+
+// The meshes range R draws seen from distance `dist`, into the file's scratch array: each mesh's
+// coarsest level whose error stays under lodPixels for the range's largest instance. NULL: all full
+// (also a painted group and paint meshes, which have vertices of their own)
+static R3D_Mesh *ModelLevelMeshes(const MS_Private *p, const SceneData *d, const DrawRange *R, float dist)
+{
+    const ModelGroup *G = &d->modelGroups[R->group];
+    const ModelPick *mp = &d->modelPick[G->file];
+    if (!mp->lod || G->moves || G->painted) return NULL;
+    const R3D_Mesh *file = d->modelFiles[G->file].model.meshes;
+    bool any = false;
+    for (int i = 0; i < G->model.meshCount; i++) {
+        R3D_Mesh *m = &mp->lodScratch[i];
+        const MeshLod *L = &mp->lod[i];
+        *m = G->model.meshes[i];
+        if (m->vertexOffset != file[i].vertexOffset) continue;
+        for (int k = L->levels - 1; k >= 0; k--) {
+            if (L->error[k] * R->scale * p->lodScale > dist) continue;
+            m->indexOffset += L->at[k];
+            m->indexCount = L->count[k];
+            if (L->count[k] == 0) m->layerMask = 0;      // (nothing left of it at this level)
+            any = true;
+            break;
+        }
+    }
+    return any ? mp->lodScratch : NULL;
+}
+
 // #endregion
 
 // Whole-identifier search for `word` in s[0..end)
@@ -13488,6 +13700,17 @@ static ShaderFile *GetShaderFile(SceneData *d, const MS_Material *M, const MatDe
         return NULL;
     }
     return f;
+}
+
+// The material's surface shader reads or writes the model-space POSITION in vertex() (ScanShader):
+// it may move vertices, so a model drawn with it keeps its full meshes
+static bool MaterialReadsPosition(SceneData *d, int material)
+{
+    const MS_Material *M = &d->materials[material];
+    const MatDef *D = &d->matDefs[material];
+    if (!M->shader) return false;
+    const ShaderFile *f = ShaderFileOf(d, M->shader, D->shaderFile, D->shaderLine);
+    return !f || f->needsCube;
 }
 
 // The paint version of a shader file (docs/painting.md 4.3), compiled the first time a painted
@@ -17189,6 +17412,7 @@ static void ModelInstanceWrite(SceneData *d, int i)
     if (scl) scl[k] = M->scale;
     R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
     R->bounds = BoundsUnion(R->bounds, M->bounds);
+    R->scale = fmaxf(R->scale, MaxAbsComponent(M->scale));
 }
 
 // Shape i's pieces written into the buffers that draw them (as ModelInstanceWrite; a piece it didn't
@@ -18753,6 +18977,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
                 if (d->filePaint) PaintLiveUnwrap(p, d, i, old, B.fileFrom[i]);
             } else ok = LoadModelFile(d, i);
         }
+        if (ok) ModelLevelsBuild(d);
         st.modelsMs = (GetTime() - tm) * 1000.0;
     }
     if (ok) ok = ResolveModels(d);
@@ -19489,26 +19714,32 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
             c.levelTriangles += M->mesh.indexCount / 3;
         }
     }
-    long long draws = 0, tris = 0;      // the models and shapes (the same at every level)
+    long long draws = 0, tris = 0, levelTris = 0;       // the models and shapes (the same draws at every level)
     for (int r = 0; r < d->modelRangeCount; r++) {
         const DrawRange *R = &d->modelRanges[r];
         if (!InView(&f, R->bounds)) continue;
         const R3D_Model *M = &d->modelGroups[R->group].model;
+        const R3D_Mesh *levels = ModelLevelsOn(p) ? ModelLevelMeshes(p, d, R, ModelLevelDistance(p, R)) : NULL;
         for (int k = 0; k < M->meshCount; k++) {
             draws++;
-            tris += (long long)(M->meshes[k].indexCount ? M->meshes[k].indexCount : M->meshes[k].vertexCount) / 3 * R->count;
+            const R3D_Mesh *full = &M->meshes[k];
+            long long n = (long long)(full->indexCount ? full->indexCount : full->vertexCount) / 3 * R->count;
+            tris += n;
+            levelTris += levels ? (long long)levels[k].indexCount / 3 * R->count : n;
         }
     }
     for (int r = 0; p->shapeMeshLoaded && r < d->shapeRangeCount; r++) {
         const DrawRange *R = &d->shapeRanges[r];
         if (!InView(&f, R->bounds)) continue;
         draws++;
-        tris += (long long)p->shapeMesh[d->shapeGroups[R->group].piece].indexCount / 3 * R->count;
+        long long n = (long long)p->shapeMesh[d->shapeGroups[R->group].piece].indexCount / 3 * R->count;
+        tris += n;
+        levelTris += n;
     }
     c.draws += draws;
     c.triangles += tris;
     c.levelDraws += draws;
-    c.levelTriangles += tris;
+    c.levelTriangles += levelTris;
     for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].shown = false;
     p->viewPos = eye;
     p->lodScale = scale;
@@ -21241,17 +21472,32 @@ static void DrawBoxLevels(const MS_Private *p, const SceneData *d, bool shadows)
 }
 
 // Models: the same per (file, materials, shadow) group; they go into the sun's shadow tiles
-// too, which are drawn once per map load like for the boxes
-static inline void DrawModelRange(const MS_Private *p, const SceneData *d, const DrawRange *R)
+// too, which are drawn once per map load like for the boxes. shadows: the frame renders a shadow
+// map, so a range drawn from levels casts with its full meshes, submitted to cast only
+static void DrawModelRange(const MS_Private *p, const SceneData *d, DrawRange *R, bool shadows)
 {
-    (void)p;                        // (only a 3D snip's clip reads it)
     const ModelGroup *G = &d->modelGroups[R->group];
     R3D_Model model = G->model;
 #ifdef MONOLITH_EDITOR
     if (p->clipOn) model.materials = p->clip->groupMats[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
+    R3D_Mesh *levels = NULL;
+    if (ModelLevelsOn(p)) {
+        // (a level comes at its distance and goes back to the finer one at 0.9 of it)
+        float dist = ModelLevelDistance(p, R);
+        R->lodDist = Clamp(R->lodDist, dist, dist / LOD_HYSTERESIS);
+        levels = ModelLevelMeshes(p, d, R, R->lodDist);
+    }
     R3D_BeginCluster(R->bounds);
+    if (levels) {
+        for (int i = 0; shadows && i < model.meshCount; i++) levels[i].shadowCastMode = R3D_SHADOW_CAST_DISABLED;
+        model.meshes = levels;
+    }
     R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
+    if (levels && shadows && G->castShadow) {       // (the draw above copied the meshes)
+        for (int i = 0; i < model.meshCount; i++) levels[i] = ShadowOnlyMesh(G->model.meshes[i]);
+        R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
+    }
     R3D_EndCluster();
 }
 
@@ -21284,7 +21530,7 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);
     UnitsDraw(p, (SceneData *)d);
     for (int r = 0; r < d->modelRangeCount; r++)
-        if (d->boxRangeCount + r >= n || !p->drawHidden[d->boxRangeCount + r]) DrawModelRange(p, d, &d->modelRanges[r]);
+        if (d->boxRangeCount + r >= n || !p->drawHidden[d->boxRangeCount + r]) DrawModelRange(p, d, &d->modelRanges[r], false);
     for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);    // (not in the inspector)
 }
 #endif
@@ -21321,7 +21567,11 @@ void MS_DrawGeometry(MS_Scene *s)
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);      // the boxes of a transform preview
 #endif
     UnitsDraw(p, d);                // the movable units' objects
-    for (int r = 0; r < d->modelRangeCount; r++) DrawModelRange(p, d, &d->modelRanges[r]);
+    bool modelShadows = p->shadowFrame;
+#ifdef MS_PATCHED_R3D
+    modelShadows = modelShadows || fogBake;
+#endif
+    for (int r = 0; r < d->modelRangeCount; r++) DrawModelRange(p, d, &d->modelRanges[r], modelShadows);
     for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);
 #ifdef MONOLITH_EDITOR
     }
