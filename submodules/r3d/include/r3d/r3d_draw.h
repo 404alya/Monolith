@@ -374,6 +374,26 @@ R3DAPI void R3D_DrawMeshInstanced(R3D_Mesh mesh, R3D_Material material, R3D_Inst
 R3DAPI void R3D_DrawMeshInstancedEx(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count);
 
 /**
+ * @brief As R3D_DrawMeshInstancedEx, but the camera draws only parts of the mesh (local patch 59).
+ *
+ * For a caller that knows which triangles can't be seen, e.g. those facing away. The geometry pass draws
+ * the runs, in their order; every other pass (shadow maps, probes, unlit and blended draws) the whole mesh.
+ * `runs` is copied. No runs: the whole mesh everywhere.
+ */
+R3DAPI void R3D_DrawMeshRuns(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count,
+                             const R3D_IndexRun* runs, int runCount);
+
+/**
+ * @brief Leaves draws the camera can't see for later (local patch 59).
+ *
+ * `draw(user)` is called at the start of R3D_End, and only when this frame renders something the camera's
+ * frustum doesn't bound: a shadow map, a probe or the fog's sun volume. It then queues the draws the
+ * caller left out (R3D_Draw*, clusters), at that frame's camera: those outside R3D_GetFrustum() and those
+ * that only cast shadows. Lights and probes may be pushed before or after this call.
+ */
+R3DAPI void R3D_PushLateDraws(void (*draw)(void* user), void* user);
+
+/**
  * @brief Queues an instanced mesh draw command with an instance range and an additional transform.
  *
  * Draws 'count' instances starting at 'offset' in the instance buffer.

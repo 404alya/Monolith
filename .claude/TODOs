@@ -41,3 +41,7 @@
 10807522929558278216 - bug: --reload-test shot changes when the machine is loaded hysteria --view 1 --reload-test: 36716 px differ in 1 of 2 parallel runs at 3ae2a5b; alone always equal
 9751637041892785119 - bug: liminal_voxel shots differ between runs of one build views 2, 12, 15, 40, 43 differ by up to ~50 px between two --shot runs (2026-12-21)
 14026818955668129015 - bug: shader TIME is wall clock: animated maps vary per shot R3D sets TIME = GetTime() (r3d_draw.c:1235); water.glsl, tvglitch.glsl views differ run to run. A fixed shot clock?
+12994847954833635682 - bug: live edit on a map with variations can go dark ~850k px wrong vs fresh load, also at 2080f14 without surface shader. ~/tmp-work/live-edit-variations-bug: ed/mix3.edits
+1649893092654204983 - bug: liminal_voxel: a walk logs GL_INVALID_VALUE, exit 1 --eye 40 1.62 66 --look 180 0 --shot-walk 40 1.62 126 0 60: negative width/height, 8 errors; older builds too
+12146593845104547605 - bug: shot after a renderer restart differs per run liminal_voxel --settings-change shadow size: ~115000 px (max ~30) between two runs of one build; older builds too
+14085706220191328619 - idea: warm up the dissolve shader variant at load R3D geometryFade compiles when first drawn: a possible hitch, not measured. r3d_shader.c load_scene_geometry

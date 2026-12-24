@@ -63,6 +63,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [profile.md](profile.md) | `tools/profile.c`: CPU profile of a monolith run |
 | [bench-export-ab.md](bench-export-ab.md) | `tools/bench-export-ab.c`: A/B benchmark of two exports |
 | [shotcheck.md](shotcheck.md) | `src/shotcheck.c`: hidden runs take turns on the GPU; what fails a `--shot` |
+| [shotwalk.md](shotwalk.md) | `src/shotwalk.c`: `--shot-walk`, how much the mesh levels show while walking |
 | [web-shot.md](web-shot.md) | `tools/web-shot.c`: pictures of a web export from a headless browser |
 | [weakpc.md](weakpc.md) | `tools/weakpc.c`: a bench or shot run under CPU, memory, GPU and VRAM limits |
 | [old-monolith.md](old-monolith.md) | `tools/old-monolith.c`: build an older monolith |

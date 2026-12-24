@@ -65,7 +65,7 @@ HH:MM:SS.mmm question <id> | answered <id>
 HH:MM:SS.mmm resume <id> [code]                            (approved, now alone)
 HH:MM:SS.mmm end <id>
 HH:MM:SS.mmm organize <id>: organize: <new-id> <package> | organize: not needed (<why>)   (after every end)
-HH:MM:SS.mmm Organizing <package>: <n> file(s) over <limit> lines (CTRL+K to cancel).   (when it made one)
+HH:MM:SS.mmm Organizing <package>: <n> file(s) over <limit> lines (CTRL+K to cancel).   (when it made one; a main file raised by main-cap: its limit; files with different limits: "over their line limits")
 HH:MM:SS.mmm part <id> landed
 HH:MM:SS.mmm landing <id>: exit <n>                         (not landed: 1, 3 or 4)
 HH:MM:SS.mmm merge <id> start

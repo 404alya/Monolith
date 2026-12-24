@@ -18,6 +18,7 @@ Nothing is authored in the map: levels are built at load from what the map and i
 Shared rules:
 - A level is usable from `error x scale x render height / (2 tan(fovy/2) x lodPixels)` metres; the way back to the finer one is at 0.9 of that (no flicker at the edge).
 - Shadow maps are drawn once and kept, so they are always cast by the full geometry: a frame that renders one submits the full meshes as shadow-only draws beside the levels.
+- A level switches at once. Dissolving what it leaves out was tried and changed nothing measurable (`measurements.md`); check pops with `--shot-walk` (`docs/code/shotwalk.md`), which compares every step with `lod_pixels` 0.
 - Model levels are only index ranges: the mesh's vertices are shared, so their cost is indices (under 100 % of the mesh's own) and load time (worker threads).
 - Full meshes stay for: skinned models, painted groups, a surface shader that reads `POSITION` or `INSTANCE_*` in `vertex()`, movable units, and the editor's draw filter, 3D snip clip and transform preview. Picking, collision and dumps always use the full geometry.
 

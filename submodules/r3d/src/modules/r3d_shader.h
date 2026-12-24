@@ -978,6 +978,7 @@ typedef struct {
   r3d_shader_uniform_float_t uMetalness;
   r3d_shader_uniform_float_t uSpecular;
   r3d_shader_uniform_int_t uDepthOnly;
+  r3d_shader_uniform_vec2_t uFade;
 } r3d_shader_scene_geometry_t;
 
 typedef struct {
@@ -1014,6 +1015,7 @@ typedef struct {
   r3d_shader_uniform_float_t uMetalness;
   r3d_shader_uniform_float_t uSpecular;
   r3d_shader_uniform_vec3_t uViewPosition;
+  r3d_shader_uniform_vec2_t uFade;
 } r3d_shader_scene_forward_t;
 
 typedef struct {
@@ -1030,6 +1032,8 @@ typedef struct {
   r3d_shader_uniform_sampler_t uAlbedoMap;
   r3d_shader_uniform_float_t uAlphaCutoff;
   r3d_shader_uniform_float_t uCutoffSign;
+  r3d_shader_uniform_vec2_t uFade;
+  r3d_shader_uniform_vec3_t uViewPosition;
 } r3d_shader_scene_unlit_t;
 
 typedef struct {
@@ -1380,6 +1384,7 @@ typedef struct {
     struct {
       r3d_shader_scene_geometry_t geometry;
       r3d_shader_scene_geometry_t geometryPrepass;
+      r3d_shader_scene_geometry_t geometryFade;     //< Dissolving over a distance band (local patch 58)
       r3d_shader_scene_forward_t forward;
       r3d_shader_scene_unlit_t unlit;
       r3d_shader_scene_depth_t depth;
@@ -1479,6 +1484,7 @@ extern struct r3d_mod_shader {
   struct {
     r3d_shader_scene_geometry_t geometry;
     r3d_shader_scene_geometry_t geometryPrepass;
+    r3d_shader_scene_geometry_t geometryFade;       //< Dissolving over a distance band (local patch 58)
     r3d_shader_scene_forward_t forward;
     r3d_shader_scene_unlit_t unlit;
     r3d_shader_scene_background_t background;
@@ -1580,6 +1586,7 @@ bool r3d_shader_load_prepare_cubemap_procedural_sky(
 bool r3d_shader_load_prepare_cubemap_custom_sky(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_geometry(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_geometry_prepass(r3d_shader_custom_t *custom);
+bool r3d_shader_load_scene_geometry_fade(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_forward(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_background(r3d_shader_custom_t *custom);
@@ -1658,6 +1665,7 @@ static const struct r3d_shader_loader {
   struct {
     r3d_shader_loader_func geometry;
     r3d_shader_loader_func geometryPrepass;
+    r3d_shader_loader_func geometryFade;
     r3d_shader_loader_func forward;
     r3d_shader_loader_func unlit;
     r3d_shader_loader_func background;
@@ -1759,6 +1767,7 @@ static const struct r3d_shader_loader {
         {
             .geometry = r3d_shader_load_scene_geometry,
             .geometryPrepass = r3d_shader_load_scene_geometry_prepass,
+            .geometryFade = r3d_shader_load_scene_geometry_fade,
             .forward = r3d_shader_load_scene_forward,
             .unlit = r3d_shader_load_scene_unlit,
             .background = r3d_shader_load_scene_background,

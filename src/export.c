@@ -783,14 +783,14 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "```c\n"
         "#include \"monolith_scene.h\"\n\n"
         "InitWindow(1280, 720, \"game\");\n"
-        "// The sun's shadow map size is an R3D init hint: read the package once without the GPU first\n"
-        "MS_Scene *peek = MS_Load(\"%s\", &(MS_LoadOptions){ .noGpu = true });\n"
-        "if (peek) { MS_SetInitHints(peek); MS_Unload(peek); }\n"
+        "// The sun's shadow map size is an R3D init hint: read the package first, upload it after R3D_Init\n"
+        "MS_Scene *scene = MS_Load(\"%s\", &(MS_LoadOptions){ .noGpu = true });\n"
+        "if (!scene) { puts(MS_LastError()); return 1; }\n"
+        "MS_SetInitHints(scene);\n"
         "R3D_Init(GetScreenWidth(), GetScreenHeight());\n"
         "R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);   // what monolith uses\n"
         "MS_InitRenderer();          // GL state the scene needs (depth clamp), see \"Sun shadow\" below\n\n"
-        "MS_Scene *scene = MS_Load(\"%s\", NULL);\n"
-        "if (!scene) { puts(MS_LastError()); return 1; }\n"
+        "if (!MS_Upload(scene, NULL)) { puts(MS_LastError()); return 1; }   // (or MS_Load without noGpu, in one step)\n"
         "MS_ApplyEnvironment(scene);         // sky, ambient light, fog, SSAO/SSIL, bloom, tonemap ...\n\n"
         "while (!WindowShouldClose()) {\n"
         "    // ... your input, physics and camera ...\n"
@@ -830,7 +830,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "through barriers, `MS_RaycastBarriers` finds them), "
         "`MS_ObjectRef` / `MS_ObjectBounds` for what a ray hit. `MS_InitRenderer` calls `glEnable` from libGL / "
         "opengl32, so link against it (as every raylib program does).\n\n",
-        name, name, name);
+        name, name);
 
     fprintf(f,
         "### Building it into your project\n\n"

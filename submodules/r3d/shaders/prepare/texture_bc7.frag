@@ -1,6 +1,6 @@
 /* texture_bc7.frag -- Compresses one mip level of a texture to BC7, one 4x4 block per fragment
  *
- * Local monolith patch 58 (see patches.md; the CPU side is r3d_image_compress in r3d_image.c).
+ * Local monolith patch 61 (see patches.md; the CPU side is r3d_image_compress in r3d_image.c).
  * The output texel is the 128-bit block, lowest bits in x. Blocks use three of BC7's eight modes:
  *   mode 6: one line of 16 RGBA colours (7 bits + p-bit per channel): smooth blocks, any alpha
  *   mode 5: a line of 4 colours of three channels, and 4 values of the fourth on its own (any of the

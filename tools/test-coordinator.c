@@ -716,9 +716,11 @@ static void AppendMapLines(const char *path, long count, long groups)
 }
 
 // A scratch package <scratch>/<name> for the organize cases: <name>.map with `mainLines` lines in all (the
-// format line, an import line when there is a part, then AppendMapLines with `mainGroups` groups) and, when
-// partLines > 0, parts/part.map with `partLines` lines (`partGroups` groups). Returns its path (heap string).
-static char *OrganizePackage(const char *name, long mainLines, long mainGroups, long partLines, long partGroups)
+// format line, the line `cap` when it isn't NULL, an import line when there is a part, then AppendMapLines with
+// `mainGroups` groups) and, when partLines > 0, parts/part.map with `partLines` lines (`partGroups` groups).
+// Returns its path (heap string).
+static char *CapPackage(const char *name, const char *cap, long mainLines, long mainGroups, long partLines,
+                        long partGroups)
 {
     char *dir = strdup(nob_temp_sprintf("%s/%s", gT, name));
     ToolMkdirP(nob_temp_sprintf("%s/parts", dir));
@@ -726,6 +728,10 @@ static char *OrganizePackage(const char *name, long mainLines, long mainGroups, 
     char *mainPath = strdup(main);
     AppendLine(mainPath, "monolith 3");
     long header = 1;
+    if (cap) {
+        AppendLine(mainPath, cap);
+        header++;
+    }
     if (partLines > 0) {
         AppendLine(mainPath, "import \"parts/part.map\"");
         header++;
@@ -738,6 +744,39 @@ static char *OrganizePackage(const char *name, long mainLines, long mainGroups, 
     AppendMapLines(mainPath, mainLines - header, mainGroups);
     free(mainPath);
     return dir;
+}
+
+// CapPackage without a `main-cap` line.
+static char *OrganizePackage(const char *name, long mainLines, long mainGroups, long partLines, long partGroups)
+{
+    return CapPackage(name, NULL, mainLines, mainGroups, partLines, partGroups);
+}
+
+// `map-lines <pkg>` with its stderr: its exit status, its output in *out (heap string).
+static int MapLines(const char *pkg, char **out)
+{
+    Nob_Cmd cmd = {0};
+    Nob_String_Builder sb = {0};
+    nob_cmd_append(&cmd, ToolProgram("map-lines"), pkg);
+    int status = ToolCapture(&cmd, &sb, (ToolIo){.errToOut = true});
+    nob_sb_append_null(&sb);
+    nob_cmd_free(cmd);
+    *out = sb.items;
+    return status;
+}
+
+// A package of one group per file with the main-file line `cap` (NULL: none): map-lines must exit with
+// `status` and its output must hold `want`.
+static void CapExpect(const char *name, const char *cap, long mainLines, long partLines, int status, const char *want,
+                      const char *what)
+{
+    char *pkg = CapPackage(name, cap, mainLines, 1, partLines, partLines > 0 ? 1 : 0);
+    char *out;
+    int got = MapLines(pkg, &out);
+    if (got == status && strstr(out, want)) Ok("%s: exit %d", what, got);
+    else Bad("%s: exit %d \"%s\" (want %d with \"%s\")", what, got, out, status, want);
+    free(out);
+    free(pkg);
 }
 
 // Runs request-queue with the words (NULL-terminated) and returns its stdout and stderr (heap string); the same
@@ -847,6 +886,118 @@ static void RestoreEnv(SavedEnv saved)
     if (saved.old) setenv(saved.name, saved.old, 1);
     else unsetenv(saved.name);
     free(saved.old);
+}
+
+// The line limit of the main file raised by `main-cap` (docs/map-format.md section 2.10): map-lines.
+static void MainCapCases(void)
+{
+    // twice the limit; parts keep the normal one
+    CapExpect("cap_2900", "main-cap 2", 2900, 0, 0, "ok, no file over 1500 lines, main file 3000 (1 files)",
+              "main-cap 2, 2900 lines");
+    CapExpect("cap_3000", "main-cap 2", 3000, 0, 0, "ok, no file over 1500 lines, main file 3000", "main-cap 2, 3000 lines");
+    CapExpect("cap_3001", "main-cap 2 # a comment", 3001, 0, 1, "over cap_3001.map lines=3001 groups=1 limit=3000\n",
+              "main-cap 2, 3001 lines");
+    CapExpect("cap_part", "main-cap 2", 2000, 1501, 1, "over parts/part.map lines=1501 groups=1\n",
+              "main-cap 2, a part of 1501 lines");
+    CapExpect("cap_part_only", "main-cap 2", 2000, 1501, 1, "1 of 2 files over 1500 lines: split them",
+              "main-cap 2, the main file of 2000 lines not listed");
+    CapExpect("cap_both", "main-cap 2", 3001, 1501, 1,
+              "2 of 2 files over their line limits (1500 lines, main file 3000)", "main-cap 2, main file and part over");
+    // decimals, multiplied exactly from their digits, rounded down
+    CapExpect("cap_15a", "main-cap 1.5", 2250, 0, 0, "main file 2250", "main-cap 1.5, 2250 lines");
+    CapExpect("cap_15b", "main-cap 1.5", 2251, 0, 1, "lines=2251 groups=1 limit=2250", "main-cap 1.5, 2251 lines");
+    CapExpect("cap_11", "main-cap 1.1", 1650, 0, 0, "main file 1650", "main-cap 1.1, 1650 lines");
+    CapExpect("cap_14", "main-cap 1.4", 2100, 0, 0, "main file 2100", "main-cap 1.4, 2100 lines");
+    CapExpect("cap_floor", "main-cap 1.0009", 1502, 0, 1, "lines=1502 groups=1 limit=1501", "main-cap 1.0009, rounded down");
+    CapExpect("cap_1", "main-cap 1", 1501, 0, 1, "over cap_1.map lines=1501 groups=1\n", "main-cap 1: the normal limit");
+    CapExpect("cap_none", NULL, 1500, 0, 0, "ok, no file over 1500 lines (1 files)", "no main-cap line: as before");
+
+    // on top of MONOLITH_ORGANIZE_LINES; 0 still turns the check off
+    SavedEnv lines = SetEnvFor("MONOLITH_ORGANIZE_LINES", "1000");
+    CapExpect("cap_env_a", "main-cap 2", 2000, 0, 0, "ok, no file over 1000 lines, main file 2000",
+              "MONOLITH_ORGANIZE_LINES=1000, main-cap 2, 2000 lines");
+    CapExpect("cap_env_b", "main-cap 2", 2001, 0, 1, "lines=2001 groups=1 limit=2000",
+              "MONOLITH_ORGANIZE_LINES=1000, main-cap 2, 2001 lines");
+    RestoreEnv(lines);
+    SavedEnv off = SetEnvFor("MONOLITH_ORGANIZE_LINES", "0");
+    CapExpect("cap_off", "main-cap 2", 4000, 0, 0, "off (MONOLITH_ORGANIZE_LINES=0)", "MONOLITH_ORGANIZE_LINES=0 with main-cap");
+    RestoreEnv(off);
+
+    // a line the loader refuses: the loader says so with file and line, map-lines in one line on stderr and
+    // takes the normal limit
+    static const char *const bad[] = {
+        "main-cap 0.5", "main-cap 0", "main-cap", "main-cap 2 3", "main-cap two", "main-cap -2", "main-cap +2",
+        "main-cap 1e3", "main-cap inf", "main-cap 2.", "main-cap .5", "main-cap \"2\"", "main-cap 99999999",
+        "main-cap 2\nmain-cap 2",
+    };
+    for (size_t i = 0; i < NOB_ARRAY_LEN(bad); i++) {
+        const char *name = nob_temp_sprintf("cap_bad%zu", i);
+        char *pkg = CapPackage(name, bad[i], strchr(bad[i], '\n') ? 1599 : 1600, 1, 0, 0);     // (1600 lines in all)
+        char *out;
+        int status = MapLines(pkg, &out);
+        int said = 0;
+        for (const char *p = out; (p = strstr(p, ": main-cap: ")); p++) said++;
+        Nob_Cmd cmd = {0};
+        Nob_String_Builder load = {0};
+        nob_cmd_append(&cmd, gGame, "--dump-boxes", nob_temp_sprintf("%s/%s.boxes", gT, name), "--map",
+                       nob_temp_sprintf("%s/%s.map", pkg, name));
+        int loaded = ToolCapture(&cmd, &load, (ToolIo){.errToOut = true});
+        nob_sb_append_null(&load);
+        // (the second main-cap is on line 3)
+        const char *at = nob_temp_sprintf("%s.map:%d: ", name, strchr(bad[i], '\n') ? 3 : 2);
+        if (status == 1 && said == 1 && strstr(out, "using the normal limit of 1500 lines") &&
+            strstr(out, "lines=1600 groups=1\n") && strstr(out, "files over 1500 lines") &&
+            loaded != 0 && strstr(load.items, at))
+            Ok("refused \"%s\": one line on stderr and the normal limit; the load fails at line %s", bad[i],
+               strchr(bad[i], '\n') ? "3" : "2");
+        else Bad("refused \"%s\": map-lines exit %d \"%s\", load exit %d \"%s\"", bad[i], status, out, loaded, load.items);
+        nob_cmd_free(cmd);
+        nob_sb_free(load);
+        free(out);
+        free(pkg);
+    }
+}
+
+// Runs an edit script on the package's map (--apply-edits): monolith's exit status.
+static int ApplyEdits(const char *pkg, const char *name, const char *script)
+{
+    const char *path = nob_temp_sprintf("%s/%s.edits", gT, name);
+    char *scriptPath = strdup(path);
+    AppendLine(scriptPath, script);
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, gGame, "--apply-edits", scriptPath, "--map", nob_temp_sprintf("%s/%s.map", pkg, name));
+    int status = ToolRun(&cmd, (ToolIo){.out = nob_temp_sprintf("%s/%s.out", gT, name), .errToOut = true});
+    nob_cmd_free(cmd);
+    free(scriptPath);
+    return status;
+}
+
+// Edit scripts and move-to-file keep the `main-cap` line where it is, also inside a group's block that moves.
+static void MainCapEditCases(void)
+{
+    char *pkg = strdup(nob_temp_sprintf("%s/cap_edit", gT));
+    ToolMkdirP(pkg);
+    char *map = strdup(nob_temp_sprintf("%s/cap_edit.map", pkg));
+    char *part = strdup(nob_temp_sprintf("%s/parts/g0.map", pkg));
+    AppendLine(map, "monolith 3\ngroup \"g0\"\nbox 0 0 0 1 1 1\nmain-cap 2\nbox 2 0 0 3 1 1\ngroup \"g1\"\nbox 4 0 0 5 1 1");
+
+    int moved = ApplyEdits(pkg, "cap_edit", "select group \"g1\"\nmove 0 1 0");
+    bool kept = FileHas(map, Exactly, "main-cap 2");
+    int split = ApplyEdits(pkg, "cap_edit", "select group \"g0\"\nmove-to-file \"parts/g0.map\" with-comments");
+    if (moved == 0 && kept && split == 0 && FileHas(map, Exactly, "main-cap 2") && !FileHas(part, Contains, "main-cap") &&
+        FileHas(part, Exactly, "box 2 0 0 3 1 1"))
+        Ok("an edit script and move-to-file keep the main-cap line in the main file");
+    else Bad("main-cap after edits: move %d (kept %d), move-to-file %d, see %s", moved, kept, split, map);
+
+    // the line itself can't be moved: it holds no object
+    int refused = ApplyEdits(pkg, "cap_edit", "select line 3\nmove-to-file \"parts/cap.map\"");
+    if (refused != 0 && FileHas(map, Exactly, "main-cap 2") &&
+        access(nob_temp_sprintf("%s/parts/cap.map", pkg), F_OK) != 0)
+        Ok("move-to-file can't move the main-cap line into a part (exit %d)", refused);
+    else Bad("move-to-file on the main-cap line: exit %d, see %s", refused, map);
+    free(part);
+    free(map);
+    free(pkg);
 }
 
 // The folder <scratch>/no-<name>-bin: a symlink to every program in $PATH's folders but `name` (the first of a
@@ -4589,6 +4740,37 @@ history:
         FinishedBundle("2026-01-01_000010_org-x10", F, "done");
         OrganizeExpect("2026-01-01_000010_org-x10", nob_temp_sprintf("organize: not needed (%s/.organize-off)", F + rootLen), NULL, 3,
                        ".organize-off in the package");
+        // main-cap: the main file's limit raised (map-lines, then organize), and edits keeping the line
+        MainCapCases();
+        char *C1 = CapPackage("cap_org", "main-cap 2", 2900, 2, 0, 0);
+        FinishedBundle("2026-01-01_000011_org-x11", C1, "done");
+        OrganizeExpect("2026-01-01_000011_org-x11", "organize: not needed (no file over 1500 lines, main file 3000)",
+                       "size cap_org.map lines=2900 groups=2 limit=3000 over=no\n", 3, "main-cap 2, 2900 lines");
+        char *C2 = CapPackage("cap_org_over", "main-cap 2", 3001, 2, 0, 0);
+        FinishedBundle("2026-01-01_000012_org-x12", C2, "done");
+        {
+            char *o12 = QueueOut("organize", "2026-01-01_000012_org-x12", NULL);
+            char *l12 = LastLineWith(o12, "organize: ");
+            char id12[256] = "";
+            sscanf(l12, "organize: %255s", id12);
+            const char *json = strdup(nob_temp_sprintf("%s/%s/request.json", gR, id12));
+            const char *md = strdup(nob_temp_sprintf("%s/%s/request.md", gR, id12));
+            if (strstr(o12, "size cap_org_over.map lines=3001 groups=2 limit=3000 over=yes\n") && CountOrganize() == 4 &&
+                FileHas(json, Contains, "\"organize\": { \"limit\": 1500, \"files\": [ { \"path\": \"cap_org_over.map\", "
+                                        "\"lines\": 3001, \"groups\": 2, \"limit\": 3000, \"over\": true } ] }") &&
+                FileHas(json, Contains, "files over 3000 lines into parts") &&
+                FileHas(md, Contains, "**The main file's own limit:** 3000 lines") &&
+                FileHas(md, Contains, "cap_org_over.map  lines=3001 groups=2 limit=3000 over=yes"))
+                Ok("main-cap 2, 3001 lines: \"%s\", the bundle names the file's limit", l12);
+            else Bad("main-cap 2, 3001 lines: \"%s\", %d organize bundle(s), see %s", l12, CountOrganize(), md);
+            free((char *)json);
+            free((char *)md);
+            free(l12);
+            free(o12);
+        }
+        free(C1);
+        free(C2);
+        MainCapEditCases();
         free(F);
         free(S);
         free(I2);

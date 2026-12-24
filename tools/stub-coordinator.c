@@ -51,13 +51,24 @@ static void Organize(const char *id)
     ToolCapture(&cmd, &out, (ToolIo){0});
     nob_cmd_free(cmd);
     nob_sb_append_null(&out);
-    // the size lines (those with over=yes counted) and the last "organize: " line
+    // the size lines (those with over=yes counted, and their limit when they share one: "limit=<n>" before
+    // " over=yes" for a main file raised by main-cap) and the last "organize: " line
     int over = 0;
+    long normal = strtol(ToolEnv("MONOLITH_ORGANIZE_LINES", "1500"), NULL, 10), shared = 0;
+    bool mixed = false;
     char *last = NULL;
     for (char *line = out.items; *line;) {
         char *nl = strchr(line, '\n');
         size_t len = nl ? (size_t)(nl - line) : strlen(line);
-        if (strncmp(line, "size ", 5) == 0 && len >= 9 && strncmp(line + len - 9, " over=yes", 9) == 0) over++;
+        if (strncmp(line, "size ", 5) == 0 && len >= 9 && strncmp(line + len - 9, " over=yes", 9) == 0) {
+            size_t digits = len - 9;
+            while (digits > 0 && line[digits - 1] >= '0' && line[digits - 1] <= '9') digits--;
+            bool own = digits >= 7 && strncmp(line + digits - 7, " limit=", 7) == 0;
+            long limit = own ? strtol(line + digits, NULL, 10) : normal;
+            mixed |= over > 0 && limit != shared;
+            shared = limit;
+            over++;
+        }
         if (strncmp(line, "organize: ", 10) == 0) {
             free(last);
             last = strndup(line, len);
@@ -69,9 +80,11 @@ static void Organize(const char *id)
     // "organize: <new-id> <package>": a bundle was made
     if (last && strncmp(last, "organize: not needed", 20) != 0) {
         const char *pkg = strchr(last + 10, ' ');
-        const char *limit = ToolEnv("MONOLITH_ORGANIZE_LINES", "1500");
-        printf("%s Organizing %s: %d file%s over %s lines (CTRL+K to cancel).\n", T(t), pkg ? pkg + 1 : "?", over,
-               over == 1 ? "" : "s", limit);
+        char limits[64];
+        if (mixed) snprintf(limits, sizeof(limits), "their line limits");
+        else snprintf(limits, sizeof(limits), "%ld lines", shared);
+        printf("%s Organizing %s: %d file%s over %s (CTRL+K to cancel).\n", T(t), pkg ? pkg + 1 : "?", over,
+               over == 1 ? "" : "s", limits);
     }
     free(last);
     nob_sb_free(out);

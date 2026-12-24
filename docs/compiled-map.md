@@ -28,6 +28,8 @@ The compiled file holds what the text parser produces, before anything that depe
 
 **Not stored: `note` lines** ([map-format.md](map-format.md) §2.11). They are text for whoever edits the map, never part of a game: `WriteCompiled` skips them and the layout has no record for them, so a compiled map holds no note and no note text, and the same map with and without its notes compiles to the same records (only the source hash in the header, which is the text's, differs). A compiled load has no notes (`MS_Scene.notes` exists only in editor builds anyway). Adding notes needed no `CM_VERSION` bump.
 
+**Not stored: the `main-cap` line** ([map-format.md](map-format.md) §2.10). It is the main file's line limit for the tools that measure map text, so, like a note, it has no record: a map with the line compiles to the same records as with a comment in its place (only the text's size and hashes, in the header and the sources section, differ). No `CM_VERSION` bump.
+
 **One compiled file per map.** A map whose text is split over several files (imports) compiles into one `<name>.mapb` that holds the whole map, every imported file flattened into it: there is never a `.mapb` per part, and the reader needs nothing from the text files to load it. Each line a record names is a (file, line) pair, the file an index into the `sources` section (0 = the main file), so messages after the load still name the right file and line. Only `MS_CompiledSource` reads the text files, to tell whether the compiled file is out of date.
 
 Values are copied bit for bit (floats as their IEEE bits, `-0` stays `-0`), so a scene loaded from the compiled file is identical to the scene loaded from the text: the same box list, the same entity ids, the same image. The derived data in the right column is cheap or depends on the GPU load; storing it is a possible follow-up once the load time has been measured.
@@ -41,11 +43,11 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | Offset | Type | Field |
 |---|---|---|
 | 0 | `u8[8]` | magic `89 4D 41 50 42 0D 0A 1A` (`\x89MAPB\r\n\x1a`: not text, and catches a file mangled by newline conversion) |
-| 8 | `u32` | binary-format version, `MS_COMPILED_VERSION` (18; see *Versions* below). Separate from the map format version `MS_FORMAT_VERSION`; bumped whenever a record or section changes |
+| 8 | `u32` | binary-format version, `MS_COMPILED_VERSION` (20; see *Versions* below). Separate from the map format version `MS_FORMAT_VERSION`; bumped whenever a record or section changes |
 | 12 | `u32` | header size (64) |
 | 16 | `u32` | byte-order tag `0x01020304` (a big-endian reader sees `0x04030201` and refuses the file) |
 | 20 | `u32` | map format version of the source (`MS_FORMAT_VERSION`, 3) |
-| 24 | `u32` | section count (39) |
+| 24 | `u32` | section count (41) |
 | 28 | `u32` | offset of the section table |
 | 32 | `u64` | file size in bytes (a truncated file fails here) |
 | 40 | `u64` | FNV-1a 64 of the source `.map` bytes (the main file; `sources[0]` repeats it) |
@@ -98,17 +100,22 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | 37 | variant barriers | section 21's layout | 64 |
 | 38 | variant pivots | section 24's layout | 28 |
 | 39 | variant box turns | section 17's layout (`box`: an index into section 33) | 16 |
+| 40 | sky light | `u32 dim[3], outBytes, edgeBytes, pad; u64 key, hash`: the sky-visibility volume (`env skyLight.*`) baked when the map was compiled, at most one record (none for a map without sky light): its size in voxels, the fingerprint of everything it was baked from, the packed bytes of its values and of its edge words, and the FNV-1a 64 of those bytes | 40 |
+| 41 | sky light bytes | the packed volume, `count` bytes: `outBytes` of values, then `edgeBytes` of edge words (see *Stored sky light*) | 1 |
+
+**Stored sky light** (sections 40 and 41): baking the volume takes seconds on a large map, unpacking it a few tens of milliseconds. Each byte is compared with the one a z slice before it (0 in the first slice); the packing alternates between a count of equal bytes and a count of others followed by those bytes (counts: 7 bits a byte, the lowest first, the top bit set while more follow). At load the runtime works out the fingerprint of its own scene (the bake's version, the volume's region, size and voxel, and every box it sees): when it equals `key` the stored volume is used, otherwise (another variation, objects made movable, a GPU with a smaller 3D texture limit) the volume is baked as from text. `skyLight.floor` and `skyLight.full` aren't part of it. The bytes are checked against `hash` when they are unpacked for the GPU; damaged ones are logged and the volume is baked. The volume is the last thing in the file, so a map without sky light is the same but for two empty table entries. A volume that would take the file over its size cap, or longer than 16 384 voxels on an axis, is left out.
 
 **Turned boxes:** for a box with a box turn record, its `boxes` record holds the box **as written** (the two corners before the turn, ordered), not its world AABB; the reader rebuilds the turned-box record (centre, size, axes) and the AABB with the parser's own code, so the bits match a text load. Every other box is stored as its corners.
 
-**Versions:** the reader reads exactly one binary-format version, 17, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
+**Versions:** the reader reads exactly one binary-format version, 20, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
 
-- another binary-format version: `compiled map version 16; this runtime reads compiled map version 17: compile the map again`;
+- another binary-format version: `compiled map version 19; this runtime reads compiled map version 20: compile the map again`;
 - compiled from an older map format (every file an earlier monolith wrote): `compiled map of map format 2; this runtime reads map format 3: compile the map again`;
 - compiled from a newer map format: `compiled map of map format 4 is newer than this runtime (3): update monolith`.
 
 **Version history** (the versions before 7 are in the git history of this file and of `CM_VERSION`):
 
+- 20 (2026-12-24, stored sky light): the new sections 40, `sky light`, and 41, `sky light bytes`. Sections 1–39 keep their layouts. Every existing `.mapb` must be compiled again.
 - 19 (2026-12-17, runtime paint's opt-out, [painting.md](painting.md) §19.1): materials gain `i8 paintRuntime, u8 pad3[3]` at the end (`paint_runtime`; 216 → 220 bytes, a variation material 232 → 236). The map-wide `env paint.runtime` needs no layout change (an env record by name). Every existing `.mapb` must be compiled again.
 - 18 (2026-12-13, sun keys in fog zones, [map-format.md](map-format.md) §2.5): fog zone records (section 20) gain `f32 sunEnergy; u8 sunColor[4]` at the end (52 → 60 bytes) and the bits 5 `sun.color` and 6 `sun.energy`. Every existing `.mapb` must be compiled again.
 - 17 (2026-12-09, map variations, [variations.md](variations.md) §5): the new sections 25–39 (the variations, their lists, environment values, materials, swaps, group keys, `only` / `except`, the variant statements and their records). Sections 1–24 keep their layouts and hold the map as written: a map without variations writes them byte for byte as before, the new sections empty. Deviations from the design note's table: presence records name a statement or a fog zone (`what, index`: fog zones have no statement; 20 bytes, not 16), variant statements carry `keys` (68 bytes, not 64), a variation material is 232 bytes (the material record is 216). Every existing `.mapb` must be compiled again.
@@ -131,7 +138,7 @@ A compiled map is build output, so the way out is always to compile the `.map` a
 
 The records are defined once, in `runtime/monolith_scene.c` (region "Compiled maps"). The file's version is what guards the layout: any change to a record (a field added, removed, resized or moved, even one that keeps the size), to a section or to a stored value type bumps `CM_VERSION`, and the reader refuses every other version and sections whose record size differs.
 
-**Deterministic output:** the same map gives byte-identical compiled files: records in map order, strings in first-use order, no timestamps, padding zeroed.
+**Deterministic output:** the same map gives byte-identical compiled files: records in map order, strings in first-use order, no timestamps, padding zeroed. (The stored sky light is worked out in floating point, so another compiler's build of monolith may round single voxels differently; one build always writes the same bytes.)
 
 ## 3. The reader checks everything first
 
@@ -176,6 +183,7 @@ The model-file reference check (glTF URIs, OBJ material libraries and their text
 ## 6. Tests
 
 - Round trip: every map in `maps/`, `tests/models`, `tests/rotated` (turned boxes) and `tests/imports` (imports: one `.mapb` for the whole map, which loads with the `parts/` folder gone) compiled into a copy of its package (twice: byte-identical; the Windows build writes the same bytes), then `--dump-boxes`, `--dump-scene`, `--dump-entities` (all but the `map "<path>"` line) and every viewpoint's `--shot` from the `.mapb` equal the text's, 0 pixels different; a `--reload-test` of a compiled map equals its plain shot.
+- `tests/skylight` (in `./build.sh test compiled`): the stored volume's record damaged case by case.
 - `./build.sh test compiled`: builds the reader as a game has it with ASan + UBSan and loads ~18,000 damaged copies of the compiled `tests/models`, ~17,000 of `tests/rotated` and ~40,000 of `tests/variations` (every section, the variations' among them: counts, offsets, record sizes; then targeted damage of the variations' records: parents, names, lists, presence kinds, variants of variation 0 or making another count, swaps to themselves, group keys without a key) (box turns out of range, unsorted, twice, not finite, 0 0 0, a centre that overflows): every truncation, every single-byte flip, 2000 random damages, and targeted header, section-table, index, float, string and path damage, each refused with a message or loaded as a valid scene; no crash, no leak.
 - `./build.sh test compiled` also makes the package `longname` (a texture path of ~740 bytes in 'é' folders) and loads it without its texture: the message arrives whole in a large buffer, and in every buffer of 1 byte up to its length it is cut at its end, NUL-terminated, never inside a UTF-8 character and never past the buffer. `./build.sh test parse_error` does the same for the text parser (bad tokens of 1000 bytes) and checks that short messages keep their text.
 - `./build.sh test export_strip`: the exported `monolith_scene.c/.h` contain no tokenizer, statement parser, model-file scan, compiler, number parsing (`strto*`, `ato*`, `sscanf`), `".map"` lookup or `MONOLITH_EDITOR`.
@@ -186,6 +194,6 @@ The model-file reference check (glTF URIs, OBJ material libraries and their text
 - Extension `.mapb`, flag `--compile <out> [--map <path>]`.
 - Compiled files are build output (exports, `./build.sh examples`), not committed: `.gitignore` lists `*.mapb`.
 - A game build's `MS_Load` on a package folder looks for `<name>.mapb`, with a clear error when only the `.map` is there.
-- No derived data (hidden faces, cell meshes, colliders) in this round.
+- No derived data (hidden faces, cell meshes, mesh levels, colliders) in this round.
 - Little-endian only; a big-endian host is refused.
 - Map line numbers (`MS_Ref.line`, `MS_Source`) are kept: they are public API and cost 4 bytes per object.

@@ -72,7 +72,7 @@ extern struct r3d_core_state {
     bool outputDepth;                   //< R3D_End copies the scene depth into the target (local patch 24)
     TextureFilter textureFilter;        //< Default texture filter for model loading
     TextureWrap textureWrap;            //< Default texture wrap for material map loading
-    bool textureCompression;            //< Textures loaded from now on are stored as BC7 (local patch 58)
+    bool textureCompression;            //< Textures loaded from now on are stored as BC7 (local patch 61)
     Matrix matCubeViews[6];             //< Pre-computed view matrices for cubemap faces
     r3d_hint_t hints[R3D_HINT_COUNT];   //< User-configurable hints, resolved at R3D_Init()
     r3d_stack_t* stack;                 //< Main thread stack allocator

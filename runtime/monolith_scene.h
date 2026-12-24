@@ -331,7 +331,7 @@ typedef struct {
     int formatVersion;              // MS_FORMAT_VERSION (the only map format a scene loads from)
     const char *path;               // the map file
     const char *root;               // package root (folder of the map file), trailing '/'
-    unsigned int version;           // 1 after MS_Load (the runtime's caches key on it)
+    unsigned int version;           // 1 after MS_Load, + 1 by MS_Upload (the runtime's caches key on it)
 #ifdef MONOLITH_EDITOR
     // editor: version is +1 on every successful reload, live edit (MS_EditSetText) and preview
     // step (MS_EditPreviewSet); loadVersion only on a load or reload from disk
@@ -510,7 +510,8 @@ typedef struct {
                             // Model files are parsed on the CPU (assimp, no GL) so a broken one
                             // fails the load like a GPU load would, then dropped; their bounds are
                             // unknown (zero box, loaded = false), so model bounds, colliders and
-                            // origin bottom/center shifts are not final.
+                            // origin bottom/center shifts are not final. MS_Upload makes such a scene
+                            // the drawable one without reading the map again.
     int shadowSizeOverride; // > 0: overrides env shadow.size
     int shadowCascadesOverride; // 1..4: overrides env shadow.cascades (0 = the map's)
     int shadowTaps;         // 8, 16 or 32: the most PCF taps of a sun cascade whose soft edge is wide in its
@@ -555,10 +556,28 @@ typedef struct {
 MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt);
 void MS_Unload(MS_Scene *scene);
 
+// Gives a scene loaded with noGpu its GPU resources: it is then what MS_Load(path, opt) would have
+// returned, without reading the map a second time (the parsed map, the entities and the collision
+// tree carry over). Needs R3D_Init first. opt: as for MS_Load (noGpu is ignored; NULL: the defaults);
+// the options may differ from the first read's. With another variation than the scene shows, or when
+// the scene was changed since its load (poses, groups made movable, variations), the map is read
+// again: those changes are gone, as after MS_Load. The scene's version goes up; pointers into the
+// scene's arrays taken before the call are not valid after it.
+//     MS_Scene *scene = MS_Load(path, &(MS_LoadOptions){ .noGpu = true });   // errors before a window
+//     if (!scene) { puts(MS_LastError()); return 1; }
+//     InitWindow(...); MS_SetInitHints(scene); R3D_Init(...); MS_InitRenderer();
+//     if (!MS_Upload(scene, NULL)) { puts(MS_LastError()); MS_Unload(scene); ... }
+// False on failure, the reason in MS_LastError(), worded as MS_Load's: then only MS_Unload the scene
+// (before R3D_Close). A scene that is on the GPU already: false, and it stays as it is.
+bool MS_Upload(MS_Scene *scene, const MS_LoadOptions *opt);
+
 // R3D hints that only take effect before R3D_Init (today: the sun's shadow map size, from
 // env shadow.size or MS_LoadOptions.shadowSizeOverride, its cascade count, env shadow.cascades or
 // MS_LoadOptions.shadowCascadesOverride, and the taps of a wide cascade, MS_LoadOptions.shadowTaps).
-// Call it after InitWindow (R3D_SetHint queries GL) and before R3D_Init, e.g. with a noGpu scene.
+// Call it after InitWindow (R3D_SetHint queries GL) and before R3D_Init, e.g. with a noGpu scene
+// (which MS_Upload then turns into the one to draw). With such a scene it also starts baking the map's
+// sky-visibility volume (env skyLight.*, seconds on a large map) on threads of its own, so that it is ready, or
+// nearly, when the first frame wants it; MS_Unload ends that.
 void MS_SetInitHints(const MS_Scene *scene);
 
 // GL state the scene needs that R3D doesn't set. Call once right after R3D_Init (before or
@@ -852,8 +871,8 @@ void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
 //     MS_Quality q = MS_QualityPreset(MS_QUALITY_MEDIUM);
 //     MS_LoadOptions opt = { 0 };
 //     MS_QualityLoadOptions(&q, &opt);             // shadow size, cascades, taps: R3D init hints
-//     ... peek with opt + .noGpu, MS_SetInitHints(peek), R3D_Init, MS_InitRenderer ...
-//     MS_Scene *scene = MS_Load(path, &opt);
+//     ... scene = MS_Load with opt + .noGpu, MS_SetInitHints(scene), R3D_Init, MS_InitRenderer ...
+//     MS_Upload(scene, &opt);
 //     MS_ApplyEnvironment(scene);
 //     MS_ApplyQuality(scene, &q);                  // right after every MS_ApplyEnvironment
 //     MS_ApplyRenderResolution(scene, w, h);
@@ -958,6 +977,8 @@ void MS_RainEnd(MS_Scene *scene);
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,
 // so R3D frustum-culls the level): don't call it between your own BeginCluster and EndCluster.
+// It queues what the camera sees; R3D_End asks for the rest when a shadow map needs it (patched R3D),
+// so load, reload or unload the scene only after R3D_End.
 // MS_PushLights also sets the distance fog for the camera's position when the map has `fogzone`
 // lines (MS_FogZone): change R3D's fog after MS_ApplyEnvironment as usual; the zones blend from it.
 // A zone's sun keys change only the sun light it pushes that frame (from MS_Scene.sun.light).

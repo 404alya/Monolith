@@ -13,6 +13,9 @@
 // ================================
 
 #include <ubo/frame.glsl>
+#if defined(GEOMETRY_FADE)
+#include <ubo/view.glsl>
+#endif
 #include <lib/math.glsl>
 
 // ================================
@@ -63,6 +66,13 @@ uniform float uSpecular;
 uniform bool uDepthOnly;
 #endif
 
+#if defined(GEOMETRY_FADE)
+// Local patch 58: a draw that dissolves over a band of distances from the camera: x = where the
+// band starts, y = 1 / its length. The pattern is the pixel's own (interleaved gradient noise), so
+// it is the same every frame.
+uniform vec2 uFade;
+#endif
+
 // ================================
 // User Override
 // ================================
@@ -77,6 +87,12 @@ void main()
 {
 #if defined(GEOMETRY_PREPASS)
     if (uDepthOnly) return;
+#endif
+
+#if defined(GEOMETRY_FADE)
+    float gone = clamp((distance(vPosition, uView.position) - uFade.x) * uFade.y, 0.0, 1.0);
+    float pattern = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    if (pattern < gone) discard;
 #endif
 
     SceneFragment(vTexCoord, vTBN, uAlphaCutoff, 1.0);

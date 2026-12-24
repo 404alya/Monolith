@@ -3,7 +3,8 @@
 //
 //   build/tools/map-lines <package folder | main .map file>
 //
-// Prints "over <path> lines=<n> groups=<n>" per file over the limit, then one summary line. Exit 0: none is
+// Prints "over <path> lines=<n> groups=<n>" per file over its limit (" limit=<n>" added for a main file whose
+// `main-cap` raises it), then one summary line. Exit 0: none is
 // over (or the check is off: MONOLITH_ORGANIZE_LINES=0, <package>/.organize-off); 1: some file is over;
 // 2: bad arguments or no main file.
 
@@ -57,15 +58,21 @@ int main(int argc, char **argv)
     } else {
         MeasuredFiles files = {0};
         FileIds seen = {0};
-        MeasureFile(pkg, mainPath, shown, limit, &files, &seen, false);
+        MeasureFile(pkg, mainPath, shown, limit, true, &files, &seen, false);
         size_t over = 0;
         for (size_t i = 0; i < files.count; i++) {
             const MeasuredFile *f = &files.items[i];
             if (!f->over) continue;
-            printf("over %s lines=%ld groups=%ld\n", f->path, f->lines, f->groups);
+            printf("over %s lines=%ld groups=%ld", f->path, f->lines, f->groups);
+            if (f->limit != limit) printf(" limit=%ld", f->limit);
+            printf("\n");
             over++;
         }
-        if (over > 0) ToolSay("%zu of %zu files over %ld lines: split them", over, files.count, limit);
+        long mainLimit = MainLimit(&files, limit), shared = OverLimit(&files, limit);
+        if (over > 0 && shared) ToolSay("%zu of %zu files over %ld lines: split them", over, files.count, shared);
+        else if (over > 0) ToolSay("%zu of %zu files over their line limits (%ld lines, main file %ld): split them", over,
+                                   files.count, limit, mainLimit);
+        else if (mainLimit != limit) ToolSay("ok, no file over %ld lines, main file %ld (%zu files)", limit, mainLimit, files.count);
         else ToolSay("ok, no file over %ld lines (%zu files)", limit, files.count);
         status = over > 0;
         nob_da_free(seen);

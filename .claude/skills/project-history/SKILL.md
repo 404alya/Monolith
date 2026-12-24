@@ -445,6 +445,11 @@ Request subagents spent much of their time reading and rewriting one large map t
 
 The same day, **the time estimate moved into `/task-prompt`**: the developer wanted it before starting a round, so the drafting session runs the `time-estimator` and writes the table into the draft's last section. The session that runs the prompt shows that section and records the real times. A task without such a section still runs the estimator when it starts.
 
+**2026-12-24: `main-cap`** (the developer). `main-cap <number>` in a map's main file multiplies that file's line limit; imported files keep 1 500.
+- **A line in the map text** (the developer's choice), not a file in the package or an environment variable: it travels with the map and is read where the limit is checked.
+- **It can only raise the limit** (at least 1), and only the developer writes it, so a session can't get out of a split by raising it.
+- **The loader checks it and ignores it:** the limit stays a rule for editing. It is not compiled (like `note`), and the format number stayed 3, so an older monolith refuses the line with a line error.
+
 ## Web export: WebGL 2, one set of sources (2026-12-12)
 
 The developer wanted a level that opens from a link. The design and the numbers are in `docs/web-export.md`, the R3D side in patch 38; the choices behind them:
@@ -523,6 +528,25 @@ Large maps were cut off and popped: raylib's fixed 1000 m far plane hid most of 
 - **Showing everything has a price on dense maps:** a city whose small props used to vanish at 55-70 m became 13.5 % slower. Hiding them again was not an option; joining sparse cells into one draw (up to 1024 boxes of a material in 128 m) brought it back to +0.8 %.
 - **Accepted:** faces are drawn by direction, so where a top and a side share an edge another one may win: up to 1 % of the pixels of a large outdoor view change slightly against the merged meshes.
 - **Not solved:** a map that fits in the level 1 distance keeps nearly all of its boxes resident, with the levels on top. Textures, shadow maps and render targets aren't streamed.
+
+## Loading a map faster (2026-12-24)
+
+Opening the largest map read it twice (a `noGpu` peek for R3D's init hints, then the load) and did most CPU work on one thread.
+- **`MS_Upload` instead of a cache:** the peek becomes the scene. A new function rather than a hidden reuse inside `MS_Load`, because the caller owns the peek and the options may differ. Another variation, or a scene changed since, simply reads again.
+- **Threads only where the result can't depend on them:** the BVH has the same nodes in the same order as the one-thread build, sorting uses a total order, textures and meshes are uploaded in the old order (their places in R3D's buffers follow it).
+- **Half of the merged meshes' time was R3D's vertex buffer growing** (each growth copies everything): R3D patch 57 makes room once, to the same capacity.
+- **Dropped:** importing model files on threads. It takes about 15 ms on that map, and assimp writes a failed import's message to one static string.
+
+## The other branch's far objects, and what came of them (2026-12-24)
+
+The branch that made loading faster had its own answer to objects that pop, written at the same time as the levels of detail above: beyond its draw distance a box is drawn from one index list per surface shader file ("far draws"), and an object dissolves when it is 2 to 1 pixels high. The merge kept one of the two.
+- **Levels of detail stayed, far draws went.** Both cut the draws of a dense map; the levels also drop boxes nobody can see and let the near geometry be streamed. Far draws are index lists over all the merged meshes, so those would have to stay in video memory: they can't work with streaming.
+- **`detail_distance` stayed away too:** two settings for one question.
+- **Taken from it:** everything of the section above, queueing only what the camera sees, joined draws, `--shot-walk`, and R3D's dissolving draws (patch 58).
+- **Then only what the camera sees is queued.** Lights may be pushed after the scene's draws (the flashlight), so the runtime can't know whether a shadow map needs the rest: R3D asks for it at its end (patch 59). The alternative, an API that wants all lights first, would have broken existing programs.
+- **Dissolving on top of the levels was built, measured and dropped:** each level also held the boxes it leaves out and drew them dissolving from the level's distance to 1.5 x that. The changes from step to step while walking hardly fell (numbers: `measurements.md`), because most of them aren't dropped boxes: they are far edges where another face wins the depth step, and small boxes that twinkle in the full picture too. So a level still switches at once, under `lod_pixels`. R3D can dissolve a draw (patch 58); nothing in the runtime uses it now.
+- **Learned there:** sorting the real meshes' faces by direction changes the pictures (at a distance, which face wins is a matter of the order they are drawn in); prepared images on cards were over the memory limit by their size alone.
+- **Found on the way:** a live edit of a map with variations and a surface shader (and no paint) crashed: the other sets asked the set they borrowed shaders from, which was freed already. Each entry now knows what it borrowed.
 
 ## The instruction files
 

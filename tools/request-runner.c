@@ -569,16 +569,30 @@ static void Finish(Request *r, const char *state, const char *summary)
     AgentProcFree(&r->check);
     if (strcmp(state, "done") != 0) return;
     char *out = QueueText(NULL, "organize", r->id, NULL, NULL), *made = NULL;
+    // the files over their limit, and that limit when they share one (a size line ends "[ limit=<n>] over=yes",
+    // with limit= for a main file raised by main-cap)
     int over = 0;
+    long normal = strtol(ToolEnv("MONOLITH_ORGANIZE_LINES", "1500"), NULL, 10), shared = 0;
+    bool mixed = false;
     for (char *line = out, *next; *line; line = next) {
         next = line + strcspn(line, "\n");
         if (*next) *next++ = 0;
         size_t n = strlen(line);
-        over += strncmp(line, "size ", 5) == 0 && n > 9 && strcmp(line + n - 9, " over=yes") == 0;
+        if (strncmp(line, "size ", 5) == 0 && n > 9 && strcmp(line + n - 9, " over=yes") == 0) {
+            size_t digits = n - 9;
+            while (digits > 0 && line[digits - 1] >= '0' && line[digits - 1] <= '9') digits--;
+            bool own = digits >= 7 && strncmp(line + digits - 7, " limit=", 7) == 0;
+            long limit = own ? strtol(line + digits, NULL, 10) : normal;
+            mixed |= over > 0 && limit != shared;
+            shared = limit;
+            over++;
+        }
         if (strncmp(line, "organize: ", 10) == 0 && strncmp(line + 10, "not needed", 10) != 0) made = strchr(line + 10, ' ');
     }
-    if (made) Say("Organizing %s: %d file%s over %s lines (CTRL+K to cancel).", made + 1, over, over == 1 ? "" : "s",
-                  ToolEnv("MONOLITH_ORGANIZE_LINES", "1500"));
+    char limits[64];
+    if (mixed) snprintf(limits, sizeof(limits), "their line limits");
+    else snprintf(limits, sizeof(limits), "%ld lines", shared);
+    if (made) Say("Organizing %s: %d file%s over %s (CTRL+K to cancel).", made + 1, over, over == 1 ? "" : "s", limits);
     free(out);
 }
 

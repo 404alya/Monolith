@@ -1,0 +1,22 @@
+monolith 3
+# skylight.map -- the test package of the sky-visibility volume (`env skyLight.*`, docs/map-format.md 2.5): a
+# closed room with one doorway, a turned slab and a small region, so that a compiled map stores a
+# volume (docs/compiled-map.md, sections 40 and 41). Used by `./build.sh test compiled`. Brief: MAP.md.
+
+material "default" albedo 170 170 170 roughness 0.9 metalness 0
+
+env skyLight.enabled on
+env skyLight.voxel 1
+env skyLight.region -8 -1 -8 8 7 8
+
+spawn 0 0 6 180 0
+viewpoint "Doorway" 0 1.6 7 0 1.6 0
+
+box -12 -1 -12 12 0 12
+box -5 0 -5 -4.7 4 5
+box 4.7 0 -5 5 4 5
+box -5 0 -5 5 4 -4.7
+box -5 0 4.7 -1 4 5
+box 1 0 4.7 5 4 5
+box -5 4 -5 5 4.3 5
+box -2 1 -2 2 1.2 1 rot 30 0 12

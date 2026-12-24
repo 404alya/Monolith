@@ -790,7 +790,7 @@ liminal_voxel with `--uncompressed-textures`: 1090 MB, so the textures give 128 
 
 **A switch with one set of sun tiles** (caravan-game day / night, `--switch-every 40`): worst frame 39-54 ms before (each variation with its own tiles), 10-17 ms after (one run and a repeat of each).
 
-**Loss of the BC7 encoder** (R3D patch 58) on the 50 textures of liminal_voxel, level 0, errors in 8-bit steps:
+**Loss of the BC7 encoder** (R3D patch 61) on the 50 textures of liminal_voxel, level 0, errors in 8-bit steps:
 
 | | Textures | PSNR mean / worst, dB | rms mean / worst | Texels off by more than 8, mean / worst |
 |---|---:|---:|---:|---:|
@@ -801,3 +801,79 @@ liminal_voxel with `--uncompressed-textures`: 1090 MB, so the textures give 128 
 On screen (with against without compression): monolith 3 views, pine_forest 3, five close views in liminal_voxel's chapel: at most 0.016 % of the pixels differ by more than 8, PSNR 57-77 dB. The first encoder (mode 6 and 1 only) had 35-36 dB on textures with an alpha of their own.
 
 Load: liminal_voxel 1.48 -> 1.85 s; about 30 ms per 1024 x 1024 texture, and the shader's first compile on a machine (~1.1 s) once.
+
+## Far objects: dissolve and far draws (2026-12-24, machine A)
+
+Measured on the branch `faster-loading-far-objects` before its merge. Its far draws were not taken (levels of detail do their work, the `project-history` skill); the loading, the queueing and the joined draws were.
+
+Machine A (RTX 4050 Laptop, driver 615.71.09, Ryzen 7 7435HS), `maps/liminal_voxel` (300 806 boxes), 1920 x 1006, ultra. Before: ranges beyond their draw distance went in shadow-only. After: everything is drawn until it is 2 to 1 pixels high (R3D patch 58), box ranges beyond their draw distance through far draws. **Other programs loaded the CPU during all of it (load 6-22).**
+
+- **Walks** (`--shot-walk`, 240 steps of 0.25 m, 1600 x 900; largest jump / all jumps, px): street 415 / 9 897 -> 3 / 12; the same without fog 613 / 13 175 -> 3 / 16; plaza 3 142 / 52 273 -> 67 / 1 413; roof 475 / 24 167 -> 26 / 613.
+- **Frame time, 4 heavy views, 300 frames, 13 interleaved pairs:** median +5 %, single pairs -9 to +20 % (settled below, *The round's final numbers*). GPU total +0.2 to +1.0 ms of about 6.3, of which geometry +0.3 to +0.4 (it is the more reliable number here).
+- **On the way** (screening): dissolve with no far draws +31 %; far draws per 32 m cell +7 to +14 %; one shadow draw per far draw instead of one per range, plain materials included, 64 m squares whose cells switch by themselves, table rows packed: each a further step down.
+- **Load** (compiled, 7 single starts each, interleaved): wall 1.80 -> 1.86 s (+3 %), scene load 486 -> 504 ms. **Peak memory** 1 231 -> about 1 250 MB (+1.5 %). The index lists take about 19 MB of GPU memory; no file grows.
+- **Prepared images on cards, by size only (not built):** at one texel per pixel at 55 m, 4 views, compressed: 32 MB for the prop cells of one street, 308 MB for the whole map; over the 24 MB allowed.
+
+### Work per frame afterwards (R3D patch 59)
+
+Same machine and views (5, 6, 33, 43), 300 frames, interleaved, **load 5-43**: compare the medians, not the numbers. "Before" = without far objects, "far" = with them, "now" = far objects with only the visible draws queued and draws joined; the same pixels as "far".
+
+- **Where the CPU time went** ("far"): about 4 000 draws queued, some 1 200 of them drawn; queueing 0.45 ms, sorting 0.33, geometry pass 1.0, all of `R3D_End` 2.4.
+- **3 rounds before / far / now:** frame 17.5 / 19.7 / 17.7 ms; far +12.5, +15.7, +8.1 % on before, now -6.2, +6.1, +0.3 %. CPU in `R3D_End` 2.16 / 2.37 / 1.76 ms. GPU geometry 2.10 / 3.10 / 2.88 ms: that part of the cost stays.
+- **5 more rounds before / now** (load 11-43): frame -15.3, -7.8, +0.2, +46.5, -21.1 %.
+- **4 rounds before / far / now on the final build** (load 18-27): frame 21.0 / 21.3 / 20.1 ms, now -0.8, -8.1, -3.4, +2.2 %. All 12 rounds: median -2 %, 10 of them at +2.2 % or less. The GPU still takes longer than before (GPU total +1 to +19 % in 10 of 12 rounds, geometry +0.7 to +0.8 ms), and a busy CPU makes the CPU saving look larger than it is: the quiet run below settled it.
+- **Joining draws by itself** (those 5 rounds, off / on): CPU in `R3D_End` 5.0 / 3.7 ms, lower in 4 of 5.
+- **A map whose far draws are grass** (2 views): its cost is triangles on the GPU, not draws. Frame +8.3 % (far +9.4 %; medians of 3); it used to end its grass at 43-56 m.
+- **Not kept:** *the real meshes' faces sorted by direction too* (those looking away left out): 78 of 89 pictures changed, up to 20 000 pixels, because far faces that share a step of the depth buffer are won by the first one drawn. *The far shaders' values read per pixel instead of per vertex:* geometry -3 % on the grass map, GPU total +3 to +6 % on the large one. *Tighter object sizes:* exact sizes would put at most 0.3 to 1.4 % of the boxes in view below one pixel.
+- **Load** (compiled, 9 interleaved starts): wall 2 277 -> 2 306 ms (+1.3 %; least 2 220 -> 2 253), box meshes 199 -> 237 ms, of which about half compiles 9 far shaders.
+
+### The round's final numbers (quiet machine)
+
+Machine A, load 3-11 and no other monolith running. "Start" = the build before the round, "now" = everything of it (loading, far objects, patch 59).
+
+- **Whole start to a saved shot, `maps/liminal_voxel`, 5 interleaved runs, medians:** map text 7 506 -> 4 533 ms (-40 %), compiled 6 312 -> 2 140 ms (-66 %). Text: first read 1 158 -> 937, load 2 178 -> 1 329, first frame 3 640 -> 1 807 ms. Compiled: 544 -> 318, 1 508 -> 747, 3 581 -> 575 ms. The far objects' part of the compiled start: 2 067 -> 2 140 ms.
+- **What it was:** one read instead of two; textures, box meshes, the collider BVH, sorting and hashing on threads; the sky-light volume (3.0 s of CPU-bound baking in the first frame) four boxes at a time, stored in the compiled map (+5.4 MB, +11.5 %), baked beside the renderer's start for map text.
+- **Left in a text start:** the parser, about 850 ms with no single hot spot.
+- **Frame time without and with the far objects, 600 frames:** liminal_voxel, views 5, 6, 33, 43, 5 pairs: 9.26 -> 9.20 ms (+0.2, -1.0, -0.8, -0.6, +1.3 %); GPU total 6.91 -> 7.53 ms (+9 %), geometry 1.07 -> 1.43, CPU until finish 2.36 -> 1.86 ms (-21 %). hysteria, views 2 and 4, 3 pairs: 4.38 -> 4.49 ms (+0.2, +2.5, +2.6 %), GPU total +5.5 %. The CPU saving pays for the GPU's part, so a machine whose GPU is the slower half gains nothing from it.
+- **Peak memory:** text 1 225 -> 1 335 MB (+9 %), compiled 1 180 -> 1 270 MB (+8 %).
+
+## Merge of the loading branch with the levels of detail (2026-12-24, machine B)
+
+Setup: GTX 1660 Ti, driver 620.85.02, i5-10400F, 1920 x 1006 headless, ultra; a Unity editor was running beside it (one CPU core, part of the GPU). "main": commit 2f9ca47. "branch": `faster-loading-far-objects` (9c4517e). "merged": main with the branch's loading, late draws and joined draws, without its far draws.
+
+Full runs, 3 interleaved rounds, 3 viewpoints, medians (ms):
+
+| | caravan-game main | branch | merged | liminal_voxel main | branch | merged |
+|---|---:|---:|---:|---:|---:|---:|
+| frame | 5.72 | 6.87 | 5.60 (-2.0 %) | 11.81 | 11.26 | 11.61 (-1.7 %) |
+| GPU, sum of passes | 4.44 | 4.56 | 4.43 | 10.05 | 9.74 | 10.07 |
+| CPU per frame | 1.18 | not comparable | 1.07 (-10 %) | 1.78 | not comparable | 1.56 (-12 %) |
+
+The branch still cuts the view at 1000 m, so on caravan-game it draws less of the map. Its bench report counts the CPU part differently.
+
+Start to a saved shot, medians of 3 (caravan-game) and 5 (liminal_voxel) interleaved starts, and the process's peak video memory (`nvidia-smi`, one start each):
+
+| | main | branch | merged |
+|---|---:|---:|---:|
+| caravan-game, text | 1 675 ms | 7 565 ms | 1 379 ms (-18 %) |
+| caravan-game, compiled | 1 346 ms | 7 513 ms | 1 273 ms (-5 %) |
+| liminal_voxel, text | 6 557 ms | 4 223 ms | 4 471 ms (-32 %) |
+| liminal_voxel, compiled | 6 197 ms | 1 714 ms | 2 536 ms (-59 %) |
+| caravan-game, peak | 870 MB | 1 131 MB | 704 MB |
+| liminal_voxel, peak | 1 084 MB | 1 298 MB | 1 084 MB |
+
+- The branch's 7.5 s on caravan-game: each variation had sun shadow maps of its own, and growing their array took up to a second per layer on this 6 GB card. main shares one set.
+- caravan-game's 166 MB less: the sun's maps are now made before the variations' warm-up frame (`SunMapsLoad`). That frame used to draw without them, with warnings, so the first real frame still compiled shaders: 354 -> 12 ms.
+- liminal_voxel's 0.8 s more than the branch when compiled: BC7 compression and the levels.
+
+**Pictures:** merged against main: 0 pixels in 32 views of six maps (liminal_voxel with `TIME` frozen in its water shader: a shorter load shows the water at another moment).
+
+**Dissolving what a level leaves out** (built on the levels, not kept). `--shot-walk`, `lod_pixels` 1 against 0, largest step-to-step change / all of them together, px of 1.9 million; "none dropped": levels that leave no box out, the best a dissolve could reach:
+
+| Walk | Levels | + dissolve | None dropped |
+|---|---:|---:|---:|
+| caravan-game, from the hill, 60 m | 113 / 7 004 | 85 / 5 993 | 105 / 4 787 |
+| caravan-game, over the town, 60 m | 106 / 4 477 | 107 / 4 438 | 33 / 1 347 |
+| caravan-game, on the road, 200 m | 90 / 2 703 | 93 / 3 247 | |
+| caravan-game, steppe, 130 m | 55 / 875 | 55 / 906 | |
+| liminal_voxel, over the city, 60 m | 28 / 1 364 | 28 / 1 358 | 28 / 1 178 |

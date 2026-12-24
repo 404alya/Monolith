@@ -275,13 +275,30 @@ typedef struct {
     bool rain;                          // it declares u_ms_rain (region "Rain")
     R3D_SurfaceShader *paint;           // its paint version (PaintShaderSource), NULL = not compiled
     bool paintTried;                    //   a compile was tried (paint NULL then: it failed)
+    bool lentShader, lentPaint;  // that version is the set's this entry was borrowed from (never freed here)
 } ShaderFile;
+
+// Seconds, for the load times: raylib's GetTime() stands at 0 until a window opens, and a program's first
+// read of a package comes before that
+static double LoadClock(void)
+{
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
 
 // Where a load's time went (ms), for the load log line (LogLoadTimes)
 typedef struct {
     double parse, models, bvh, shaders, textures, hidden, meshes;
     double variations;                  // ResolveVariation (a map with variations)
     int shaderLoads;                    // R3D_LoadSurfaceShader calls (compiled shaders)
+    // (parts of what the log line once called "rest")
+    double geometry;        // the parsed scene finished: groups, placed models, bounds, clip boxes
+    double entities;        // the entity, pivot and unit records
+    double sky;             // the sky's cubemap and the ambient map
+    double shadowMaps;      // the lights' shadow maps
+    double groups;          // the models', shapes' and units' draws
+    double swap;            // the previous scene freed, the new one published
 } LoadTimes;
 
 // Picking data of a model file: a CPU copy of its triangles (model space) and a BVH over them
@@ -311,6 +328,10 @@ typedef struct MeshLod {
     int levels, at[MODEL_LEVELS], count[MODEL_LEVELS];  // at: indices from the mesh's first
     float error[MODEL_LEVELS];                          // model units, growing
 } MeshLod;
+
+// Which of the static draws are queued (MS_Private.drawPart): all; those the camera can see; the others
+// (out of its view, or shadow casters only), when a shadow map is drawn in the frame
+enum { DRAW_ALL, DRAW_SEEN, DRAW_LATE };
 
 // One draw: instances [first, first + count) of a buffer (group = the material for boxes, the
 // ModelGroup for models), bounds = the union of their boxes. Clustered and instanced, except a
@@ -635,6 +656,8 @@ typedef struct SceneData {
     Vector3 spawnFeet;
     float spawnYawDeg, spawnPitchDeg;
     EnvDef env;
+    SunDef sunRead;                     // env.sun as read, before the load options (FinishParse)
+    bool sunKept;                       //   and whether it is there
     R3D_Light sunLight;
     BoundingBox bounds;
 
@@ -648,6 +671,8 @@ typedef struct SceneData {
     BoundingBox *localColliders;        // model space
     int localColliderCount, localColliderCap;
     int modelColliderCount;             // world colliders the instances will need
+    int *modelLocal;                    // a noGpu load: each instance's range in localColliders (first, count),
+                                        // which ResolveModels replaces, for MS_Upload; else NULL
     MS_SlotMaterial *modelSlots;
     int modelSlotCount, modelSlotCap;
 
@@ -776,8 +801,16 @@ typedef struct SceneData {
     long long boxTrisDrawn;             // triangles the boxes draw per pass (12 per instanced box)
     float mergeMs;                      // time the hidden-face search and the meshes took
     LoadTimes times;
+    // A compiled map's stored sky-visibility volume (SkyPack): its size in
+    // voxels, the fingerprint of what it was baked from (SkyKey; 0: none stored) and the packed bytes, first
+    // the values (skyPackedOut of them), then the edge words
+    int skyPackedDim[3];
+    unsigned long long skyPackedKey, skyPackedHash;
+    unsigned char *skyPacked;
+    int skyPackedSize, skyPackedOut;
     TexEntry *textures;
     int textureCount, textureCap;
+    struct ImageJob *images;            // their images made ahead, while the materials are built (else NULL)
     FaceCube *faceCubes;                // one per distinct `uv_faces` layout of the materials (BuildFaceCubes)
     int faceCubeCount, faceCubeCap;
     ShaderFile *shaderFiles;
@@ -1046,6 +1079,10 @@ struct MS_Private {
     unsigned int textureGeneration;
     bool rtWarnedFull;                  // the budget's refusal was logged (once per scene)
 
+    // The scene is as its load made it: no unit was posed or made, no variation switched, no text edited
+    // since (MS_Upload can then go on from it)
+    bool fresh;
+
     // GPU state that lives as long as the scene (not per load)
     bool gpu;
     R3D_Mesh cube;
@@ -1076,6 +1113,9 @@ struct MS_Private {
     unsigned int aoVersion;                     // scene version the occlusion volume was baked for, 0 = none
     unsigned int skyVersion;                    // scene version the sky-visibility volume was baked for, 0 = none
     bool skyLoaded;                             //   R3D holds one (R3D_ClearSkyVisibility to drop it)
+    unsigned long long skyKey;                  //   what it was baked from (SkyKey) and its skyLight.floor
+    float skyFloor, skyFull;                    //   and .full: the same again needs no new one
+    struct SkyAhead *skyAhead;                  // the volume being baked while the renderer starts (else NULL)
     // Rain (region "Rain"): the screen shader, the cover texture and what it was baked for
     R3D_ScreenShader *rainShader;
     Texture2D rainCover;
@@ -1096,6 +1136,11 @@ struct MS_Private {
     // rendered a shadow map (then MS_DrawGeometry casts with the full geometry)
     float lodScale;
     bool lodOrtho, shadowFrame;
+    bool levelsOn;                              // the frame draws from levels (LodSelect in MS_DrawGeometry)
+    int drawPart;                               // which of the static draws a call queues (DRAW_*)
+#ifdef MS_PATCHED_R3D
+    R3D_Frustum drawFrustum;                    // the camera's, for DRAW_SEEN and DRAW_LATE
+#endif
     double frameStart;                          // time of its last call
     // Fog zones (ApplyFogZones): the fog values the zones blend from and the ones they last wrote
     // into R3D's environment. When the environment no longer holds what was written, something
@@ -1134,7 +1179,7 @@ static void UnitsFreeOverlays(SceneData *d);
 static void UnitsFree(SceneData *d);
 
 // The sets of a map with variations (region "Variations: sets"), used by the load before it
-static void VarSetsFree(VarSets *x);
+static void VarSetsFree(VarSets *x, const SceneData *skip);
 static void VarAssignFree(VarAssign *a);
 static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *a);
 static bool VarSetsStart(MS_Scene *s, VarAssign *a);
@@ -1150,6 +1195,11 @@ static void UnitPieces(const SceneData *x, const int *list, int count, bool merg
 static bool SetOwnPieces(SceneData *x, const PieceSet *ps);
 static bool SetOwnColliders(SceneData *x);
 static void PieceSetFree(PieceSet *ps);
+
+static char *ShaderSourceText(const SceneData *d, const char *rel);
+static ShaderFile *ShaderFileOf(SceneData *d, const char *rel, int file, int line);
+static void ShaderSortKey(R3D_SurfaceShader *shader, unsigned int key);
+static BoundingBox BoundsUnion(BoundingBox a, BoundingBox b);
 
 // #endregion
 
@@ -1348,17 +1398,30 @@ static char *ReadWholeFile(const char *path, long maxBytes, int *size, bool repo
 }
 
 #ifdef MONOLITH_EDITOR
+// A hash of n bytes going on from h, eight at a time (only compared within one run: never stored)
+static unsigned long long QuickHash(unsigned long long h, const void *data, size_t n)
+{
+    const unsigned char *p = data;
+    unsigned long long w;
+    for (; n >= 8; p += 8, n -= 8) {
+        memcpy(&w, p, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+    }
+    return Fnv1a64Update(h, p, n);
+}
+
 // Map text + the bytes of every other watched file: changes when any file of the package does
 static unsigned long long CombinedHash(const char *text, int size, char *const *files, int count)
 {
-    unsigned long long h = Fnv1a64Update(FNV_OFFSET, text, (size_t)size);
+    unsigned long long h = QuickHash(FNV_OFFSET, text, (size_t)size);
     for (int i = 1; i < count; i++) {
         h = Fnv1a64Update(h, files[i], strlen(files[i]) + 1);
         FILE *f = fopen(files[i], "rb");
         if (!f) { h = Fnv1a64Update(h, "\1missing", 8); continue; }
         unsigned char buf[65536];
         size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = Fnv1a64Update(h, buf, n);
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = QuickHash(h, buf, n);
         if (fclose(f) != 0) fprintf(stderr, "monolith: %s: %s\n", files[i], strerror(errno));
     }
     return h;
@@ -1529,6 +1592,137 @@ static bool IsMapTextName(const char *s)
     return len > 4 && strcmp(s + len - 4, ".map") == 0 && s[len - 5] != '/';
 }
 #endif
+
+// #endregion
+
+// ======================================================================================
+// #region Small helpers: work on several threads
+// ======================================================================================
+// CPU work of a load: every OpenGL call stays on the calling thread, and what comes out never depends on the
+// number of threads. When no thread can be made, the caller does all the work. The work functions report no
+// error themselves (the last error is per thread): they leave a mark the caller looks at, in order.
+
+#define WORK_THREADS        16          // at most (with the calling thread)
+
+typedef void (*WorkFn)(void *ctx, int i);
+
+typedef struct {
+    WorkFn fn;
+    void *ctx;
+    int count, chunk;
+    atomic_int next;                    // first item of the next chunk to take
+} WorkJob;
+
+static void *WorkThread(void *arg)
+{
+    WorkJob *J = arg;
+    for (int from; (from = atomic_fetch_add(&J->next, J->chunk)) < J->count; )
+        for (int i = from; i < J->count && i < from + J->chunk; i++) J->fn(J->ctx, i);
+    return NULL;
+}
+
+// fn(ctx, i) for every i in 0..count - 1, in any order; back when all are done. chunk: items taken at a time
+static void WorkRun(int count, int chunk, WorkFn fn, void *ctx)
+{
+    WorkJob J = { .fn = fn, .ctx = ctx, .count = count, .chunk = chunk };
+    atomic_init(&J.next, 0);
+    pthread_t thread[WORK_THREADS - 1];
+    int threads = 0;
+    while (threads < WORK_THREADS - 1 && count > (threads + 1) * chunk &&
+           pthread_create(&thread[threads], NULL, WorkThread, &J) == 0) threads++;
+    WorkThread(&J);
+    for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
+}
+
+// Items made ahead on worker threads for a caller that uses them one after the other: the workers stay
+// at most `window` items ahead of it, so only that many exist at once
+enum { AHEAD_OPEN = 0, AHEAD_TAKEN, AHEAD_MADE };
+
+typedef struct {
+    WorkFn fn;                          // makes item i
+    void *ctx;
+    int count, window;
+    unsigned char *state;               // per item: AHEAD_* (NULL: no workers, the caller makes them all)
+    int next, used;                     // the first item no worker took; the items the caller is done with
+    bool stop;
+    pthread_mutex_t lock;
+    pthread_cond_t made, room;          // an item was made; the caller is done with one (or stopped)
+    pthread_t thread[WORK_THREADS - 1];
+    int threads;
+} Ahead;
+
+static void *AheadThread(void *arg)
+{
+    Ahead *A = arg;
+    pthread_mutex_lock(&A->lock);
+    for (;;) {
+        while (A->next < A->count && A->state[A->next] != AHEAD_OPEN) A->next++;     // (the caller took it)
+        if (A->stop || A->next >= A->count) break;
+        if (A->next >= A->used + A->window) {
+            pthread_cond_wait(&A->room, &A->lock);
+            continue;
+        }
+        int i = A->next++;
+        A->state[i] = AHEAD_TAKEN;
+        pthread_mutex_unlock(&A->lock);
+        A->fn(A->ctx, i);
+        pthread_mutex_lock(&A->lock);
+        A->state[i] = AHEAD_MADE;
+        pthread_cond_signal(&A->made);
+    }
+    pthread_mutex_unlock(&A->lock);
+    return NULL;
+}
+
+// Starts making items 0..count - 1; AheadStop is due whatever happens next
+static void AheadStart(Ahead *A, int count, int window, int threads, WorkFn fn, void *ctx)
+{
+    *A = (Ahead){ .fn = fn, .ctx = ctx, .count = count, .window = window };
+    if (threads > count - 1) threads = count - 1;
+    if (threads > WORK_THREADS - 1) threads = WORK_THREADS - 1;
+    if (threads <= 0 || !(A->state = calloc((size_t)count, 1))) return;
+    pthread_mutex_init(&A->lock, NULL);
+    pthread_cond_init(&A->made, NULL);
+    pthread_cond_init(&A->room, NULL);
+    while (A->threads < threads && pthread_create(&A->thread[A->threads], NULL, AheadThread, A) == 0) A->threads++;
+}
+
+// Item i is made when this returns (by the caller itself when no worker took it). The caller asks for the
+// items in ascending order; those it skips count as used
+static void AheadGet(Ahead *A, int i)
+{
+    if (!A->state) {
+        A->fn(A->ctx, i);
+        return;
+    }
+    pthread_mutex_lock(&A->lock);
+    if (i > A->used) {
+        A->used = i;
+        pthread_cond_broadcast(&A->room);
+    }
+    bool mine = A->state[i] == AHEAD_OPEN;
+    if (mine) A->state[i] = AHEAD_TAKEN;
+    while (!mine && A->state[i] != AHEAD_MADE) pthread_cond_wait(&A->made, &A->lock);
+    pthread_mutex_unlock(&A->lock);
+    if (mine) A->fn(A->ctx, i);
+}
+
+// Ends the workers (an item one is at is finished first). Items made and never asked for are the caller's
+// to free
+static void AheadStop(Ahead *A)
+{
+    if (!A->state) return;
+    pthread_mutex_lock(&A->lock);
+    A->stop = true;
+    pthread_cond_broadcast(&A->room);
+    pthread_mutex_unlock(&A->lock);
+    for (int t = 0; t < A->threads; t++) pthread_join(A->thread[t], NULL);
+    pthread_cond_destroy(&A->room);
+    pthread_cond_destroy(&A->made);
+    pthread_mutex_destroy(&A->lock);
+    free(A->state);
+    A->state = NULL;
+}
 
 // #endregion
 
@@ -3908,6 +4102,7 @@ typedef struct {
     bool badNumber;             // the last failed Box() overflowed float, rather than the scene being full
     bool outOfMemory;           // the last failed Box() could not grow the arrays
     bool sawStatement;          // the version line must come first (per map-text file)
+    int mainCapLine;            // the main file's `main-cap` line, 0: none yet (written once)
     char *lineBuf;              // the current line (tokenized in place), grown to the longest line
     int lineCap;
     Token *tok;                 // its tokens, grown to the most words on a line
@@ -6999,6 +7194,46 @@ static bool VarWords(const Token *tok, int n)
     return false;
 }
 
+// `main-cap <number>`: the line limit of the main file is the normal one times the number, for the tools
+// that measure map text; the map itself doesn't use it. The number is digits, with or without a point and
+// digits after it (2, 1.5), at least 1, and small enough that MS_MAIN_CAP_BASE times it is an int.
+// tools/mapsize.h reads the line by the same rules: change both together.
+#define MS_MAIN_CAP_BASE 1500       // (the normal limit; MONOLITH_ORGANIZE_LINES changes it only for the tools)
+
+static bool ParseMainCap(Parser *P, const Token *tok, int n)
+{
+    if (n != 2 || tok[1].quoted)
+        return Fail(P, "main-cap takes one number: main-cap <number> (at least 1, such as 2 or 1.5)", NULL);
+    if (P->mainCapLine)
+        return FailF(P, "main-cap is written once per map (the first is on line %d)", P->mainCapLine);
+
+    // The form: digits [ . digits ]
+    const char *s = tok[1].s, *end = s;
+    long long whole = 0;
+    while (*end >= '0' && *end <= '9') {
+        if (whole <= INT_MAX) whole = whole * 10 + (*end - '0');
+        end++;
+    }
+    bool form = end > s;
+    const char *point = end, *last = end;
+    if (form && *last == '.') {
+        last++;
+        while (*last >= '0' && *last <= '9') last++;
+        form = last > point + 1;
+    }
+    if (!form || *last || whole < 1)
+        return Fail(P, "main-cap: \"%s\" is not a number of at least 1 written as 2 or 1.5", s);
+
+    // The limit: exact from the digits, the fraction taken from its last digit
+    long long part = 0;
+    for (const char *p = last - 1; p > point; p--) part = (MS_MAIN_CAP_BASE * (long long)(*p - '0') + part) / 10;
+    if (whole > INT_MAX || whole * MS_MAIN_CAP_BASE + part > INT_MAX)
+        return Fail(P, "main-cap: %s is too large (the line limit would overflow)", s);
+
+    P->mainCapLine = P->line;
+    return true;
+}
+
 // One statement (already tokenized, at least one token)
 static bool ParseStatement(Parser *P, Token *tok, int n)
 {
@@ -7052,7 +7287,8 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
     if (strcmp(kw, "import") == 0) return ParseImport(P, tok, n);
     // The map's environment, spawn and viewpoints are in its main file (docs/map-format.md 2.10)
     if (P->cur.file != 0 &&
-        (strcmp(kw, "env") == 0 || strcmp(kw, "fogzone") == 0 || strcmp(kw, "spawn") == 0 || strcmp(kw, "viewpoint") == 0))
+        (strcmp(kw, "env") == 0 || strcmp(kw, "fogzone") == 0 || strcmp(kw, "spawn") == 0 || strcmp(kw, "viewpoint") == 0 ||
+         strcmp(kw, "main-cap") == 0))
         return FailF(P, "%s lines belong in the main map file (%s)", kw, d->srcs[0].path);
 
     if (strcmp(kw, "material") == 0) return ParseMaterial(P, tok, n);
@@ -7066,6 +7302,7 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
         return true;
     }
     if (strcmp(kw, "env") == 0) return ParseEnv(P, tok, n);
+    if (strcmp(kw, "main-cap") == 0) return ParseMainCap(P, tok, n);     // (no statement, in no hash)
     if (strcmp(kw, "fogzone") == 0) {
         int z = d->fogZoneCount;
         return ParseFogZone(P, tok, n) && (!pres || AddPresence(P, 1, z, pres, presFirst, presCount));
@@ -7110,6 +7347,7 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
     if (!ParsePlacement(P, tok, n, &t, &pl)) return false;
     const char *prim = tok[t].quoted ? "" : tok[t].s;
     if (strcmp(prim, "import") == 0) return Fail(P, "import takes no id or repeat prefix: import \"parts/name.map\"", NULL);
+    if (strcmp(prim, "main-cap") == 0) return Fail(P, "main-cap takes no id or repeat prefix: main-cap <number>", NULL);
     if (strcmp(prim, "group") == 0) return ParseGroup(P, &pl, &tok[t], n - t);
     if (strcmp(prim, "note") == 0) return ParseNote(P, &pl, &tok[t], n - t);     // (no statement: no object)
     P->cur.prim = P->prim++;
@@ -7197,9 +7435,10 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          19         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          20         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
+#define SKY_STORED_MAX      16384       // voxels per axis of a stored sky light volume (usual 3D texture limit)
 #define CM_MAX_ENV          4096        // env records (the key tables have ~120 keys)
 static const unsigned char CM_MAGIC[8] = { 0x89, 'M', 'A', 'P', 'B', '\r', '\n', 0x1A };
 
@@ -7485,6 +7724,15 @@ typedef struct {
     int32_t line, file;
 } CmVarStmt;
 
+// The sky-visibility volume baked when the map was compiled (at most one; none without `env skyLight.*`):
+// dim: its voxels per axis; key: the fingerprint of everything it was baked from (SkyKey: a load whose own
+// differs bakes it itself); outBytes / edgeBytes: the packed values and edge words, one after the other
+// in the section "sky light bytes" (SkyPack); hash: FNV-1a 64 of those bytes
+typedef struct {
+    uint32_t dim[3], outBytes, edgeBytes, pad;
+    uint64_t key, hash;
+} CmSky;
+
 // The section ids, in file order (an id is also the section's place in the section table)
 enum {
     CM_STRINGS = 1, CM_BOXES, CM_GROUPS, CM_MATERIALS, CM_UNIFORMS, CM_SAMPLERS, CM_LIGHTS, CM_VIEWPOINTS,
@@ -7492,8 +7740,8 @@ enum {
     CM_BOX_TURNS, CM_PAINT, CM_SOURCES, CM_FOG_ZONES, CM_BARRIERS, CM_SHAPES, CM_GROUP_INFO, CM_PIVOTS,
     CM_VARIATIONS, CM_VAR_LISTS, CM_VAR_ENV, CM_VAR_MATERIALS, CM_VAR_SWAPS, CM_VAR_GROUP_KEYS, CM_VAR_PRESENCE,
     CM_VAR_STMTS, CM_VAR_BOXES, CM_VAR_MODELS, CM_VAR_LIGHTS, CM_VAR_SHAPES, CM_VAR_BARRIERS, CM_VAR_PIVOTS,
-    CM_VAR_BOX_TURNS,
-    CM_SECTIONS = CM_VAR_BOX_TURNS
+    CM_VAR_BOX_TURNS, CM_SKY, CM_SKY_BYTES,
+    CM_SECTIONS = CM_SKY_BYTES
 };
 
 // What the code knows about one section: its name (for messages), its record size and the most
@@ -7545,6 +7793,8 @@ static const CmSectionInfo CM_SECTION[CM_SECTIONS + 1] = {
     [CM_VAR_BARRIERS] = { "variant barriers", sizeof(CmBarrier), MS_MAX_OBJECTS },
     [CM_VAR_PIVOTS]  = { "variant pivots", sizeof(CmPivot), MS_MAX_OBJECTS },
     [CM_VAR_BOX_TURNS] = { "variant box turns", sizeof(CmBoxTurn), MS_MAX_OBJECTS },
+    [CM_SKY]         = { "sky light", sizeof(CmSky), 1 },
+    [CM_SKY_BYTES]   = { "sky light bytes", 1, MS_MAX_COMPILED_BYTES },
 };
 
 // --- Reader
@@ -8999,6 +9249,34 @@ static bool CmCheckNotEmpty(CmReader *R)
 // The header and the section table are checked before anything else is read. Then the sections,
 // in an order the data fixes: a record is checked against the records it points into, so those
 // are read first. The order is also the order of the messages when a file has several faults.
+// The stored sky-visibility volume, still packed (LoadSkyVisibility checks its hash and unpacks it, when
+// it is what the map needs)
+static bool CmReadSky(CmReader *R)
+{
+    SceneData *d = R->d;
+    const uint32_t size = R->sec[CM_SKY_BYTES].count;
+    if (R->sec[CM_SKY].count == 0) return size == 0 || CmFail(R, "compiled map: sky light bytes without their record");
+
+    CmSky c;
+    CmRecord(R, CM_SKY, 0, &c);
+    uint64_t voxels = 1;
+    for (int a = 0; a < 3; a++) {
+        if (c.dim[a] < 2 || c.dim[a] > SKY_STORED_MAX) return CmFail(R, "compiled map: sky light volume: size out of range");
+        voxels *= c.dim[a];
+    }
+    if (voxels > MS_MAX_COMPILED_BYTES || (uint64_t)c.outBytes + c.edgeBytes != size || size == 0 || c.key == 0)
+        return CmFail(R, "compiled map: sky light volume: size out of range");
+    d->skyPacked = malloc(size);
+    if (!d->skyPacked) return CmFail(R, "out of memory");
+    memcpy(d->skyPacked, R->bytes + R->sec[CM_SKY_BYTES].offset, size);
+    for (int a = 0; a < 3; a++) d->skyPackedDim[a] = (int)c.dim[a];
+    d->skyPackedKey = c.key;
+    d->skyPackedHash = c.hash;
+    d->skyPackedSize = (int)size;
+    d->skyPackedOut = (int)c.outBytes;
+    return true;
+}
+
 static bool ReadCompiled(SceneData *d, const char *bytes, int size)
 {
     CmReader R = {
@@ -9041,6 +9319,7 @@ static bool ReadCompiled(SceneData *d, const char *bytes, int size)
            CmReadVarEnv(&R) &&
            CmReadVarMaterials(&R) &&    // (then no uniform or sampler is left over)
            CmReadVarRules(&R) &&        // swaps and group keys
+           CmReadSky(&R) &&
            VarMaterialOrder(d) &&       // (a material they give a line is defined before it, as the text's parser checks)
            CmCheckNotEmpty(&R);
 }
@@ -9068,19 +9347,32 @@ static unsigned char SourceFileState(const MapSrc *m)
 
 // The source texts of a compiled map (in its package) against what it was compiled from: stale when
 // any of them changed, missing when one is gone and none changed. *which: the first such file.
+typedef struct { const SceneData *d; unsigned char *state; } SourceJob;
+
+static void SourceWork(void *ctx, int i)
+{
+    SourceJob *J = ctx;
+    J->state[i] = SourceFileState(&J->d->srcs[i]);
+}
+
 static MS_SourceState SourceState(const SceneData *d, int *which)
 {
     if (which) *which = 0;
     if (!d->compiled) return MS_SOURCE_TEXT;
     int missing = -1;
+    // (every file read and hashed on worker threads; out of memory: one after the other)
+    SourceJob J = { d, malloc(d->srcCount > 0 ? (size_t)d->srcCount : 1) };
+    if (J.state) WorkRun(d->srcCount, 1, SourceWork, &J);
     for (int i = 0; i < d->srcCount; i++) {
-        unsigned char st = SourceFileState(&d->srcs[i]);
+        unsigned char st = J.state ? J.state[i] : SourceFileState(&d->srcs[i]);
         if (st == 1) {
             if (which) *which = i;
+            free(J.state);
             return MS_SOURCE_STALE;
         }
         if (st == 2 && missing < 0) missing = i;
     }
+    free(J.state);
     if (missing < 0) return MS_SOURCE_CURRENT;
     if (which) *which = missing;
     return MS_SOURCE_MISSING;
@@ -9791,6 +10083,7 @@ extern void glGetIntegerv(unsigned int pname, int *data);     // (declared by ha
 static int Max3DTextureSize(void)
 {
     int v = 0;
+    if (!IsWindowReady()) return v;     // (no context: a compiled map's volume is baked without a window)
     glGetIntegerv(MS_GL_MAX_3D_TEXTURE_SIZE, &v);
     return v;
 }
@@ -10046,6 +10339,9 @@ static bool BakeOcclusionVolume(MS_Private *p, const SceneData *d, float voxel, 
 #define SKY_OPEN            153         // pass 1 at least this (0.6): pass 2 keeps it (outdoors)
 #define SKY_BAND            2.0f        // voxels: those within this many voxels of a box are computed
 #define SKY_THREADS         16          // at most (with the calling thread)
+#define SKY_BAKE_VERSION    1           // bump when the bake gives other values for the same boxes (a compiled
+                                        // map's stored volume then no longer fits and is baked at load)
+#define SKY_SLAB            8           // z slices a thread takes at a time for the distances
 #define SKY_GRID_MARGIN     8.0f        // m: boxes this far outside the volume still block its rays
 #define SKY_GRID_CELLS      (8.0 * 1024.0 * 1024.0)   // at most (cells grow past 2 voxels to stay under)
 
@@ -10056,11 +10352,25 @@ typedef struct {
     int gdim[3];
     uint32_t *start;
     int *boxes;
+    // For the rays (SkyRay), the same boxes again: the axis-aligned ones by their bounds, four side by side,
+    // cell c's blocks[blockStart[c] .. blockStart[c + 1]); the turned ones by index, turned[turnedStart[c] ..
+    // turnedStart[c + 1]) (NULL without any)
+    struct SkyBlock *blocks;
+    uint32_t *blockStart;
+    int *turned;
+    uint32_t *turnedStart;
+    unsigned char *empty;       // per cell: 0 when a box is in it, else how many cells away (at most 255, counted
+                                // along the axis it is farthest on) the nearest cell with one is
 } SkyGrid;
+
+// Four boxes' bounds: b[0..2] their minima (x, y, z), b[3..5] their maxima. Unused places hold a box that
+// no ray reaches within its length
+typedef struct SkyBlock { float b[6][4]; } SkyBlock;
+#define SKY_NOWHERE         1e30f
 
 typedef struct {
     const SceneData *d;
-    const float *dist;                      // signed distance from each voxel centre to the boxes (AoSplat)
+    float *dist;                            // signed distance from each voxel centre to the boxes (pass 0)
     unsigned char *up, *out;                // pass 1 / pass 2 results (up: solid voxels already filled)
     uint16_t *edge;                         // pass 3: where boxes cut the segments to the +x, +y, +z
                                             //   neighbours' centres (SkyEdges)
@@ -10069,6 +10379,8 @@ typedef struct {
     SkyGrid grid;
     Vector3 upDir[SKY_UP_RAYS], allDir[SKY_ALL_RAYS];
     atomic_int next;                        // the next z slice to take
+    atomic_int done;                        // pass 0: the slices finished
+    atomic_bool *cancel;                    // set: nobody wants the volume any more (NULL: never)
 } SkyJob;
 
 // The grid's cell range [lo, hi] of bounds b, false when it misses the grid
@@ -10081,6 +10393,96 @@ static bool SkyGridRange(const SkyGrid *g, const BoundingBox *b, int lo[3], int 
         if (lo[a] < 0) lo[a] = 0;
         if (hi[a] > g->gdim[a] - 1) hi[a] = g->gdim[a] - 1;
         if (lo[a] > hi[a]) return false;
+    }
+    return true;
+}
+
+static void SkyGridFree(SkyGrid *g)
+{
+    free(g->start);
+    free(g->boxes);
+    free(g->blocks);
+    free(g->blockStart);
+    free(g->turned);
+    free(g->turnedStart);
+    free(g->empty);
+    memset(g, 0, sizeof(*g));
+}
+
+// The grid's second half, what SkyRay reads (blocks, turned, empty), from the box lists. False when out of
+// memory (the caller frees the grid)
+static bool SkyGridRays(SkyGrid *g, const SceneData *d, size_t cells)
+{
+    g->blockStart = malloc((cells + 1) * sizeof(uint32_t));
+    g->empty = malloc(cells);
+    if (!g->blockStart || !g->empty) return false;
+
+    // Counts first: the blocks and turned boxes of each cell
+    size_t blocks = 0, turned = 0;
+    for (size_t c = 0; c < cells; c++) {
+        uint32_t plain = 0;
+        for (uint32_t k = g->start[c]; k < g->start[c + 1]; k++) {
+            if (TurnedOf(d, g->boxes[k])) turned++;
+            else plain++;
+        }
+        g->blockStart[c] = (uint32_t)blocks;
+        blocks += (plain + 3) / 4;
+        g->empty[c] = g->start[c + 1] > g->start[c] ? 0 : 255;
+    }
+    g->blockStart[cells] = (uint32_t)blocks;
+    g->blocks = malloc(sizeof(SkyBlock) * (blocks ? blocks : 1));
+    if (!g->blocks) return false;
+    if (turned) {
+        g->turned = malloc(turned * sizeof(int));
+        g->turnedStart = malloc((cells + 1) * sizeof(uint32_t));
+        if (!g->turned || !g->turnedStart) return false;
+    }
+
+    turned = 0;
+    for (size_t c = 0; c < cells; c++) {
+        SkyBlock *B = g->blocks + g->blockStart[c];
+        int lane = 0;
+        if (g->turnedStart) g->turnedStart[c] = (uint32_t)turned;
+        for (uint32_t k = g->start[c]; k < g->start[c + 1]; k++) {
+            int i = g->boxes[k];
+            if (TurnedOf(d, i)) {
+                g->turned[turned++] = i;
+                continue;
+            }
+            for (int a = 0; a < 3; a++) {
+                B->b[a][lane] = ((const float *)&d->boxes[i].min)[a];
+                B->b[a + 3][lane] = ((const float *)&d->boxes[i].max)[a];
+            }
+            if (++lane == 4) { lane = 0; B++; }
+        }
+        for (; lane > 0 && lane < 4; lane++)
+            for (int a = 0; a < 6; a++) B->b[a][lane] = SKY_NOWHERE;
+    }
+    if (g->turnedStart) g->turnedStart[cells] = (uint32_t)turned;
+
+    // How far the nearest cell with a box is: the steps to it over faces, edges and corners. Two sweeps, each
+    // cell taking the least of the 13 neighbours the sweep has passed, plus one
+    const int nx = g->gdim[0], ny = g->gdim[1], nz = g->gdim[2];
+    for (int sweep = 0; sweep < 2; sweep++) {
+        const int s = sweep == 0 ? -1 : 1;      // where the passed neighbours lie
+        for (int n = 0; n < nz; n++)
+            for (int m = 0; m < ny; m++)
+                for (int l = 0; l < nx; l++) {
+                    const int z = s < 0 ? n : nz - 1 - n, y = s < 0 ? m : ny - 1 - m, x = s < 0 ? l : nx - 1 - l;
+                    unsigned char *at = &g->empty[((size_t)z * ny + y) * nx + x];
+                    int least = *at;
+                    if (least == 0) continue;
+                    for (int k = 0; k < 13; k++) {
+                        // the 9 of the plane before, the 3 of the row before, the cell before
+                        const int dz = k < 9 ? s : 0, dy = k < 9 ? k / 3 - 1 : k < 12 ? s : 0;
+                        const int dx = k < 9 ? k % 3 - 1 : k < 12 ? k - 10 : s;
+                        const int qx = x + dx, qy = y + dy, qz = z + dz;
+                        if (qx < 0 || qx >= nx || qy < 0 || qy >= ny || qz < 0 || qz >= nz) continue;
+                        const int v = g->empty[((size_t)qz * ny + qy) * nx + qx] + 1;
+                        if (v < least) least = v;
+                    }
+                    *at = (unsigned char)least;
+                }
     }
     return true;
 }
@@ -10121,48 +10523,28 @@ static bool SkyGridBuild(SkyGrid *g, const SceneData *d, BoundingBox region, flo
             for (size_t c = 0; c < cells; c++) g->start[c + 1] += g->start[c];
             total = g->start[cells];
             g->boxes = malloc(sizeof(int) * (total ? total : 1));
-            if (!g->boxes) { free(g->start); g->start = NULL; return false; }
+            if (!g->boxes) { SkyGridFree(g); return false; }
         }
     }
     // start[c] was the write cursor of cell c, so it ends at cell c's end: shift right by one cell
     for (size_t c = cells; c > 0; c--) g->start[c] = g->start[c - 1];
     g->start[0] = 0;
-    return true;
+    if (SkyGridRays(g, d, cells)) return true;
+    SkyGridFree(g);
+    return false;
 }
 
-static void SkyGridFree(SkyGrid *g)
+// Where the ray o + t dir (any t >= 0) hits the turned box T first (t >= 0; a box the origin is inside
+// doesn't count), or INFINITY: the slab test in the box's own frame
+static float SkyRayTurned(const MS_TurnedBox *T, Vector3 o, Vector3 dir)
 {
-    free(g->start);
-    free(g->boxes);
-    memset(g, 0, sizeof(*g));
-}
-
-// Where the ray o + t dir (any t >= 0) hits box i first (t >= 0; a box the origin is inside doesn't
-// count), or INFINITY
-static inline float SkyRayBox(const SceneData *d, int i, const float O[3], const float inv[3], Vector3 o, Vector3 dir)
-{
-    const float *bmn = (const float *)&d->boxes[i].min, *bmx = (const float *)&d->boxes[i].max;
-    const float *RO = O, *RI = inv;
-    float lo[3], hi[3], to[3], ti[3];
-    const MS_TurnedBox *T = TurnedOf(d, i);
-    if (T) {
-        // the same slab test in the box's own frame
-        Vector3 rel = Vector3Subtract(o, T->center);
-        for (int a = 0; a < 3; a++) {
-            float dd = Vector3DotProduct(dir, T->axis[a]);
-            to[a] = Vector3DotProduct(rel, T->axis[a]);
-            ti[a] = fabsf(dd) > 1e-12f ? 1.0f / dd : (dd < 0.0f ? -1e12f : 1e12f);
-            hi[a] = ((const float *)&T->size)[a] * 0.5f;
-            lo[a] = -hi[a];
-        }
-        bmn = lo;
-        bmx = hi;
-        RO = to;
-        RI = ti;
-    }
+    const Vector3 rel = Vector3Subtract(o, T->center);
     float b0 = -INFINITY, b1 = INFINITY;
     for (int a = 0; a < 3; a++) {
-        float a1 = (bmn[a] - RO[a]) * RI[a], a2 = (bmx[a] - RO[a]) * RI[a];
+        float dd = Vector3DotProduct(dir, T->axis[a]), to = Vector3DotProduct(rel, T->axis[a]);
+        float inv = fabsf(dd) > 1e-12f ? 1.0f / dd : (dd < 0.0f ? -1e12f : 1e12f);
+        float hi = ((const float *)&T->size)[a] * 0.5f, lo = -hi;
+        float a1 = (lo - to) * inv, a2 = (hi - to) * inv;
         if (a1 > a2) { float t = a1; a1 = a2; a2 = t; }
         b0 = fmaxf(b0, a1);
         b1 = fminf(b1, a2);
@@ -10170,39 +10552,85 @@ static inline float SkyRayBox(const SceneData *d, int i, const float O[3], const
     return b0 > b1 || b0 < 0.0f ? INFINITY : b0;
 }
 
+// The same for the four boxes of B: the nearest hit. near[a], far[a]: the rows of B->b with the planes the
+// ray meets first and last on axis a (by the direction's sign). Written as plain loops over the four, which
+// the compiler turns into vector code
+static inline float SkyRayBlock(const SkyBlock *B, const float O[3], const float inv[3], const int near[3], const int far[3])
+{
+    float b0[4], b1[4], t[4];
+    for (int k = 0; k < 4; k++) {
+        b0[k] = (B->b[near[0]][k] - O[0]) * inv[0];
+        b1[k] = (B->b[far[0]][k] - O[0]) * inv[0];
+    }
+    for (int a = 1; a < 3; a++) {
+        const float *n = B->b[near[a]], *f = B->b[far[a]];
+        const float o = O[a], i = inv[a];
+        for (int k = 0; k < 4; k++) {
+            float a1 = (n[k] - o) * i, a2 = (f[k] - o) * i;
+            b0[k] = a1 > b0[k] ? a1 : b0[k];
+            b1[k] = a2 < b1[k] ? a2 : b1[k];
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        t[k] = b0[k] > b1[k] ? INFINITY : b0[k];
+        t[k] = b0[k] < 0.0f ? INFINITY : t[k];
+    }
+    float l = t[1] < t[0] ? t[1] : t[0], r = t[3] < t[2] ? t[3] : t[2];
+    return r < l ? r : l;
+}
+
 // The nearest box hit along o + t * dir with 0 <= t <= maxT, walking the grid's cells along the ray
 // (3-D DDA) from o, which lies in the grid; INFINITY when none (also when the ray leaves the grid).
-// any: the first hit found is enough (pass 1)
+// any: some hit is enough (pass 1), not the nearest
 static float SkyRay(const SkyJob *J, Vector3 o, Vector3 dir, float maxT, bool any)
 {
     const SkyGrid *g = &J->grid;
     const float O[3] = { o.x, o.y, o.z }, D[3] = { dir.x, dir.y, dir.z };
+    const long stride[3] = { 1, g->gdim[0], (long)g->gdim[0] * g->gdim[1] };
     float inv[3], tMax[3], tDelta[3];
-    int cell[3], step[3];
+    int left[3], near[3], far[3];       // left: the cells to the grid's edge along the ray
+    long move[3], c = 0;
     for (int a = 0; a < 3; a++) {
         inv[a] = fabsf(D[a]) > 1e-12f ? 1.0f / D[a] : (D[a] < 0.0f ? -1e12f : 1e12f);
         float f = (O[a] - g->gmin[a]) / g->cell;
-        cell[a] = (int)floorf(f);
-        if (cell[a] < 0 || cell[a] >= g->gdim[a]) return INFINITY;
-        step[a] = D[a] >= 0.0f ? 1 : -1;
-        float edge = g->gmin[a] + (float)(cell[a] + (step[a] > 0)) * g->cell;
+        int cell = (int)floorf(f);
+        if (cell < 0 || cell >= g->gdim[a]) return INFINITY;
+        const bool up = D[a] >= 0.0f;
+        float edge = g->gmin[a] + (float)(cell + up) * g->cell;
         tMax[a] = (edge - O[a]) * inv[a];
         tDelta[a] = g->cell * fabsf(inv[a]);
+        left[a] = up ? g->gdim[a] - 1 - cell : cell;
+        move[a] = up ? stride[a] : -stride[a];
+        near[a] = inv[a] < 0.0f ? a + 3 : a;
+        far[a] = inv[a] < 0.0f ? a : a + 3;
+        c += (long)cell * stride[a];
     }
     float best = INFINITY;
     for (;;) {
-        size_t c = ((size_t)cell[2] * g->gdim[1] + cell[1]) * g->gdim[0] + cell[0];
-        for (uint32_t k = g->start[c]; k < g->start[c + 1]; k++) {
-            float t = SkyRayBox(J->d, g->boxes[k], O, inv, o, dir);
-            if (t < best) best = t;
+        int empty = g->empty[c];
+        if (empty == 0) {
+            for (uint32_t k = g->blockStart[c]; k < g->blockStart[c + 1]; k++) {
+                float t = SkyRayBlock(&g->blocks[k], O, inv, near, far);
+                if (t < best) best = t;
+                if (any && best <= maxT) return best;
+            }
+            if (g->turnedStart)
+                for (uint32_t k = g->turnedStart[c]; k < g->turnedStart[c + 1]; k++) {
+                    float t = SkyRayTurned(TurnedOf(J->d, g->turned[k]), o, dir);
+                    if (t < best) best = t;
+                }
+            empty = 1;
         }
-        int a = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
-        float tExit = tMax[a];
-        if (best <= maxT && (any || best <= tExit)) return best;
-        if (tExit > maxT) return INFINITY;
-        cell[a] += step[a];
-        if (cell[a] < 0 || cell[a] >= g->gdim[a]) return INFINITY;
-        tMax[a] += tDelta[a];
+        // To the next cell; from an empty one, as many cells on as are surely empty too
+        for (; empty > 0; empty--) {
+            int a = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
+            float tExit = tMax[a];
+            if (best <= maxT && (any || best <= tExit)) return best;
+            if (tExit > maxT || left[a] == 0) return INFINITY;
+            left[a]--;
+            c += move[a];
+            tMax[a] += tDelta[a];
+        }
     }
 }
 
@@ -10329,12 +10757,20 @@ static uint16_t SkyEdges(const SkyJob *J, int x, int y, int z)
 
 // Takes z slices until none is left: each voxel near a box and outside every box gets its value
 // (pass 3: each voxel within a voxel of a box, inside or out, its edge word)
+static void SkyDistances(SkyJob *J);
+
+static bool SkyCancelled(const SkyJob *J) { return J->cancel && atomic_load(J->cancel); }
+
 static void SkyWork(SkyJob *J)
 {
+    if (J->pass == 0) {
+        SkyDistances(J);
+        return;
+    }
     unsigned char *dst = J->pass == 1 ? J->up : J->out;
     for (;;) {
         int z = atomic_fetch_add(&J->next, 1);
-        if (z >= J->dim[2]) return;
+        if (z >= J->dim[2] || SkyCancelled(J)) return;
         if (J->pass == 3) {
             for (int y = 0; y < J->dim[1]; y++)
                 for (int x = 0; x < J->dim[0]; x++) {
@@ -10361,6 +10797,29 @@ static void *SkyThread(void *arg)
 {
     SkyWork(arg);
     return NULL;
+}
+
+// Pass 0: the signed distance to the boxes, as the occlusion volume has it (within AO_DIST_MAX of a box),
+// SKY_SLAB z slices at a time. A voxel's value doesn't depend on the slab it is worked out in (AoSplatBox)
+static void SkyDistances(SkyJob *J)
+{
+    const size_t slice = (size_t)J->dim[0] * J->dim[1];
+    float *axis = malloc(sizeof(float) * (J->dim[0] + J->dim[1] + SKY_SLAB));
+    if (!axis) return;                          // (the other threads do it, or the caller sees slices left)
+    for (;;) {
+        int z = atomic_fetch_add(&J->next, SKY_SLAB);
+        if (z >= J->dim[2] || SkyCancelled(J)) break;
+        const int lo[3] = { 0, 0, z }, dim[3] = { J->dim[0], J->dim[1], J->dim[2] - z < SKY_SLAB ? J->dim[2] - z : SKY_SLAB };
+        const float zmin = J->rmin[2] + (float)(z - 1) * J->voxel - AO_DIST_MAX;
+        const float zmax = J->rmin[2] + (float)(z + dim[2] + 1) * J->voxel + AO_DIST_MAX;
+        float *dist = J->dist + (size_t)z * slice;
+        for (size_t i = 0; i < slice * dim[2]; i++) dist[i] = AO_DIST_MAX;
+        for (int b = 0; b < J->d->boxCount; b++)
+            if (J->d->boxes[b].max.z >= zmin && J->d->boxes[b].min.z <= zmax)
+                AoSplat(J->d, b, J->rmin, J->voxel, lo, dim, dist, axis);
+        atomic_fetch_add(&J->done, dim[2]);
+    }
+    free(axis);
 }
 
 // One pass over the volume on up to SKY_THREADS threads
@@ -10459,32 +10918,94 @@ static BoundingBox SkyLayout(const SceneData *d, float voxel, int dim[3])
     return r;
 }
 
-// The sky-visibility volume of d, baked and uploaded (R3D_SetSkyVisibility). False when out of memory
-// (logged; the caller clears the volume)
-static bool BakeSkyVisibility(const SceneData *d)
+// The fingerprint of everything the bake reads: the volume's place and size, and every box it sees. Two
+// equal fingerprints mean the same volume. Never 0
+static unsigned long long SkyKey(const SceneData *d, BoundingBox region, const int dim[3], float voxel)
+{
+    const int version = SKY_BAKE_VERSION;
+    unsigned long long h = Fnv1a64Update(FNV_OFFSET, &version, sizeof(version));
+    h = Fnv1a64Update(h, &region, sizeof(region));
+    h = Fnv1a64Update(h, dim, 3 * sizeof(int));
+    h = Fnv1a64Update(h, &voxel, sizeof(voxel));
+    for (int b = 0; b < d->boxCount; b++) {
+        if ((d->boxOut && d->boxOut[b]) || Gone(d->boxGone, b)) continue;
+        h = Fnv1a64Update(h, &d->boxes[b], sizeof(BoundingBox));
+        const MS_TurnedBox *T = TurnedOf(d, b);
+        if (!T) continue;
+        h = Fnv1a64Update(h, &T->center, sizeof(T->center));
+        h = Fnv1a64Update(h, &T->size, sizeof(T->size));
+        h = Fnv1a64Update(h, T->axis, sizeof(T->axis));
+    }
+    return h ? h : 1;
+}
+
+// Packing for a compiled map: each byte is compared with the one `stride` (a z slice) before it, 0 in the
+// first slice; the file alternates between a count of equal bytes and a count of others followed by them
+// (counts: 7 bits a byte, the lowest first, the top bit set while more follow).
+
+// Unpacks size bytes at src into the n bytes of dst. False when they aren't exactly such a packing
+static bool SkyUnpack(const unsigned char *src, size_t size, unsigned char *dst, size_t n, size_t stride)
+{
+    size_t r = 0, q = 0;
+    while (q < n) {
+        for (int part = 0; part < 2; part++) {
+            size_t run = 0;
+            for (int shift = 0;; shift += 7) {
+                if (r >= size || shift > 28) return false;
+                run |= (size_t)(src[r] & 127) << shift;
+                if (!(src[r++] & 128)) break;
+            }
+            if (run > n - q) return false;
+            if (part == 1) {
+                if (run > size - r) return false;
+                memcpy(dst + q, src + r, run);
+                r += run;
+                q += run;
+                continue;
+            }
+            for (size_t end = q + run; q < end;) {
+                size_t step = end - q;
+                if (q < stride) {
+                    if (step > stride - q) step = stride - q;
+                    memset(dst + q, 0, step);
+                } else {
+                    if (step > stride) step = stride;
+                    memcpy(dst + q, dst + q - stride, step);
+                }
+                q += step;
+            }
+        }
+    }
+    return r == size;
+}
+
+// The compiled map's stored volume of d into out and edge (count voxels, its fingerprint checked by the
+// caller). False when it is damaged
+static bool SkyStored(const SceneData *d, unsigned char *out, uint16_t *edge, const int dim[3])
+{
+    const size_t slice = (size_t)dim[0] * dim[1], count = slice * dim[2];
+    return memcmp(d->skyPackedDim, dim, sizeof(d->skyPackedDim)) == 0 &&
+           Fnv1a64Update(FNV_OFFSET, d->skyPacked, (size_t)d->skyPackedSize) == d->skyPackedHash &&
+           SkyUnpack(d->skyPacked, (size_t)d->skyPackedOut, out, count, slice) &&
+           SkyUnpack(d->skyPacked + d->skyPackedOut, (size_t)(d->skyPackedSize - d->skyPackedOut),
+                     (unsigned char *)edge, 2 * count, 2 * slice);
+}
+
+// The sky-visibility volume of d's boxes over region (dim voxels of size voxel): each voxel's value into
+// out, its edge word into edge. False when out of memory (logged) or when *cancel (may be NULL) was set
+static bool SkyBake(const SceneData *d, BoundingBox region, const int dim[3], float voxel, unsigned char *out, uint16_t *edge,
+                    atomic_bool *cancel)
 {
     double t0 = GetTime();
-    const EnvDef *e = &d->env;
-    float voxel = e->skyLightVoxel;
-    int dim[3];
-    BoundingBox region = SkyLayout(d, voxel, dim);
     size_t count = (size_t)dim[0] * dim[1] * dim[2];
-    float *dist = malloc(count * sizeof(float)), *axis = malloc(sizeof(float) * (dim[0] + dim[1] + dim[2]));
-    unsigned char *up = malloc(count), *out = malloc(count);
-    uint16_t *edge = malloc(count * sizeof(uint16_t));
-    if (!dist || !axis || !up || !out || !edge) {
-        free(dist); free(axis); free(up); free(out); free(edge);
+    float *dist = malloc(count * sizeof(float));
+    unsigned char *up = malloc(count);
+    if (!dist || !up) {
+        free(dist); free(up);
         TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (%d x %d x %d)", dim[0], dim[1], dim[2]);
         return false;
     }
-    // The signed distance to the boxes, as the occlusion volume has it (within AO_DIST_MAX of a box)
-    for (size_t i = 0; i < count; i++) dist[i] = AO_DIST_MAX;
-    static const int ZERO[3] = { 0, 0, 0 };
-    for (int b = 0; b < d->boxCount; b++) AoSplat(d, b, (const float *)&region.min, voxel, ZERO, dim, dist, axis);
-    free(axis);
-    double tDist = GetTime();
-
-    SkyJob J = { .d = d, .dist = dist, .up = up, .out = out, .edge = edge, .voxel = voxel,
+    SkyJob J = { .d = d, .cancel = cancel, .dist = dist, .up = up, .out = out, .edge = edge, .voxel = voxel,
                  .band = fminf(SKY_BAND * voxel, AO_DIST_MAX * 0.99f) };
     memcpy(J.rmin, &region.min, sizeof(J.rmin));
     memcpy(J.dim, dim, sizeof(J.dim));
@@ -10499,28 +11020,245 @@ static bool BakeSkyVisibility(const SceneData *d)
         J.allDir[k] = (Vector3){ r * cosf(phi), y, r * sinf(phi) };
     }
     atomic_init(&J.next, 0);
-    if (!SkyGridBuild(&J.grid, d, region, voxel)) {
-        free(dist); free(up); free(out); free(edge);
-        TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (box grid)");
+    atomic_init(&J.done, 0);
+    SkyPass(&J, 0);
+    double tDist = GetTime();
+    if (atomic_load(&J.done) < dim[2] || !SkyGridBuild(&J.grid, d, region, voxel)) {
+        free(dist); free(up);
+        if (!SkyCancelled(&J)) TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (box grid)");
         return false;
     }
     memset(up, 0, count);
     memset(out, 0, count);
+    double tGrid = GetTime();
     SkyPass(&J, 1);
     double t1 = GetTime();
     SkyFillSolid(&J, up, out);      // (out as scratch: pass 2 writes every free voxel of it)
     SkyPass(&J, 2);
-    TraceLog(LOG_DEBUG, "monolith_scene: sky light volume: distances %.0f ms, grid + pass 1 %.0f ms, pass 2 %.0f ms",
-             (tDist - t0) * 1000.0, (t1 - tDist) * 1000.0, (GetTime() - t1) * 1000.0);
+    TraceLog(LOG_DEBUG, "monolith_scene: sky light volume: distances %.0f ms, grid %.0f ms, pass 1 %.0f ms, pass 2 %.0f ms",
+             (tDist - t0) * 1000.0, (tGrid - tDist) * 1000.0, (t1 - tGrid) * 1000.0, (GetTime() - t1) * 1000.0);
     SkyFillSolid(&J, out, up);
     SkyPass(&J, 3);
-    R3D_SetSkyVisibility(out, edge, dim[0], dim[1], dim[2], region.min, voxel, e->skyLightFloor, e->skyLightFull);
     SkyGridFree(&J.grid);
-    free(dist); free(up); free(out); free(edge);
-    TraceLog(LOG_INFO, "monolith_scene: sky light volume %d x %d x %d (%.1f MB, %.2f m voxels) baked in %.0f ms",
-             dim[0], dim[1], dim[2], 3.0 * count / (1024.0 * 1024.0), voxel, (GetTime() - t0) * 1000.0);
+    free(dist); free(up);
+    return !SkyCancelled(&J);
+}
+
+// A volume baked beside the start of the renderer: a program reads the map without the GPU first, so its boxes
+// are known long before the first frame wants the volume. `d` is a copy of what the bake reads (the load goes
+// on with the scene meanwhile)
+typedef struct SkyAhead {
+    SceneData d;
+    BoundingBox region;
+    int dim[3];
+    float voxel;
+    unsigned long long key;                 // of the copy (SkyKey)
+    unsigned char *out;
+    uint16_t *edge;
+    bool ok;
+    atomic_bool cancel;
+    pthread_t thread;
+} SkyAhead;
+
+static void *SkyAheadThread(void *arg)
+{
+    SkyAhead *A = arg;
+    A->key = SkyKey(&A->d, A->region, A->dim, A->voxel);
+    A->ok = SkyBake(&A->d, A->region, A->dim, A->voxel, A->out, A->edge, &A->cancel);
+    return NULL;
+}
+
+static void SkyAheadFree(SkyAhead *A)
+{
+    if (!A) return;
+    free(A->d.boxes);
+    free(A->d.boxTurned);
+    free(A->d.turned);
+    free(A->d.boxOut);
+    free(A->d.boxGone);
+    free(A->out);
+    free(A->edge);
+    free(A);
+}
+
+// n bytes at p copied (NULL for none). *ok: false when out of memory
+static void *SkyCopy(const void *p, size_t n, bool *ok)
+{
+    void *q = p && n ? malloc(n) : NULL;
+    if (q) memcpy(q, p, n);
+    else if (p && n) *ok = false;
+    return q;
+}
+
+// Starts the bake for a scene read without the GPU (the context must exist: SkyLayout asks its limits). Does
+// nothing for a scene that needs none, or when it can't be started: the first frame bakes then
+static void SkyAheadStart(MS_Private *p)
+{
+    const SceneData *d = p->d;
+    if (p->gpu || p->skyAhead || !d || !d->env.skyLightEnabled || d->skyPacked || !IsWindowReady()) return;
+    SkyAhead *A = calloc(1, sizeof(*A));
+    if (!A) return;
+    A->voxel = d->env.skyLightVoxel;
+    A->region = SkyLayout(d, A->voxel, A->dim);
+    const size_t count = (size_t)A->dim[0] * A->dim[1] * A->dim[2], boxes = (size_t)d->boxCount;
+    bool ok = true;
+    A->d.boxCount = d->boxCount;
+    A->d.boxes = SkyCopy(d->boxes, boxes * sizeof(*d->boxes), &ok);
+    A->d.boxTurned = SkyCopy(d->boxTurned, boxes * sizeof(*d->boxTurned), &ok);
+    A->d.turned = SkyCopy(d->turned, (size_t)d->turnedCount * sizeof(*d->turned), &ok);
+    A->d.boxOut = SkyCopy(d->boxOut, boxes, &ok);
+    A->d.boxGone = SkyCopy(d->boxGone, boxes, &ok);
+    A->out = malloc(count);
+    A->edge = malloc(count * sizeof(uint16_t));
+    atomic_init(&A->cancel, false);
+    if (!ok || !A->out || !A->edge || pthread_create(&A->thread, NULL, SkyAheadThread, A) != 0) SkyAheadFree(A);
+    else p->skyAhead = A;
+}
+
+// Ends a bake nobody collected
+static void SkyAheadDrop(MS_Private *p)
+{
+    SkyAhead *A = p->skyAhead;
+    if (!A) return;
+    atomic_store(&A->cancel, true);
+    pthread_join(A->thread, NULL);
+    SkyAheadFree(A);
+    p->skyAhead = NULL;
+}
+
+// The volume baked ahead, when it is the one with this fingerprint: waits for its end, and *out and *edge
+// become its arrays (the caller's own are freed). It is gone afterwards either way
+static bool SkyAheadTake(MS_Private *p, unsigned long long key, unsigned char **out, uint16_t **edge)
+{
+    SkyAhead *A = p->skyAhead;
+    if (!A) return false;
+    pthread_join(A->thread, NULL);
+    bool ok = A->ok && A->key == key;
+    if (ok) {
+        free(*out);
+        free(*edge);
+        *out = A->out;
+        *edge = A->edge;
+        A->out = NULL;
+        A->edge = NULL;
+    }
+    SkyAheadFree(A);
+    p->skyAhead = NULL;
+    return ok;
+}
+
+// The sky-visibility volume of d for R3D (R3D_SetSkyVisibility): kept when R3D holds the same one, else the
+// compiled map's, else baked. False when out of memory (logged; the caller clears the volume)
+static bool LoadSkyVisibility(MS_Private *p, const SceneData *d)
+{
+    double t0 = GetTime();
+    const EnvDef *e = &d->env;
+    const float voxel = e->skyLightVoxel;
+    int dim[3];
+    BoundingBox region = SkyLayout(d, voxel, dim);
+    const unsigned long long key = SkyKey(d, region, dim, voxel);
+    if (p->skyLoaded && p->skyKey == key && p->skyFloor == e->skyLightFloor && p->skyFull == e->skyLightFull) return true;
+
+    size_t count = (size_t)dim[0] * dim[1] * dim[2];
+    unsigned char *out = malloc(count);
+    uint16_t *edge = malloc(count * sizeof(uint16_t));
+    bool ok = out && edge, stored = false;
+    if (!ok) TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (%d x %d x %d)", dim[0], dim[1], dim[2]);
+    if (ok && d->skyPacked && d->skyPackedKey == key) {
+        stored = SkyStored(d, out, edge, dim);
+        if (!stored) TraceLog(LOG_WARNING, "monolith_scene: %s: the stored sky light volume is damaged: baked again", d->path);
+    }
+    const bool ahead = ok && !stored && SkyAheadTake(p, key, &out, &edge);
+    SkyAheadDrop(p);
+    if (ok && !stored && !ahead) ok = SkyBake(d, region, dim, voxel, out, edge, NULL);
+    if (ok) {
+        R3D_SetSkyVisibility(out, edge, dim[0], dim[1], dim[2], region.min, voxel, e->skyLightFloor, e->skyLightFull);
+        p->skyKey = key;
+        p->skyFloor = e->skyLightFloor;
+        p->skyFull = e->skyLightFull;
+        TraceLog(LOG_INFO, "monolith_scene: sky light volume %d x %d x %d (%.1f MB, %.2f m voxels) %s in %.0f ms", dim[0], dim[1],
+                 dim[2], 3.0 * count / (1024.0 * 1024.0), voxel, stored ? "unpacked" : ahead ? "baked while the renderer started, waited for" : "baked", (GetTime() - t0) * 1000.0);
+    }
+    free(out);
+    free(edge);
+    return ok;
+}
+
+#ifdef MONOLITH_EDITOR
+// Appends a count to the packed bytes (see SkyUnpack)
+static bool SkyPutCount(CmBuf *B, size_t n)
+{
+    if (!MS_RESERVE(B->b, B->cap, B->n + 10)) return false;
+    for (; n > 127; n >>= 7) B->b[B->n++] = (unsigned char)(n | 128);
+    B->b[B->n++] = (unsigned char)n;
     return true;
 }
+
+// Packs the n bytes at a (SkyUnpack's format) onto B. False when out of memory
+static bool SkyPack(CmBuf *B, const unsigned char *a, size_t n, size_t stride)
+{
+#define SAME(i) (a[i] == ((i) >= stride ? a[(i) - stride] : 0))
+    for (size_t i = 0; i < n;) {
+        size_t s = i;
+        while (i < n && SAME(i)) i++;
+        if (!SkyPutCount(B, i - s)) return false;
+        // The others: up to four equal ones in a row (fewer cost more to count than to repeat)
+        s = i;
+        while (i < n && !(SAME(i) && (i + 3 >= n || (SAME(i + 1) && SAME(i + 2) && SAME(i + 3))))) i++;
+        if (!SkyPutCount(B, i - s) || !MS_RESERVE(B->b, B->cap, B->n + (int)(i - s))) return false;
+        memcpy(B->b + B->n, a + s, i - s);
+        B->n += (int)(i - s);
+    }
+#undef SAME
+    return true;
+}
+
+// The compiled file *file (WriteCompiled: its two sky light sections, the last ones, empty) with the
+// sky-visibility volume of d (loaded, the variation the map opens with) baked and stored. Unchanged for a
+// map without one, or when the file would grow over its size cap. False with a message when out of memory
+static bool CmAddSky(unsigned char **file, int *size, const SceneData *d)
+{
+    if (!d->env.skyLightEnabled) return true;
+    const float voxel = d->env.skyLightVoxel;
+    int dim[3];
+    BoundingBox region = SkyLayout(d, voxel, dim);
+    // (longer than GPUs' 3D textures: each load cuts it to its own GPU's limit, so none would match)
+    for (int a = 0; a < 3; a++)
+        if (dim[a] > SKY_STORED_MAX) return true;
+    const size_t slice = (size_t)dim[0] * dim[1], count = slice * dim[2];
+    CmSky c = { .dim = { (uint32_t)dim[0], (uint32_t)dim[1], (uint32_t)dim[2] }, .key = SkyKey(d, region, dim, voxel) };
+    CmBuf B = { 0 };
+    unsigned char *out = malloc(count);
+    uint16_t *edge = malloc(count * sizeof(uint16_t));
+    bool ok = out && edge && SkyBake(d, region, dim, voxel, out, edge, NULL) && SkyPack(&B, out, count, slice);
+    c.outBytes = (uint32_t)B.n;
+    ok = ok && SkyPack(&B, (const unsigned char *)edge, 2 * count, 2 * slice);
+    c.edgeBytes = (uint32_t)B.n - c.outBytes;
+    free(out);
+    free(edge);
+
+    const uint32_t at = ((uint32_t)*size + 7) & ~7u, bytesAt = at + (uint32_t)sizeof(c);
+    const uint64_t total = (uint64_t)bytesAt + (uint64_t)B.n;
+    unsigned char *grown = ok && total <= MS_MAX_COMPILED_BYTES ? calloc(1, (size_t)total) : NULL;
+    if (grown) {
+        c.hash = Fnv1a64Update(FNV_OFFSET, B.b, (size_t)B.n);
+        memcpy(grown, *file, (size_t)*size);
+        memcpy(grown + at, &c, sizeof(c));
+        memcpy(grown + bytesAt, B.b, (size_t)B.n);
+        const CmSection s[2] = { { CM_SKY, at, 1, sizeof(CmSky) }, { CM_SKY_BYTES, bytesAt, (uint32_t)B.n, 1 } };
+        memcpy(grown + sizeof(CmHeader) + (CM_SKY - 1) * sizeof(CmSection), s, sizeof(s));
+        CmHeader h;
+        memcpy(&h, grown, sizeof(h));
+        h.fileSize = total;
+        memcpy(grown, &h, sizeof(h));
+        free(*file);
+        *file = grown;
+        *size = (int)total;
+    } else if (ok && total > MS_MAX_COMPILED_BYTES) grown = *file;     // (left out: baked at every load)
+    free(B.b);
+    return grown || MS_SetError("%s: out of memory", d->path);
+}
+#endif
 #endif
 
 // #endregion
@@ -10887,9 +11625,14 @@ static bool SunShadowNeedsUpdate(SunShadowCache *c, Vector3 sunDir, float range,
 // #region Parse + upload (GPU) + swap
 // ======================================================================================
 
+// The sun with the load options, the default viewpoint. Again for the same d (MS_Upload, whose options
+// may differ from the read's): from the sun as it was read.
 static bool FinishParse(SceneData *d, const MS_LoadOptions *opt)
 {
     SunDef *sun = &d->env.sun;
+    if (d->sunKept) *sun = d->sunRead;
+    d->sunRead = *sun;
+    d->sunKept = true;
     sun->fileShadowSize = sun->shadowSize;
     if (opt->shadowSizeOverride > 0) sun->shadowSize = opt->shadowSizeOverride;
     if (opt->shadowCascadesOverride > 0)
@@ -11171,6 +11914,26 @@ static int AddMovable(SceneData *d, int group, const int *list, int first, int c
     return d->movableCount - 1;
 }
 
+// What BuildPivots makes
+static void FreePivots(SceneData *d)
+{
+    free(d->entityPivots);
+    free(d->entityMovables);
+    free(d->groupRecs);
+    free(d->groupRecOf);
+    free(d->groupEntityList);
+    free(d->movables);
+    free(d->movableEntityList);
+    d->entityPivots = NULL;
+    d->entityMovables = NULL;
+    d->groupRecs = NULL;
+    d->groupRecOf = NULL;
+    d->groupEntityList = NULL;
+    d->movables = NULL;
+    d->movableEntityList = NULL;
+    d->groupRecCount = d->movableCount = d->movableCap = d->movableEntityCount = d->movableEntityCap = 0;
+}
+
 // After BuildEntities (a load, a compiled load, a live edit): every entity's pivot (its line copy's:
 // written and resolved, or the default), a unit per copy of a `movable` line, and the group records
 // (one per name: id, pivot, bounds, entities). An object's own box is its copy's: a `stairs` / `waffle`
@@ -11336,16 +12099,16 @@ static bool ColliderGone(const SceneData *d, int c)
     return sh >= 0 && Gone(d->shapeGone, sh);
 }
 
-// Node `ni` over colliderOrder[first, first + count): leaves of <= 4 colliders, split at the
-// middle of the longest axis of the centres' bounds (in place, like BvhBuild)
-static void ColliderBvhBuild(SceneData *d, const BoundingBox *c, int ni, int first, int count, int depth)
+// The BVH's node over order[first, first + count), without its children: its bounds and range; more than 4
+// colliders are split at the middle of the longest axis of the centres' bounds (order rearranged in place,
+// like BvhBuild). Returns how many go to the left child, 0: a leaf
+static int ColliderBvhSplit(BvhNode *nd, int *order, const BoundingBox *c, int first, int count, int depth)
 {
-    BvhNode *nd = &d->colliderNodes[ni];
     nd->mn = (Vector3){ INFINITY, INFINITY, INFINITY };
     nd->mx = (Vector3){ -INFINITY, -INFINITY, -INFINITY };
     Vector3 cmn = nd->mn, cmx = nd->mx;
     for (int k = first; k < first + count; k++) {
-        const BoundingBox *b = &c[d->colliderOrder[k]];
+        const BoundingBox *b = &c[order[k]];
         nd->mn = Vector3Min(nd->mn, b->min);
         nd->mx = Vector3Max(nd->mx, b->max);
         Vector3 m = Vector3Scale(Vector3Add(b->min, b->max), 0.5f);
@@ -11355,32 +12118,141 @@ static void ColliderBvhBuild(SceneData *d, const BoundingBox *c, int ni, int fir
     nd->left = -1;
     nd->first = first;
     nd->count = count;
-    if (count <= 4 || depth >= 60) return;
+    if (count <= 4 || depth >= 60) return 0;
     Vector3 ext = Vector3Subtract(cmx, cmn);
     int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : (ext.y >= ext.z) ? 1 : 2;
     float split = (((float *)&cmn)[axis] + ((float *)&cmx)[axis]) * 0.5f;
     int i = first, j = first + count - 1;
     while (i <= j) {
-        const BoundingBox *b = &c[d->colliderOrder[i]];
+        const BoundingBox *b = &c[order[i]];
         Vector3 m = Vector3Scale(Vector3Add(b->min, b->max), 0.5f);
         if (((float *)&m)[axis] < split) i++;
         else {
-            int s = d->colliderOrder[i];
-            d->colliderOrder[i] = d->colliderOrder[j];
-            d->colliderOrder[j--] = s;
+            int s = order[i];
+            order[i] = order[j];
+            order[j--] = s;
         }
     }
     int leftCount = i - first;
     if (leftCount == 0 || leftCount == count) leftCount = count / 2;    // all centres equal
+    nd->count = 0;
+    return leftCount;
+}
+
+// Node `ni` and everything below it; new nodes go to the end of nodes[0..*n): a node's two children, then
+// all below the left one, then all below the right one
+static void ColliderBvhBuild(BvhNode *nodes, int *n, int *order, const BoundingBox *c, int ni, int first, int count, int depth)
+{
+    int leftCount = ColliderBvhSplit(&nodes[ni], order, c, first, count, depth);
+    if (leftCount == 0) return;
+    int l = *n;
+    *n += 2;
+    nodes[ni].left = l;
+    ColliderBvhBuild(nodes, n, order, c, l, first, leftCount, depth + 1);
+    ColliderBvhBuild(nodes, n, order, c, l + 1, first + leftCount, count - leftCount, depth + 1);
+}
+
+// The same tree on several threads: the nodes at the top are split level by level (each level's on their
+// own thread), the subtrees below them are built apart, and BvhPlace puts all into the order
+// ColliderBvhBuild gives them
+#define BVH_TOP_LEVELS      6
+#define BVH_THREADED_MIN    8192        // fewer colliders: one thread
+
+typedef struct {
+    BvhNode node;
+    int first, count, depth;
+    int leftCount;                      // > 0: split; its children are top[child] and top[child + 1]
+    int child;
+    int nodes;                          // else a subtree: its nodes, at sub[2 * first] (indices from 0)
+} BvhTop;
+
+typedef struct {
+    BvhTop top[(2 << BVH_TOP_LEVELS) - 1];
+    int from;                           // the level (or the subtrees) being worked on: top[from + i]
+    int *order;
+    const BoundingBox *c;
+    BvhNode *sub;
+} BvhJob;
+
+static void BvhSplitWork(void *ctx, int i)
+{
+    BvhJob *J = ctx;
+    BvhTop *T = &J->top[J->from + i];
+    if (T->count > 0) T->leftCount = ColliderBvhSplit(&T->node, J->order, J->c, T->first, T->count, T->depth);
+}
+
+static void BvhSubWork(void *ctx, int i)
+{
+    BvhJob *J = ctx;
+    BvhTop *T = &J->top[J->from + i];
+    if (T->count == 0) return;
+    T->nodes = 1;
+    ColliderBvhBuild(&J->sub[2 * (size_t)T->first], &T->nodes, J->order, J->c, 0, T->first, T->count, T->depth);
+}
+
+static void BvhPlace(SceneData *d, const BvhJob *J, const BvhTop *T, int ni)
+{
+    BvhNode *nd = &d->colliderNodes[ni];
+    *nd = T->node;
+    if (T->nodes > 0) {                 // a subtree: its root here, the others at the end as they are
+        const BvhNode *from = &J->sub[2 * (size_t)T->first];
+        int shift = d->colliderNodeCount - 1;
+        *nd = from[0];
+        if (nd->left >= 0) nd->left += shift;
+        for (int k = 1; k < T->nodes; k++) {
+            BvhNode *to = &d->colliderNodes[shift + k];
+            *to = from[k];
+            if (to->left >= 0) to->left += shift;
+        }
+        d->colliderNodeCount += T->nodes - 1;
+        return;
+    }
+    if (T->leftCount == 0) return;
     int l = d->colliderNodeCount;
     d->colliderNodeCount += 2;
     nd->left = l;
-    nd->count = 0;
-    ColliderBvhBuild(d, c, l, first, leftCount, depth + 1);
-    ColliderBvhBuild(d, c, l + 1, first + leftCount, count - leftCount, depth + 1);
+    BvhPlace(d, J, &J->top[T->child], l);
+    BvhPlace(d, J, &J->top[T->child + 1], l + 1);
+}
+
+// False when out of memory (nothing changed then: the caller builds on one thread)
+static bool ColliderBvhThreaded(SceneData *d, const BoundingBox *c, int count)
+{
+    BvhJob *J = calloc(1, sizeof(BvhJob));
+    BvhNode *sub = malloc(sizeof(BvhNode) * 2 * (size_t)count);
+    if (!J || !sub) {
+        free(J);
+        free(sub);
+        return false;
+    }
+    J->order = d->colliderOrder;
+    J->c = c;
+    J->sub = sub;
+    J->top[0].count = count;
+    for (int level = 0; level < BVH_TOP_LEVELS; level++) {
+        int n = 1 << level;
+        J->from = n - 1;
+        WorkRun(n, 1, BvhSplitWork, J);
+        for (int i = 0; i < n; i++) {
+            BvhTop *T = &J->top[n - 1 + i];
+            if (T->leftCount == 0) continue;    // (a leaf, or nothing here)
+            T->child = 2 * (n - 1 + i) + 1;
+            J->top[T->child] = (BvhTop){ .first = T->first, .count = T->leftCount, .depth = T->depth + 1 };
+            J->top[T->child + 1] = (BvhTop){ .first = T->first + T->leftCount, .count = T->count - T->leftCount,
+                                             .depth = T->depth + 1 };
+        }
+    }
+    J->from = (1 << BVH_TOP_LEVELS) - 1;
+    WorkRun(1 << BVH_TOP_LEVELS, 1, BvhSubWork, J);
+    d->colliderNodeCount = 1;
+    BvhPlace(d, J, &J->top[0], 0);
+    free(sub);
+    free(J);
+    return true;
 }
 
 // The queries' BVH over the colliders (noGpu loads too: tools pick and collide as well)
+// False when out of memory (the caller says so: it may run on a thread of its own)
 static bool BuildColliderBvh(SceneData *d)
 {
     int n;
@@ -11388,17 +12260,39 @@ static bool BuildColliderBvh(SceneData *d)
     if (n == 0) return true;
     d->colliderOrder = malloc(sizeof(int) * (size_t)n);
     d->colliderNodes = malloc(sizeof(BvhNode) * 2 * (size_t)n);
-    if (!d->colliderOrder || !d->colliderNodes) {
-        ErrSet("%s: out of memory (collider BVH)", d->path);
-        return false;
-    }
+    if (!d->colliderOrder || !d->colliderNodes) return false;
     // (the colliders of objects only / except leave out are in no node: no collision, no ray hit)
     int k = 0;
     for (int i = 0; i < n; i++)
         if (!ColliderGone(d, i)) d->colliderOrder[k++] = i;
-    d->colliderNodeCount = 1;
-    ColliderBvhBuild(d, c, 0, 0, k, 0);
+    if (k < BVH_THREADED_MIN || !ColliderBvhThreaded(d, c, k)) {
+        d->colliderNodeCount = 1;
+        ColliderBvhBuild(d->colliderNodes, &d->colliderNodeCount, d->colliderOrder, c, 0, 0, k, 0);
+    }
     return true;
+}
+
+// BuildColliderBvh beside the caller's own work: started, then waited for (which gives its result)
+typedef struct { SceneData *d; pthread_t thread; bool started, ok; } BvhTask;
+
+static void *BvhThread(void *arg)
+{
+    BvhTask *T = arg;
+    T->ok = BuildColliderBvh(T->d);
+    return NULL;
+}
+
+static void BvhStart(BvhTask *T, SceneData *d)
+{
+    *T = (BvhTask){ .d = d };
+    T->started = pthread_create(&T->thread, NULL, BvhThread, T) == 0;
+}
+
+static bool BvhWait(BvhTask *T)
+{
+    if (T->started) pthread_join(T->thread, NULL);
+    else BvhThread(T);
+    return T->ok || ErrSet("%s: out of memory (collider BVH)", T->d->path);
 }
 
 // What every load starts with, whatever its input: the paths, the built-in environment and (editor)
@@ -11456,6 +12350,21 @@ static unsigned long long MapTextHash(const SceneData *d)
     return h;
 }
 
+// What the parsed map text still needs: item 0 the hash of all of it (one with imports: the longest item, so
+// it starts first), item i the line index, hash and size of file i - 1
+static void TextWork(void *ctx, int i)
+{
+    SceneData *d = ctx;
+    if (i == 0) {
+        if (d->srcCount > 1) d->hash = MapTextHash(d);     // (reads the texts only)
+        return;
+    }
+    MapSrc *m = &d->srcs[i - 1];
+    IndexLines(m);
+    m->pub.hash = Fnv1a64Update(FNV_OFFSET, m->text, (size_t)m->textSize);
+    m->pub.size = m->textSize;
+}
+
 // Fills d (after InitData) from the map text: the parsed scene, before FinishParse. Takes the main
 // file's text (malloc'd, NUL-terminated) as d->srcs[0].text, freed with d: the caller still owns it
 // only when d->srcCount is 0 afterwards (out of memory before the parse began); `given`: a live edit's
@@ -11473,18 +12382,13 @@ static bool ParseScene(SceneData *d, char *text, int size, const MS_MapFileText 
     free(P.lineBuf);
     free(P.tok);
     free(P.open);
-    for (int i = 0; i < d->srcCount; i++) {
-        MapSrc *m = &d->srcs[i];
-        IndexLines(m);
-        m->pub.hash = Fnv1a64Update(FNV_OFFSET, m->text, (size_t)m->textSize);
-        m->pub.size = m->textSize;
-    }
-    d->hash = MapTextHash(d);
+    WorkRun(d->srcCount + 1, 1, TextWork, d);
+    if (d->srcCount == 1) d->hash = MapTextHash(d);
     return ok;
 }
 #endif
 
-// Whether R3D stores the textures loaded from now on compressed (R3D patch 58)
+// Whether R3D stores the textures loaded from now on compressed (R3D patch 61)
 static void TextureCompression(bool on)
 {
 #ifdef MS_PATCHED_R3D
@@ -11492,6 +12396,97 @@ static void TextureCompression(bool on)
 #else
     (void)on;
 #endif
+}
+
+// The images of the materials' textures, read and decoded on worker threads ahead of their upload
+// (GetTextureEx): the list in the order the materials ask for them
+#define IMAGES_AHEAD        8
+
+typedef struct { char *path; bool isColor, data; int wrap, filter; Image img; } ImageItem;
+
+struct ImageJob {
+    ImageItem *items;
+    int count, cap;
+    int at;                             // the first item not asked for yet
+    Ahead ahead;
+};
+
+static void ImageWork(void *ctx, int i)
+{
+    ImageItem *I = &((struct ImageJob *)ctx)->items[i];
+    // (LoadImage's own steps: with several threads the file name helpers with a static buffer are out)
+    int size = 0;
+    unsigned char *bytes = LoadFileData(I->path, &size);
+    if (bytes) I->img = LoadImageFromMemory(GetFileExtension(I->path), bytes, size);
+    UnloadFileData(bytes);
+}
+
+// One more image, unless it is listed or loaded already. Out of memory: not listed (loaded when asked for)
+static void ImageAdd(SceneData *d, const char *rel, bool isColor, bool data, int wrap, int filter)
+{
+    struct ImageJob *J = d->images;
+#ifdef MONOLITH_EDITOR
+    if (ProvidedImage(d->live, rel)) return;
+#endif
+    char full[MS_PATH_MAX + MS_PATH_MAX];
+    snprintf(full, sizeof(full), "%s%s", d->root, rel);
+    for (int i = 0; i < d->textureCount; i++)
+        if (strcmp(d->textures[i].path, full) == 0 && d->textures[i].isColor == isColor && d->textures[i].data == data &&
+            !d->textures[i].premul && d->textures[i].wrap == wrap && d->textures[i].filter == filter) return;
+    for (int i = 0; i < J->count; i++) {
+        const ImageItem *I = &J->items[i];
+        if (strcmp(I->path, full) == 0 && I->isColor == isColor && I->data == data && I->wrap == wrap && I->filter == filter) return;
+    }
+    char *path = MS_StrDup(full);
+    ImageItem *I = path ? MS_PUSH(J->items, J->count, J->cap) : NULL;
+    if (!I) { free(path); return; }
+    *I = (ImageItem){ .path = path, .isColor = isColor, .data = data, .wrap = wrap, .filter = filter };
+}
+
+// Before the materials are built: their images start to be made ahead
+static void ImagesStart(SceneData *d)
+{
+    if (!(d->images = calloc(1, sizeof(struct ImageJob)))) return;
+    for (int i = 0; i < d->materialCount; i++) {
+        const MatDef *D = &d->matDefs[i];
+        for (int k = 0; d->materials[i].shader && k < D->samplerCount; k++)
+            ImageAdd(d, D->samplers[k].path, true, D->samplers[k].data, D->wrap, TEX_TRILINEAR);
+        for (int k = 0; k < MAP_COUNT; k++)
+            if (D->maps[k]) ImageAdd(d, D->maps[k], k == MAP_ALBEDO || k == MAP_EMISSION, false, D->wrap, D->filter);
+    }
+    AheadStart(&d->images->ahead, d->images->count, IMAGES_AHEAD, IMAGES_AHEAD, ImageWork, d->images);
+}
+
+// The image made ahead for this texture (the caller's to unload); none: { 0 }
+static Image ImagesTake(SceneData *d, const char *full, bool isColor, bool data, int wrap, int filter, bool *listed)
+{
+    *listed = false;
+    struct ImageJob *J = d->images;
+    for (int i = J ? J->at : 0; J && i < J->count; i++) {
+        ImageItem *I = &J->items[i];
+        if (strcmp(I->path, full) != 0 || I->isColor != isColor || I->data != data || I->wrap != wrap || I->filter != filter) continue;
+        AheadGet(&J->ahead, i);
+        J->at = i + 1;
+        *listed = true;
+        Image img = I->img;
+        I->img = (Image){ 0 };
+        return img;
+    }
+    return (Image){ 0 };
+}
+
+static void ImagesStop(SceneData *d)
+{
+    struct ImageJob *J = d->images;
+    if (!J) return;
+    AheadStop(&J->ahead);
+    for (int i = 0; i < J->count; i++) {
+        free(J->items[i].path);
+        UnloadImage(J->items[i].img);
+    }
+    free(J->items);
+    free(J);
+    d->images = NULL;
 }
 
 // A material's texture (or a sampler's: filter TEX_TRILINEAR; a paint atlas: premul), loaded once per
@@ -11555,10 +12550,16 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
         else
 #endif
         {
-            // (crisp texels show a block's error: `filter nearest` stays as it is)
+            // (crisp texels show a block's error: `filter nearest` stays as it is. The worker threads read and
+            // decode the file; the compression runs on the GPU, so here)
             packed = d->packTextures && !data && filter != TEX_NEAREST;
             TextureCompression(packed);
-            tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
+            // (one that failed on its worker has logged what is wrong with it: not tried again)
+            bool listed;
+            Image img = ImagesTake(d, full, isColor, data, wrap, filter, &listed);
+            if (IsImageValid(img)) tex = R3D_LoadTextureFromImageEx(img, WRAPS[wrap % 3], tf, isColor && !data);
+            else if (!listed) tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
+            UnloadImage(img);
             TextureCompression(false);
         }
     }
@@ -12033,11 +13034,24 @@ static BoundingBox RotatedFileBounds(const SceneData *d, const MS_ModelInstance 
 }
 
 // Transforms, world bounds and colliders of every instance (file bounds: zero box when the
-// files were not loaded); then the collider list (boxes first, barriers last)
+// files were not loaded); then the collider list (boxes first, barriers last). Once per load; a noGpu
+// load keeps what it replaces (modelLocal), so MS_Upload can run it again with the files' bounds
 static bool ResolveModels(SceneData *d)
 {
     RotBoundsCache cache = { 0 };
     int nc = d->boxCount;
+    if (d->modelLocal) {
+        for (int i = 0; i < d->modelCount; i++) {
+            d->models[i].colliderFirst = d->modelLocal[2 * i];
+            d->models[i].colliderCount = d->modelLocal[2 * i + 1];
+        }
+    } else if (!d->gpu && d->modelCount > 0) {
+        if (!(d->modelLocal = malloc(sizeof(int) * 2 * (size_t)d->modelCount))) return ErrSet("%s: out of memory", d->path);
+        for (int i = 0; i < d->modelCount; i++) {
+            d->modelLocal[2 * i] = d->models[i].colliderFirst;
+            d->modelLocal[2 * i + 1] = d->models[i].colliderCount;
+        }
+    }
     if (OwnColliders(d)) {
         d->colliders = malloc(sizeof(BoundingBox) * ((size_t)d->boxCount + (size_t)d->modelColliderCount +
                                                      (size_t)d->shapeCount + (size_t)d->barrierCount));
@@ -12126,6 +13140,51 @@ static int CompareCellItems(const void *pa, const void *pb) { return CompareCell
 static int CompareCellSquares2(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 1); }
 static int CompareCellSquares4(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 2); }
 
+// Sorts items like qsort with cmp (one of the total orders below: no two items are equal), many of them on
+// several threads: pieces sorted apart, then merged two by two
+#define SORT_THREADED_MIN   32768
+#define SORT_PIECES         16          // (a power of two)
+
+typedef struct { CellItem *from, *to; int count, width;    // width: of a sorted run, in pieces
+                 int (*cmp)(const void *, const void *); } SortJob;
+
+static int SortAt(const SortJob *J, int piece)
+{
+    return (int)((long long)J->count * piece / SORT_PIECES);
+}
+
+static void SortWork(void *ctx, int i)
+{
+    SortJob *J = ctx;
+    qsort(J->from + SortAt(J, i), (size_t)(SortAt(J, i + 1) - SortAt(J, i)), sizeof(CellItem), J->cmp);
+}
+
+static void MergeWork(void *ctx, int i)
+{
+    SortJob *J = ctx;
+    int a = SortAt(J, 2 * i * J->width), mid = SortAt(J, (2 * i + 1) * J->width), end = SortAt(J, (2 * i + 2) * J->width);
+    for (int b = mid, k = a; k < end; k++)
+        J->to[k] = a < mid && (b >= end || J->cmp(&J->from[a], &J->from[b]) < 0) ? J->from[a++] : J->from[b++];
+}
+
+static void SortItems(CellItem *items, int n, int (*cmp)(const void *, const void *))
+{
+    CellItem *tmp = n >= SORT_THREADED_MIN ? malloc(sizeof(CellItem) * (size_t)n) : NULL;
+    if (!tmp) {
+        qsort(items, (size_t)n, sizeof(CellItem), cmp);
+        return;
+    }
+    SortJob J = { .from = items, .to = tmp, .count = n, .width = 1, .cmp = cmp };
+    WorkRun(SORT_PIECES, 1, SortWork, &J);
+    for (; J.width < SORT_PIECES; J.width *= 2) {       // (four rounds: the result is in items again)
+        WorkRun(SORT_PIECES / (2 * J.width), 1, MergeWork, &J);
+        CellItem *s = J.from;
+        J.from = J.to;
+        J.to = s;
+    }
+    free(tmp);
+}
+
 // Appends the ranges of items[0..count) (one group, sorted): a new one wherever the cell changes
 // Sparse cells drawn as one: where the items of one kind (group, turned) in a square of 4 x 4 cells
 // (a level 1 node) or else 2 x 2 are at most CELL_JOIN, they all get the square's first cell. A draw
@@ -12137,7 +13196,7 @@ static void SortCellItems(CellItem *items, int n)
 {
     static int (*const compare[3])(const void *, const void *) = { CompareCellItems, CompareCellSquares2, CompareCellSquares4 };
     for (int shift = 2; shift > 0; shift--) {
-        qsort(items, (size_t)n, sizeof(CellItem), compare[shift]);
+        SortItems(items, n, compare[shift]);
         for (int k = 0, end; k < n; k = end) {
             const CellItem *a = &items[k];
             for (end = k + 1; end < n && CompareCells(a, &items[end], shift) == 0;) end++;
@@ -12149,7 +13208,7 @@ static void SortCellItems(CellItem *items, int n)
             }
         }
     }
-    qsort(items, (size_t)n, sizeof(CellItem), compare[0]);
+    SortItems(items, n, compare[0]);
 }
 
 static bool AddRanges(DrawRange **ranges, int *n, int *cap, int group, const CellItem *items, int count)
@@ -12614,10 +13673,11 @@ static void FreeGpu(SceneData *d)
     }
     // (after their aliases, which share their programs; a borrowed entry's version this set compiled
     // itself, which the set it borrows from didn't have, is this set's)
+    // (not asked of d->borrow: a live edit frees that set first)
     for (int i = 0; i < d->shaderBorrowed && d->borrow; i++) {
-        const ShaderFile *o = &d->borrow->shaderFiles[i];
-        if (d->shaderFiles[i].shader && d->shaderFiles[i].shader != o->shader) R3D_UnloadSurfaceShader(d->shaderFiles[i].shader);
-        if (d->shaderFiles[i].paint && d->shaderFiles[i].paint != o->paint) R3D_UnloadSurfaceShader(d->shaderFiles[i].paint);
+        const ShaderFile *f = &d->shaderFiles[i];
+        if (f->shader && !f->lentShader) R3D_UnloadSurfaceShader(f->shader);
+        if (f->paint && !f->lentPaint) R3D_UnloadSurfaceShader(f->paint);
     }
     for (int i = d->shaderBorrowed; i < d->shaderFileCount; i++) {
         if (d->shaderFiles[i].shader) R3D_UnloadSurfaceShader(d->shaderFiles[i].shader);
@@ -13053,14 +14113,18 @@ static void TurnedFaces(R3D_MeshData *md, const MS_TurnedBox *t, const R3D_MeshD
 // One mesh of the visible faces of the boxes items[0..R->count): R3D's own unit-cube faces (vertex
 // format, UVs, normals, winding), each corner placed the way the GPU placed an instanced cube's,
 // local * scale + position with the same position and scale floats. A material with a face layout
-// uses its own cube (the same, UVs in their cells: MaterialCube).
-static bool BuildBoxMesh(SceneData *d, DrawRange *R, const CellItem *items, const unsigned char *hidden, const R3D_MeshData *cube)
+// uses its own cube (the same, UVs in their cells: MaterialCube). *visible: how many faces that is (none:
+// no mesh data). CPU only and the same for every caller, so worker threads may make them. False when out of
+// memory.
+static bool MakeBoxMesh(const SceneData *d, const DrawRange *R, const CellItem *items, const unsigned char *hidden,
+                        const R3D_MeshData *cubeData, R3D_MeshData *out, int *visibleFaces)
 {
-    cube = MaterialCube(d, R->group, cube);
+    const R3D_MeshData *cube = MaterialCube(d, R->group, cubeData);
     int visible = 0;
     for (int k = 0; k < R->count; k++)
         for (int f = 0; f < 6; f++) visible += !(hidden[items[k].index] >> f & 1);
-    d->boxTrisDrawn += 2LL * visible;
+    *visibleFaces = visible;
+    *out = (R3D_MeshData){ 0 };
     if (visible == 0) return true;
     R3D_MeshData md = R3D_LoadMeshData(4 * visible, 6 * visible);
     if (!md.vertices || !md.indices) {
@@ -13100,10 +14164,45 @@ static bool BuildBoxMesh(SceneData *d, DrawRange *R, const CellItem *items, cons
             for (int j = 0; j < 6; j++) md.indices[md.indexCount++] = base + cube->indices[f * 6 + j] - (unsigned int)(f * 4);
         }
     }
+    *out = md;
+    return true;
+}
+
+// Uploads what MakeBoxMesh made (and frees it). False when out of memory
+static bool LoadBoxMesh(SceneData *d, DrawRange *R, R3D_MeshData md, int visibleFaces)
+{
+    d->boxTrisDrawn += 2LL * visibleFaces;
+    if (visibleFaces == 0) return true;
     R->mesh = R3D_LoadMesh(R3D_PRIMITIVE_TRIANGLES, md, &R->bounds);
     R3D_UnloadMeshData(md);
     d->boxMeshCount += R->mesh.vertexCount > 0;
     return R->mesh.vertexCount > 0;
+}
+
+static bool BuildBoxMesh(SceneData *d, DrawRange *R, const CellItem *items, const unsigned char *hidden, const R3D_MeshData *cube)
+{
+    R3D_MeshData md;
+    int visible;
+    return MakeBoxMesh(d, R, items, hidden, cube, &md, &visible) && LoadBoxMesh(d, R, md, visible);
+}
+
+// The merged meshes of a load, made ahead of their upload (MeshJob.md[i] for box range range[i])
+#define MESHES_AHEAD        64
+
+typedef struct {
+    const SceneData *d;
+    const CellItem *items;              // all of them; per mesh its range's first
+    const unsigned char *hidden;
+    const R3D_MeshData *cube;
+    int *range, *first;
+    struct MeshMade { R3D_MeshData md; int visible; bool ok; } made[MESHES_AHEAD];  // (item i: slot i % MESHES_AHEAD)
+} MeshJob;
+
+static void MeshWork(void *ctx, int i)
+{
+    MeshJob *J = ctx;
+    struct MeshMade *M = &J->made[i % MESHES_AHEAD];
+    M->ok = MakeBoxMesh(J->d, &J->d->boxRanges[J->range[i]], J->items + J->first[i], J->hidden, J->cube, &M->md, &M->visible);
 }
 
 // The instance buffer of material m's boxes items[0..count): unit cubes at the boxes' centres,
@@ -13227,42 +14326,68 @@ static bool UploadBoxes(SceneData *d)
         R3D_UnmapInstances(d->unit, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
     }
     d->mergeMs = (float)((GetTime() - t0) * 1000.0);
+    // The ranges of every material first, so the workers know all meshes (each one's range and first item)
+    int meshes = 0, meshCap = 0, firstCap = 0;
+    long long faces = 0;                // (of the meshes made here)
+    MeshJob J = { .d = d, .items = items, .hidden = hidden, .cube = &cube };
+    for (int m = 0, at = 0; m < d->materialCount && ok; at += d->instCount[m++]) {
+        int count = d->instCount[m], first = d->boxRangeCount;
+        if (count == 0) continue;
+        ok = AddRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count);
+        if (!ok || !d->matDefs[m].merge) continue;
+        ok = MS_RESERVE(J.range, meshCap, meshes + d->boxRangeCount - first) &&
+             MS_RESERVE(J.first, firstCap, meshes + d->boxRangeCount - first);
+        for (int r = first; ok && r < d->boxRangeCount; r++) {
+            DrawRange *R = &d->boxRanges[r];
+            const CellItem *in = items + at + R->first;
+            int visible = 0;
+            for (int k = 0; k < R->count; k++) visible += 6 - __builtin_popcount(hidden[in[k].index] & 63u);
+            R->tris = 2 * visible;
+#ifdef MS_PATCHED_R3D
+            // The level 0 of boxes the levels hold is streamed (region "Streaming of level 0"): not built
+            // here. A map with movable units takes boxes out of these meshes at the load: all built
+            if (!in->big && visible > 0 && d->movableCount == 0 && !d->units) {
+                R->streamed = true;
+                d->boxTrisDrawn += 2LL * visible;
+                d->boxMeshCount++;
+                continue;
+            }
+#endif
+            faces += visible;
+            J.range[meshes] = r;
+            J.first[meshes++] = at + R->first;
+        }
+    }
+#ifdef MS_PATCHED_R3D   // (R3D patch 57)
+    if (ok && faces > 0 && faces < INT_MAX / 6) R3D_ReserveMeshBuffers((int)faces * 4, (int)faces * 6);
+#else
+    (void)faces;
+#endif
+    // Then what is uploaded, in material order (the meshes' places in R3D's buffers follow it)
+    Ahead ahead;
+    t0 = GetTime();
+    AheadStart(&ahead, ok ? meshes : 0, MESHES_AHEAD - 1, WORK_THREADS - 1, MeshWork, &J);
+    int used = 0;
     for (int m = 0, at = 0; m < d->materialCount && ok; at += d->instCount[m++]) {
         int count = d->instCount[m];
         if (count == 0) continue;
-        int first = d->boxRangeCount;
         if (!d->matDefs[m].merge) {
-            if (!LoadBoxInstances(d, m, items + at, count)) {
-                ok = false;
-                if (d->inst[m].capacity < count) break;
-            }
+            ok = LoadBoxInstances(d, m, items + at, count);
             d->boxTrisDrawn += 12LL * count;
         }
-        if (ok && !AddRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count)) ok = false;
-        if (d->matDefs[m].merge) {
-            t0 = GetTime();
-            for (int r = first; ok && r < d->boxRangeCount; r++) {
-                DrawRange *R = &d->boxRanges[r];
-                const CellItem *in = items + at + R->first;
-                int visible = 0;
-                for (int k = 0; k < R->count; k++)
-                    for (int f = 0; f < 6; f++) visible += !(hidden[in[k].index] >> f & 1);
-                R->tris = 2 * visible;
-#ifdef MS_PATCHED_R3D
-                // The level 0 of boxes the levels hold is streamed (region "Streaming of level 0"): not built
-                // here. A map with movable units takes boxes out of these meshes at the load: all built
-                if (!in->big && visible > 0 && d->movableCount == 0 && !d->units) {
-                    R->streamed = true;
-                    d->boxTrisDrawn += 2LL * visible;
-                    d->boxMeshCount++;
-                    continue;
-                }
-#endif
-                ok = BuildBoxMesh(d, R, in, hidden, &cube);
-            }
-            d->mergeMs += (float)((GetTime() - t0) * 1000.0);
+        for (; ok && used < meshes && d->boxRanges[J.range[used]].group == m; used++) {
+            AheadGet(&ahead, used);
+            struct MeshMade *M = &J.made[used % MESHES_AHEAD];
+            ok = M->ok && LoadBoxMesh(d, &d->boxRanges[J.range[used]], M->md, M->visible);
+            *M = (struct MeshMade){ 0 };
         }
     }
+    AheadStop(&ahead);
+    for (int i = 0; i < MESHES_AHEAD; i++)      // (made ahead of a failure)
+        if (J.made[i].ok) R3D_UnloadMeshData(J.made[i].md);
+    free(J.range);
+    free(J.first);
+    d->mergeMs += (float)((GetTime() - t0) * 1000.0);
     R3D_UnloadMeshData(cube);
     if (ok && KeepDrawIndex(d)) KeepBoxIndex(d, items, n, &hidden);
     free(d->lodHidden);
@@ -15298,6 +16423,9 @@ static bool UseBorrowed(SceneData *d)
     if (!MS_RESERVE(d->shaderFiles, d->shaderFileCap, b->shaderFileCount)) return false;
     for (int i = 0; i < b->shaderFileCount; i++) {
         d->shaderFiles[i] = b->shaderFiles[i];      // (rel: the other set's material string; it outlives this one)
+        ShaderFile *f = &d->shaderFiles[i];
+        f->lentShader = f->shader != NULL;
+        f->lentPaint = f->paint != NULL;
         d->shaderFileCount = d->shaderBorrowed = i + 1;
     }
     return true;
@@ -15373,11 +16501,14 @@ static bool UploadGpu(SceneData *d)
         FreeGpu(d);
         return false;
     }
-    for (int i = 0; i < d->materialCount; i++)
-        if (!BuildMaterial(d, i)) {
-            FreeGpu(d);
-            return false;
-        }
+    ImagesStart(d);
+    bool built = true;
+    for (int i = 0; built && i < d->materialCount; i++) built = BuildMaterial(d, i);
+    ImagesStop(d);
+    if (!built) {
+        FreeGpu(d);
+        return false;
+    }
 
     // The paint layer (only with an active entry): the own materials' paint, the keys and their table
     if (d->anyPaint && !PaintUpload(d, NULL, NULL, NULL, NULL, NULL)) {
@@ -15402,11 +16533,14 @@ static bool UploadGpu(SceneData *d)
     }
 
     // Sky, and the ambient map from the ambient-only copy of it
+    double t0 = GetTime();
     if (!UploadSky(d)) {
         FreeGpu(d);
         return false;
     }
+    d->times.sky = (GetTime() - t0) * 1000.0;
 
+    t0 = GetTime();
     int *shadowSizes = OmniShadowSizes(d);
     for (int i = 0; i < d->lightCount; i++) {
         d->lightShadowDrawn[i] = false;
@@ -15414,6 +16548,9 @@ static bool UploadGpu(SceneData *d)
             d->lightShadow[i] = LoadLightShadow(&d->lights[i], shadowSizes ? shadowSizes[i] : 0);
     }
     free(shadowSizes);
+    d->times.shadowMaps = (GetTime() - t0) * 1000.0;
+
+    t0 = GetTime();
     if (d->borrow) PaintMeshesShare(d, d->borrow);      // (a variation's set: the first set's, where the same)
     for (int f = 0; d->filePaint && f < d->modelFileCount; f++)
         if (d->filePaint[f].painted && !d->filePaint[f].meshes && !BuildPaintMeshes(d, f)) {
@@ -15433,6 +16570,7 @@ static bool UploadGpu(SceneData *d)
 #ifdef MS_PATCHED_R3D
     LodBuild(d);    // (after the units left the static draws)
 #endif
+    d->times.groups = (GetTime() - t0) * 1000.0;
     return true;
 }
 
@@ -15484,6 +16622,7 @@ static void FreeData(SceneData *d)
     free(d->modelFiles);
     free(d->models);
     free(d->localColliders);
+    free(d->modelLocal);
     free(d->modelSlots);
     if (!d->collidersShared) {
         free(d->colliders);
@@ -15501,6 +16640,7 @@ static void FreeData(SceneData *d)
         free(D->samplers);
         free(D->paint);
     }
+    free(d->skyPacked);
     free(d->materials);
     free(d->matDefs);
     free(d->matHash);
@@ -15517,13 +16657,7 @@ static void FreeData(SceneData *d)
     free(d->groupStmts);
     free(d->groupIdSet);
     free(d->pivotDefs);
-    free(d->entityPivots);
-    free(d->entityMovables);
-    free(d->groupRecs);
-    free(d->groupRecOf);
-    free(d->groupEntityList);
-    free(d->movables);
-    free(d->movableEntityList);
+    FreePivots(d);
     UnitsFree(d);
     for (int i = 0; i < d->viewpointCount; i++) free((char *)d->viewpoints[i].name);
     free(d->viewpoints);
@@ -16305,23 +17439,25 @@ static bool VarPick(const SceneData *d, int want, bool strict, int *out)
 static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const VarAssign *a)
 {
     if (d->var.count > 0) {
-        double tv = GetTime();
+        double tv = LoadClock();
         if (!ResolveVariation(d, a)) return false;
-        d->times.variations = (GetTime() - tv) * 1000.0;
+        d->times.variations = (LoadClock() - tv) * 1000.0;
         TraceLog(LOG_INFO, "monolith_scene: %s: variation %d \"%s\" of %d%s: its records made in %.2f ms", d->path, a->map,
                  d->var.vars[a->map].name, d->var.count, a->groupCount + a->entityCount > 0 ? " (with group / entity choices)" : "",
                  d->times.variations);
     }
+    double t0 = LoadClock();
     if (!FinishParse(d, opt)) {
         ErrSet("%s: out of memory", d->path);
         return false;
     }
+    d->times.geometry = (LoadClock() - t0) * 1000.0;
     bool ok;
 #ifdef MONOLITH_EDITOR
     d->shaderDefines = opt->shaderDefines;
     d->shaderDefinesFile = opt->shaderDefinesFile;
 #endif
-    double t0 = GetTime();
+    t0 = LoadClock();
     d->rtPaint = opt->runtimePaint;
     d->packTextures = !opt->uncompressedTextures;
     PaintPrepare(d);
@@ -16330,18 +17466,24 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const 
         ok = d->borrow ? BorrowModelFiles(d) : LoadModelFiles(d);
     } else ok = d->borrow || CheckModelFiles(d);
     if (ok) ok = ResolveModels(d);
-    d->times.models = (GetTime() - t0) * 1000.0;
+    d->times.models = (LoadClock() - t0) * 1000.0;
     if (ok) {
+        t0 = LoadClock();
         FinishGeometry(d);
-        t0 = GetTime();
-        ok = BuildColliderBvh(d);
-        d->times.bvh = (GetTime() - t0) * 1000.0;
+        d->times.geometry += (LoadClock() - t0) * 1000.0;
+        // The collider BVH on its own threads, the entities and pivots here; the units need both. (times.bvh:
+        // what the BVH took longer)
+        BvhTask bvh;
+        t0 = LoadClock();
+        BvhStart(&bvh, d);
+        bool entities = BuildEntities(d) && VarEntityPresence(d) && BuildPivots(d);
+        double tWait = LoadClock();
+        ok = BvhWait(&bvh);
+        d->times.bvh = (LoadClock() - tWait) * 1000.0;
+        if (ok && !(entities && UnitsRecords(d, 0))) ok = ErrSet("%s: out of memory", d->path);
+        if (ok) PaintAfterEntities(d);
+        d->times.entities = (LoadClock() - t0) * 1000.0 - d->times.bvh;
     }
-    if (ok && (!BuildEntities(d) || !VarEntityPresence(d) || !BuildPivots(d) || !UnitsRecords(d, 0))) {
-        ErrSet("%s: out of memory", d->path);
-        ok = false;
-    }
-    if (ok) PaintAfterEntities(d);
     if (ok && gpu && !d->base) ok = UploadGpu(d);      // (a set built from another: SetUpload)
 #ifdef MONOLITH_EDITOR
     if (ok) PaintPublish(d);
@@ -16349,30 +17491,127 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const 
     return ok;
 }
 
+// The rest of a load that FinishLoad left out for a noGpu read of the same d (MS_Upload): the options, the
+// model files, what follows from their bounds and triangles (the instances' transforms and bounds, the
+// colliders, the pivots and units), then the GPU resources. What the read made and no model file changes
+// stays: the parsed map, the entities and, when no collider moved, the BVH. On failure d can only be freed
+static bool FinishUpload(SceneData *d, const MS_LoadOptions *opt)
+{
+    if (!FinishParse(d, opt)) return ErrSet("%s: out of memory", d->path);
 #ifdef MONOLITH_EDITOR
+    d->shaderDefines = opt->shaderDefines;
+    d->shaderDefinesFile = opt->shaderDefinesFile;
 #endif
+    double t0 = LoadClock();
+    d->rtPaint = opt->runtimePaint;
+    for (int f = 0; d->filePaint && f < d->modelFileCount; f++) FreeFilePaint(&d->filePaint[f]);
+    free(d->filePaint);
+    d->filePaint = NULL;
+    PaintPrepare(d);
+    d->gpu = true;                      // (so FreeData unloads what LoadModelFiles loaded)
+    if (!LoadModelFiles(d)) return false;
 
-// One line per load with GPU upload: where the time went (ms). The first frame after it, which
+    if (d->modelCount > 0) {
+        BoundingBox *was = d->colliders;    // (models have colliders of their own: OwnColliders)
+        int wasCount = d->colliderCount;
+        d->colliders = NULL;
+        bool ok = ResolveModels(d);
+        bool same = ok && wasCount == d->colliderCount &&
+                    (wasCount == 0 || memcmp(was, d->colliders, sizeof(BoundingBox) * (size_t)wasCount) == 0);
+        free(was);
+        if (!ok) return false;
+        d->times.models = (LoadClock() - t0) * 1000.0;
+
+        t0 = LoadClock();
+        FinishGeometry(d);
+        d->times.geometry = (LoadClock() - t0) * 1000.0;
+
+        t0 = LoadClock();
+        if (!same) {
+            free(d->colliderNodes);
+            free(d->colliderOrder);
+            d->colliderNodes = NULL;
+            d->colliderOrder = NULL;
+            d->colliderNodeCount = 0;
+            if (!BuildColliderBvh(d)) return ErrSet("%s: out of memory (collider BVH)", d->path);
+        }
+        d->times.bvh = (LoadClock() - t0) * 1000.0;
+
+        t0 = LoadClock();
+        UnitsFree(d);
+        FreePivots(d);
+        if (!BuildPivots(d) || !UnitsRecords(d, 0)) return ErrSet("%s: out of memory", d->path);
+    }
+    PaintAfterEntities(d);
+    d->times.entities = (LoadClock() - t0) * 1000.0;
+    if (!UploadGpu(d)) return false;
+#ifdef MONOLITH_EDITOR
+    PaintPublish(d);
+#endif
+    return true;
+}
+
+// One line per load: where the time went (ms). `gpu` false: a noGpu read (a program's first look at the
+// package before its window opens), which uploads nothing. The first frame after a GPU load, which
 // compiles the shader variants it draws with, is logged by MS_PushLights.
-static void LogLoadTimes(const SceneData *d, bool again, double total)
+static void LogLoadTimes(const SceneData *d, bool gpu, bool again, double total)
 {
     const LoadTimes *t = &d->times;
+    if (!gpu) {
+        TraceLog(LOG_INFO, "monolith_scene: read without the GPU %.1f ms: parse %.1f, models %.1f, geometry %.1f, "
+                 "collider BVH %.1f, entities %.1f, rest %.1f", total, t->parse, t->models, t->geometry, t->bvh, t->entities,
+                 total - t->parse - t->models - t->geometry - t->bvh - t->entities);
+        return;
+    }
     const char *what = "load";
 #ifdef MONOLITH_EDITOR
     if (again) what = "reload";
 #else
     (void)again;
 #endif
-    double rest = total - t->parse - t->models - t->bvh - t->shaders - t->textures - t->hidden - t->meshes;
-    TraceLog(LOG_INFO, "monolith_scene: %s %.1f ms: parse %.1f, models %.1f, collider BVH %.1f, surface shaders %.1f "
-             "(%d compiled), textures %.1f (%d), hidden faces %.1f, box meshes %.1f, rest %.1f",
-             what, total, t->parse, t->models, t->bvh, t->shaders, t->shaderLoads, t->textures, d->textureCount,
-             t->hidden, t->meshes, rest);
+    double rest = total - t->parse - t->models - t->bvh - t->shaders - t->textures - t->hidden - t->meshes - t->geometry -
+                  t->entities - t->sky - t->shadowMaps - t->groups - t->swap;
+    TraceLog(LOG_INFO, "monolith_scene: %s %.1f ms: parse %.1f, models %.1f, geometry %.1f, collider BVH %.1f, entities %.1f, "
+             "surface shaders %.1f (%d compiled), textures %.1f (%d), hidden faces %.1f, box meshes %.1f, sky %.1f, "
+             "shadow maps %.1f, model draws %.1f, swap %.1f, rest %.1f",
+             what, total, t->parse, t->models, t->geometry, t->bvh, t->entities, t->shaders, t->shaderLoads, t->textures,
+             d->textureCount, t->hidden, t->meshes, t->sky, t->shadowMaps, t->groups, t->swap, rest);
 }
 
 #ifdef MONOLITH_EDITOR
 static void FreeProvided(MS_Private *p);
 #endif
+
+// The sun's shadow size and cascades are fixed at R3D_Init: a map that wants others is logged, once
+static void WarnHints(MS_Private *p, const SceneData *d)
+{
+    if (!p->gpu) return;
+    if (!p->warnedShadowSize && R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE) != d->env.sun.shadowSize) {
+        p->warnedShadowSize = true;
+        TraceLog(LOG_WARNING, "monolith_scene: shadow.size %d is not the R3D hint %d (it applies at R3D_Init: "
+                 "MS_SetInitHints before it, or restart)", d->env.sun.shadowSize, R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE));
+    }
+#ifdef MS_PATCHED_R3D   // R3D patch: the cascade hint (upstream R3D has none)
+    if (!p->warnedShadowCascades && R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES) != d->env.sun.shadowCascades) {
+        p->warnedShadowCascades = true;
+        TraceLog(LOG_WARNING, "monolith_scene: shadow.cascades %d is not the R3D hint %d (it applies at R3D_Init: "
+                 "MS_SetInitHints before it, or restart)", d->env.sun.shadowCascades,
+                 R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES));
+    }
+#endif
+}
+
+// What follows a load once its scene data is shown (and its variation is the scene's: VarSetsStart)
+static void LoadShown(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    if (p->gpu && p->d->rtPaint) RtWarmUp(s);
+    if (p->d->var.count > 0 && p->opt.variationBuild == MS_VARIATIONS_PREBUILD) {
+        VarPrebuild(s);
+        VarWarmUp(s);
+    }
+    p->fresh = true;
+}
 
 // Loads a map from its file's bytes (takes ownership): fills a SceneData from them, finishes the
 // load and swaps it in on success
@@ -16385,7 +17624,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
         free(bytes);
         return false;
     }
-    double tLoad = GetTime();
+    double tLoad = LoadClock();
     bool ok = InitData(d, mapPath);
     if (!ok) ErrSet("%s: out of memory", mapPath);
     bool compiled = IsCompiledMap(bytes, size);
@@ -16400,7 +17639,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     }
     if (ok && !compiled) ok = ParseScene(d, bytes, size, NULL, 0);     // (d keeps bytes as srcs[0].text)
     bool owned = !compiled && d->srcCount > 0;
-    d->times.parse = (GetTime() - tLoad) * 1000.0;
+    d->times.parse = (LoadClock() - tLoad) * 1000.0;
     if (ok && compiled) WarnStale(d);
     if (!owned) d->hash = Fnv1a64Update(FNV_OFFSET, bytes, (size_t)size);
     d->mtime = GetFileModTime(mapPath);
@@ -16411,7 +17650,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->settleTime = 0.0f;
     if (!owned) free(bytes);
 #else
-    d->times.parse = (GetTime() - tLoad) * 1000.0;
+    d->times.parse = (LoadClock() - tLoad) * 1000.0;
     if (ok && !compiled) {
         ErrSet("%s: not a compiled map (this program reads compiled maps, <name>.mapb: compile the "
                  "map's text with monolith)", mapPath);
@@ -16428,20 +17667,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     if (ok && d->var.count > 0) d->retireTo = p;    // (its sets are built right after it: LiveRetire)
     if (ok) ok = FinishLoad(d, &p->opt, p->gpu, &a);
     if (ok) ok = ShapeMeshesLoad(p, d);
-    if (ok && p->gpu && !p->warnedShadowSize && R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE) != d->env.sun.shadowSize) {
-        p->warnedShadowSize = true;
-        TraceLog(LOG_WARNING, "monolith_scene: shadow.size %d is not the R3D hint %d (it applies at R3D_Init: "
-                 "MS_SetInitHints before it, or restart)", d->env.sun.shadowSize, R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE));
-    }
-#ifdef MS_PATCHED_R3D   // R3D patch: the cascade hint (upstream R3D has none)
-    if (ok && p->gpu && !p->warnedShadowCascades &&
-        R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES) != d->env.sun.shadowCascades) {
-        p->warnedShadowCascades = true;
-        TraceLog(LOG_WARNING, "monolith_scene: shadow.cascades %d is not the R3D hint %d (it applies at R3D_Init: "
-                 "MS_SetInitHints before it, or restart)", d->env.sun.shadowCascades,
-                 R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES));
-    }
-#endif
+    if (ok) WarnHints(p, d);
     if (!ok) {
         FreeData(d);
         free(keep);
@@ -16458,6 +17684,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     FreeProvided(p);                    // (the files are the truth again; the editor provides anew)
 #endif
     RtClear(p);                         // (runtime paint goes with the scene data it was made for)
+    double tSwap = LoadClock();
     SceneData *old = p->d;
     VarSets prev = p->vs;               // (a map with variations: its sets go with it)
     p->vs = (VarSets){ 0 };
@@ -16471,7 +17698,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->stats = (MS_CacheStats){ 0 };    // (MS_GetCacheStats counts from the load)
     Publish(s, d);
     for (int i = 0; i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i];   // (a set's own maps go with it)
-    if (prev.ref) VarSetsFree(&prev);
+    if (prev.ref) VarSetsFree(&prev, NULL);
     else FreeData(old);
     for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
     p->madeCount = 0;
@@ -16482,12 +17709,9 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
         // (out of memory for the sets' list: the map shows, nothing else is built)
         TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
     }
-    if (p->gpu) LogLoadTimes(d, old != NULL, (GetTime() - tLoad) * 1000.0);
-    if (p->gpu && d->rtPaint) RtWarmUp(s);
-    if (d->var.count > 0 && p->opt.variationBuild == MS_VARIATIONS_PREBUILD) {
-        VarPrebuild(s);
-        VarWarmUp(s);
-    }
+    d->times.swap = (LoadClock() - tSwap) * 1000.0;
+    LogLoadTimes(d, p->gpu, old != NULL, (LoadClock() - tLoad) * 1000.0);
+    LoadShown(s);
     ErrClear();
     return true;
 }
@@ -16507,6 +17731,47 @@ static bool LoadPath(MS_Scene *s, const char *path)
 // ======================================================================================
 // #region Public API: loading
 // ======================================================================================
+
+// The GPU state of a scene that isn't its map's: made before its first load with the GPU
+static void GpuBegin(MS_Private *p)
+{
+    p->cube = R3D_GenMeshCube(1.0f, 1.0f, 1.0f);
+#ifdef MS_PATCHED_R3D
+    R3D_SetDepthPrepass(p->rs.depthPrepass);
+#endif
+}
+
+// The sun's shadow maps, once per scene: after the load, or before it draws a warm-up frame (VarWarmUp)
+static void SunMapsLoad(MS_Private *p)
+{
+    if (p->sunShadowLoaded) return;
+    for (int i = 0; i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
+    p->sunShadowLoaded = true;
+}
+
+// ... and after it: the sun's shadow maps, the scene's summary in the log
+static void GpuEnd(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    SunMapsLoad(p);
+    int mapSize = SunLayerSize(p), cascades = SunCascades();
+#ifdef MS_PATCHED_R3D
+    float fitRadius = CascadeGeometry(s->sun.light.range, cascades, 0).radius;   // (the finest cascade)
+#else
+    float fitRadius = FitRadius(s->sun.light.range, TILE_FIT_FOVY, TILE_FIT_ASPECT);
+#endif
+    TraceLog(LOG_INFO, "monolith_scene: %s: %d boxes (%d draws, %d merged meshes: %lld of %lld triangles drawn, %.0f ms), %d models (%d files, %d draws), %d groups, %d materials, %d lights; sun shadow %d px, %d cascade(s), %.2f cm texels (cascade 0)",
+             s->path, s->boxCount, p->d->boxRangeCount, p->d->boxMeshCount, p->d->boxTrisDrawn, 12LL * s->boxCount, p->d->mergeMs,
+             s->modelCount, s->modelFileCount, p->d->modelRangeCount, s->groupCount, s->materialCount, s->lightCount, mapSize,
+             cascades, 100.0f * 2.0f * fitRadius / (float)mapSize);
+#ifdef MS_PATCHED_R3D
+    for (int k = 1; k < cascades; k++) {
+        CascadeFit g = CascadeGeometry(s->sun.light.range, cascades, k);
+        TraceLog(LOG_INFO, "monolith_scene: sun cascade %d: to %.1f m, %.2f cm texels", k, g.end,
+                 100.0f * 2.0f * g.radius / (float)mapSize);
+    }
+#endif
+}
 
 MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 {
@@ -16533,38 +17798,70 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
     p->rs.sunOn = true;
 #endif
     SunTilesClear(&p->tiles);
-    if (p->gpu) {
-        p->cube = R3D_GenMeshCube(1.0f, 1.0f, 1.0f);
-#ifdef MS_PATCHED_R3D
-        R3D_SetDepthPrepass(p->rs.depthPrepass);
-#endif
-    }
+    if (p->gpu) GpuBegin(p);
     if (!LoadPath(s, path)) {
         MS_Unload(s);
         return NULL;
     }
-    if (p->gpu) {
-        for (int i = 0; i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
-        p->sunShadowLoaded = true;
-        int mapSize = SunLayerSize(p), cascades = SunCascades();
-#ifdef MS_PATCHED_R3D
-        float fitRadius = CascadeGeometry(s->sun.light.range, cascades, 0).radius;   // (the finest cascade)
-#else
-        float fitRadius = FitRadius(s->sun.light.range, TILE_FIT_FOVY, TILE_FIT_ASPECT);
-#endif
-        TraceLog(LOG_INFO, "monolith_scene: %s: %d boxes (%d draws, %d merged meshes: %lld of %lld triangles drawn, %.0f ms), %d models (%d files, %d draws), %d groups, %d materials, %d lights; sun shadow %d px, %d cascade(s), %.2f cm texels (cascade 0)",
-                 s->path, s->boxCount, p->d->boxRangeCount, p->d->boxMeshCount, p->d->boxTrisDrawn, 12LL * s->boxCount, p->d->mergeMs,
-                 s->modelCount, s->modelFileCount, p->d->modelRangeCount, s->groupCount, s->materialCount, s->lightCount, mapSize,
-                 cascades, 100.0f * 2.0f * fitRadius / (float)mapSize);
-#ifdef MS_PATCHED_R3D
-        for (int k = 1; k < cascades; k++) {
-            CascadeFit g = CascadeGeometry(s->sun.light.range, cascades, k);
-            TraceLog(LOG_INFO, "monolith_scene: sun cascade %d: to %.1f m, %.2f cm texels", k, g.end,
-                     100.0f * 2.0f * g.radius / (float)mapSize);
-        }
-#endif
-    }
+    if (p->gpu) GpuEnd(s);
     return s;
+}
+
+bool MS_Upload(MS_Scene *s, const MS_LoadOptions *opt)
+{
+    MS_Private *p = s->priv;
+    if (p->gpu) return ErrSet("%s: the scene is on the GPU already", s->path);
+    MS_LoadOptions was = p->opt;
+    p->opt = opt ? *opt : (MS_LoadOptions){ 0 };
+    p->opt.noGpu = false;
+    p->gpu = true;
+    GpuBegin(p);
+
+    // Another variation than the one read, or a scene changed since: read again, in the scene's place
+    if (!p->fresh || p->opt.variation != p->variation) {
+        SceneData *old = p->d;
+        VarSets sets = p->vs;
+        p->d = NULL;
+        p->vs = (VarSets){ 0 };
+        if (!LoadPath(s, s->path)) {        // (the scene stays the noGpu one it was)
+            p->d = old;
+            p->vs = sets;
+            p->opt = was;
+            p->gpu = false;
+            R3D_UnloadMesh(p->cube);
+            return false;
+        }
+        if (sets.ref) VarSetsFree(&sets, NULL);
+        else FreeData(old);
+        GpuEnd(s);
+        return true;
+    }
+
+    double t0 = LoadClock();
+    SceneData *d = p->d;
+    p->fresh = false;
+    if (p->vs.ref) VarSetsFree(&p->vs, d);      // (sets built without the GPU: built again below)
+    memset(&d->times, 0, sizeof(d->times));
+    if (!FinishUpload(d, &p->opt) || !ShapeMeshesLoad(p, d)) return false;
+    WarnHints(p, d);
+
+    double tSwap = LoadClock();
+#ifdef MONOLITH_EDITOR
+    FreeProvided(p);
+    s->loadVersion++;
+#endif
+    RtClear(p);
+    s->version++;
+    p->stats = (MS_CacheStats){ 0 };
+    Publish(s, d);
+    VarAssign a = { .map = p->variation };
+    if (!VarSetsStart(s, &a)) TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
+    d->times.swap = (LoadClock() - tSwap) * 1000.0;
+    LogLoadTimes(d, true, false, (LoadClock() - t0) * 1000.0);
+    LoadShown(s);
+    ErrClear();
+    GpuEnd(s);
+    return true;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -16593,7 +17890,7 @@ void MS_Unload(MS_Scene *s)
 #endif
         for (int i = 0; p->gpu && i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
         free(p->retired);
-        if (p->vs.ref) VarSetsFree(&p->vs);     // (a map with variations: every set, the shown one too)
+        if (p->vs.ref) VarSetsFree(&p->vs, NULL);     // (a map with variations: every set, the shown one too)
         else FreeData(p->d);
         free(p->dirty);
         free(p->aoGrid);
@@ -16602,6 +17899,7 @@ void MS_Unload(MS_Scene *s)
         free(p->madeGroups);
         free(p->cmBytes);
 #ifdef MS_PATCHED_R3D
+        SkyAheadDrop(p);
         // The fog bake is R3D-global: without this, the next scene drawn in this R3D context
         // would sample this scene's sun visibility (R3D frees the volume itself at R3D_Close)
         if (p->gpu && p->fogCacheVersion) R3D_ClearFogSunVisibility();
@@ -16813,6 +18111,9 @@ bool MS_Compile(const char *mapPath, const char *outPath)
     // The package check a noGpu load makes (model files included), then the compiled bytes read
     // back as a game would (relative to the source's package folder): what compiles, loads
     if (ok) ok = FinishLoad(d, &(MS_LoadOptions){ .noGpu = true }, false, &(VarAssign){ 0 });
+#ifdef MS_PATCHED_R3D
+    if (ok) ok = CmAddSky(&out, &outSize, d);
+#endif
     FreeData(d);
     if (ok) {
         SceneData *r = calloc(1, sizeof(*r));
@@ -17068,6 +18369,7 @@ void MS_SetInitHints(const MS_Scene *s)
 #ifdef MS_PATCHED_R3D
     R3D_SetHint(R3D_HINT_SHADOW_DIR_CASCADES, s->sun.shadowCascades);
     R3D_SetHint(R3D_HINT_SHADOW_DIR_WIDE_TAPS, s->sun.shadowTaps);     // (R3D patch 44)
+    SkyAheadStart(s->priv);
 #endif
 }
 
@@ -19599,7 +20901,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     if (ok) {
         FinishGeometry(d);
         double tb = GetTime();
-        ok = BuildColliderBvh(d);
+        ok = BuildColliderBvh(d) || ErrSet("%s: out of memory (collider BVH)", d->path);
         st.bvhMs = (GetTime() - tb) * 1000.0;
     }
     if (ok) {
@@ -19814,6 +21116,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     p->vs = (VarSets){ 0 };
     for (int i = 0; prev.ref && i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i];
     p->d = d;
+    p->fresh = false;
     s->version++;
     Publish(s, d);
     PaintPublish(d);
@@ -19831,7 +21134,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
             // a reload from memory: every cache is drawn again (they key on the version)
         } else Restamp(s, oldVersion, old, dirtyBoxes, true, true, &ls);
     }
-    if (prev.ref) VarSetsFree(&prev);   // (old too, in its place: sets built after it borrow from it)
+    if (prev.ref) VarSetsFree(&prev, NULL);   // (old too, in its place: sets built after it borrow from it)
     else FreeData(old);
     if (!VarSetsStart(s, &a)) TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
     free(matRebuild);
@@ -22522,17 +23825,37 @@ static R3D_Mesh ShadowOnlyMesh(R3D_Mesh m)
     return m;
 }
 
+// Can the camera see something with bounds b? (R3D's own test of a cluster; DRAW_ALL: never asked)
+static inline bool DrawSeen(const MS_Private *p, BoundingBox b)
+{
+#ifdef MS_PATCHED_R3D
+    return p->drawPart == DRAW_ALL || R3D_FrustumIntersectsBoundingBox(&p->drawFrustum, b);
+#else
+    (void)p; (void)b;
+    return true;
+#endif
+}
+
+// Is a draw with bounds b, for the shadow maps only when shadowOnly, not one of p->drawPart?
+static inline bool DrawSkipped(const MS_Private *p, BoundingBox b, bool shadowOnly)
+{
+    if (p->drawPart == DRAW_ALL) return false;
+    const bool camera = !shadowOnly && DrawSeen(p, b);
+    return camera != (p->drawPart == DRAW_SEEN);
+}
+
 // One draw per cell and material. Instanced ones are clusters: R3D tests a cluster against
 // each view's frustum (the camera, the shadow maps) and skips its draw when outside
 static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const DrawRange *R, bool shadowOnly)
 {
+    bool noShadow = d->materials[R->group].noShadow;
+    if (shadowOnly && noShadow) return;             // (a shadow-only draw of a material without shadows)
+    if (DrawSkipped(p, R->bounds, shadowOnly)) return;
     R3D_Material mat = d->materials[R->group].material;
     mat.shader = MatDrawShader(d, R->group);
 #ifdef MONOLITH_EDITOR
     if (p->clipOn && p->clip->mat[R->group]) mat.shader = p->clip->mat[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
-    bool noShadow = d->materials[R->group].noShadow;
-    if (shadowOnly && noShadow) return;             // (a shadow-only draw of a material without shadows)
     if (!d->matDefs[R->group].merge) {
         int c = d->matDefs[R->group].faceCube;     // (a face layout's cube, else R3D's)
         R3D_Mesh cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube;
@@ -22560,6 +23883,7 @@ static void DrawLodRun(void *ctx, const LodRun *run)
 {
     const LodDraw *D = ctx;
     const SceneData *d = D->d;
+    if (DrawSkipped(D->p, run->bounds, D->cast)) return;
     R3D_Material mat = d->materials[run->group].material;
     mat.shader = MatDrawShader(d, run->group);
     int c = d->matDefs[run->group].faceCube;
@@ -22578,8 +23902,8 @@ static void DrawLodRun(void *ctx, const LodRun *run)
 
 // The box draws with the nodes LodSelect chose drawn from their levels, material by material (R3D
 // keeps the order of draws with equal state: where boxes of two materials overlap exactly, the later
-// one shows, with levels as without). shadows: the frame renders a shadow map, so the replaced ranges
-// are submitted to cast only
+// one shows, with levels as without). shadows: the replaced ranges are submitted too, to cast only (a late
+// draw, or a frame that renders a shadow map without one)
 static void DrawBoxLevels(const MS_Private *p, const SceneData *d, bool shadows)
 {
     const BoxLevels *L = d->lod;
@@ -22593,7 +23917,8 @@ static void DrawBoxLevels(const MS_Private *p, const SceneData *d, bool shadows)
             int from = next;
             while (next < L->meshCount && L->meshes[L->order[next]].group == group) next++;
             if (next > from) {
-                LodRuns(p, L, from, next, false, DrawLodRun, &D);
+                // (a level the camera doesn't see has nothing for a late draw: it casts no shadow)
+                if (p->drawPart != DRAW_LATE) LodRuns(p, L, from, next, false, DrawLodRun, &D);
                 if (shadows && !d->materials[group].noShadow) {
                     D.cast = true;
                     LodRuns(p, L, from, next, true, DrawLodRun, &D);
@@ -22629,20 +23954,25 @@ static void DrawModelRange(const MS_Private *p, const SceneData *d, DrawRange *R
     if (p->clipOn) model.materials = p->clip->groupMats[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
     R3D_Mesh *levels = NULL;
-    if (ModelLevelsOn(p)) {
+    bool seen = DrawSeen(p, R->bounds);
+    if (ModelLevelsOn(p) && seen) {
         // (a level comes at its distance and goes back to the finer one at 0.9 of it)
         float dist = ModelLevelDistance(p, R);
         R->lodDist = Clamp(R->lodDist, dist, dist / LOD_HYSTERESIS);
         levels = ModelLevelMeshes(p, d, R, R->lodDist);
     }
+    // (the camera's draws first; late: what it doesn't see, and the full meshes of what it sees by levels)
+    bool draw = !DrawSkipped(p, R->bounds, false);
+    if (!draw && !(levels && shadows && G->castShadow)) return;
     R3D_BeginCluster(R->bounds);
-    if (levels) {
-        for (int i = 0; shadows && i < model.meshCount; i++) levels[i].shadowCastMode = R3D_SHADOW_CAST_DISABLED;
+    if (levels && draw) {
+        for (int i = 0; (shadows || p->drawPart == DRAW_SEEN) && i < model.meshCount; i++) levels[i].shadowCastMode = R3D_SHADOW_CAST_DISABLED;
         model.meshes = levels;
     }
-    R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
+    if (draw) R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
     if (levels && shadows && G->castShadow) {       // (the draw above copied the meshes)
         for (int i = 0; i < model.meshCount; i++) levels[i] = ShadowOnlyMesh(G->model.meshes[i]);
+        model.meshes = levels;
         R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
     }
     R3D_EndCluster();
@@ -22654,7 +23984,7 @@ static inline void DrawShapeRange(const MS_Private *p, const SceneData *d, const
 {
     const ShapeGroup *G = &d->shapeGroups[R->group];
     const MS_Material *M = &d->materials[G->material];
-    if (!p->shapeMeshLoaded) return;
+    if (!p->shapeMeshLoaded || DrawSkipped(p, R->bounds, false)) return;
     R3D_Mesh mesh = p->shapeMesh[G->piece];
     if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
     R3D_Material mat = M->material;
@@ -22682,6 +24012,42 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
 }
 #endif
 
+// The static draws of p->drawPart: the boxes, then (after the movable units: the draws keep their order)
+// models and shapes. p->levelsOn: LodSelect chose levels for this frame
+static void DrawStatic(const MS_Private *p, const SceneData *d)
+{
+    if (p->levelsOn) {
+        DrawBoxLevels(p, d, p->drawPart == DRAW_ALL ? p->shadowFrame : p->drawPart == DRAW_LATE);
+        return;
+    }
+    for (int r = 0; r < d->boxRangeCount; r++) {
+        DrawRange R = d->boxRanges[r];
+        if (R.streamed && d->lod && d->lod->l0) R.mesh = d->lod->l0[r];     // (all resident: LodSelect)
+        DrawBoxRange(p, d, &R, false);
+    }
+}
+
+static void DrawStaticObjects(const MS_Private *p, const SceneData *d)
+{
+    bool shadows = p->drawPart == DRAW_ALL ? p->shadowFrame : p->drawPart == DRAW_LATE;
+    for (int r = 0; r < d->modelRangeCount; r++) DrawModelRange(p, d, &d->modelRanges[r], shadows);
+    for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);
+}
+
+#ifdef MS_PATCHED_R3D
+// R3D_End asks for them when the frame renders a shadow map (R3D_PushLateDraws): the static draws that
+// MS_DrawGeometry left out
+static void DrawLate(void *user)
+{
+    MS_Private *p = user;
+    if (!p->d) return;
+    p->drawPart = DRAW_LATE;
+    DrawStatic(p, p->d);
+    DrawStaticObjects(p, p->d);
+    p->drawPart = DRAW_ALL;
+}
+#endif
+
 void MS_DrawGeometry(MS_Scene *s)
 {
     MS_Private *p = s->priv;
@@ -22690,13 +24056,8 @@ void MS_DrawGeometry(MS_Scene *s)
     // (the meshes replaced since the last frame: this frame draws their successors)
     for (int i = 0; i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
     p->retiredCount = 0;
-    bool fogBake = false;
+    p->drawPart = DRAW_ALL;
 #ifdef MS_PATCHED_R3D
-    fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
-#ifdef MONOLITH_EDITOR
-    // (the fog cache keeps every object: its bake waits while the draw filter hides some)
-    if (p->filterOn) fogBake = false;
-#endif
     // Levels built where the box draws were made without them (a live edit, a variation switch, a unit made)
     bool build = !d->lodTried && p->lodScale > 0.0f;
 #ifdef MONOLITH_EDITOR
@@ -22708,27 +24069,28 @@ void MS_DrawGeometry(MS_Scene *s)
     if (p->filterOn || p->clipOn) StreamAll(p);
 #endif
     if (!p->streamPushed) StreamAll(p);
+    bool late = true;
+#ifdef MONOLITH_EDITOR
+    late = !p->filterOn && !p->clipOn;      // (the inspector and 3D snips draw every range)
+#endif
+    // The draws the camera can see now, the rest only if this frame draws a shadow map (DrawLate)
+    if (late && d->boxRangeCount + d->modelRangeCount + d->shapeRangeCount > 0) {
+        p->drawPart = DRAW_SEEN;
+        p->drawFrustum = R3D_GetFrustum();
+        R3D_PushLateDraws(DrawLate, p);
+    }
 #endif
 #ifdef MONOLITH_EDITOR
     if (p->filterOn) DrawFiltered(p, d);    // the render inspector's draw filter
     else {
 #endif
-    if (LodSelect(p, d->lod, true)) DrawBoxLevels(p, d, p->shadowFrame || fogBake);
-    else for (int r = 0; r < d->boxRangeCount; r++) {
-        DrawRange R = d->boxRanges[r];
-        if (R.streamed && d->lod && d->lod->l0) R.mesh = d->lod->l0[r];     // (all resident: LodSelect)
-        DrawBoxRange(p, d, &R, false);
-    }
+    p->levelsOn = LodSelect(p, d->lod, true);
+    DrawStatic(p, d);
 #ifdef MONOLITH_EDITOR
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);      // the boxes of a transform preview
 #endif
     UnitsDraw(p, d);                // the movable units' objects
-    bool modelShadows = p->shadowFrame;
-#ifdef MS_PATCHED_R3D
-    modelShadows = modelShadows || fogBake;
-#endif
-    for (int r = 0; r < d->modelRangeCount; r++) DrawModelRange(p, d, &d->modelRanges[r], modelShadows);
-    for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);
+    DrawStaticObjects(p, d);
 #ifdef MONOLITH_EDITOR
     }
 #endif
@@ -22741,14 +24103,19 @@ void MS_DrawGeometry(MS_Scene *s)
     }
     // Sky-visibility volume (env skyLight.*): once per map load and box change, like the occlusion volume
     if (d->env.skyLightEnabled && p->skyVersion != s->version) {
-        p->skyLoaded = BakeSkyVisibility(d);
+        p->skyLoaded = LoadSkyVisibility(p, d);
         if (!p->skyLoaded) R3D_ClearSkyVisibility();
         p->skyVersion = s->version;
     } else if (!d->env.skyLightEnabled && p->skyLoaded) {
         R3D_ClearSkyVisibility();
         p->skyLoaded = false;
         p->skyVersion = 0;
-    }
+    } else if (p->skyAhead) SkyAheadDrop(p);        // (baked for a scene that shows none after all)
+    bool fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
+#ifdef MONOLITH_EDITOR
+    // (the fog cache keeps every object: its bake waits while the draw filter hides some)
+    if (p->filterOn) fogBake = false;
+#endif
     if (fogBake) {
         // Fog sun visibility, baked once per map load into the shadow layer this frame doesn't sample: the
         // other slot of the last cascade (that tile slot is forgotten: it holds the bake map now)
@@ -22831,6 +24198,7 @@ int MS_MakeGroupMovable(MS_Scene *s, int group)
     int m = MS_GroupMovable(s, group);
     if (m >= 0) return m;
     StreamAll(p);       // (boxes leave the merged ranges)
+    p->fresh = false;
 #ifdef MONOLITH_EDITOR
     if (p->pv) MS_EditPreviewEnd(s);    // (its draws are built on the static draws as they are)
 #endif
@@ -22887,6 +24255,7 @@ bool MS_SetMovablePose(MS_Scene *s, int m, Quaternion rotation, Vector3 translat
 {
     SceneData *d = s->priv->d;
     if (!d || !d->units || m < 0 || m >= d->movableCount) return false;
+    s->priv->fresh = false;
     if (!isfinite(translation.x) || !isfinite(translation.y) || !isfinite(translation.z)) return false;
     float len = QuaternionLength(rotation);
     Quaternion q = len > 0.0f && isfinite(len) ? QuaternionNormalize(rotation) : QuaternionIdentity();
@@ -22967,13 +24336,13 @@ static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *
 
 // Frees every set of x (each once), the shown one too, and the list: the sets built
 // later first (a set takes pieces only from one built before it), the first set last
-static void VarSetsFree(VarSets *x)
+static void VarSetsFree(VarSets *x, const SceneData *skip)
 {
     SceneData **all = malloc(sizeof(SceneData *) * (size_t)(x->count + 2));
     int n = 0;
     for (int k = 0; all && k < x->count + 2; k++) {
         SceneData *d = k < x->count ? x->sets[k] : k == x->count ? x->mix : x->ref;
-        bool seen = !d;
+        bool seen = !d || d == skip;
         for (int q = 0; q < n && !seen; q++) seen = all[q] == d;
         if (!seen) all[n++] = d;
     }
@@ -23638,7 +25007,12 @@ static SceneData *VarBuild(MS_Scene *s, const VarAssign *a, SceneData *base)
     SceneData *d = calloc(1, sizeof(*d));
     bool ok = d && ref && InitData(d, ref->path);
     if (!ok) ErrSet("%s: out of memory", ref ? ref->path : "monolith_scene");
-    if (ok && p->cmBytes) ok = ReadCompiled(d, (const char *)p->cmBytes, p->cmSize);
+    if (ok && p->cmBytes) {
+        ok = ReadCompiled(d, (const char *)p->cmBytes, p->cmSize);
+        free(d->skyPacked);             // (the stored sky-visibility volume is the map's as it loads)
+        d->skyPacked = NULL;
+        d->skyPackedKey = 0;
+    }
 #ifdef MONOLITH_EDITOR
     else if (ok) {
         // The map's texts as the first set read them: the main file's, and each file it imports
@@ -23913,6 +25287,7 @@ static void VarPublishSet(MS_Scene *s, SceneData *d)
     // (the other set's streamed meshes go; this one's are built at once)
     if (old->lod && old->lod != d->lod && !p->warming) StreamDrop(p, old->lod);
     if (!p->warming) p->streamSettle = true;
+    p->fresh = false;
     Publish(s, d);
     if (d->rtPaint) PaintBindTable(d);  // (runtime paint: shared aliases read the shown set's table)
     if (p->gpu) VarSwitchCaches(s, was, old, d, tilesFor);
@@ -24171,6 +25546,7 @@ static void VarWarmUp(MS_Scene *s)
 {
     MS_Private *p = s->priv;
     if (!p->gpu || !p->vs.ref || !R3D_GetEnvironment()) return;
+    SunMapsLoad(p);
     SceneData *shown = p->d;
     double t0 = GetTime();
     WarmState keep = WarmKeep(p);

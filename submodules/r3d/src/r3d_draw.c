@@ -306,6 +306,11 @@ void R3D_End(void)
 {
     PROF_FRAME_BEGIN();
 
+    // Local patch 59: what the camera can't see, for the passes with other views
+    bool otherViews = r3d_light_has_shadow_job() || R3D_MOD_LIGHT.fogSunVol.request.pending || r3d_env_has_any_probe_jobs();
+    bool hasLate = !R3D_LIST_EMPTY(R3D_MOD_RENDER.late);
+    if (otherViews) r3d_render_late_run();
+
     r3d_render_prepare_drawing(); // bind global VAO
 
     /* --- Invalidates OpenGL cache and save some infos --- */
@@ -357,7 +362,11 @@ void R3D_End(void)
 
     /* --- Cull groups and sort all draw calls before rendering --- */
 
+    // Local patch 59: only the visible calls are sorted (every pass from here on is the camera's). A frame
+    // that shows no opaque draw takes the deferred path all the same when some are queued or left out
+    bool hasOpaque = hasLate || r3d_render_has_opaque();
     r3d_render_cull_groups(&R3D.viewState.frustum);
+    r3d_render_keep_visible(&R3D.viewState.frustum);
 
     r3d_render_sort_list(R3D_RENDER_LIST_OPAQUE, R3D.viewState.camera.position, R3D_RENDER_SORT_FRONT_TO_BACK);
     r3d_render_sort_list(R3D_RENDER_LIST_BLEND, R3D.viewState.camera.position, R3D_RENDER_SORT_BACK_TO_FRONT);
@@ -382,7 +391,7 @@ void R3D_End(void)
     r3d_target_t ssgiSource  = R3D_TARGET_INVALID;
     r3d_target_t ssrSource   = R3D_TARGET_INVALID;
 
-    if (r3d_render_has_opaque())
+    if (hasOpaque)
     {
         PROF_PASS(R3D_PROFILER_GEOMETRY, pass_scene_geometry());
 
@@ -801,6 +810,36 @@ void R3D_DrawMeshInstanced(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuf
 void R3D_DrawMeshInstancedEx(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count)
 {
     R3D_DrawMeshInstancedPro(mesh, material, instances, offset, count, R3D_MATRIX_IDENTITY);
+}
+
+void R3D_DrawMeshRuns(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count,
+                      const R3D_IndexRun* runs, int runCount)
+{
+    if (count <= 0 || !IS_MESH_VALID(mesh)) return;
+
+    r3d_render_group_t drawGroup = {0};
+    drawGroup.transform = R3D_MATRIX_IDENTITY;
+    drawGroup.instances = instances;
+    drawGroup.instanceOffset = R3D_CLAMP(offset, 0, instances.capacity);
+    drawGroup.instanceCount = R3D_CLAMP(count, 0, instances.capacity - offset);
+    r3d_render_group_push(&drawGroup);
+
+    r3d_render_call_t drawCall = {0};
+    drawCall.type = R3D_RENDER_CALL_MESH;
+    drawCall.mesh.material = material;
+    drawCall.mesh.instance = mesh;
+    // (the runs are drawn by the joined draws alone: one instance, indexed)
+    if (runCount > 0 && drawGroup.instanceCount == 1 && mesh.indexCount > 0)
+    {
+        drawCall.mesh.firstRun = r3d_render_runs_push(runs, runCount);
+        drawCall.mesh.runCount = runCount;
+    }
+    r3d_render_call_push(&drawCall);
+}
+
+void R3D_PushLateDraws(void (*draw)(void* user), void* user)
+{
+    if (draw != NULL) r3d_render_late_push(draw, user);
 }
 
 void R3D_DrawMeshInstancedPro(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count, Matrix transform)
@@ -1731,6 +1770,13 @@ void raster_probe_unlit(const r3d_render_call_t* call, const r3d_env_probe_job_t
 // Stencil bit that marks "this pixel has been shaded" in the GL_EQUAL pass, cleared after it
 #define GEOMETRY_PREPASS_STENCIL_BIT 0x80
 
+// Local patch 58: the band a draw fades over, as the shaders take it (y = 0: none)
+static Vector2 material_fade(const R3D_Material* material)
+{
+    if (!(material->fadeEnd > material->fadeStart)) return (Vector2) {0};
+    return (Vector2) {material->fadeStart, 1.0f / (material->fadeEnd - material->fadeStart)};
+}
+
 bool geometry_call_prepassable(const r3d_render_call_t* call)
 {
     // A pre-passed draw must produce exactly the depth the shading pass will produce:
@@ -1742,7 +1788,9 @@ bool geometry_call_prepassable(const r3d_render_call_t* call)
     R3D_StencilState stencil = material->stencil;
     // Local patch 28: a material may opt out (cheap shader, many triangles: the pre-pass would
     // only double its vertex cost); it is then drawn once, as any non-prepassable draw
+    // Local patch 58: a dissolving draw discards
     return !material->noDepthPrepass
+        && !(material->fadeEnd > material->fadeStart)
         && material->alphaCutoff <= 0.0f
         && (depthMode == R3D_COMPARE_LESS || depthMode == R3D_COMPARE_LEQUAL)
         && stencil.mode == R3D_COMPARE_ALWAYS
@@ -1764,7 +1812,14 @@ void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode)
     // no alpha test); everything else uses the regular geometry program.
     R3D_SurfaceShader* shader = call->mesh.material.shader;
     r3d_shader_scene_geometry_t* program = NULL;
-    if (mode == GEOMETRY_RASTER_FULL)
+    Vector2 fade = material_fade(material);
+    if (mode == GEOMETRY_RASTER_FULL && fade.y > 0.0f)
+    {
+        R3D_SHADER_USE_SELECT(scene.geometryFade, shader);
+        program = R3D_SHADER_SELECT(scene.geometryFade, shader);
+        R3D_SHADER__SET_VEC2_IMPL(program, uFade, fade);
+    }
+    else if (mode == GEOMETRY_RASTER_FULL)
     {
         R3D_SHADER_USE_SELECT(scene.geometry, shader);
         program = R3D_SHADER_SELECT(scene.geometry, shader);
@@ -1891,13 +1946,36 @@ void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode)
     if (r3d_render_has_instances(group))
     {
         R3D_SHADER__SET_INT_IMPL(program, uInstancing, true);
-        r3d_render_draw_instanced(call);
+        if (r3d_render_multi_joins(NULL, call)) r3d_render_multi_add(call);     // (drawn by geometry_flush)
+        else r3d_render_draw_instanced(call);
     }
     else
     {
         R3D_SHADER__SET_INT_IMPL(program, uInstancing, false);
         r3d_render_draw(call);
     }
+}
+
+// Local patch 59: draws in a row with the same state (a material's meshes, one per place) go to GL as one
+// multi-draw, in their order. raster_geometry sets the state for the first one and queues it here
+static const r3d_render_call_t* geometryRow;
+
+static void geometry_flush(void)
+{
+    r3d_render_multi_flush();
+    geometryRow = NULL;
+}
+
+static void geometry_draw(const r3d_render_call_t* call, geometry_raster_mode_t mode)
+{
+    if (geometryRow != NULL && r3d_render_multi_joins(geometryRow, call))
+    {
+        r3d_render_multi_add(call);
+        return;
+    }
+    geometry_flush();
+    raster_geometry(call, mode);
+    if (r3d_render_has_instances(r3d_render_get_call_group(call)) && r3d_render_multi_joins(NULL, call)) geometryRow = call;
 }
 
 void raster_decal(const r3d_render_call_t* call)
@@ -1987,6 +2065,7 @@ void raster_forward(const r3d_render_call_t* call)
 
     // NOTE: We don't use the UBO view position because this shader is reused by probes with their own view position
     R3D_SHADER_SET_VEC3_SELECT(scene.forward, shader, uViewPosition, R3D.viewState.camera.position);
+    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uFade, material_fade(material));
 
     /* --- Send matrices --- */
 
@@ -2108,6 +2187,8 @@ void raster_unlit(const r3d_render_call_t* call, bool opaque)
     R3D_SHADER_SET_COL4_SELECT(scene.unlit, shader, uAlbedoColor, material->albedo.color);
     R3D_SHADER_SET_FLOAT_SELECT(scene.unlit, shader, uAlphaCutoff, material->alphaCutoff);
     R3D_SHADER_SET_FLOAT_SELECT(scene.unlit, shader, uCutoffSign, cutoffSign);
+    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uFade, material_fade(material));
+    R3D_SHADER_SET_VEC3_SELECT(scene.unlit, shader, uViewPosition, R3D.viewState.camera.position);
 
     /* --- Bind active texture maps --- */
 
@@ -2457,8 +2538,9 @@ void pass_scene_geometry(void)
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         R3D_RENDER_FOR_EACH(call, COND && geometry_call_prepassable(call), &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
         {
-            raster_geometry(call, GEOMETRY_RASTER_DEPTH_ONLY);
+            geometry_draw(call, GEOMETRY_RASTER_DEPTH_ONLY);
         }
+        geometry_flush();
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     }
 
@@ -2466,9 +2548,10 @@ void pass_scene_geometry(void)
     R3D_RENDER_FOR_EACH(call, COND, &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
     {
         bool prepassed = R3D.depthPrepass && geometry_call_prepassable(call);
-        raster_geometry(call, prepassed ? GEOMETRY_RASTER_EQUAL : GEOMETRY_RASTER_FULL);
+        geometry_draw(call, prepassed ? GEOMETRY_RASTER_EQUAL : GEOMETRY_RASTER_FULL);
         anyPrepassed |= prepassed;
     }
+    geometry_flush();
     #undef COND
 
     if (anyPrepassed)

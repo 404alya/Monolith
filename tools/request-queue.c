@@ -4271,6 +4271,8 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     const char *modelName = ToolEnv("MONOLITH_MODEL_DEFAULT", program->tierModels[1] ? program->tierModels[1] : "");
     size_t overCount = 0;
     for (size_t i = 0; i < files->count; i++) overCount += files->items[i].over;
+    // `limit` is the normal one; a main-cap line raises the main file's (its own "limit" where it is listed)
+    long mainLimit = MainLimit(files, limit), shared = OverLimit(files, limit);
 
     // request.json: format 12 with the top-level "kind" line (exactly ORGANIZE_KIND_LINE); one key per line,
     // as the queue and the editor read it
@@ -4288,8 +4290,9 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
     nob_sb_append_cstr(&js, ",\n  \"resultFile\": ");
     JsonEscape(&js, result);
     nob_sb_append_cstr(&js, ",\n  \"prompt\": ");
-    JsonEscape(&js, nob_temp_sprintf("Organize %s: split its map-text files over %ld lines into parts by area (fixed task, "
-                                     "written by request-queue)", name, limit));
+    const char *overWhat = shared ? nob_temp_sprintf("over %ld lines", shared) : "over their line limits";
+    JsonEscape(&js, nob_temp_sprintf("Organize %s: split its map-text files %s into parts by area (fixed task, "
+                                     "written by request-queue)", name, overWhat));
     nob_sb_append_cstr(&js, ",\n  \"model\": { \"tier\": \"default\", \"name\": ");
     JsonEscape(&js, modelName);
     nob_sb_append_cstr(&js, ", \"reason\": \"organize request: fixed tier\", \"override\": true, \"source\": \"organize\", "
@@ -4305,7 +4308,9 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
         if (!f->over) continue;
         nob_sb_append_cstr(&js, listed++ ? ", { \"path\": " : " { \"path\": ");
         JsonEscape(&js, f->path);
-        nob_sb_appendf(&js, ", \"lines\": %ld, \"groups\": %ld, \"over\": %s }", f->lines, f->groups, f->over ? "true" : "false");
+        nob_sb_appendf(&js, ", \"lines\": %ld, \"groups\": %ld, ", f->lines, f->groups);
+        if (f->limit != limit) nob_sb_appendf(&js, "\"limit\": %ld, ", f->limit);
+        nob_sb_appendf(&js, "\"over\": %s }", f->over ? "true" : "false");
     }
     nob_sb_append_cstr(&js, overCount ? " ] }" : "] }");
     nob_sb_append_cstr(&js, ",\n  \"map\": {\n    \"path\": ");
@@ -4346,6 +4351,10 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
                    overCount, files->count);
     nob_sb_appendf(&md, "**The limit:** %ld lines per map-text file (`MONOLITH_ORGANIZE_LINES`). A file is over when it has "
                         "more lines than that, however many `group` statements it holds.\n\n", limit);
+    if (mainLimit != limit) {
+        nob_sb_appendf(&md, "**The main file's own limit:** %ld lines, set by its `main-cap` line. Only the developer sets that "
+                            "line: never add, raise, move or remove it.\n\n", mainLimit);
+    }
     nob_sb_appendf(&md, "## The package\n\nFolder and main file:\n\n%s\n", fence);
     MdText(&md, pkg);
     nob_da_append(&md, '\n');
@@ -4356,7 +4365,9 @@ static char *MakeOrganizeBundle(const char *pkg, const char *mainAbs, const char
         const MeasuredFile *f = &files->items[i];
         if (!f->over) continue;
         MdText(&md, f->path);
-        nob_sb_appendf(&md, "  lines=%ld groups=%ld over=%s\n", f->lines, f->groups, f->over ? "yes" : "no");
+        nob_sb_appendf(&md, "  lines=%ld groups=%ld", f->lines, f->groups);
+        if (f->limit != limit) nob_sb_appendf(&md, " limit=%ld", f->limit);
+        nob_sb_appendf(&md, " over=%s\n", f->over ? "yes" : "no");
     }
     nob_sb_appendf(&md, "%s\n\n", fence);
     nob_sb_appendf(&md, "## When you are done\n\nWrite `%s`. Its **first line is a one-line summary** (the editor shows it "
@@ -4440,11 +4451,14 @@ static int OrganizeCommand(int nargs, char **args)
         size_t plen = strlen(pkg);
         const char *shown = strncmp(mainAbs, pkg, plen) == 0 && mainAbs[plen] == '/' ? mainAbs + plen + 1 : mainAbs;
         FileIds seen = {0};
-        MeasureFile(pkg, mainAbs, shown, limit, &files, &seen, true);
+        MeasureFile(pkg, mainAbs, shown, limit, true, &files, &seen, true);
         nob_da_free(seen);
         bool anyOver = false;
         for (size_t i = 0; i < files.count; i++) anyOver |= files.items[i].over;
-        if (!anyOver) nob_sb_appendf(&why, "no file over %ld lines", limit);
+        if (!anyOver) {
+            nob_sb_appendf(&why, "no file over %ld lines", limit);
+            if (MainLimit(&files, limit) != limit) nob_sb_appendf(&why, ", main file %ld", MainLimit(&files, limit));
+        }
     }
     if (why.count == 0) {
         char *open = OpenOrganize(pkg);
@@ -4561,7 +4575,8 @@ static void Usage(void)
           "  build/tools/request-queue organize <finished-id>\n"
           "                                                 after `finish <id> done`: when a map-text file\n"
           "                                                 of its package has more than\n"
-          "                                                 MONOLITH_ORGANIZE_LINES lines (1500; 0 = off)\n"
+          "                                                 MONOLITH_ORGANIZE_LINES lines (1500; 0 = off;\n"
+          "                                                 the main file: times its `main-cap` line)\n"
           "                                                 queue an organize bundle for the package (none\n"
           "                                                 while one is open, none with <package>/.organize-off);\n"
           "                                                 prints one size line per file, then\n"

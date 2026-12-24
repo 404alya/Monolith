@@ -39,6 +39,10 @@ uniform sampler2D uAlbedoMap;
 uniform float uAlphaCutoff;
 uniform float uCutoffSign;
 
+// Local patch 58: the band of distances the draw dissolves over (see geometry.frag); y = 0: none
+uniform vec2 uFade;
+uniform vec3 uViewPosition;
+
 // ================================
 // User Override
 // ================================
@@ -51,6 +55,13 @@ uniform float uCutoffSign;
 
 void main()
 {
+    if (uFade.y > 0.0)
+    {
+        float gone = clamp((distance(vPosition, uViewPosition) - uFade.x) * uFade.y, 0.0, 1.0);
+        float pattern = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+        if (pattern < gone) discard;
+    }
+
     SceneFragment(vTexCoord, mat3(1.0), uAlphaCutoff, uCutoffSign);
 
     FragColor = vec4(ALBEDO, ALPHA);

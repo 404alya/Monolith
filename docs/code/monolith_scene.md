@@ -31,13 +31,13 @@ These are the sections marked "editor" in the source. `--export` writes the modu
 
 ```c
 InitWindow(w, h, "game");
-// optional: the map's shadow map size is an R3D init hint, so peek at it first
-MS_Scene *peek = MS_Load("maps/forest", &(MS_LoadOptions){ .noGpu = true });
-if (peek) { MS_SetInitHints(peek); MS_Unload(peek); }
+// the map's shadow map size is an R3D init hint, so read the map first and upload it after R3D_Init
+MS_Scene *scene = MS_Load("maps/forest", &(MS_LoadOptions){ .noGpu = true });
+if (!scene) { puts(MS_LastError()); MS_ClearError(); return 1; }
+MS_SetInitHints(scene);
 R3D_Init(w, h);
 MS_InitRenderer();                 // GL state the scene needs (depth clamp for the sun shadow)
-MS_Scene *scene = MS_Load("maps/forest", NULL);
-if (!scene) { puts(MS_LastError()); MS_ClearError(); return 1; }
+if (!MS_Upload(scene, NULL)) { puts(MS_LastError()); MS_Unload(scene); MS_ClearError(); return 1; }
 MS_ApplyEnvironment(scene);
 while (!WindowShouldClose()) {
     BeginDrawing();
@@ -47,6 +47,23 @@ while (!WindowShouldClose()) {
 MS_Unload(scene);
 MS_ClearError();                   // frees the last error message, if any
 ```
+
+### Loading in one step or two
+
+`MS_Load` with a NULL or GPU option does everything at once. A `noGpu` load followed by `MS_Upload(scene, options)` gives the same scene and reads the map once, where a `noGpu` load, `MS_Unload` and a second `MS_Load` read it twice.
+
+- **What is kept** (`FinishUpload`): boxes, lights, shapes, entities and the colliders with their BVH. Done again: what follows from the options (`FinishParse`: sun, shadow options; paint), and on a map with models what needs their files (bounds, colliders, pivots, units; the BVH only when a collider changed).
+- **Options that change the map read** (another `variation`), or a scene changed since the load (a moved group, a live edit): `MS_Upload` reads the package again, in the same scene.
+- **Files changed on disk in between:** the scene is the map as it was read. Models, textures and shader files are read at the upload. In editor builds `MS_Poll` then reloads as after any change.
+- **Failure:** false, with the reason in `MS_LastError()`. The scene must then only be unloaded.
+
+### Threads of a load
+
+Part of a load's CPU work runs on worker threads (region "Small helpers: work on several threads"; at most 16, and the caller does all of it when no thread can be made). OpenGL is called only on the calling thread, and the result is the same for every number of threads.
+
+- `WorkRun` (all items, any order): the collider BVH (`ColliderBvhThreaded`: the top levels, then their subtrees, put together in the order the one-thread build gives), the sorting of boxes and shape pieces into cells (`SortCellItems`), the stale check of a compiled map's source files (editor).
+- `Ahead` (items made a few ahead of a caller that uses them in order, so only a few are in memory): the materials' texture images (`ImagesStart`, 8 ahead; one that fails is loaded again by the caller, which reports it as ever) and the merged box meshes (`MeshWork`, 63 ahead).
+- `BvhStart` / `BvhWait`: the collider BVH beside the entities and pivots. The load log's `collider BVH` is only what the load waited for it.
 
 ### Inside your own R3D frame
 
@@ -325,7 +342,7 @@ env <key> <value...>
 
 **Rain (`rain.strength`, `rain.slant`, `rain.heading`, `rain.wetness`; all default 0, region "Rain").** One R3D screen shader (`RAIN_SHADER`, scene stage) and one R16F cover texture; no draw calls, no shadows, so the per-frame cost does not depend on the map's size. `BakeRainCover` writes the highest surface over each 0.25 m cell of the plane sheared along the fall (`q = xz + tan(slant) * heading * y`, so a point is open when nothing above it lies on its drop's way; a cell gets the highest point of its drop's path that is inside the solid, not the solid's top, so a tall thin pole shelters only what is behind it), from the boxes, turned boxes and shapes; the region is `skyLight.region` if set, else the content bounds, at most 4096 cells a side. It is baked by the first draw and again after a box change (liminal_voxel: 1840 x 1540 cells, 5.4 MB, about 60 ms). The shader draws streaks in cylindrical layers around the eye (3-8 m, 6.5-18 m and, from `rain_detail` 2, 15-45 m, each fading in and out; farther only thickens the mist), each pixel of a layer tested against the scene's depth and the cover. `rain.strength` is also the share of the layers' columns that rain, and every column has its own speed, drop length and brightness. It also draws surface wetness, slow rings in puddles (within 20 m), a few splashes (within 10 m), and at `rain_detail` 3 drips from high edges. The rain is meant as a calm background: keep the frame-to-frame change small when tuning it. `MS_RenderSettings.rainDetail` (1..3, preset low 1, medium 2, else 3; settings key `rain_detail`) picks the layers. The shader is applied by `MS_DrawGeometry`, so a program that calls `MS_Draw` or draws its own R3D frame gets it; after its own `R3D_End` such a program calls `MS_RainEnd(scene)`. Rain runs on raylib's `GetTime()`; `MS_SetRainTime(scene, t)` freezes it at `t` seconds (negative: run again), for repeatable shots. `MS_RainActive(scene)` says whether the map rains (a program that reuses still frames must not while it does). A map water shader opts into ripples with `uniform vec2 u_ms_rain;` (strength, time). Without `MS_PATCHED_R3D` the cover's region is the plain scene bounds.
 
-**Sky light (sky-visibility volume, R3D patch 52).** R3D's ambient light (the IBL of the ambient sky) is the same everywhere, so a closed room is as bright as the street. With `skyLight.enabled on` the runtime bakes, once per load and after every change of a box, a volume of how much sky each voxel sees (`BakeSkyVisibility`, region "Occlusion volume" in the source), and the ambient pass multiplies every pixel's ambient light (IBL diffuse and specular, like the AO) by `mix(floor, 1, clamp(v / full, 0, 1))`, read one voxel out along the pixel's normal. Keys:
+**Sky light (sky-visibility volume, R3D patch 52).** R3D's ambient light (the IBL of the ambient sky) is the same everywhere, so a closed room is as bright as the street. With `skyLight.enabled on` the runtime bakes, on a load and after every change of a box, a volume of how much sky each voxel sees (`SkyBake`; a compiled map holds the volume already: [compiled-map.md](../compiled-map.md), *Stored sky light*; a load whose boxes are the same as before keeps the one on the GPU; after a first read without the GPU, `MS_SetInitHints` starts the bake on a copy of the boxes while the renderer starts, `SkyAhead`, and the first frame waits for the rest of it), and the ambient pass multiplies every pixel's ambient light (IBL diffuse and specular, like the AO) by `mix(floor, 1, clamp(v / full, 0, 1))`, read one voxel out along the pixel's normal. Keys:
 
 - `skyLight.enabled on|off` (default off: R3D's image, nothing baked).
 - `skyLight.voxel f` (m, 0.25..2, default 1): the voxel size. Rooms should be wider than about 2 voxels: a point read between two walls closer than a voxel has no voxel on its own side and falls back to the plain trilinear value.
@@ -355,6 +372,7 @@ Cache rules: `skyVersion` is the scene version it was baked for (`skyLoaded`: R3
 |---|---|
 | `spawn x y z yawDeg [pitchDeg]` | The player start, feet position (default 0 0 0, yaw 0). |
 | `viewpoint "Name" ex ey ez tx ty tz` | A camera viewpoint (eye, target), in order 1..n. Without any, one viewpoint is made from the spawn. |
+| `main-cap <number>` | The main file's line limit is the normal one × the number, for the tools that measure map text ([map-format.md](../map-format.md) §2.10). Main file only, at most once, no prefix; digits with an optional `.digits`, at least 1, and 1 500 × it must fit in a signed 32-bit number (`MainCapValue`). The parser only checks it (`Parser.mainCapLine`): nothing is stored in the scene, it is in no look hash (a live edit of it uploads nothing) and the compiled map has no record for it. |
 
 ### Notes (editor only)
 
@@ -396,7 +414,7 @@ The format is [map-format.md §2.10](../map-format.md#210-imports-one-map-in-sev
 
 *Rejected:* one expanded text (every import pasted in) with a line map back to the files. The editor's working copy is whole text that it patches and hands to the live edit; with one expanded text it could not tell which file an inserted line (a split `repeat`, a duplicate, a new model or `paint` line) belongs to, and a line at a file boundary would be ambiguous. Per-file texts make every edit a patch of one file.
 
-**Parsing.** An `import "<path>.map"` line (exactly one quoted path; no `id` / `repeat` prefix) parses that file's statements where it stands: `Parser.path` and the line number switch to the imported file while it is read, so every message is `<that file>:<line>: …`. The path goes through `InsidePackage` and `PackagePath` (so it is watched by hot reload even while missing, then must exist), is normalised (empty and `.` components dropped) and must end in `.map`. Each file is read with `ReadWholeFile(…, MS_FILE_MAX, …)`: the 4 MB cap is per file. A set of the files reached so far (the main file included; a hash set by path, also in the compiled reader, so many parts stay linear; files are told apart by their normalised path, so a symlink to a part counts as another file) refuses a second import (`"parts/a.map" is already imported (at x.map:12): a file is read once per map`) and a cycle (the chain of open imports is in the message). Before the import the parser saves `cur.group`, `cur.material` and its format-line state, clears them (group -1, material 0 = `"default"`, no format line seen), and restores them afterwards. A part must begin with `monolith N` equal to the main file's (in practice `MS_FORMAT_VERSION`: an older or missing one gives the usual migration message, naming the part's line). `env`, `spawn` and `viewpoint` in a part fail with `<file>:<line>: env lines belong in the main map file (<main>)`. The empty-map check runs once, for the whole map.
+**Parsing.** An `import "<path>.map"` line (exactly one quoted path; no `id` / `repeat` prefix) parses that file's statements where it stands: `Parser.path` and the line number switch to the imported file while it is read, so every message is `<that file>:<line>: …`. The path goes through `InsidePackage` and `PackagePath` (so it is watched by hot reload even while missing, then must exist), is normalised (empty and `.` components dropped) and must end in `.map`. Each file is read with `ReadWholeFile(…, MS_FILE_MAX, …)`: the 4 MB cap is per file. A set of the files reached so far (the main file included; a hash set by path, also in the compiled reader, so many parts stay linear; files are told apart by their normalised path, so a symlink to a part counts as another file) refuses a second import (`"parts/a.map" is already imported (at x.map:12): a file is read once per map`) and a cycle (the chain of open imports is in the message). Before the import the parser saves `cur.group`, `cur.material` and its format-line state, clears them (group -1, material 0 = `"default"`, no format line seen), and restores them afterwards. A part must begin with `monolith N` equal to the main file's (in practice `MS_FORMAT_VERSION`: an older or missing one gives the usual migration message, naming the part's line). `env`, `fogzone`, `spawn`, `viewpoint` and `main-cap` in a part fail with `<file>:<line>: env lines belong in the main map file (<main>)`. The empty-map check runs once, for the whole map.
 
 **Entity ids keep today's rule.** Implicit keys come from the statement's tokens (not its file), assigned in the order of the expanded text; explicit `id n` values are unique across the whole map (`StmtSlot` is per scene); the duplicate-id message names the other line as `<file>:<line>` when it is in another file (today's `also on line N` when both are in the same file). The next free id for an edit is the largest in any file + 1. A map split into parts (with `use` / `group` restated as §2.10 says) has the same ids as the single file, because every statement's tokens and their order are unchanged.
 
@@ -433,6 +451,10 @@ Other messages that name a second line (paint entries: `line 12 makes no boxes`,
 
 **Implementation** (`runtime/monolith_scene.c`). The file list is `SceneData.srcs[]` (`MapSrc`: `path`, `fullPath`, and in editor builds the public `MS_MapFile`, the text and its line index); `[0]` is made by `ParseScene` before the first line, each part by `ParseImport` (region "Parser") when its import line is read, and a compiled load fills it from the `sources` section, so both builds can name a line's file. Every later message that names a map line (textures, shaders, model files, paint entries) takes the line's file through `SrcName(d, file)`, so each object, material key (`MatDef.shaderFile`, `mapFile[]`, `paintFile`, `MatSampler.file`), model file, `paint` entry and statement (`stmtFiles`) records its file next to its line. `ParseImport` copies the path before it parses the part (the parser's line buffer and tokens are reused by the part's lines) and keeps the open files in `Parser.open` (the cycle check). An `import` line goes into the live edit's look hash like a `material` or `env` line: adding, removing or moving one makes the edit a full upload.
 
+
+## Only what the camera sees is queued
+
+`MS_Private.drawPart`, `DrawSkipped` (patched R3D). `MS_DrawGeometry` queues the static draws in the view (`DRAW_SEEN`) and hands R3D `DrawLate`, which queues the others and the shadow-only ones (`DRAW_LATE`). `R3D_End` calls it only in a frame that draws a shadow map or a probe, whichever lights were pushed after `MS_DrawGeometry` included, so the scene must live until then. The render inspector's filter and the 3D snip queue everything at once (`DRAW_ALL`). Movable units and previews always do.
 
 ## Movable units at run time (region "Movable units")
 

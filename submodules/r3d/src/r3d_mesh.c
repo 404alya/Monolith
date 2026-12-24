@@ -20,6 +20,11 @@
 // PUBLIC API
 // ========================================
 
+void R3D_ReserveMeshBuffers(int vertexCount, int indexCount)
+{
+    r3d_render_reserve(vertexCount, indexCount);
+}
+
 R3D_Mesh R3D_LoadMesh(R3D_PrimitiveType type, R3D_MeshData data, const BoundingBox* aabb)
 {
     R3D_Mesh mesh = {0};
@@ -56,6 +61,23 @@ R3D_Mesh R3D_LoadMesh(R3D_PrimitiveType type, R3D_MeshData data, const BoundingB
     // Compute the bounding box, if needed
     mesh.aabb = (aabb != NULL) ? *aabb
         : R3D_CalculateMeshDataBoundingBox(data);
+
+    return mesh;
+}
+
+R3D_Mesh R3D_LoadMeshIndices(const uint32_t* indices, int indexCount, BoundingBox aabb)
+{
+    R3D_Mesh mesh = {0};
+
+    if (indexCount <= 0 || !r3d_render_alloc_elements(indexCount, &mesh.indexOffset)) return mesh;
+    r3d_render_upload_elements(mesh.indexOffset, indices, indexCount, 0);
+
+    mesh.vertexCount = indexCount;
+    mesh.indexCount = mesh.indexCapacity = indexCount;
+    mesh.shadowCastMode = R3D_SHADOW_CAST_ON_AUTO;
+    mesh.layerMask = R3D_LAYER_01;
+    mesh.primitiveType = R3D_PRIMITIVE_TRIANGLES;
+    mesh.aabb = aabb;
 
     return mesh;
 }

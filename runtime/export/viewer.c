@@ -335,15 +335,18 @@ int main(int argc, char **argv)
         if (!DirectoryExists(package)) snprintf(package, sizeof(package), "%s", MAP_NAME);
     }
 
-    // Read the package once without the GPU: errors show before a window opens, and the sun's
-    // shadow map size, cascades and taps (R3D init hints) are set before R3D_Init
-    MS_LoadOptions load = { .noGpu = true };
+    // Read the package without the GPU: errors show before a window opens, and the sun's shadow map
+    // size, cascades and taps (R3D init hints) are set before R3D_Init. MS_Upload below goes on from here.
+    // Only the starting variation is built at the load (less memory, a shorter load); each other one is
+    // built at its first switch (V: a short pause the first time), then kept, so later switches only show it.
+    // A game that wants every switch instant leaves .variationBuild at its default, MS_VARIATIONS_PREBUILD.
+    MS_LoadOptions load = { .noGpu = true, .variationBuild = MS_VARIATIONS_ON_SWITCH };
     MS_QualityLoadOptions(&v->quality, &load);
-    MS_Scene *peek = MS_Load(package, &load);
-    if (!peek) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }
-    int variation = variationArg ? ResolveVariation(peek, variationArg) : 0;
-    v->view = ResolveView(peek, viewArg);
-    if (v->view < 0 || variation < 0) { MS_Unload(peek); MS_ClearError(); return 1; }
+    v->scene = MS_Load(package, &load);
+    if (!v->scene) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }
+    load.variation = variationArg ? ResolveVariation(v->scene, variationArg) : 0;
+    v->view = ResolveView(v->scene, viewArg);
+    if (v->view < 0 || load.variation < 0) { MS_Unload(v->scene); MS_ClearError(); return 1; }
 
 #ifdef __EMSCRIPTEN__
     // Not resizable for raylib: it would take the page's size in CSS pixels at every step of a drag (FollowPage
@@ -361,25 +364,20 @@ int main(int argc, char **argv)
 #ifndef __EMSCRIPTEN__
     if (v->opt.glDebug) MS_BeginGLDebugOutput(glfwGetProcAddress);
 #endif
-    MS_SetInitHints(peek);
-    MS_Unload(peek);
+    MS_SetInitHints(v->scene);
     if (!R3D_Init(GetScreenWidth(), GetScreenHeight())) {
         fprintf(stderr, "the renderer could not start on this graphics driver (the reason is in the log above)\n");
+        MS_Unload(v->scene);
         CloseWindow();
         return 1;
     }
     R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);
     MS_InitRenderer();                  // depth clamp for the sun's shadow (see monolith_scene.h)
 
-    // Only the starting variation is built at the load (less memory, a shorter load); each other one is
-    // built at its first switch (V: a short pause the first time), then kept, so later switches only show it.
-    // A game that wants every switch instant leaves .variationBuild at its default, MS_VARIATIONS_PREBUILD.
-    load.noGpu = false;
-    load.variation = variation;
-    load.variationBuild = MS_VARIATIONS_ON_SWITCH;
-    v->scene = MS_Load(package, &load);
-    if (!v->scene) {
+    // The rest of the load: the scene that was read gets its models, textures and meshes
+    if (!MS_Upload(v->scene, &load)) {
         fprintf(stderr, "%s\n", MS_LastError());
+        MS_Unload(v->scene);
         MS_ClearError();
         MS_EndGLDebugOutput();
         R3D_Close();
