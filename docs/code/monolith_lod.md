@@ -2,7 +2,7 @@
 
 `runtime/monolith_lod.h` / `.c`: automatic levels of detail for a triangle mesh. Plain C11 on libc and libm: no raylib, no R3D, no editor, no global state, so any thread can build any mesh. A level is only a new index list into the mesh's own vertices (all levels share one vertex buffer) and its error.
 
-Used by `monolith --inspect-model` (the level table per mesh) and compiled into every program that compiles the runtime (the monolith build, the examples, exports). The scene runtime doesn't call it yet. Test: `./build.sh test lod` (`tests/unit/lod_test.c`).
+Used by `monolith --inspect-model` (the level table per mesh) and compiled into every program that compiles the runtime (the monolith build, the examples, exports). The scene runtime builds levels for the map's model files at load and draws them with them (`lodPixels`; `.claude/skills/auto-lod/SKILL.md`): up to 4 per mesh, index ranges after the mesh's own in R3D's element buffer, the vertices shared. Skinned models, painted groups and groups with a surface shader that reads `POSITION` or `INSTANCE_*` in `vertex()` stay full. Test: `./build.sh test lod` (`tests/unit/lod_test.c`).
 
 ## API
 

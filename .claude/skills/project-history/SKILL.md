@@ -506,6 +506,17 @@ The developer sends many requests for one map, and they ran one after another: 1
 - **Found on the way:** the editor's list drew only 6 rows, newest first, so with 18 open requests the running one was never shown.
 - **What the independent test found** (the whole `test-coordinator` had passed): a conflict git can't mark (a binary file, a deletion) looks merged, so repeating the command dropped a request's change without a word; a killed git's `.lock` on an index with a fixed name blocked a bundle for good, and `finish failed` then removed a copy it could not read; `git add -A` ended the developer's own half-done merge, markers included; two endings at once both succeeded, since the state was read before the lock. The rules that came out of it: a change that can't be read is never deleted, `own-change.patch` keeps what a merge starts from, a file without markers must be named in `merge.md`, state is read again under the lock.
 
+## Levels of detail and chunk streaming (2026-12-24)
+
+Large maps were cut off and popped: raylib's fixed 1000 m far plane hid most of a 3 km map, and `detailDistance` (each draw range hidden at 400 x its size) made small things vanish while their shadows stayed. The developer asked for real distance drawing instead: levels of detail, the map loaded in parts, less video memory. How it works: the `auto-lod` skill and `docs/code/monolith_scene.md`.
+- **Nothing is hidden by distance.** The far plane follows the map (the smallest 1000 x 2^n m that reaches its far corner, so a map under 1000 m keeps its exact depth values), and `draw_distance` still parses but does nothing.
+- **One control, in pixels.** A level is drawn where what it changes stays under `lod_pixels`; the switch needs no cross-fade.
+- **Box levels exist for the draws, not the triangles.** A 32 m cell per material made the largest map CPU-bound with 14 165 draw ranges; the levels drop few voxel boxes (triangles stay about the same) but cut the draws to a sixth.
+- **The first version cost memory:** merged meshes for the levels nearly tripled the box geometry (68 -> 192 MB). Far levels became face instances: 24 bytes a face instead of 168, small enough to stay resident, which is also what makes streaming hole-free.
+- **Rejected:** drawing whole cube instances (`compact_boxes`, 1/30 of the memory, but faces covered by other boxes shimmer through as dashes far away, up to 10.7 % of the pixels); streaming merged levels (only 2-5 % saved, since the levels were as large as the full geometry); joining coplanar faces (3-8 %); drawing small level 1 meshes from level 0 (+43 % draws).
+- **Accepted:** faces are drawn by direction, so where a top and a side share an edge another one may win: up to 1 % of the pixels of a large outdoor view change slightly against the merged meshes.
+- **Not solved:** a map that fits in the level 1 distance keeps nearly all of its boxes resident, with the levels on top. Textures, shadow maps and render targets aren't streamed.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

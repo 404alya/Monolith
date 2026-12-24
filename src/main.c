@@ -2014,6 +2014,7 @@ static int Run(int argc, char **argv)
             return ok ? 0 : 1;
         }
         if (triReportPath) {
+            MS_ApplyQuality(scene, &gfx.q);     // (lod_pixels: the levels the report counts)
             bool ok = WriteTriReport(scene, triReportPath);
             fprintf(ok ? stdout : stderr, ok ? "monolith: wrote the triangle report to %s\n" : "monolith: cannot write %s\n",
                     triReportPath);
