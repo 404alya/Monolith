@@ -209,7 +209,7 @@ A separately compilable C11 module depending only on raylib (raymath, rlgl) and 
 | Group | Functions |
 |---|---|
 | Errors | `MS_LastError()` (the calling thread's last error, "" when none; no length limit), `MS_ClearError()` (frees it: at exit); editor builds: `MS_SetError` / `MS_AppendError` (the editor's own failures) |
-| Loading | `MS_Load(path, &MS_LoadOptions{ noGpu, shadowSizeOverride, shadowCascadesOverride, shadowTaps, shadowRangeOverride, variation, variationBuild, variationCaches })` → NULL on failure (a compiled map or a package folder holding one; editor builds also the text), `MS_Unload`, `MS_SetInitHints` (before `R3D_Init`), `MS_InitRenderer` (after) |
+| Loading | `MS_Load(path, &MS_LoadOptions{ noGpu, shadowSizeOverride, shadowCascadesOverride, shadowTaps, shadowRangeOverride, variation, variationBuild, variationCaches, uncompressedTextures })` → NULL on failure (a compiled map or a package folder holding one; editor builds also the text), `MS_Unload`, `MS_SetInitHints` (before `R3D_Init`), `MS_InitRenderer` (after) |
 | Compiled maps (editor) | `MS_Compile(mapPath, outPath)`, `MS_CompiledSource(scene, &sourcePath)` → `MS_SOURCE_TEXT` / `CURRENT` / `STALE` / `MISSING` |
 | Hot reload, source lines (editor) | `MS_Poll(scene, dt)` → `MS_UNCHANGED` / `MS_RELOADED` / `MS_RELOAD_FAILED`, `MS_Reload`, `MS_Error`, `MS_GetLine`, `MS_LineText`, `MS_MapText`, `MS_PrimitiveArgs` |
 | Environment and drawing | `MS_ApplyEnvironment`, `MS_Get/SetRenderSettings`, `MS_QualityPreset` / `Name` / `FromName` / `Match` / `Equal`, `MS_ApplyQuality`, `MS_ApplyRenderResolution`, `MS_Draw`, `MS_PushLights` + `MS_DrawGeometry` (inside your own `R3D_Begin` … `R3D_End`) |
@@ -294,12 +294,12 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 | Sun fog visibility volume | `R3D_BakeFogSunVisibility`; R3D `r3d_light.c` | R8 3D texture, capped by `FOG_CACHE_BUDGET` (64 MiB) | Rebuilt when its dimensions change; freed only at `R3D_Close` |
 | Baked AO volume | `BakeOcclusionVolume` → `R3D_SetWorldOcclusion` | R8 3D texture, capped by `AO_VOLUME_BUDGET` (32 MiB) | Per load and AO setting; freed on clear |
 | Sky-visibility volume (`env skyLight.*`) | `BakeSkyVisibility` → `R3D_SetSkyVisibility` (patch 52) | R8 3D texture, capped by `SKY_VOLUME_BUDGET` (32 MiB); CPU scratch while baking: 6 B per voxel + the box grid | Per load and box change, only with `skyLight.enabled on`; freed on clear |
-| Map textures | `GetTexture` → `R3D_LoadTextureEx` | the file's channels × w × h, + ⅓ for mips (trilinear) | Per load; cached within one load by (path, colour space, wrap) |
-| Model files | `LoadModelFiles` → `R3D_LoadModelEx` | 36 B per vertex, 4 B per index, plus **every** material texture in the file | Per load |
+| Map textures | `GetTexture` → `R3D_LoadTextureEx` | the file's channels × w × h, + ⅓ for mips (trilinear) | Per load; cached within one load by (path, colour space, wrap). From 128 px on stored as BC7 (R3D patch 57, compressed on the GPU at load): 1 B per texel + ⅓, unless `MS_LoadOptions.uncompressedTextures`, `filter nearest`, a data sampler, paint, or a one- or two-channel file |
+| Model files | `LoadModelFiles` → `R3D_LoadModelEx` | 36 B per vertex, 4 B per index, plus **every** material texture in the file (BC7 as the map textures) | Per load |
 | Merged box meshes (level 0) | `BuildBoxMesh` | 168 B per visible face (4 vertices + 6 indices) | Streamed by distance (`MS_RenderSettings.streaming`, `streamBudgetMB`); off: per load |
 | Levels 1 and 2 of the merged boxes | `LodUpload` | 24 B per visible face of the boxes a level keeps (40 B per turned box; painted + 16 B) | Per load |
 | Box and model instances | `R3D_LoadInstanceBuffer` | 24 B per box (position, scale), 40 B per model instance | Per load |
-| Global vertex / index buffers | R3D `r3d_render.c` | 2.25 MiB + 0.5 MiB at init, doubled when full | Never shrink |
+| Global vertex / index buffers | R3D `r3d_render.c` | 2.25 MiB + 0.5 MiB at init, doubled when full up to 1 Mi vertices (36 MiB) / 1 Mi indices (4 MiB), then grown by an eighth (R3D patch 56) | Never shrink |
 | Editor UI atlas | `ui.c` | one 1024 × 1047 gray-alpha texture (2.1 MB; 1024 × 808 before Pixelify and the halo) | Loaded on first UI use |
 | Model picker thumbnails | `modelpicker.c` (`LoadColorTarget`) | 128² RGBA8, colour only (no depth buffer): **64 KiB each**, one per listed model (`maps/pine_forest`: 15 = 960 KiB) | Made while the picker is open, the first time after a load; freed when `scene->loadVersion` changes, on a renderer restart and at exit. A model file the scene doesn't use is loaded for its thumbnail and unloaded right after |
 | Frame-reuse cache | `LoadSceneCache` in `main.c` | RGBA8 + depth at window size (~8 MiB + depth at 1080p) | Created on first unchanged frame; kept until exit |

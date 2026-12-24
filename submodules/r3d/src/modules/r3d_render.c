@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <float.h>
 #include <glad.h>
 
@@ -120,6 +121,20 @@ static void vao_configure(bool rebindVbo, bool configInstances)
     }
 }
 
+// Local patch 56: the size from which the pools stop doubling (1 Mi vertices = 36 MiB, 1 Mi indices = 4 MiB)
+#define POOL_DOUBLING_MAX (1 << 20)
+
+/*
+ * Local patch 56: the capacity a full pool grows to: twice as much while it is small, then an eighth
+ * more. A pool never shrinks, so doubling a large one kept up to half of it empty.
+ */
+static int pool_capacity(int capacity, int minCapacity)
+{
+    int64_t grown = capacity;
+    while (grown < minCapacity) grown += (grown < POOL_DOUBLING_MAX) ? grown : grown / 8;
+    return (int)R3D_MIN(grown, (int64_t)INT_MAX);
+}
+
 /*
  * Grows the global VBO to at least 'minCapacity' vertices.
  * Creates a new buffer, copies the old content via glCopyBufferSubData,
@@ -127,8 +142,7 @@ static void vao_configure(bool rebindVbo, bool configInstances)
  */
 static bool vbo_grow(int minCapacity)
 {
-    int newCapacity = R3D_MOD_RENDER.globalVertexCapacity * 2;
-    while (newCapacity < minCapacity) newCapacity *= 2;
+    int newCapacity = pool_capacity(R3D_MOD_RENDER.globalVertexCapacity, minCapacity);
 
     GLuint newVbo;
     glGenBuffers(1, &newVbo);
@@ -164,8 +178,7 @@ static bool vbo_grow(int minCapacity)
  */
 static bool ebo_grow(int minCapacity)
 {
-    int newCapacity = R3D_MOD_RENDER.globalElementCapacity * 2;
-    while (newCapacity < minCapacity) newCapacity *= 2;
+    int newCapacity = pool_capacity(R3D_MOD_RENDER.globalElementCapacity, minCapacity);
 
     GLuint newEbo;
     glGenBuffers(1, &newEbo);

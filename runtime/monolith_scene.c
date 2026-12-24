@@ -250,7 +250,8 @@ typedef struct {
 // A loaded texture. premul: a paint atlas, uploaded with its colour premultiplied by its alpha (in
 // linear light, stored sRGB-encoded) so filtering transparent texels adds no dark fringe; straight:
 // with runtime paint, the atlas's texels as loaded (straight-alpha RGBA8, tex's size; NULL: none)
-typedef struct { char *path; bool isColor, data, premul; int wrap, filter; Texture2D tex; unsigned char *straight; } TexEntry;
+// (packed: loaded while R3D compressed textures, so new pixels need R3D_ReplaceTextureImage)
+typedef struct { char *path; bool isColor, data, premul, packed; int wrap, filter; Texture2D tex; unsigned char *straight; } TexEntry;
 
 // The unit cube of one face layout (`uv_faces`): R3D's cube with each face's UVs moved into its
 // cell (FaceLayoutData), as mesh data for the merged meshes and as a mesh for instanced draws
@@ -667,6 +668,7 @@ typedef struct SceneData {
     // paint is keyed (anyPaint then always), and a paint alias without an atlas samples paintBlank
     // (1 x 1 transparent, GPU; 0: not made yet)
     bool rtPaint;
+    bool packTextures;                  // map and model textures are stored compressed (uncompressedTextures off)
     Texture2D paintBlank;
     BoundingBox *colliders;             // boxes, then model colliders, then shapes, then barriers (only
                                         // with models, shapes or barriers: OwnColliders)
@@ -11456,6 +11458,16 @@ static bool ParseScene(SceneData *d, char *text, int size, const MS_MapFileText 
 }
 #endif
 
+// Whether R3D stores the textures loaded from now on compressed (R3D patch 57)
+static void TextureCompression(bool on)
+{
+#ifdef MS_PATCHED_R3D
+    R3D_SetTextureCompression(on);
+#else
+    (void)on;
+#endif
+}
+
 // A material's texture (or a sampler's: filter TEX_TRILINEAR; a paint atlas: premul), loaded once per
 // path, colour space, kind, wrap and filter
 static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool data, bool premul, int wrap, int filter,
@@ -11491,6 +11503,7 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     TextureFilter tf = data ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_TRILINEAR;
     Texture2D tex = { 0 };
     unsigned char *straight = NULL;
+    bool packed = false;
     if (premul) {
         // A paint atlas: RGBA8, premultiplied in linear light (PremulLut), from the provided pixels
         // or the file; the image keeps straight alpha
@@ -11515,7 +11528,13 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
         if (prov) tex = R3D_LoadTextureFromImageEx(*prov, WRAPS[wrap % 3], tf, isColor && !data);
         else
 #endif
-        tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
+        {
+            // (crisp texels show a block's error: `filter nearest` stays as it is)
+            packed = d->packTextures && !data && filter != TEX_NEAREST;
+            TextureCompression(packed);
+            tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
+            TextureCompression(false);
+        }
     }
     // `filter nearest`: crisp texels up close (nearest magnification), and nearest texels of the
     // two nearest mipmaps blended at a distance (no shimmer); the mipmaps are the trilinear load's
@@ -11536,6 +11555,7 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     e->isColor = isColor;
     e->data = data;
     e->premul = premul;
+    e->packed = packed;
     e->wrap = wrap;
     e->filter = filter;
     e->tex = tex;
@@ -11854,7 +11874,9 @@ static bool LoadModelFile(SceneData *d, int i)
     MS_ModelFile *F = &d->modelFiles[i];
     char full[MS_PATH_MAX + MS_PATH_MAX];
     snprintf(full, sizeof(full), "%s%s", d->root, F->path);
+    TextureCompression(d->packTextures);
     F->model = R3D_LoadModelEx(full, R3D_IMPORT_RETAIN_MESH_DATA);
+    TextureCompression(false);
     if (F->model.meshCount <= 0 || !F->model.meshes) {
         ErrSet(MODEL_LOAD_ERROR, SrcName(d, F->file), F->line, F->path);
         return false;
@@ -16274,6 +16296,7 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const 
 #endif
     double t0 = GetTime();
     d->rtPaint = opt->runtimePaint;
+    d->packTextures = !opt->uncompressedTextures;
     PaintPrepare(d);
     if (gpu) {
         d->gpu = true;                  // (so FreeData unloads what LoadModelFiles loaded)
@@ -19496,6 +19519,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         d->shaderDefines = p->opt.shaderDefines;
         d->shaderDefinesFile = p->opt.shaderDefinesFile;
         d->rtPaint = p->opt.runtimePaint;
+        d->packTextures = !p->opt.uncompressedTextures;
         st.parseMs = d->times.parse = (GetTime() - t0) * 1000.0;
     }
     // A map with variations: the records of the scene's variation (0 when the text lost it)
@@ -20604,8 +20628,17 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
     }
     if (!any) return false;
     for (int i = 0; x1 > x0 && y1 > y0 && i < d->textureCount; i++) {
-        const TexEntry *e = &d->textures[i];
+        TexEntry *e = &d->textures[i];
         if (strcmp(e->path, full) != 0 || e->tex.width != img->width || e->tex.height != img->height) continue;
+#ifdef MS_PATCHED_R3D
+        // (a compressed texture takes no rectangle: the whole image, uncompressed from now on)
+        if (e->packed) {
+            R3D_ReplaceTextureImage(e->tex, *img, e->isColor && !e->data);
+            e->tex.format = img->format;
+            e->packed = false;
+            continue;
+        }
+#endif
         const void *rows = PackRect(p, img, x0, y0, x1 - x0, y1 - y0, e->tex.format);
         if (!rows) continue;
         // (a paint atlas is premultiplied on the GPU; the image stays straight alpha)
@@ -21563,6 +21596,8 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         if (!p->warming) p->streamSettle = false;
         StreamUpdate(p, d, range, near, settle);
     }
+#else
+    (void)StreamUpdate;     // (levels and streaming need the patched R3D)
 #endif
     // Movable units (region "Movable units"). With the patched R3D a map a unit stands in is sampled as an
     // overlay: its static depth (static casters only, drawn when stale as before) plus the units, drawn
@@ -22990,6 +23025,8 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
     if (ok && d->units) ok = SetOwnForUnits(d, d->movableEntityList, d->movableEntityCount) && UnitsGpu(d, 0);
 #ifdef MS_PATCHED_R3D
     if (ok) LodShare(d, b);
+#else
+    (void)LodShare;
 #endif
 
     // Colliders and their BVH: the base's when they are the same (neither has movable units, which move theirs)

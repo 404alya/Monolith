@@ -498,10 +498,11 @@ typedef enum {
 
 // Whether each variation keeps its own shadow maps where they differ (docs/variations.md 4.2)
 typedef enum {
-    MS_VARIATION_CACHES_KEPT = 0,   // the sun's tiles and light maps a variation changes are its own:
-                                    // a switch draws nothing (the default; memory per variation)
-    MS_VARIATION_CACHES_REDRAW,     // one set of maps, drawn again after a switch where the variation's
-                                    // changes reach (no memory per variation)
+    MS_VARIATION_CACHES_REDRAW = 0, // one set of maps, drawn again after a switch where the variation's
+                                    // changes reach (the default; no memory per variation)
+    MS_VARIATION_CACHES_KEPT,       // the sun's tiles and light maps a variation changes are its own:
+                                    // a switch draws nothing (memory per variation: a different sun at
+                                    // shadow.size 8192 is 256 MB)
 } MS_VariationCaches;
 
 typedef struct {
@@ -519,7 +520,12 @@ typedef struct {
     int variation;          // the map's variation the scene starts in (0 = the map as written); one
                             // the map doesn't have fails the load
     MS_VariationBuild variationBuild;   // default MS_VARIATIONS_PREBUILD
-    MS_VariationCaches variationCaches; // default MS_VARIATION_CACHES_KEPT
+    MS_VariationCaches variationCaches; // default MS_VARIATION_CACHES_REDRAW
+    bool uncompressedTextures;  // false (default): the maps' and models' colour, normal and ORM textures of
+                            // at least 128 px are stored as BC7, compressed on the GPU at load: a quarter
+                            // of the video memory, a loss of a few 8-bit steps. true: stored as the files
+                            // hold them. Never compressed: `filter nearest`, data samplers, paint, small
+                            // textures, and everything on a GPU without BC7 or on the web
     // Runtime paint (the "Runtime paint" section below; monolith's docs/painting.md 19): every
     // surface that can take paint gets a paint key at load, so MS_PaintAt and friends can paint it
     // later without rebuilding a mesh. Off: the load is exactly as without these fields.

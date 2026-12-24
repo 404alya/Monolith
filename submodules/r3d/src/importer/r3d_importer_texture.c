@@ -45,6 +45,7 @@
 // ========================================
 
 #define MAX_PATH_LENGTH 256
+#define MAX_FILE_LENGTH 4096     // A model's folder and a texture's path in it
 
 // ========================================
 // INTERNAL ALIASES
@@ -263,26 +264,26 @@ static bool load_image_base(Image* outImage, bool* outOwned, const R3D_Importer*
     }
     else
     {
-        char fullPath[MAX_PATH_LENGTH];
-
-        // Standardize the separators (MTL can have Windows backslashes)
-        strncpy(fullPath, path, sizeof(fullPath) - 1);
-        fullPath[sizeof(fullPath) - 1] = '\0';
-        for (char* p = fullPath; *p; p++)
+        // Local patch 58: the model's folder is read from its name here, not with raylib's
+        // GetDirectoryPath: that returns one static buffer, and every loading thread is in this function
+        // (now and then a thread saw it cleared, and its texture was missing)
+        const char* name = importer->name;
+        int dirLen = 0;
+        for (int i = 0; name[i] != '\0'; i++)
         {
-            if (*p == '\\') *p = '/';
+            if (name[i] == '/' || name[i] == '\\') dirLen = i + 1;
         }
 
         // Prepend base directory if path is relative
-        if (!r3d_is_absolute_path(fullPath))
+        char fullPath[MAX_FILE_LENGTH];
+        if (r3d_is_absolute_path(path)) dirLen = 0;
+        int length = snprintf(fullPath, sizeof(fullPath), "%.*s%s", dirLen, name, path);
+        if (length < 0 || length >= (int)sizeof(fullPath)) return false;
+
+        // Standardize the separators (MTL can have Windows backslashes)
+        for (char* p = fullPath; *p; p++)
         {
-            const char* baseDir = GetDirectoryPath(importer->name);
-            // Shift the relative path to the right to make room for baseDir
-            size_t baseDirLen = strlen(baseDir);
-            size_t pathLen = strlen(fullPath);
-            memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
-            memcpy(fullPath, baseDir, baseDirLen);
-            fullPath[baseDirLen] = '/';
+            if (*p == '\\') *p = '/';
         }
 
         *outImage = LoadImage(fullPath);

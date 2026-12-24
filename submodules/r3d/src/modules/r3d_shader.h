@@ -795,6 +795,13 @@ typedef struct {
 
 typedef struct {
   GLuint id;
+  r3d_shader_uniform_sampler_t uSourceTex;
+  r3d_shader_uniform_int_t uLevel;
+  r3d_shader_uniform_int_t uColor;
+} r3d_shader_prepare_texture_bc7_t;
+
+typedef struct {
+  GLuint id;
   r3d_shader_uniform_sampler_t uShadowTex;
   r3d_shader_uniform_mat4_t uLightViewProj;
   r3d_shader_uniform_int_t uLayer;
@@ -1442,6 +1449,7 @@ extern struct r3d_mod_shader {
     r3d_shader_prepare_blur_up_t blurUp;
     r3d_shader_prepare_pyramid_t pyramid;
     r3d_shader_prepare_shadow_minmax_t shadowMinMax;
+    r3d_shader_prepare_texture_bc7_t textureBc7;
     r3d_shader_prepare_fog_sunvol_t fogSunVol;
     r3d_shader_prepare_downsample_t downsample;
     r3d_shader_prepare_ssao_t ssao;
@@ -1532,6 +1540,7 @@ bool r3d_shader_load_prepare_blur_down(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_blur_up(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_pyramid(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_shadow_minmax(r3d_shader_custom_t *custom);
+bool r3d_shader_load_prepare_texture_bc7(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_fog_sunvol(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_downsample(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssao(r3d_shader_custom_t *custom);
@@ -1621,6 +1630,7 @@ static const struct r3d_shader_loader {
     r3d_shader_loader_func blurUp;
     r3d_shader_loader_func pyramid;
     r3d_shader_loader_func shadowMinMax;
+    r3d_shader_loader_func textureBc7;
     r3d_shader_loader_func fogSunVol;
     r3d_shader_loader_func downsample;
     r3d_shader_loader_func ssao;
@@ -1705,6 +1715,7 @@ static const struct r3d_shader_loader {
             .blurUp = r3d_shader_load_prepare_blur_up,
             .pyramid = r3d_shader_load_prepare_pyramid,
             .shadowMinMax = r3d_shader_load_prepare_shadow_minmax,
+            .textureBc7 = r3d_shader_load_prepare_texture_bc7,
             .fogSunVol = r3d_shader_load_prepare_fog_sunvol,
             .downsample = r3d_shader_load_prepare_downsample,
             .ssao = r3d_shader_load_prepare_ssao,

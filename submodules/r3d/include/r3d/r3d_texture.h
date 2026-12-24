@@ -105,6 +105,25 @@ R3DAPI Texture2D R3D_LoadTextureFromMemory(const char* fileType, const void* fil
 R3DAPI Texture2D R3D_LoadTextureFromMemoryEx(const char* fileType, const void* fileData, int dataSize, TextureWrap wrap, TextureFilter filter, bool isColor);
 
 /**
+ * @brief Stores the textures loaded from now on compressed (local patch 57; off by default).
+ *
+ * An uncompressed 8-bit RGB or RGBA image of at least 128 x 128 texels, loaded with a filter other than
+ * TEXTURE_FILTER_POINT (by the functions above or with a model), is compressed on the GPU to BC7: a
+ * quarter of the video memory, with a small loss. Everything else is stored as before, and so is
+ * everything on a GPU without BC7. The texture's `format` stays the image's; its pixels can't be changed
+ * with raylib's UpdateTexture (R3D_ReplaceTextureImage replaces them all).
+ */
+R3DAPI void R3D_SetTextureCompression(bool enabled);
+R3DAPI bool R3D_GetTextureCompression(void);
+
+/**
+ * @brief Gives a texture new pixels, stored uncompressed, with a new mipmap chain (local patch 57).
+ *
+ * The texture keeps its id, wrap and filter.
+ */
+R3DAPI void R3D_ReplaceTextureImage(Texture2D texture, Image image, bool isColor);
+
+/**
  * @brief Unloads a texture.
  *
  * This function calls raylib's `UnloadTexture` internally, while ensuring that

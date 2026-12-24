@@ -171,7 +171,7 @@ Load options (zero-initialised options keep today's behaviour):
 |---|---|
 | `MS_LoadOptions.variation` | the map's variation the scene starts in (0 default). Out of range: the load fails with a message naming the count |
 | `.variationBuild` | `MS_VARIATIONS_PREBUILD` (default): every variation's set built at load; `MS_VARIATIONS_ON_SWITCH`: only the starting one, the others at their first switch (or `MS_BuildVariation`) |
-| `.variationCaches` | `MS_VARIATION_CACHES_KEPT` (default): each set keeps its own shadow maps where they differ (§4.2); `MS_VARIATION_CACHES_REDRAW`: one set of maps, redrawn after a switch where the variation's changes reach (no memory per variation; a switch costs those redraws) |
+| `.variationCaches` | `MS_VARIATION_CACHES_REDRAW` (default since 2026-12-24): one set of maps, redrawn after a switch where the variation's changes reach (no memory per variation; a switch costs those redraws); `MS_VARIATION_CACHES_KEPT`: each set keeps its own shadow maps where they differ (§4.2) |
 
 Calls:
 
@@ -222,8 +222,8 @@ The reference set owns what it built; another set owns only what it built itself
 
 These are caches drawn on demand today (sun tiles by eye position, light maps on the first frame, AO and fog bakes once per load).
 
-- **`MS_VARIATION_CACHES_KEPT` (default, the developer's "prebuilt"):** a set whose changes reach a shadowed light's range, or that changes the sun's direction or casters, gets its own maps. They are drawn the first time that set draws (as a load's are, logged in "first frames"), and a later switch draws nothing. The price, measured in Phase 2: the sun's tiles (all cascades: the same memory as the old two maps) are ~268 MiB at `shadow.size` 8192 per such variation (a winter with another sun direction is one), a full point-light cube 48 MiB (`docs/architecture.md` §7.1).
-- **`MS_VARIATION_CACHES_REDRAW`:** one set of maps; a switch re-stamps them as a live edit does (`Restamp` with the bounds of everything that differs between the two sets), so only the tiles and light maps the changes reach are drawn on the next frame (~1 ms a tile on the largest map). No memory per variation.
+- **`MS_VARIATION_CACHES_KEPT` (the default until 2026-12-24):** a set whose changes reach a shadowed light's range, or that changes the sun's direction or casters, gets its own maps. They are drawn the first time that set draws (as a load's are, logged in "first frames"), and a later switch draws nothing. The price, measured in Phase 2: the sun's tiles (all cascades: the same memory as the old two maps) are ~268 MiB at `shadow.size` 8192 per such variation (a winter with another sun direction is one), a full point-light cube 48 MiB (`docs/architecture.md` §7.1).
+- **`MS_VARIATION_CACHES_REDRAW` (default since 2026-12-24, the developer: no video memory for a variation that isn't shown):** one set of maps; a switch re-stamps them as a live edit does (`Restamp` with the bounds of everything that differs between the two sets), so only the tiles and light maps the changes reach are drawn on the next frame (~1 ms a tile on the largest map). No memory per variation.
 - **The AO volume and the fog cache are one texture each inside R3D** (`R3D_SetWorldOcclusion`, `R3D_BakeFogSunVisibility`), so a set can't keep its own without an R3D patch. Both are off by default (`aoVolumeVoxel`, `fogCacheVoxel` are quality settings). Without a patch: each set keeps its AO grid on the CPU (shared when the boxes are equal) and a switch uploads it (`R3D_SetWorldOcclusion`, a few MB); the fog cache is baked again on the next frame where the casters or the sun differ. Phase 2 measures both; an R3D patch (several volumes, switched by handle) only if a switch with them on costs more than a frame, and **asked first**.
 
 ### 4.3 Group and entity variations: the rebuild path
@@ -359,7 +359,7 @@ A request sent while a variation is on screen records it in `request.json` (`"va
 
 **Q2. The API names** (§3), and that `MS_SetVariation` leaves re-applying the environment to the caller.
 
-**Q3. Shadow maps per variation** (§4.2): the default keeps each variation's own sun tiles and light maps where they differ (your "prebuilt": a switch draws nothing), at ~268 MiB per variation that changes the sun or its casters at `shadow.size` 8192; `MS_VARIATION_CACHES_REDRAW` is the memory-saving option (a switch redraws what the change reaches on the next frame). The memory budget question of the task prompt comes after Phase 2's measurements with both modes measured.
+**Q3. Shadow maps per variation** (§4.2): (changed on 2026-12-24: redraw is the default) the default keeps each variation's own sun tiles and light maps where they differ (your "prebuilt": a switch draws nothing), at ~268 MiB per variation that changes the sun or its casters at `shadow.size` 8192; `MS_VARIATION_CACHES_REDRAW` is the memory-saving option (a switch redraws what the change reaches on the next frame). The memory budget question of the task prompt comes after Phase 2's measurements with both modes measured.
 
 **Q4. AO volume and fog cache** (§4.2): one texture each inside R3D; without a patch a switch re-uploads the AO grid and re-bakes the fog cache (both off unless a quality setting turns them on). An R3D patch only if Phase 2 measures more than a frame, and asked first then.
 

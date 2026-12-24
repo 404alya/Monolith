@@ -18,6 +18,7 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--dump-scene <file>`, `--dump-entities <file>` | models, lights, materials; every object with its id |
 | | `--inspect-model <file>` | bounds, meshes, materials of a model file |
 | | `--variation <n\|name>` | with `--shot`, the dumps or `--bench`: the map in that [variation](variations.md) (the editor starts in it too) |
+| | `--uncompressed-textures` | textures stored as the files hold them, to compare: normally those of 128 pixels and more are compressed on load (a quarter of the video memory, a loss you can hardly see) |
 | | `--flatten-variation <n\|name> --out <file.map>` | write the `--map` text with that variation written into its lines (to check it) |
 | | `--dump-collision <file>` | collision and ray probes over the map, as text (compare two variations or builds) |
 | Request, no window | `--shot <file> --submit-file <text file>` | send a request from a script or the chat session: the text from a file, the view from `--view` or `--pos`/`--look` ([how it works](how-it-works.md)) |

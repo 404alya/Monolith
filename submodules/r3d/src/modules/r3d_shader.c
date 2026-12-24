@@ -33,6 +33,7 @@
 #include <shaders/blur_up.frag.h>
 #include <shaders/pyramid.frag.h>
 #include <shaders/shadow_minmax.frag.h>
+#include <shaders/texture_bc7.frag.h>
 #include <shaders/fog_sunvol.frag.h>
 #include <shaders/ssao.frag.h>
 #include <shaders/ssil.frag.h>
@@ -483,6 +484,22 @@ bool r3d_shader_load_prepare_shadow_minmax(r3d_shader_custom_t* custom)
     USE_SHADER(shadowMinMax);
     SET_SAMPLER(shadowMinMax, uShadowTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
     SET_SAMPLER(shadowMinMax, uSourceTex, R3D_SHADER_SAMPLER_SOURCE_2D_0);
+
+    return true;
+}
+
+bool r3d_shader_load_prepare_texture_bc7(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+
+    DECL_SHADER(r3d_shader_prepare_texture_bc7_t, prepare, textureBc7);
+    LOAD_SHADER(textureBc7, SCREEN_VERT, TEXTURE_BC7_FRAG);
+
+    GET_LOCATION(textureBc7, uLevel);
+    GET_LOCATION(textureBc7, uColor);
+
+    USE_SHADER(textureBc7);
+    SET_SAMPLER(textureBc7, uSourceTex, R3D_SHADER_SAMPLER_SOURCE_2D_0);
 
     return true;
 }
@@ -2116,6 +2133,7 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(prepare.blurUp);
     UNLOAD_SHADER(prepare.pyramid);
     UNLOAD_SHADER(prepare.shadowMinMax);
+    UNLOAD_SHADER(prepare.textureBc7);
     UNLOAD_SHADER(prepare.fogSunVol);
     UNLOAD_SHADER(prepare.downsample);
     UNLOAD_SHADER(prepare.ssao);

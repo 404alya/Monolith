@@ -764,3 +764,30 @@ The headless frame is CPU + GPU one after the other; a GPU-bound window gains le
 Profile `low` (also GPU 3 x, 1536 MB of video memory; one run each, the new build with levels and streaming off / on): caravan-game 17.0 / 17.3 ms, liminal_voxel 39.0 / 39.6 ms: with the GPU as the limit the levels and streaming don't help the frame time on these maps.
 
 **In flight** (`--bench-fly`, 600 frames): caravan-game 5.72 ms, worst frame 59 ms (47-64 ms in all builds that were flown); liminal_voxel 11.14 ms, worst 21.9 ms; at most 1.1 ms of building a frame.
+
+## Texture compression, shared sun tiles, tighter mesh pools (2026-12-24, machine B)
+
+Setup: GTX 1660 Ti, driver 620.85.02, i5-10400F, 1920 x 1006 headless, ultra. "Before": commit fcc7986. Screening runs (120 frames, 2 viewpoints), 2 interleaved pairs; other programs were running. Memory: the process's, from `nvidia-smi`, polled every 0.1 s.
+
+| | caravan-game before | after | liminal_voxel before | after |
+|---|---:|---:|---:|---:|
+| GPU ms | 5.28 / 5.17 | 4.44 / 4.36 (-16 %) | 10.44 / 10.38 | 10.31 / 10.41 |
+| Frame ms | 7.31 / 7.11 | 6.28 / 6.23 (-13 %) | 13.16 / 13.18 | 13.30 / 13.35 (+1 %) |
+| Memory while drawing, MB | 1051 | 888 | 1283 | 962 |
+| Memory peak, MB | 1051 | 888 | 1283 | 1102 |
+
+liminal_voxel with `--uncompressed-textures`: 1090 MB, so the textures give 128 MB of its 321.
+
+**A switch with one set of sun tiles** (caravan-game day / night, `--switch-every 40`): worst frame 39-54 ms before (each variation with its own tiles), 10-17 ms after (one run and a repeat of each).
+
+**Loss of the BC7 encoder** (R3D patch 57) on the 50 textures of liminal_voxel, level 0, errors in 8-bit steps:
+
+| | Textures | PSNR mean / worst, dB | rms mean / worst | Texels off by more than 8, mean / worst |
+|---|---:|---:|---:|---:|
+| colour | 25 | 48.3 / 42.4 | 1.06 / 1.94 | 0.16 / 1.31 % |
+| occlusion, roughness, metalness | 10 | 44.9 / 40.4 | 1.53 / 2.43 | 0.89 / 3.11 % |
+| normal | 15 | 46.8 / 34.5 | 1.44 / 4.82 | 1.88 / 20.0 % (a noisy carpet; the next 2.4 %) |
+
+On screen (with against without compression): monolith 3 views, pine_forest 3, five close views in liminal_voxel's chapel: at most 0.016 % of the pixels differ by more than 8, PSNR 57-77 dB. The first encoder (mode 6 and 1 only) had 35-36 dB on textures with an alpha of their own.
+
+Load: liminal_voxel 1.48 -> 1.85 s; about 30 ms per 1024 x 1024 texture, and the shader's first compile on a machine (~1.1 s) once.

@@ -6736,3 +6736,560 @@ index 6f09368..33ee88b 100644
 ```
 
 **Verification.** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh`, `./build.sh --win`, `./build.sh examples` zero warnings; `./build.sh --web` not run (no Emscripten on this machine). With no fill set, old build against new: every map in `maps/` and `tests/models` has identical box dumps and pixel-identical shots (viewpoints and yaw sweeps, every third viewpoint of liminal_voxel; the views with animated water or TV shaders compared with `TIME` frozen, as they differ between two runs of one build). liminal_voxel with `env light.fill 0.08`: compiled map and `--reload-test` shots equal the text's, an export's runtime renders it as monolith does, unlit places stay black. `build/tools/leakcheck`: OK, zero leaks of ours.
+
+## Patch 56: large mesh pools grow by an eighth, not by doubling (2026-12-24)
+
+**Symptom.** liminal_voxel's global vertex pool took 144 MiB for 102 MiB of vertices.
+
+**Cause.** `vbo_grow` / `ebo_grow` doubled the capacity, and the pools never shrink: up to half of a large pool stays empty.
+
+**Fix.** `src/modules/r3d_render.c`: `pool_capacity()`, doubling up to 1 Mi vertices (36 MiB) or 1 Mi indices (4 MiB), then an eighth more at a time. More copies on the way (all on the GPU), at most ~11 % left empty past that size.
+
+**Verification.** Below, with patch 57.
+
+Files: `src/modules/r3d_render.c`.
+
+```diff
+diff --git a/src/modules/r3d_render.c b/src/modules/r3d_render.c
+index 37ee380..28afc4d 100644
+--- a/src/modules/r3d_render.c
++++ b/src/modules/r3d_render.c
+@@ -13,6 +13,7 @@
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <limits.h>
+ #include <float.h>
+ #include <glad.h>
+ 
+@@ -120,6 +121,20 @@ static void vao_configure(bool rebindVbo, bool configInstances)
+     }
+ }
+ 
++// Local patch 56: the size from which the pools stop doubling (1 Mi vertices = 36 MiB, 1 Mi indices = 4 MiB)
++#define POOL_DOUBLING_MAX (1 << 20)
++
++/*
++ * Local patch 56: the capacity a full pool grows to: twice as much while it is small, then an eighth
++ * more. A pool never shrinks, so doubling a large one kept up to half of it empty.
++ */
++static int pool_capacity(int capacity, int minCapacity)
++{
++    int64_t grown = capacity;
++    while (grown < minCapacity) grown += (grown < POOL_DOUBLING_MAX) ? grown : grown / 8;
++    return (int)R3D_MIN(grown, (int64_t)INT_MAX);
++}
++
+ /*
+  * Grows the global VBO to at least 'minCapacity' vertices.
+  * Creates a new buffer, copies the old content via glCopyBufferSubData,
+@@ -127,8 +142,7 @@ static void vao_configure(bool rebindVbo, bool configInstances)
+  */
+ static bool vbo_grow(int minCapacity)
+ {
+-    int newCapacity = R3D_MOD_RENDER.globalVertexCapacity * 2;
+-    while (newCapacity < minCapacity) newCapacity *= 2;
++    int newCapacity = pool_capacity(R3D_MOD_RENDER.globalVertexCapacity, minCapacity);
+ 
+     GLuint newVbo;
+     glGenBuffers(1, &newVbo);
+@@ -164,8 +178,7 @@ static bool vbo_grow(int minCapacity)
+  */
+ static bool ebo_grow(int minCapacity)
+ {
+-    int newCapacity = R3D_MOD_RENDER.globalElementCapacity * 2;
+-    while (newCapacity < minCapacity) newCapacity *= 2;
++    int newCapacity = pool_capacity(R3D_MOD_RENDER.globalElementCapacity, minCapacity);
+ 
+     GLuint newEbo;
+     glGenBuffers(1, &newEbo);
+```
+
+## Patch 57: textures compressed to BC7 on the GPU at load (2026-12-24)
+
+**Symptom.** Every texture was stored as the file's 8-bit RGB(A): 5.3 MiB for 1024 x 1024 with its mipmaps, 169 MiB in liminal_voxel.
+
+**Fix.** `R3D_SetTextureCompression(bool)` (off by default): 8-bit RGB / RGBA images of at least 128 x 128 loaded with a filter other than POINT, on their own or with a model, are stored as BC7 (1 byte per texel). `src/common/r3d_image.c`: the texture is uploaded and its mipmaps are made as before, then `compress_bc7` draws each level into an RGBA32UI target, one texel per 4 x 4 block (`shaders/prepare/texture_bc7.frag`: modes 6, 5 and 1, the best per block), and uploads the blocks from a pixel buffer, without a trip through the CPU. Kept uncompressed: one- and two-channel images, small ones, a GPU without BC7 (OpenGL < 4.2 without `GL_ARB_texture_compression_bptc`), the web. `R3D_ReplaceTextureImage` gives a texture new, uncompressed pixels (a compressed one takes no `glTexSubImage2D` rectangle). An alpha of 255 stays 255.
+
+Two things learned: dynamic writes to a `mat4`'s elements (`m[i][j] = x`) gave wrong values on NVIDIA 620.85 (build matrices from expressions), and with the fit written out once per mode the driver took ~3 s to compile the shader (one loop over the modes: ~1.1 s, once per driver cache).
+
+**Verification.** `check_r3d_shaders.py` (desktop and `--es`) ok; `./build.sh` and `./build.sh examples` without warnings; `--win` and `--web` not built (no MinGW and no Emscripten on this machine). With compression off the shots equal the build before (liminal_voxel view 1: 0 px). Loss and memory: `.claude/skills/benchmarking/measurements.md`, "Texture compression".
+
+Files: `shaders/prepare/texture_bc7.frag` (new), `CMakeLists.txt`, `include/r3d/r3d_texture.h`, `src/r3d_texture.c`, `src/r3d_core_state.h`, `src/common/r3d_image.h`, `src/common/r3d_image.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_shader.c`.
+
+```diff
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 461f0a3..18b3c81 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -330,6 +330,7 @@ embed_shaders(${PROJECT_NAME}
+     "${R3D_ROOT_PATH}/shaders/prepare/pyramid.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/shadow_minmax.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/fog_sunvol.frag"
++    "${R3D_ROOT_PATH}/shaders/prepare/texture_bc7.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/ssao.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/ssao_blur.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/ssil.frag"
+diff --git a/include/r3d/r3d_texture.h b/include/r3d/r3d_texture.h
+index 8d8787f..989685c 100644
+--- a/include/r3d/r3d_texture.h
++++ b/include/r3d/r3d_texture.h
+@@ -104,6 +104,25 @@ R3DAPI Texture2D R3D_LoadTextureFromMemory(const char* fileType, const void* fil
+  */
+ R3DAPI Texture2D R3D_LoadTextureFromMemoryEx(const char* fileType, const void* fileData, int dataSize, TextureWrap wrap, TextureFilter filter, bool isColor);
+ 
++/**
++ * @brief Stores the textures loaded from now on compressed (local patch 57; off by default).
++ *
++ * An uncompressed 8-bit RGB or RGBA image of at least 128 x 128 texels, loaded with a filter other than
++ * TEXTURE_FILTER_POINT (by the functions above or with a model), is compressed on the GPU to BC7: a
++ * quarter of the video memory, with a small loss. Everything else is stored as before, and so is
++ * everything on a GPU without BC7. The texture's `format` stays the image's; its pixels can't be changed
++ * with raylib's UpdateTexture (R3D_ReplaceTextureImage replaces them all).
++ */
++R3DAPI void R3D_SetTextureCompression(bool enabled);
++R3DAPI bool R3D_GetTextureCompression(void);
++
++/**
++ * @brief Gives a texture new pixels, stored uncompressed, with a new mipmap chain (local patch 57).
++ *
++ * The texture keeps its id, wrap and filter.
++ */
++R3DAPI void R3D_ReplaceTextureImage(Texture2D texture, Image image, bool isColor);
++
+ /**
+  * @brief Unloads a texture.
+  *
+diff --git a/src/common/r3d_image.c b/src/common/r3d_image.c
+index 26183b5..739d8a7 100644
+--- a/src/common/r3d_image.c
++++ b/src/common/r3d_image.c
+@@ -16,7 +16,13 @@
+ #include <glad.h>
+ 
+ #include "../modules/r3d_driver.h"
++#include "../modules/r3d_render.h"
++#include "../modules/r3d_shader.h"
+ #include "../common/r3d_helper.h"
++#include "../r3d_core_state.h"
++
++// The smallest side worth compressing: below it a texture takes under 100 KB (local patch 57)
++#define BC7_MIN_SIZE 128
+ 
+ // ========================================
+ // INTERNAL DECLARATIONS
+@@ -42,6 +48,8 @@ static void image_blit_linear(
+ 
+ static void get_texture_format(int format, bool isColor, GLenum* glInternalFormat, GLenum* glFormat, GLenum* glType);
+ static void upload_texture_mipmap(const uint8_t *data, int width, int height, int level, int format, bool isColor);
++static void upload_levels(const Image* image, bool isColor, bool mipmaps);
++static GLuint compress_bc7(GLuint source, int width, int height, int levels, bool isColor);
+ static void set_texture_swizzle(int format);
+ static void set_texture_wrap(TextureWrap wrap);
+ static void set_texture_filter(TextureFilter filter);
+@@ -231,26 +239,23 @@ Texture2D r3d_image_upload(const Image* image, TextureWrap wrap, TextureFilter f
+     GLuint id = 0;
+     glGenTextures(1, &id);
+     glBindTexture(GL_TEXTURE_2D, id);
+-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+ 
+-    const uint8_t *dataPtr = image->data;
+-    int mipW = image->width, mipH = image->height;
++    bool mipmaps = image->mipmaps == 1 && filter >= TEXTURE_FILTER_TRILINEAR;
++    upload_levels(image, isColor, mipmaps);
+ 
+-    for (int i = 0; i < image->mipmaps; i++)
++    // Local patch 57: the finished levels, compressed into a texture that takes this one's place
++    if (R3D.textureCompression && filter != TEXTURE_FILTER_POINT
++        && (image->format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8 || image->format == RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8)
++        && image->width >= BC7_MIN_SIZE && image->height >= BC7_MIN_SIZE)
+     {
+-        upload_texture_mipmap(dataPtr, mipW, mipH, i, image->format, isColor);
+-        if (i == 0) set_texture_swizzle(image->format);
+-
+-        int mipSize = GetPixelDataSize(mipW, mipH, image->format);
+-        if (dataPtr) dataPtr += mipSize;
+-
+-        mipW = (mipW > 1) ? mipW / 2 : 1;
+-        mipH = (mipH > 1) ? mipH / 2 : 1;
+-    }
+-
+-    if (image->mipmaps == 1 && filter >= TEXTURE_FILTER_TRILINEAR)
+-    {
+-        glGenerateMipmap(GL_TEXTURE_2D);
++        int levels = mipmaps ? r3d_get_mip_levels_2d(image->width, image->height) : image->mipmaps;
++        GLuint compressed = compress_bc7(id, image->width, image->height, levels, isColor);
++        if (compressed != 0)
++        {
++            glDeleteTextures(1, &id);
++            id = compressed;
++        }
++        glBindTexture(GL_TEXTURE_2D, id);
+     }
+ 
+     set_texture_wrap(wrap);
+@@ -266,10 +271,146 @@ Texture2D r3d_image_upload(const Image* image, TextureWrap wrap, TextureFilter f
+     };
+ }
+ 
++void r3d_image_replace(unsigned int id, const Image* image, bool isColor)
++{
++    glBindTexture(GL_TEXTURE_2D, id);
++    upload_levels(image, isColor, image->mipmaps == 1);
++    glBindTexture(GL_TEXTURE_2D, 0);
++}
++
+ // ========================================
+ // INTERNAL FUNCTIONS
+ // ========================================
+ 
++/* Uploads the image's levels to the bound texture; `mipmaps`: the smaller ones are made from the first */
++void upload_levels(const Image* image, bool isColor, bool mipmaps)
++{
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++
++    const uint8_t *dataPtr = image->data;
++    int mipW = image->width, mipH = image->height;
++
++    for (int i = 0; i < image->mipmaps; i++)
++    {
++        upload_texture_mipmap(dataPtr, mipW, mipH, i, image->format, isColor);
++        if (i == 0) set_texture_swizzle(image->format);
++
++        int mipSize = GetPixelDataSize(mipW, mipH, image->format);
++        if (dataPtr) dataPtr += mipSize;
++
++        mipW = (mipW > 1) ? mipW / 2 : 1;
++        mipH = (mipH > 1) ? mipH / 2 : 1;
++    }
++
++    if (mipmaps) glGenerateMipmap(GL_TEXTURE_2D);
++}
++
++#ifndef R3D_WEB
++static bool has_bc7(void)
++{
++    GLint major = 0, minor = 0;
++    glGetIntegerv(GL_MAJOR_VERSION, &major);
++    glGetIntegerv(GL_MINOR_VERSION, &minor);
++    return major > 4 || (major == 4 && minor >= 2) || r3d_driver_check_ext("GL_ARB_texture_compression_bptc");
++}
++#endif
++
++/*
++ * Local patch 57: a BC7 copy of the first `levels` levels of a texture, compressed on the GPU: each level
++ * is drawn into an RGBA32UI target with one texel per 4x4 block (texture_bc7.frag), read into a pixel
++ * buffer and uploaded from it, so no pixel passes through the CPU. Wrap and filter are left to the caller.
++ * Returns 0 when the GPU can't (the caller keeps the source).
++ */
++GLuint compress_bc7(GLuint source, int width, int height, int levels, bool isColor)
++{
++#ifdef R3D_WEB
++    (void)source; (void)width; (void)height; (void)levels; (void)isColor;
++    return 0;
++#else
++    if (!has_bc7()) return 0;
++
++    // Called between frames: raylib's or the caller's target, buffer bindings and viewport are put back
++    GLint drawFbo = 0, readFbo = 0;
++    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
++    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
++    r3d_driver_invalidate_cache();
++    r3d_driver_store_viewport();
++
++    int blocksW = (width + 3) / 4, blocksH = (height + 3) / 4;
++    GLuint target = 0, fbo = 0, pixels = 0, result = 0;
++
++    glGenTextures(1, &target);
++    glBindTexture(GL_TEXTURE_2D, target);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, blocksW, blocksH, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++    glGenFramebuffers(1, &fbo);
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
++
++    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
++    {
++        glGenBuffers(1, &pixels);
++        glBindBuffer(GL_PIXEL_PACK_BUFFER, pixels);
++        glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)blocksW * blocksH * 16, NULL, GL_STREAM_COPY);
++        glGenTextures(1, &result);
++
++        r3d_driver_disable(GL_STENCIL_TEST);
++        r3d_driver_disable(GL_SCISSOR_TEST);
++        r3d_driver_disable(GL_DEPTH_TEST);
++        r3d_driver_disable(GL_CULL_FACE);
++        r3d_driver_disable(GL_BLEND);
++
++        R3D_SHADER_USE(prepare.textureBc7);
++        R3D_SHADER_SET_INT(prepare.textureBc7, uColor, isColor ? 1 : 0);
++        r3d_render_prepare_drawing();
++
++        // (texelFetch reads a level only inside a complete chain)
++        glBindTexture(GL_TEXTURE_2D, source);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++
++        GLenum format = isColor ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GL_COMPRESSED_RGBA_BPTC_UNORM;
++        for (int level = 0; level < levels; level++)
++        {
++            int w = R3D_MAX(width >> level, 1), h = R3D_MAX(height >> level, 1);
++            int bw = (w + 3) / 4, bh = (h + 3) / 4;
++
++            glViewport(0, 0, bw, bh);
++            R3D_SHADER_BIND_SAMPLER(prepare.textureBc7, uSourceTex, source);
++            R3D_SHADER_SET_INT(prepare.textureBc7, uLevel, level);
++            R3D_RENDER_SCREEN();
++
++            glBindBuffer(GL_PIXEL_PACK_BUFFER, pixels);
++            glReadPixels(0, 0, bw, bh, GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL);
++            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
++
++            glBindTexture(GL_TEXTURE_2D, result);
++            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pixels);
++            glCompressedTexImage2D(GL_TEXTURE_2D, level, format, w, h, 0, bw * bh * 16, NULL);
++            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++        }
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
++
++        R3D_SHADER_BIND_SAMPLER(prepare.textureBc7, uSourceTex, 0);
++        glDeleteBuffers(1, &pixels);
++        glBindVertexArray(0);
++        r3d_shader_invalidate_cache();
++    }
++
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)drawFbo);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)readFbo);
++    glDeleteFramebuffers(1, &fbo);
++    glDeleteTextures(1, &target);
++    r3d_driver_restore_viewport();
++    r3d_driver_enable(GL_CULL_FACE);
++    r3d_driver_enable(GL_BLEND);
++    return result;
++#endif
++}
++
+ void image_blit_copy(
+     Image* dst, const Image* src,
+     int clipX0, int clipY0, int outW, int outH,
+diff --git a/src/common/r3d_image.h b/src/common/r3d_image.h
+index 7e7ad8b..7453ca1 100644
+--- a/src/common/r3d_image.h
++++ b/src/common/r3d_image.h
+@@ -38,4 +38,9 @@ Image r3d_image_compose_rgb(const Image* sources[3], Color defaultColor);
+  */
+ Texture2D r3d_image_upload(const Image* image, TextureWrap wrap, TextureFilter filter, bool isColor);
+ 
++/**
++ * Replaces every level of texture `id` with the image's, uncompressed; wrap and filter stay.
++ */
++void r3d_image_replace(unsigned int id, const Image* image, bool isColor);
++
+ #endif // R3D_COMMON_IMAGE_H
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 5aa8b3d..9dd1bbc 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -33,6 +33,7 @@
+ #include <shaders/blur_up.frag.h>
+ #include <shaders/pyramid.frag.h>
+ #include <shaders/shadow_minmax.frag.h>
++#include <shaders/texture_bc7.frag.h>
+ #include <shaders/fog_sunvol.frag.h>
+ #include <shaders/ssao.frag.h>
+ #include <shaders/ssil.frag.h>
+@@ -487,6 +488,22 @@ bool r3d_shader_load_prepare_shadow_minmax(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
++bool r3d_shader_load_prepare_texture_bc7(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++
++    DECL_SHADER(r3d_shader_prepare_texture_bc7_t, prepare, textureBc7);
++    LOAD_SHADER(textureBc7, SCREEN_VERT, TEXTURE_BC7_FRAG);
++
++    GET_LOCATION(textureBc7, uLevel);
++    GET_LOCATION(textureBc7, uColor);
++
++    USE_SHADER(textureBc7);
++    SET_SAMPLER(textureBc7, uSourceTex, R3D_SHADER_SAMPLER_SOURCE_2D_0);
++
++    return true;
++}
++
+ bool r3d_shader_load_prepare_fog_sunvol(r3d_shader_custom_t* custom)
+ {
+     R3D_UNUSED(custom);
+@@ -2116,6 +2133,7 @@ void r3d_shader_quit(void)
+     UNLOAD_SHADER(prepare.blurUp);
+     UNLOAD_SHADER(prepare.pyramid);
+     UNLOAD_SHADER(prepare.shadowMinMax);
++    UNLOAD_SHADER(prepare.textureBc7);
+     UNLOAD_SHADER(prepare.fogSunVol);
+     UNLOAD_SHADER(prepare.downsample);
+     UNLOAD_SHADER(prepare.ssao);
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index e30d391..85cf996 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -793,6 +793,13 @@ typedef struct {
+   r3d_shader_uniform_int_t uPass;
+ } r3d_shader_prepare_shadow_minmax_t;
+ 
++typedef struct {
++  GLuint id;
++  r3d_shader_uniform_sampler_t uSourceTex;
++  r3d_shader_uniform_int_t uLevel;
++  r3d_shader_uniform_int_t uColor;
++} r3d_shader_prepare_texture_bc7_t;
++
+ typedef struct {
+   GLuint id;
+   r3d_shader_uniform_sampler_t uShadowTex;
+@@ -1442,6 +1449,7 @@ extern struct r3d_mod_shader {
+     r3d_shader_prepare_blur_up_t blurUp;
+     r3d_shader_prepare_pyramid_t pyramid;
+     r3d_shader_prepare_shadow_minmax_t shadowMinMax;
++    r3d_shader_prepare_texture_bc7_t textureBc7;
+     r3d_shader_prepare_fog_sunvol_t fogSunVol;
+     r3d_shader_prepare_downsample_t downsample;
+     r3d_shader_prepare_ssao_t ssao;
+@@ -1532,6 +1540,7 @@ bool r3d_shader_load_prepare_blur_down(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_blur_up(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_pyramid(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_shadow_minmax(r3d_shader_custom_t *custom);
++bool r3d_shader_load_prepare_texture_bc7(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_fog_sunvol(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_downsample(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_ssao(r3d_shader_custom_t *custom);
+@@ -1621,6 +1630,7 @@ static const struct r3d_shader_loader {
+     r3d_shader_loader_func blurUp;
+     r3d_shader_loader_func pyramid;
+     r3d_shader_loader_func shadowMinMax;
++    r3d_shader_loader_func textureBc7;
+     r3d_shader_loader_func fogSunVol;
+     r3d_shader_loader_func downsample;
+     r3d_shader_loader_func ssao;
+@@ -1705,6 +1715,7 @@ static const struct r3d_shader_loader {
+             .blurUp = r3d_shader_load_prepare_blur_up,
+             .pyramid = r3d_shader_load_prepare_pyramid,
+             .shadowMinMax = r3d_shader_load_prepare_shadow_minmax,
++            .textureBc7 = r3d_shader_load_prepare_texture_bc7,
+             .fogSunVol = r3d_shader_load_prepare_fog_sunvol,
+             .downsample = r3d_shader_load_prepare_downsample,
+             .ssao = r3d_shader_load_prepare_ssao,
+diff --git a/src/r3d_core_state.h b/src/r3d_core_state.h
+index 891b6d8..67f4a44 100644
+--- a/src/r3d_core_state.h
++++ b/src/r3d_core_state.h
+@@ -72,6 +72,7 @@ extern struct r3d_core_state {
+     bool outputDepth;                   //< R3D_End copies the scene depth into the target (local patch 24)
+     TextureFilter textureFilter;        //< Default texture filter for model loading
+     TextureWrap textureWrap;            //< Default texture wrap for material map loading
++    bool textureCompression;            //< Textures loaded from now on are stored as BC7 (local patch 57)
+     Matrix matCubeViews[6];             //< Pre-computed view matrices for cubemap faces
+     r3d_hint_t hints[R3D_HINT_COUNT];   //< User-configurable hints, resolved at R3D_Init()
+     r3d_stack_t* stack;                 //< Main thread stack allocator
+diff --git a/src/r3d_texture.c b/src/r3d_texture.c
+index 14901ff..3c4feb7 100644
+--- a/src/r3d_texture.c
++++ b/src/r3d_texture.c
+@@ -101,6 +101,22 @@ Texture2D R3D_LoadTextureFromMemoryEx(const char* fileType, const void* fileData
+     return texture;
+ }
+ 
++bool R3D_GetTextureCompression(void)
++{
++    return R3D.textureCompression;
++}
++
++void R3D_SetTextureCompression(bool enabled)
++{
++    R3D.textureCompression = enabled;
++}
++
++void R3D_ReplaceTextureImage(Texture2D texture, Image image, bool isColor)
++{
++    if (texture.id == 0 || !IsImageValid(image)) return;
++    r3d_image_replace(texture.id, &image, isColor);
++}
++
+ void R3D_UnloadTexture(Texture2D texture)
+ {
+     if (texture.id == 0 || r3d_texture_is_default(texture.id))
+```
+
+`shaders/prepare/texture_bc7.frag` is a new file (354 lines): see the file itself.
+
+## Patch 58: model textures no longer go missing now and then (2026-12-24)
+
+**Symptom.** Rarely, a model with its textures in files of their own (a .gltf) was drawn without one: `FILEIO: [/textures/<name>.jpg] Failed to open file` (once in 24 loads of liminal_voxel; the old code in a loop: 1 of ~2500 textures).
+
+**Cause.** The importer loads textures on several threads, and `load_image_base` called raylib's `GetDirectoryPath`, which clears and fills one static buffer: a thread could read it while another had just cleared it. The joined path was also written into 256 bytes without a check.
+
+**Fix.** `src/importer/r3d_importer_texture.c`: the folder is taken from the model's name on the thread's own stack, the path joined with a length check.
+
+**Verification.** 400 loads of a model with 4 texture files and 194 of one with 13: none missing (the old code lost one in the second loop). The fault is a race, so the proof is that no shared buffer is left in the function.
+
+Files: `src/importer/r3d_importer_texture.c`.
+
+```diff
+diff --git a/src/importer/r3d_importer_texture.c b/src/importer/r3d_importer_texture.c
+index c817d80..e2698f1 100644
+--- a/src/importer/r3d_importer_texture.c
++++ b/src/importer/r3d_importer_texture.c
+@@ -45,6 +45,7 @@
+ // ========================================
+ 
+ #define MAX_PATH_LENGTH 256
++#define MAX_FILE_LENGTH 4096     // A model's folder and a texture's path in it
+ 
+ // ========================================
+ // INTERNAL ALIASES
+@@ -263,26 +264,26 @@ static bool load_image_base(Image* outImage, bool* outOwned, const R3D_Importer*
+     }
+     else
+     {
+-        char fullPath[MAX_PATH_LENGTH];
+-
+-        // Standardize the separators (MTL can have Windows backslashes)
+-        strncpy(fullPath, path, sizeof(fullPath) - 1);
+-        fullPath[sizeof(fullPath) - 1] = '\0';
+-        for (char* p = fullPath; *p; p++)
++        // Local patch 58: the model's folder is read from its name here, not with raylib's
++        // GetDirectoryPath: that returns one static buffer, and every loading thread is in this function
++        // (now and then a thread saw it cleared, and its texture was missing)
++        const char* name = importer->name;
++        int dirLen = 0;
++        for (int i = 0; name[i] != '\0'; i++)
+         {
+-            if (*p == '\\') *p = '/';
++            if (name[i] == '/' || name[i] == '\\') dirLen = i + 1;
+         }
+ 
+         // Prepend base directory if path is relative
+-        if (!r3d_is_absolute_path(fullPath))
++        char fullPath[MAX_FILE_LENGTH];
++        if (r3d_is_absolute_path(path)) dirLen = 0;
++        int length = snprintf(fullPath, sizeof(fullPath), "%.*s%s", dirLen, name, path);
++        if (length < 0 || length >= (int)sizeof(fullPath)) return false;
++
++        // Standardize the separators (MTL can have Windows backslashes)
++        for (char* p = fullPath; *p; p++)
+         {
+-            const char* baseDir = GetDirectoryPath(importer->name);
+-            // Shift the relative path to the right to make room for baseDir
+-            size_t baseDirLen = strlen(baseDir);
+-            size_t pathLen = strlen(fullPath);
+-            memmove(fullPath + baseDirLen + 1, fullPath, pathLen + 1);
+-            memcpy(fullPath, baseDir, baseDirLen);
+-            fullPath[baseDirLen] = '/';
++            if (*p == '\\') *p = '/';
+         }
+ 
+         *outImage = LoadImage(fullPath);
+```

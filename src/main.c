@@ -1018,6 +1018,7 @@ static int Run(int argc, char **argv)
     PoseArg *poseArgs = mainHeap.poses;     // --pose <target> <yawDeg>
     VarArg *varArgs = mainHeap.varArgs;     // --switch-variation, --group-variation, --entity-variation
     int varArgCount = 0;
+    bool uncompressedTextures = false;              // --uncompressed-textures
     int variationBuild = -1, variationCaches = -1;  // --variation-build, --variation-caches
     int switchEvery = 0;                    // --switch-every <frames> (benches)
     const char *flattenGroup = NULL, *flattenGroupVar = NULL, *flattenEntity = NULL, *flattenEntityVar = NULL;
@@ -1225,12 +1226,13 @@ static int Run(int argc, char **argv)
             varArgs[varArgCount++] = (VarArg){ a[2] == 'g' ? 1 : 2, argv[i + 1], argv[i + 2], -1 };
             i += 2;
         }
+        else if (strcmp(a, "--uncompressed-textures") == 0) uncompressedTextures = true;
         else if (strcmp(a, "--variation-build") == 0 || strcmp(a, "--variation-caches") == 0) {
             NEED(1);
             const char *v = argv[++i];
             bool build = a[12] == 'b';
             int value = build ? (strcmp(v, "prebuild") == 0 ? 0 : strcmp(v, "on-switch") == 0 ? 1 : -1)
-                              : (strcmp(v, "kept") == 0 ? 0 : strcmp(v, "redraw") == 0 ? 1 : -1);
+                              : (strcmp(v, "kept") == 0 ? (int)MS_VARIATION_CACHES_KEPT : strcmp(v, "redraw") == 0 ? (int)MS_VARIATION_CACHES_REDRAW : -1);
             if (value < 0) {
                 fprintf(stderr, "monolith: %s takes %s, not '%s'\n", a, build ? "prebuild or on-switch" : "kept or redraw", v);
                 return 1;
@@ -1724,6 +1726,7 @@ static int Run(int argc, char **argv)
     // other run prebuilds, unless --variation-build says otherwise
     loadOpt.variationBuild = variationBuild >= 0 ? (MS_VariationBuild)variationBuild
                            : automated ? MS_VARIATIONS_PREBUILD : MS_VARIATIONS_ON_SWITCH;
+    loadOpt.uncompressedTextures = uncompressedTextures || bake.material;    // (a bake keeps exact texels)
     if (variationCaches >= 0) loadOpt.variationCaches = (MS_VariationCaches)variationCaches;
     bool variationDump = variationArg || varArgCount > 0;   // (dumps list the scene as its flattened text would)
     MS_Scene *peek;     // parsed only (no GPU); gives the R3D init hints once a GL context exists

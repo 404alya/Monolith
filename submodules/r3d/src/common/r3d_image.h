@@ -38,4 +38,9 @@ Image r3d_image_compose_rgb(const Image* sources[3], Color defaultColor);
  */
 Texture2D r3d_image_upload(const Image* image, TextureWrap wrap, TextureFilter filter, bool isColor);
 
+/**
+ * Replaces every level of texture `id` with the image's, uncompressed; wrap and filter stay.
+ */
+void r3d_image_replace(unsigned int id, const Image* image, bool isColor);
+
 #endif // R3D_COMMON_IMAGE_H

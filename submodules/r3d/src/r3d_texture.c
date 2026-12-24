@@ -101,6 +101,22 @@ Texture2D R3D_LoadTextureFromMemoryEx(const char* fileType, const void* fileData
     return texture;
 }
 
+bool R3D_GetTextureCompression(void)
+{
+    return R3D.textureCompression;
+}
+
+void R3D_SetTextureCompression(bool enabled)
+{
+    R3D.textureCompression = enabled;
+}
+
+void R3D_ReplaceTextureImage(Texture2D texture, Image image, bool isColor)
+{
+    if (texture.id == 0 || !IsImageValid(image)) return;
+    r3d_image_replace(texture.id, &image, isColor);
+}
+
 void R3D_UnloadTexture(Texture2D texture)
 {
     if (texture.id == 0 || r3d_texture_is_default(texture.id))

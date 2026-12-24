@@ -67,6 +67,6 @@ MS_SetEntityVariation(scene, entity, MS_VARIATION_FOLLOW);                  // a
 bool here = MS_EntityPresent(scene, entity);
 ```
 
-Call these between frames. After `MS_SetVariation`, apply the environment again (sky, fog and sun may differ). Switching the whole map is instant; showing one group or object in another variation rebuilds only what it touches, a short one-time step. Each variation costs memory only for what really differs; a variation with another sun direction has its own sun shadow maps. A game short of memory loads with `.variationBuild = MS_VARIATIONS_ON_SWITCH`. The exported viewer switches variations with **V**; the example [07_variations](../examples/07_variations/README.md) shows all of it.
+Call these between frames. After `MS_SetVariation`, apply the environment again (sky, fog and sun may differ). Switching the whole map is instant; showing one group or object in another variation rebuilds only what it touches, a short one-time step. Each variation costs memory only for what really differs; the sun's shadow maps are shared and drawn again right after a switch where the sun or the shadows differ (`.variationCaches = MS_VARIATION_CACHES_KEPT` keeps a set per variation instead: about 256 MB each at `shadow.size` 8192). A game short of memory loads with `.variationBuild = MS_VARIATIONS_ON_SWITCH`. The exported viewer switches variations with **V**; the example [07_variations](../examples/07_variations/README.md) shows all of it.
 
 Full reference: [docs/variations.md](../docs/variations.md)
