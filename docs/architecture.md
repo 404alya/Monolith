@@ -177,7 +177,7 @@ R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target })
         //      (cascade 0 pushes the light, k >= 1 adds a tile to it; each tile is drawn once per map load)
         //      (--shadow-camera: update = SunShadowNeedsUpdate(...); R3D_PushLightEx(sun, sunShadow[0], update))
         // then the map's point / spot / dir lights
-    MS_DrawGeometry(scene);    // per 32 m cell: R3D cluster + R3D_DrawMeshInstancedEx (boxes, per material: the faces no box hides as one
+    MS_DrawGeometry(scene);    // per 32 m cell (sparse ones joined, up to 128 m): R3D cluster + R3D_DrawMeshInstancedEx (boxes, per material: the faces no box hides as one
                                // mesh, or unit cubes with `instanced on`) / R3D_DrawModelInstancedEx (per model file, slot materials,
                                // shadow flag); fog / AO bakes once per load. Far from the camera the merged meshes
                                // are drawn from coarser levels (MS_RenderSettings.lodPixels; region "Levels of the merged box

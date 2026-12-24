@@ -322,6 +322,7 @@ typedef struct {
     bool shared, streamed;
     int tris;
     float scale, lodDist;
+    int cx, cz;                 // its cell (CellItem)
 } DrawRange;
 
 // Levels of the merged box meshes (region "Levels of the merged box meshes"). Level 0 is the box
@@ -1112,7 +1113,7 @@ static void UnitsFreeOverlays(SceneData *d);
 static void UnitsFree(SceneData *d);
 
 // The sets of a map with variations (region "Variations: sets"), used by the load before it
-static void VarSetsFree(VarSets *x, const SceneData *skip);
+static void VarSetsFree(VarSets *x);
 static void VarAssignFree(VarAssign *a);
 static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *a);
 static bool VarSetsStart(MS_Scene *s, VarAssign *a);
@@ -12054,18 +12055,55 @@ static CellItem MakeCellItem(int group, int index, BoundingBox b, float cell)
     return it;
 }
 
-static int CompareCellItems(const void *pa, const void *pb)
+// By everything but the index, in squares of 1 << shift cells a side
+static int CompareCells(const CellItem *a, const CellItem *b, int shift)
 {
-    const CellItem *a = pa, *b = pb;
     if (a->group != b->group) return a->group < b->group ? -1 : 1;
     if (a->big != b->big) return a->big < b->big ? -1 : 1;
     if (a->turned != b->turned) return a->turned < b->turned ? -1 : 1;
-    if (a->cx != b->cx) return a->cx < b->cx ? -1 : 1;
-    if (a->cz != b->cz) return a->cz < b->cz ? -1 : 1;
-    return a->index < b->index ? -1 : a->index > b->index;
+    int ax = a->cx >> shift, bx = b->cx >> shift, az = a->cz >> shift, bz = b->cz >> shift;
+    if (ax != bx) return ax < bx ? -1 : 1;
+    if (az != bz) return az < bz ? -1 : 1;
+    return 0;
 }
 
+static int CompareCellOrder(const void *pa, const void *pb, int shift)
+{
+    const CellItem *a = pa, *b = pb;
+    int c = CompareCells(a, b, shift);
+    return c ? c : a->index < b->index ? -1 : a->index > b->index;
+}
+
+static int CompareCellItems(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 0); }
+static int CompareCellSquares2(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 1); }
+static int CompareCellSquares4(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 2); }
+
 // Appends the ranges of items[0..count) (one group, sorted): a new one wherever the cell changes
+// Sparse cells drawn as one: where the items of one kind (group, turned) in a square of 4 x 4 cells
+// (a level 1 node) or else 2 x 2 are at most CELL_JOIN, they all get the square's first cell. A draw
+// call costs more than the few boxes that culling by the smaller cells would save. `items` come out
+// sorted by CompareCellItems
+#define CELL_JOIN           1024
+
+static void SortCellItems(CellItem *items, int n)
+{
+    static int (*const compare[3])(const void *, const void *) = { CompareCellItems, CompareCellSquares2, CompareCellSquares4 };
+    for (int shift = 2; shift > 0; shift--) {
+        qsort(items, (size_t)n, sizeof(CellItem), compare[shift]);
+        for (int k = 0, end; k < n; k = end) {
+            const CellItem *a = &items[k];
+            for (end = k + 1; end < n && CompareCells(a, &items[end], shift) == 0;) end++;
+            if (a->big || end - k > CELL_JOIN) continue;
+            int x = (a->cx >> shift) * (1 << shift), z = (a->cz >> shift) * (1 << shift);
+            for (int j = k; j < end; j++) {
+                items[j].cx = x;
+                items[j].cz = z;
+            }
+        }
+    }
+    qsort(items, (size_t)n, sizeof(CellItem), compare[0]);
+}
+
 static bool AddRanges(DrawRange **ranges, int *n, int *cap, int group, const CellItem *items, int count)
 {
     for (int k = 0; k < count; k++) {
@@ -12074,7 +12112,7 @@ static bool AddRanges(DrawRange **ranges, int *n, int *cap, int group, const Cel
             it->cz != items[k - 1].cz) {
             DrawRange *r = MS_PUSH(*ranges, *n, *cap);
             if (!r) return false;
-            *r = (DrawRange){ .group = group, .first = k, .bounds = it->bounds };
+            *r = (DrawRange){ .group = group, .first = k, .bounds = it->bounds, .cx = it->cx, .cz = it->cz };
         }
         DrawRange *r = &(*ranges)[*n - 1];
         r->count++;
@@ -12405,7 +12443,7 @@ static bool BuildShapeGroups(SceneData *d)
             items[n++] = MakeCellItem(*g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
         }
     }
-    if (ok) qsort(items, (size_t)n, sizeof(CellItem), CompareCellItems);
+    if (ok) SortCellItems(items, n);
 
     // Per group its buffer and its ranges
     for (int g = 0, at = 0; ok && g < d->shapeGroupCount; at += d->shapeGroups[g++].count) {
@@ -13099,7 +13137,7 @@ static int BoxCellItems(const SceneData *d, CellItem *items, bool *anyMerge)
         items[n++].turned = TurnedOf(d, b) != NULL;
         *anyMerge |= d->matDefs[m].merge;
     }
-    qsort(items, n, sizeof(CellItem), CompareCellItems);
+    SortCellItems(items, n);
     return n;
 }
 
@@ -16383,7 +16421,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->stats = (MS_CacheStats){ 0 };    // (MS_GetCacheStats counts from the load)
     Publish(s, d);
     for (int i = 0; i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i];   // (a set's own maps go with it)
-    if (prev.ref) VarSetsFree(&prev, NULL);
+    if (prev.ref) VarSetsFree(&prev);
     else FreeData(old);
     for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
     p->madeCount = 0;
@@ -16505,7 +16543,7 @@ void MS_Unload(MS_Scene *s)
 #endif
         for (int i = 0; p->gpu && i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
         free(p->retired);
-        if (p->vs.ref) VarSetsFree(&p->vs, NULL);     // (a map with variations: every set, the shown one too)
+        if (p->vs.ref) VarSetsFree(&p->vs);     // (a map with variations: every set, the shown one too)
         else FreeData(p->d);
         free(p->dirty);
         free(p->aoGrid);
@@ -17439,7 +17477,7 @@ static bool DrawIndexBuild(SceneData *d)
                 items[n++] = MakeCellItem(g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
             }
         }
-        if (ok) qsort(items, (size_t)n, sizeof(CellItem), CompareCellItems);
+        if (ok) SortCellItems(items, n);
         for (int g = 0; ok && g < d->shapeGroupCount; g++) at[g + 1] = at[g] + d->shapeGroups[g].count;
         for (int r = 0; ok && r < d->shapeRangeCount; r++) {
             const DrawRange *R = &d->shapeRanges[r];
@@ -18630,7 +18668,7 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
         d->instCount[m]++;
         anyMerge |= d->matDefs[m].merge;
     }
-    qsort(items, n, sizeof(CellItem), CompareCellItems);
+    SortCellItems(items, n);
     // what old drew: per material its ranges and where its items start
     // (the old draws without the boxes of movable units: never kept, the new ones may have them)
     bool canKeep = old->boxOrder && old->instCount && old->boxOrderCount > 0 && (set || !old->boxOut);
@@ -18805,6 +18843,8 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
                 const DrawRange *O = &old->boxRanges[o];
                 int oi = old->boxOrder[oat + O->first];
                 CellItem oc = MakeCellItem(m, oi, old->boxes[oi], MS_CELL_SIZE);
+                oc.cx = O->cx;
+                oc.cz = O->cz;
                 oc.turned = TurnedOf(old, oi) != NULL;
                 int c = oc.big != it->big ? (oc.big < it->big ? -1 : 1) : oc.turned != it->turned ? (oc.turned < it->turned ? -1 : 1)
                       : oc.cx != it->cx ? (oc.cx < it->cx ? -1 : 1) : oc.cz != it->cz ? (oc.cz < it->cz ? -1 : 1) : 0;
@@ -19739,8 +19779,8 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
             // a reload from memory: every cache is drawn again (they key on the version)
         } else Restamp(s, oldVersion, old, dirtyBoxes, true, true, &ls);
     }
-    FreeData(old);
-    if (prev.ref) VarSetsFree(&prev, old);
+    if (prev.ref) VarSetsFree(&prev);   // (old too, in its place: sets built after it borrow from it)
+    else FreeData(old);
     if (!VarSetsStart(s, &a)) TraceLog(LOG_WARNING, "monolith_scene: %s", MS_LastError());
     free(matRebuild);
     LiveBorrowFree(&B);
@@ -22403,15 +22443,15 @@ static bool VarAssignKeep(const SceneData *d, const VarAssign *prev, VarAssign *
     return true;
 }
 
-// Frees every set of x (each once) but `skip` (already freed by the caller), and the list: the sets built
+// Frees every set of x (each once), the shown one too, and the list: the sets built
 // later first (a set takes pieces only from one built before it), the first set last
-static void VarSetsFree(VarSets *x, const SceneData *skip)
+static void VarSetsFree(VarSets *x)
 {
     SceneData **all = malloc(sizeof(SceneData *) * (size_t)(x->count + 2));
     int n = 0;
     for (int k = 0; all && k < x->count + 2; k++) {
         SceneData *d = k < x->count ? x->sets[k] : k == x->count ? x->mix : x->ref;
-        bool seen = !d || d == skip;
+        bool seen = !d;
         for (int q = 0; q < n && !seen; q++) seen = all[q] == d;
         if (!seen) all[n++] = d;
     }

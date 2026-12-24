@@ -34,6 +34,12 @@ Region "Streaming of level 0" in `runtime/monolith_scene.c`. Levels 1 and 2 of t
 
 It pays with the size of the map. On a map that fits in the level 1 distance nearly all of level 0 stays resident and the levels come on top; there `stream_budget` or a larger `lod_pixels` is what saves memory. Textures, shadow maps and render targets aren't streamed: check what the memory goes to before blaming the boxes.
 
+## Draw calls: sparse cells are joined
+
+Ranges are cut by material and 32 m cell. Where a material has at most `CELL_JOIN` (1024) boxes in a 128 m node (else in 64 m), its cells become one range (`SortCellItems`): a draw call costs more than the few boxes finer culling would save. Every place that sorts `CellItem`s must go through it, or the live path and the draw index see other ranges than the upload made. A range keeps its cell in `DrawRange.cx/cz`: don't compute it from a box.
+
+Don't lower `LOD_SIZE_1` (0.18 m) to make level 1 start nearer on a small map: 0.10 and 0.06 m cut draws and memory but cost more GPU time than they save (thin instances: 0.2 and 0.7 ms on a dense city), so the frame got slower.
+
 ## Check a model
 
 `build/linux/monolith --inspect-model <file>` prints, per mesh, each level's triangles, error (model units; multiply by the instance `scale`) and switch distance. The load log has one line per model file: levels, triangles at level 1 and at the coarsest, build time.

@@ -9,7 +9,7 @@ Measurement history and the reasoning behind the engine's caches and trade-off k
 | Machine | Hardware | Sections |
 |---|---|---|
 | **A** | Laptop: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71, AMD Ryzen 7 7435HS (CPU recorded 2026-10-24, same GPU and driver), CachyOS (Linux), picom compositor | everything up to 2026-10-13, editor UI font, CPU profile (2026-10-25), nsys geometry pass (2026-10-27), paint layer (2026-11-04) |
-| **B** | NVIDIA GeForce GTX 1660 Ti, Intel i5-10400F (desktop) | box culling, collider BVH (2026-10-20), hysteria first test (2026-11-27) |
+| **B** | NVIDIA GeForce GTX 1660 Ti, Intel i5-10400F (desktop) | box culling, collider BVH (2026-10-20), hysteria first test (2026-11-27), levels of detail and streaming (2026-12-24) |
 | **C** | Laptop (plugged in): Intel HD Graphics 5500 (Broadwell GT2, integrated, unified memory), Mesa 25.0.7 (25.2.8 from 2026-11-05), Intel i5-5300U, Ubuntu 24.04 (Linux 6.8), 1366 × 768 display | integrated-GPU diagnosis (2026-10-26), GPU per program (2026-10-27), native resolution and volumetric fog (2026-11-05), voxel-test at low (2026-11-14) |
 
 When you add a section, start it with the machine: the bench report's *Setup* table (GPU, driver, CPU, system, resolution), or a new row in this table.
@@ -735,3 +735,32 @@ Setup: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS,
 
 Per pass (full pair, on vs off): flashlight shadow map 0.22 ms, lights +0.07 ms, bloom +0.04 ms (its composite is no longer fused into the tonemap pass while a POST screen shader runs, patch 10), untimed rest +0.09 ms (the night-vision pass). One pair only: a screening-level result.
 
+## Levels of detail, chunk streaming, joined cells (2026-12-24, machine B)
+
+Setup: GTX 1660 Ti, driver 620.85.02, i5-10400F, Linux 7.3.8-1-cachyos, 1920 x 1006 headless; other programs held 2.7 GB of video memory during the runs. "Before": commit 0c738de, which cut the view at 1000 m and hid small or far objects. "After" draws everything. Full runs, 2 interleaved pairs, 3 viewpoints each, camera spinning.
+
+| | caravan-game before | after | liminal_voxel before | after |
+|---|---:|---:|---:|---:|
+| frame, ms | 8.90 / 9.00 | 6.19 / 6.13 (-31 %) | 11.15 / 11.09 | 11.21 / 11.19 (+0.8 %) |
+| CPU until finish, ms (2nd pair) | 5.09 | 1.28 | 2.43 | 1.86 |
+| GPU total, ms (2nd pair) | 3.85 | 4.79 | 8.62 | 9.40 |
+| draw ranges in the map | 14165 | 2898 | 5068 | 1066 |
+| box meshes in video memory, MB | 68 | 19-20 | 133 | 151-153 |
+| process video memory, peak MB (one run) | 1364 | 1051 | 1283 | 1267 |
+| load, ms (one run) | 640 | 606 | 1462 | 1356 |
+
+The headless frame is CPU + GPU one after the other; a GPU-bound window gains less from the CPU part, and on liminal_voxel the GPU part alone is 9 % up: the geometry pass draws the props that used to be hidden (0.94 -> 1.72 ms).
+
+**Joining sparse cells** (screening, frame ms): off / 64 / 256 / 1024 boxes: liminal_voxel 12.57 / 12.20 / 11.51 / 11.24; caravan-game 6.52 / 6.25 / 6.17 / 6.26.
+
+**First level nearer** (`LOD_SIZE_1` 0.18 / 0.10 / 0.06 m, before joining): liminal_voxel 12.63 / 12.99 / 13.17 ms, its geometry pass 1.53 / 1.85 / 2.21 ms. Rejected.
+
+**Weaker computers** (`weakpc`, 200 frames, 2 viewpoints, 2 pairs):
+
+| Limit | caravan-game before | after | liminal_voxel before | after |
+|---|---:|---:|---:|---:|
+| CPU 40 % of one core, 2 CPUs | 17.35 / 16.76 | 7.36 / 7.22 (-57 %) | 15.23 / 14.92 | 13.89 / 14.03 (-7 %) |
+
+Profile `low` (also GPU 3 x, 1536 MB of video memory; one run each, the new build with levels and streaming off / on): caravan-game 17.0 / 17.3 ms, liminal_voxel 39.0 / 39.6 ms: with the GPU as the limit the levels and streaming don't help the frame time on these maps.
+
+**In flight** (`--bench-fly`, 600 frames): caravan-game 5.72 ms, worst frame 59 ms (47-64 ms in all builds that were flown); liminal_voxel 11.14 ms, worst 21.9 ms; at most 1.1 ms of building a frame.
