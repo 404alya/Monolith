@@ -95,7 +95,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 
 **Far shadows** keeps the sun's shadows past the shadow range, coarser (off: no shadows there). **Sun cascades** (fewer: cheaper, coarser near shadows) and **Shadow taps** (8 / 16 / 32: grainier to smoother soft edges) restart the renderer, about a second.
 
-**Detail distance** drops tiny far objects (their shadows stay); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
+**LOD pixels** sets how early far boxes are drawn simplified (off: never); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
 ## The view-only build
 

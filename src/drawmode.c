@@ -3504,6 +3504,7 @@ static bool AlbedoAt(Camera3D cam, int w, int h, Vector2 px, Color *out)
     if (!rt.id) return false;
     R3D_OutputMode mode = R3D_GetOutputMode();
     R3D_SetOutputMode(R3D_OUTPUT_ALBEDO);
+    MS_FitClipPlanes(scene, cam);
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(cam), .target = rt });
         MS_PushLights(scene, cam, (float)w / h);
         MS_DrawGeometry(scene);

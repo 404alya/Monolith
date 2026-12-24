@@ -71,9 +71,9 @@ static const Row ROWS[] = {
     { GFX_GROUP_DISPLAY, 0, "Render scale", "render_scale",
       "R3D renders at this fraction of the window and upscales: 0.75 ~ -39% frame time, 0.5 ~ -55%",
       V_FLOAT, OFF(q.renderScale), OPTS(0.5f, 0.6f, 0.67f, 0.75f, 0.85f, 1.0f), .fmt = "%.2f", .min = 0.25f, .max = 1.0f },
-    { GFX_GROUP_DISPLAY, 0, "Detail distance", "detail_distance",
-      "x the distance beyond which small objects are not drawn (their shadows stay); off = draw everything",
-      V_FLOAT, OFF(q.detailDistance), OPTS(0, 0.5f, 0.75f, 1, 1.5f, 2, 3), .fmt = "x%.2f", .zero = "off", .min = 0.1f, .max = 100 },
+    { GFX_GROUP_DISPLAY, 0, "LOD pixels", "lod_pixels",
+      "far meshes leave out what is smaller than this many pixels on screen (shadows stay); off = full geometry",
+      V_FLOAT, OFF(q.lodPixels), OPTS(0, 0.5f, 1, 1.5f, 2, 3, 4), .fmt = "%.1f px", .zero = "off", .min = 0.1f, .max = 100 },
     { GFX_GROUP_DISPLAY, 0, "Upscale filter", "upscale", "filter for render scale < 1 (bicubic: soft but stable)",
       V_ENUM, OFF(q.upscale), .names = NAMES("nearest", "linear", "bicubic", "lanczos") },
     { GFX_GROUP_DISPLAY, 0, "Anti-aliasing", "anti_aliasing", "R3D's post AA: FXAA (default) or SMAA (sharper, a bit more GPU)",
@@ -345,6 +345,7 @@ static bool SetKeyValue(GfxSettings *s, const char *key, const char *v)
         s->base = l;
         return true;
     }
+    if (strcmp(key, "detail_distance") == 0) return true;   // (older files: nothing is hidden by distance now)
     for (int r = 0; r < ROW_COUNT; r++) {
         const Row *row = &ROWS[r];
         if (strcmp(key, row->key) != 0) continue;

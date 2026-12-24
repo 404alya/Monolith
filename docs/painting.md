@@ -2810,7 +2810,7 @@ the fix the phase-1 bench asked for first.
   ms per 1024 × 1024 atlas was `R3D_LoadTextureFromImageEx` uploading a zeroed image and generating its mips
   (allocating without texels: 0.04 ms). Fixed: `RtWarmUp` at the load (after `LogLoadTimes`, before the
   variation prebuild; only with lazy materials) binds them all (`RtBindAll`), draws `VarWarmFrame` into a 1 ×
-  1 target with every draw distance off, unbinds them, forgets the sun tiles it drew and restores the frame
+  1 target with no level of detail, unbinds them, forgets the sun tiles it drew and restores the frame
   state (`WarmKeep` / `WarmRestore`, shared with `VarWarmUp`); `RtClearedTexture` makes a new atlas with its
   whole mip chain without texels and clears each level through one framebuffer kept in the state
   (`clearFbo`, saving and restoring the framebuffer bindings, clear colour, colour mask and scissor test);
