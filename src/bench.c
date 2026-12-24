@@ -1,6 +1,8 @@
 #include "bench.h"
+#include "hwlimit.h"
 #include "spectator.h"
 #include <errno.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
@@ -16,6 +18,14 @@ bool benchStill = false;
 bool benchFrameReuse = false;
 bool benchProfile = true;
 const char *benchQuality = "ultra";
+bool benchFly = false;
+float benchFlySpeed = BENCH_FLY_SPEED;
+int benchFlyCap = BENCH_FLY_FRAMES_CAP;
+
+// The flight path as a dense polyline with the distance along it (heap: BenchInit)
+static Vector3 *flyPoint;
+static float *flyDist;
+static int flyCount;
 
 #ifndef R3D_BUILD_TYPE_NAME
 #   define R3D_BUILD_TYPE_NAME "unknown"   // set by build.sh
@@ -39,6 +49,11 @@ void BenchFree(void)
     free(cpuSeconds);
     free(r3dEndSeconds);
     free(benchViewList);
+    free(flyPoint);
+    free(flyDist);
+    flyPoint = NULL;
+    flyDist = NULL;
+    flyCount = 0;
     profPassMs = NULL;
     profTotalMs = cpuSeconds = r3dEndSeconds = NULL;
     profFrames = benchViewList = NULL;
@@ -79,11 +94,114 @@ static unsigned char BenchParseViews(void)
     }
 }
 
+// Centripetal Catmull-Rom between p1 and p2, t 0..1 (no cusps or loops at uneven spacing)
+static Vector3 CatmullRom(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, float t)
+{
+    float t1 = fmaxf(sqrtf(Vector3Distance(p0, p1)), 1e-3f);
+    float t2 = t1 + fmaxf(sqrtf(Vector3Distance(p1, p2)), 1e-3f);
+    float t3 = t2 + fmaxf(sqrtf(Vector3Distance(p2, p3)), 1e-3f);
+    float u = t1 + (t2 - t1) * t;
+    Vector3 a1 = Vector3Lerp(p0, p1, u / t1);
+    Vector3 a2 = Vector3Lerp(p1, p2, (u - t1) / (t2 - t1));
+    Vector3 a3 = Vector3Lerp(p2, p3, (u - t2) / (t3 - t2));
+    Vector3 b1 = Vector3Lerp(a1, a2, u / t2);
+    Vector3 b2 = Vector3Lerp(a2, a3, (u - t1) / (t3 - t1));
+    return Vector3Lerp(b1, b2, (u - t1) / (t2 - t1));
+}
+
+#define FLY_STEPS 256       // polyline points per viewpoint pair
+
+// The path through the eyes of benchViewList. Returns 0, 1 out of memory, 2 fewer than two places.
+static unsigned char BuildFlyPath(void)
+{
+    Vector3 *p = malloc((size_t)(benchViewCount + 2) * sizeof(*p));
+    if (!p) return 1;
+    int n = 0;
+    for (int v = 0; v < benchViewCount && scene->viewpointCount > 0; v++) {
+        Vector3 e = scene->viewpoints[benchViewList[v]].eye;
+        if (n == 0 || Vector3Distance(p[n], e) > 0.01f) p[++n] = e;     // p[1..n]
+    }
+    if (n < 2) {
+        free(p);
+        MS_SetError("--bench-fly needs two viewpoints in different places");
+        return 2;
+    }
+    p[0] = Vector3Subtract(Vector3Scale(p[1], 2.0f), p[2]);
+    p[n + 1] = Vector3Subtract(Vector3Scale(p[n], 2.0f), p[n - 1]);
+    int count = (n - 1) * FLY_STEPS + 1;
+    flyPoint = malloc((size_t)count * sizeof(*flyPoint));
+    flyDist = malloc((size_t)count * sizeof(*flyDist));
+    if (!flyPoint || !flyDist) { free(p); return 1; }
+    for (int i = 0; i < count; i++) {
+        int s = i / FLY_STEPS, k = i % FLY_STEPS;
+        if (s == n - 1) { s--; k = FLY_STEPS; }
+        flyPoint[i] = CatmullRom(p[s], p[s + 1], p[s + 2], p[s + 3], (float)k / FLY_STEPS);
+        flyDist[i] = i ? flyDist[i - 1] + Vector3Distance(flyPoint[i - 1], flyPoint[i]) : 0.0f;
+    }
+    flyCount = count;
+    free(p);
+    return 0;
+}
+
+// The point `d` metres along the path (clamped to its ends)
+static Vector3 FlyAt(float d)
+{
+    int lo = 0, hi = flyCount - 1;
+    if (d <= 0.0f) return flyPoint[0];
+    if (d >= flyDist[hi]) return flyPoint[hi];
+    while (hi - lo > 1) {
+        int mid = (lo + hi) / 2;
+        if (flyDist[mid] <= d) lo = mid;
+        else hi = mid;
+    }
+    float span = flyDist[hi] - flyDist[lo];
+    return Vector3Lerp(flyPoint[lo], flyPoint[hi], span > 0.0f ? (d - flyDist[lo]) / span : 0.0f);
+}
+
+// Metres of path covered by a timed frame
+static float FlyFrameDist(int frame)
+{
+    return (frame > 0 ? frame : 0) * (benchFlySpeed / BENCH_FLY_FPS);
+}
+
+Vector3 BenchFlyPose(int frame, float *yaw, float *pitch)
+{
+    float length = flyDist[flyCount - 1];
+    float d = fminf(FlyFrameDist(frame), length);
+    // Look at the point ahead on the path (at the end: along the last stretch), pitch kept moderate
+    const float ahead = 12.0f;
+    float from = fminf(d, fmaxf(length - ahead, 0.0f));
+    Vector3 dir = Vector3Normalize(Vector3Subtract(FlyAt(from + ahead), FlyAt(from)));
+    *yaw = atan2f(dir.x, dir.z);
+    *pitch = Clamp(asinf(Clamp(dir.y, -1.0f, 1.0f)), -0.35f, 0.35f);
+    return FlyAt(d);
+}
+
+void BenchFrameHook(int view, int frame)
+{
+    (void)view;
+    (void)frame;
+    HwVramSample();
+}
+
+// Column / row name of bench view v
+static const char *BenchViewName(int v)
+{
+    return benchFly ? "fly" : scene->viewpoints[benchViewList[v]].name;
+}
+
 unsigned char BenchInit(void)
 {
     BenchFree();
     unsigned char st = BenchParseViews();
     if (st != 0) return st;     // (BenchFree releases a part-built list)
+    if (benchFly) {
+        st = BuildFlyPath();
+        if (st != 0) return st;
+        long frames = (long)(flyDist[flyCount - 1] / (benchFlySpeed / BENCH_FLY_FPS)) + 1;
+        benchFrames = frames < benchFlyCap ? (int)frames : benchFlyCap;
+        benchViewCount = 1;     // the flight is one "view"
+    }
     int n = benchViewCount > 0 ? benchViewCount : 1;
     profPassMs = calloc(n, sizeof(*profPassMs));
     profTotalMs = calloc(n, sizeof(double));
@@ -125,13 +243,13 @@ static void WriteProfileTable(FILE *f, bool md, const double *frameMs, double al
     // Header
     if (md) {
         fprintf(f, "| GPU ms per frame |");
-        for (int v = 0; v < benchViewCount; v++) fprintf(f, " %s |", scene->viewpoints[benchViewList[v]].name);
+        for (int v = 0; v < benchViewCount; v++) fprintf(f, " %s |", BenchViewName(v));
         fprintf(f, " **All** |\n|---|");
         for (int v = 0; v <= benchViewCount; v++) fprintf(f, "---:|");
         fprintf(f, "\n");
     } else {
         fprintf(f, "%-18s", "GPU ms/frame");
-        for (int v = 0; v < benchViewCount; v++) fprintf(f, " %9.9s", scene->viewpoints[benchViewList[v]].name);
+        for (int v = 0; v < benchViewCount; v++) fprintf(f, " %9.9s", BenchViewName(v));
         fprintf(f, " %9s\n", "ALL");
     }
 
@@ -246,6 +364,50 @@ static BenchStats ComputeBenchStats(const double *times, int n)
     return st;
 }
 
+// The flight's results, the memory and the limits in force: one list for the console (md false) and
+// the report (md true)
+static void WriteRunSummary(FILE *f, bool md, const double *times, int frames)
+{
+    double cpu = 0.0;
+    for (int v = 0; v < benchViewCount; v++) cpu += cpuSeconds[v];
+    double vramNow = 0.0, vramPeak = 0.0;
+    bool haveVram = HwVramUsage(&vramNow, &vramPeak);
+    double sceneMs = 0.0, loadMs = 0.0;
+    HwLimitGpuTimes(&sceneMs, &loadMs);
+
+    #define LINE(label, ...) do {                       \
+        fprintf(f, md ? "| %s | " : "%-18s ", label);   \
+        fprintf(f, __VA_ARGS__);                        \
+        fprintf(f, md ? " |\n" : "\n");                  \
+    } while (0)
+
+    fprintf(f, md ? "\n## Run\n\n| | |\n|---|---|\n" : "\n");
+    LINE("CPU ms per frame", "%.3f (start of the frame until glFinish / EndDrawing)", frames ? cpu * 1000.0 / frames : 0.0);
+    if (benchFly && frames > 0) {
+        int worst = 0, over16 = 0, over33 = 0;
+        for (int i = 0; i < frames; i++) {
+            if (times[i] > times[worst]) worst = i;
+            over16 += times[i] * 1000.0 > 16.7;
+            over33 += times[i] * 1000.0 > 33.3;
+        }
+        float yaw, pitch;
+        Vector3 at = BenchFlyPose(worst, &yaw, &pitch);
+        LINE("Flight", "%d frames at %.3g m/s, %.0f m of a %.0f m path", frames, benchFlySpeed,
+             fminf(FlyFrameDist(frames - 1), flyDist[flyCount - 1]), flyDist[flyCount - 1]);
+        LINE("Worst frame", "%.2f ms, frame %d at (%.1f, %.1f, %.1f)", times[worst] * 1000.0, worst, at.x, at.y, at.z);
+        LINE("Frames over", "16.7 ms: %d, 33.3 ms: %d", over16, over33);
+    }
+    if (haveVram) LINE("VRAM used", "%.0f MB at the end, peak %.0f MB (whole GPU, since before the scene load)", vramNow, vramPeak);
+    else LINE("VRAM used", "%s", "unknown (no GL memory-info extension)");
+    if (HwLimitGpuFactor() > 1.0)
+        LINE("Limit: GPU", "%.3g x (scene %.2f ms, added load %.2f ms)", HwLimitGpuFactor(), sceneMs, loadMs);
+    if (HwLimitVramMB() > 0)
+        LINE("Limit: VRAM", "%d MB free wanted, %.0f MB of ballast", HwLimitVramMB(), HwLimitBallastMB());
+    const char *cpuLimit = getenv("MONOLITH_WEAKPC");      // tools/weakpc.c: the CPU / RAM limits of its scope
+    if (cpuLimit && cpuLimit[0]) LINE("Limit: scope", "%s", cpuLimit);
+    #undef LINE
+}
+
 // Prints the results and writes them as Markdown to benchmarkDir/<timestamp>_shadow-<size>-<range>[_still].md
 void WriteBenchReport(const double *times, const int *shadowUpdates, int shadowSize,
                              float shadowRange, bool shadowReuse, bool headless, const char *note, int argc, char **argv)
@@ -273,12 +435,13 @@ void WriteBenchReport(const double *times, const int *shadowUpdates, int shadowS
     // stdout
     printf("\nbench: %dx%d, shadow %d px / %.0f m, %d frames per view, %s camera, R3D %s build\n",
            GetRenderWidth(), GetRenderHeight(), shadowSize, shadowRange, benchFrames,
-           benchStill ? "still" : "spinning", R3D_BUILD_TYPE_NAME);
+           benchFly ? "flying" : benchStill ? "still" : "spinning", R3D_BUILD_TYPE_NAME);
     if (benchFrameReuse) printf("frame reuse ON: unchanged frames composite the cached scene image (no R3D rendering)\n");
     printf("%-16s %9s %9s %9s %9s\n", "view", "avg ms", "avg fps", "1% low", "sh.upd");
     for (int v = 0; v < benchViewCount; v++)
-        printf("%-16s %9.3f %9.1f %9.1f %9d\n", scene->viewpoints[benchViewList[v]].name, stats[v].avgMs, stats[v].avgFps, stats[v].lowFps, shadowUpdates[v]);
+        printf("%-16s %9.3f %9.1f %9.1f %9d\n", BenchViewName(v), stats[v].avgMs, stats[v].avgFps, stats[v].lowFps, shadowUpdates[v]);
     printf("%-16s %9.3f %9.1f\n", "ALL", allMs, allFps);
+    WriteRunSummary(stdout, false, times, frames);
     if (haveProfile) {
         printf("\n");
         WriteProfileTable(stdout, false, viewMs, allMs);
@@ -292,7 +455,7 @@ void WriteBenchReport(const double *times, const int *shadowUpdates, int shadowS
     strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H%M%S", lt);
     strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", lt);
     if (snprintf(path, sizeof(path), "%s%s_shadow-%d-%.0f%s%s.md", benchmarkDir, stamp, shadowSize, shadowRange,
-                 benchStill ? "_still" : "", benchFrameReuse ? "_reuse" : "") >= (int)sizeof(path)) {
+                 benchFly ? "_fly" : benchStill ? "_still" : "", benchFrameReuse ? "_reuse" : "") >= (int)sizeof(path)) {
         fprintf(stderr, "bench: report path too long: %s\n", benchmarkDir);
         goto done;
     }
@@ -343,8 +506,12 @@ void WriteBenchReport(const double *times, const int *shadowUpdates, int shadowS
             vsyncEnv ? vsyncEnv : "(unset)", vblankEnv ? vblankEnv : "(unset)");
     fprintf(f, "| Window | %s |\n", headless ? "headless: hidden window, offscreen target, glFinish per frame (no presentation)"
                                              : "visible (includes presentation)");
-    fprintf(f, "| Method | per viewpoint: %d warmup frames, then %d timed frames %s |\n",
-            BENCH_WARMUP, benchFrames, benchStill ? "with a still camera (`--bench-still`)" : "while the camera spins 360 deg");
+    if (benchFly)
+        fprintf(f, "| Method | %d warmup frames at the path's start, then %d timed frames flying through the viewpoints "
+                   "(`--bench-fly`, fixed 1/%d s steps) |\n", BENCH_WARMUP, benchFrames, BENCH_FLY_FPS);
+    else
+        fprintf(f, "| Method | per viewpoint: %d warmup frames, then %d timed frames %s |\n",
+                BENCH_WARMUP, benchFrames, benchStill ? "with a still camera (`--bench-still`)" : "while the camera spins 360 deg");
     if (benchFrameReuse)
         fprintf(f, "| Frame reuse | on (`--frame-reuse`): unchanged frames only composite the cached scene image; "
                    "with a still camera the timed frames measure that, not R3D rendering |\n");
@@ -358,11 +525,12 @@ void WriteBenchReport(const double *times, const int *shadowUpdates, int shadowS
     fprintf(f, "| View | Avg ms | Avg FPS | 1%% low FPS | Worst ms | Shadow updates |\n|---|---:|---:|---:|---:|---:|\n");
     int allUpdates = 0;
     for (int v = 0; v < benchViewCount; v++) {
-        fprintf(f, "| %s | %.3f | %.1f | %.1f | %.2f | %d / %d |\n", scene->viewpoints[benchViewList[v]].name,
+        fprintf(f, "| %s | %.3f | %.1f | %.1f | %.2f | %d / %d |\n", BenchViewName(v),
                 stats[v].avgMs, stats[v].avgFps, stats[v].lowFps, stats[v].worstMs, shadowUpdates[v], benchFrames);
         allUpdates += shadowUpdates[v];
     }
     fprintf(f, "| **All** | **%.3f** | **%.1f** | | | %d / %d |\n", allMs, allFps, allUpdates, frames);
+    WriteRunSummary(f, true, times, frames);
 
     if (haveProfile) {
         fprintf(f, "\n## GPU passes\n\n");

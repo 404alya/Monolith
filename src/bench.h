@@ -16,6 +16,22 @@ extern bool benchProfile;    // per-pass GPU timings (R3D profiler), default on 
 extern const char *benchQuality;    // quality preset name of the run (settings.c), for the report
 extern const char *benchViewsArg;   // --bench-views: 1-based viewpoints to visit, "1,3,4" (NULL = all)
 
+// --bench-fly: instead of standing at viewpoints the camera flies a path through them, one step of
+// speed / BENCH_FLY_FPS per frame. BenchInit then sets benchFrames to the path's frames (at most
+// benchFlyCap) and benchViewCount to 1.
+#define BENCH_FLY_FPS 60
+#define BENCH_FLY_FRAMES_CAP 3600
+#define BENCH_FLY_SPEED 40.0f       // m/s
+extern bool benchFly;
+extern float benchFlySpeed;
+extern int benchFlyCap;             // --bench-frames when given, else BENCH_FLY_FRAMES_CAP
+// The camera of timed frame `frame` (warmup frames < 0: the path's start)
+Vector3 BenchFlyPose(int frame, float *yaw, float *pitch);
+
+// Once per frame of the bench loop (view, frame: frame < 0 in warmup): the place for per-frame
+// counters (VRAM peak now; chunk streaming later)
+void BenchFrameHook(int view, int frame);
+
 // The viewpoints the bench visits, in order: indices into scene->viewpoints (BenchInit).
 // Bench view v (tables, profiler tags, report columns) is viewpoint benchViewList[v].
 extern int *benchViewList;

@@ -1176,6 +1176,7 @@ static const char *TOOLS[] = {
     "test-agent-run",    // agent-run's helpers on stub-agent: start, wait, resume, stop, limits, the session's end
     "ai-prompt",         // prints an AI program's own prompt (prompts/<program>/), for its start hook
     "web-shot",          // a web export's viewpoint in a headless browser, as a PNG with the page's log
+    "weakpc",            // a monolith bench or shot run under CPU / RAM / GPU / VRAM limits
     "library",           // the model catalog library/library.db: ingest, embed, search (docs/model-library.md).
                          // The only program that links vendored libraries (SQLite, sqlite-vec, llama.cpp):
                          // BuildTools builds those into build/tools-obj/library/ first (LibraryVendor)
