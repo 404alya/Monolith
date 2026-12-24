@@ -588,7 +588,7 @@ static int BuildWeb(bool fromSource)
 
     // The viewer and the runtime. gnu11: Emscripten's EM_JS; -fwasm-exceptions: as the libraries are built
     // (assimp throws C++ exceptions)
-    const char *names[] = {"viewer", "monolith_scene"};
+    const char *names[] = {"viewer", "monolith_scene", "monolith_lod"};
     Nob_Cmd objects = {0};
     for (size_t i = 0; i < NOB_ARRAY_LEN(names); i++) {
         const char *object = nob_temp_sprintf("%s/build/web-obj/%s.o", gHere, names[i]);
@@ -722,12 +722,13 @@ int main(int argc, char **argv)
                    "-DR3D_ASSIMP_VENDORED=ON", "-DASSIMP_BUILD_ZLIB=ON", "-DR3D_BUILD_EXAMPLES=OFF",
                    "-DR3D_WARNINGS_AS_ERRORS=OFF");
 
-    // The public R3D headers and raylib's (the same files raylib installs), and the two sources
+    // The public R3D headers and raylib's (the same files raylib installs), and the sources
     const char *r3d = nob_temp_sprintf("%s/r3d", gHere);
     nob_cmd_append(&gCflags, "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-missing-field-initializers",
                    "-DMS_PATCHED_R3D", nob_temp_sprintf("-I%s", gHere), nob_temp_sprintf("-I%s/include", r3d),
                    nob_temp_sprintf("-I%s/external/raylib/src", r3d));
-    nob_cmd_append(&gSources, nob_temp_sprintf("%s/viewer.c", gHere), nob_temp_sprintf("%s/monolith_scene.c", gHere));
+    nob_cmd_append(&gSources, nob_temp_sprintf("%s/viewer.c", gHere), nob_temp_sprintf("%s/monolith_scene.c", gHere),
+                   nob_temp_sprintf("%s/monolith_lod.c", gHere));
 
     if (gWeb) return BuildWeb(fromSource);
 

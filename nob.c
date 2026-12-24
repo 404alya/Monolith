@@ -1251,7 +1251,7 @@ static const UnitTest UNIT_TESTS[] = {
         // into build/unit/compiled/ and compiled there with monolith --compile (PrepareCompiled), each run
         // through the test; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "compiled",
-        .sources = (const char *[]){"tests/unit/compiled_test.c", "runtime/monolith_scene.c", NULL},
+        .sources = (const char *[]){"tests/unit/compiled_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
@@ -1263,7 +1263,7 @@ static const UnitTest UNIT_TESTS[] = {
         // error messages of the map-text parser (tests/unit/parse_error_test.c), against the runtime as the
         // editor has it (MONOLITH_EDITOR: the parser); the folder it may write in is build/unit/parse_error/
         .name = "parse_error",
-        .sources = (const char *[]){"tests/unit/parse_error_test.c", "runtime/monolith_scene.c", NULL},
+        .sources = (const char *[]){"tests/unit/parse_error_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1273,7 +1273,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the walking physics against turned boxes (tests/unit/collision_test.c): src/player.c's PlayerStep
         // on a noGpu load of tests/rotated, with the editor's runtime (it parses the map text)
         .name = "collision",
-        .sources = (const char *[]){"tests/unit/collision_test.c", "src/player.c", "runtime/monolith_scene.c", NULL},
+        .sources = (const char *[]){"tests/unit/collision_test.c", "src/player.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1286,7 +1286,7 @@ static const UnitTest UNIT_TESTS[] = {
         // creation are suppressed by tools/lsan.supp (any-frame rule).
         .name = "paintunwrap",
         .sources = (const char *[]){"tests/unit/paintunwrap_test.c", "src/paintunwrap.c", "runtime/monolith_scene.c",
-                                    "{out}/xatlas.o", NULL},
+                                    "runtime/monolith_lod.c", "{out}/xatlas.o", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1300,7 +1300,7 @@ static const UnitTest UNIT_TESTS[] = {
         // its scratch files go into {out}
         .name = "drawsettings",
         .sources = (const char *[]){"tests/unit/drawsettings_test.c", "src/drawsettings.c", "src/drawkeys.c",
-                                    "runtime/monolith_scene.c", NULL},
+                                    "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
         .args = (const char *[]){"{out}", NULL},
@@ -1309,10 +1309,18 @@ static const UnitTest UNIT_TESTS[] = {
         // the runtime's enum-to-name functions (tests/unit/enum_names_test.c): a distinct name for every
         // level and the name -> level round trip; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "enum_names",
-        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", NULL},
+        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
+    },
+    {
+        // the mesh levels of detail (runtime/monolith_lod.c, tests/unit/lod_test.c; docs/code/monolith_lod.md):
+        // synthetic meshes. Plain C + libm: needs no ./build.sh first.
+        .name = "lod",
+        .sources = (const char *[]){"tests/unit/lod_test.c", "runtime/monolith_lod.c", NULL},
+        .includes = (const char *[]){"runtime", NULL},
+        .libs = (const char *[]){"-lm", NULL},
     },
     {
         // the editor's message text (src/msg.c, tests/unit/msg_test.c): static vs heap texts, replace,
@@ -1365,7 +1373,7 @@ static const UnitTest UNIT_TESTS[] = {
         // outline on every face direction, the first stroke on a grid writes paint_filter nearest, a grouped
         // face's target line. Needs ./build.sh first; the editor's runtime (it parses the map text)
         .name = "paintgrid",
-        .sources = (const char *[]){"tests/unit/paintgrid_test.c", "runtime/monolith_scene.c", NULL},
+        .sources = (const char *[]){"tests/unit/paintgrid_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1377,7 +1385,7 @@ static const UnitTest UNIT_TESTS[] = {
         // variation against a direct load or the flattened mix, in both build and both cache modes. Needs
         // ./build.sh first; the editor's runtime (it reads the package's text for its viewpoints)
         .name = "variations",
-        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", NULL},
+        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,

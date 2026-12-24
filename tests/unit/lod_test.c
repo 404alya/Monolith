@@ -1,0 +1,283 @@
+// `./build.sh test lod`: the mesh levels of detail (runtime/monolith_lod.c) on synthetic meshes: valid output,
+// kept borders and seams, the reported error against the measured one, determinism, refused input.
+// Extra arguments are ignored. Reference: docs/code/monolith_lod.md
+#include "monolith_lod.h"
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(cond, ...) \
+    do { if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+// A mesh under construction (position, uv per vertex)
+typedef struct { float *p, *uv; uint32_t *i; int v, vCap, n, nCap; } Build;
+
+static uint32_t Vertex(Build *b, float x, float y, float z, float u, float w)
+{
+    if (b->v == b->vCap) {
+        b->vCap = b->vCap ? b->vCap*2 : 256;
+        b->p = realloc(b->p, (size_t)b->vCap*3*sizeof(float));
+        b->uv = realloc(b->uv, (size_t)b->vCap*2*sizeof(float));
+        if (!b->p || !b->uv) exit(2);
+    }
+    float *p = &b->p[b->v*3];
+    p[0] = x; p[1] = y; p[2] = z;
+    b->uv[b->v*2] = u; b->uv[b->v*2 + 1] = w;
+    return (uint32_t)b->v++;
+}
+
+static void Triangle(Build *b, uint32_t x, uint32_t y, uint32_t z)
+{
+    if (b->n + 3 > b->nCap) {
+        b->nCap = b->nCap ? b->nCap*2 : 768;
+        b->i = realloc(b->i, (size_t)b->nCap*sizeof(uint32_t));
+        if (!b->i) exit(2);
+    }
+    b->i[b->n++] = x; b->i[b->n++] = y; b->i[b->n++] = z;
+}
+
+static ML_Mesh Mesh(const Build *b)
+{
+    return (ML_Mesh){ .positions = b->p, .uvs = b->uv, .vertexCount = b->v, .indices = b->i, .indexCount = b->n };
+}
+
+static void FreeBuild(Build *b) { free(b->p); free(b->uv); free(b->i); *b = (Build){ 0 }; }
+
+// n x n cells on y = 0 over [x0, x1] x [0, 1], uv u from u0 to u1
+static void Grid(Build *b, int nx, int nz, float x0, float x1, float u0, float u1)
+{
+    int first = b->v;
+    for (int z = 0; z <= nz; z++)
+        for (int x = 0; x <= nx; x++) {
+            float fx = (float)x/nx, fz = (float)z/nz;
+            Vertex(b, x0 + (x1 - x0)*fx, 0, fz, u0 + (u1 - u0)*fx, fz);
+        }
+    for (int z = 0; z < nz; z++)
+        for (int x = 0; x < nx; x++) {
+            uint32_t a = (uint32_t)(first + z*(nx + 1) + x), c = a + (uint32_t)nx + 1;
+            Triangle(b, a, c, a + 1);
+            Triangle(b, a + 1, c, c + 1);
+        }
+}
+
+static void Sphere(Build *b, int slices, int stacks)
+{
+    for (int s = 0; s <= stacks; s++)
+        for (int i = 0; i <= slices; i++) {
+            double th = 3.14159265358979*s/stacks, ph = 2*3.14159265358979*(i%slices)/slices;
+            double r = (s == 0 || s == stacks) ? 0 : sin(th);
+            Vertex(b, (float)(r*cos(ph)), s == 0 ? 1 : s == stacks ? -1 : (float)cos(th), (float)(r*sin(ph)),
+                   (float)i/slices, (float)s/stacks);
+        }
+    for (int s = 0; s < stacks; s++)
+        for (int i = 0; i < slices; i++) {
+            uint32_t a = (uint32_t)(s*(slices + 1) + i), c = a + (uint32_t)slices + 1;
+            Triangle(b, a, a + 1, c);           // the pole rows leave degenerate triangles on purpose
+            Triangle(b, a + 1, c + 1, c);
+        }
+}
+
+static double PointTriangle(const float *p, const float *a, const float *b, const float *c)
+{
+    // nearest point by sampling the barycentric plane projection and the three edges
+    double ab[3], ac[3], ap[3], best = 1e300;
+    for (int k = 0; k < 3; k++) { ab[k] = b[k] - a[k]; ac[k] = c[k] - a[k]; ap[k] = p[k] - a[k]; }
+    double aa = 0, ac2 = 0, cc = 0, pa = 0, pc = 0;
+    for (int k = 0; k < 3; k++) {
+        aa += ab[k]*ab[k]; ac2 += ab[k]*ac[k]; cc += ac[k]*ac[k]; pa += ap[k]*ab[k]; pc += ap[k]*ac[k];
+    }
+    double den = aa*cc - ac2*ac2;
+    if (den > 0) {
+        double s = (cc*pa - ac2*pc)/den, t = (aa*pc - ac2*pa)/den;
+        if (s >= 0 && t >= 0 && s + t <= 1) {
+            double d = 0;
+            for (int k = 0; k < 3; k++) { double q = ap[k] - s*ab[k] - t*ac[k]; d += q*q; }
+            return sqrt(d);
+        }
+    }
+    const float *edge[3][2] = { { a, b }, { b, c }, { c, a } };
+    for (int e = 0; e < 3; e++) {
+        double len = 0, along = 0, d = 0;
+        for (int k = 0; k < 3; k++) {
+            double v = edge[e][1][k] - edge[e][0][k];
+            len += v*v;
+            along += v*(p[k] - edge[e][0][k]);
+        }
+        double t = len > 0 ? along/len : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        for (int k = 0; k < 3; k++) {
+            double q = p[k] - edge[e][0][k] - t*(edge[e][1][k] - edge[e][0][k]);
+            d += q*q;
+        }
+        if (sqrt(d) < best) best = sqrt(d);
+    }
+    return best;
+}
+
+// The farthest used input vertex from the level's surface
+static double Deviation(const Build *b, const ML_Level *l)
+{
+    double worst = 0;
+    for (int i = 0; i < b->n; i++) {
+        const float *p = &b->p[b->i[i]*3];
+        double best = 1e300;
+        for (int t = 0; t < l->indexCount && best > 1e-6; t += 3) {
+            double d = PointTriangle(p, &b->p[l->indices[t]*3], &b->p[l->indices[t + 1]*3], &b->p[l->indices[t + 2]*3]);
+            if (d < best) best = d;
+        }
+        if (best > worst) worst = best;
+    }
+    return worst;
+}
+
+// Builds the levels and checks what holds for every mesh; measure: compare the error with the deviation
+static int Check(const char *name, const Build *b, const ML_Options *opt, ML_Level *out, bool measure)
+{
+    ML_Mesh m = Mesh(b);
+    int n = ML_BuildLevels(&m, opt, out, ML_MAX_LEVELS);
+    CHECK(n >= 0, "%s: ML_BuildLevels returned %d", name, n);
+    int previous = b->n;
+    float error = 0;
+    printf("%s: %d triangles ->", name, b->n/3);
+    for (int i = 0; i < n; i++) {
+        const ML_Level *l = &out[i];
+        CHECK(l->indexCount > 0 && l->indexCount%3 == 0, "%s level %d: %d indices", name, i, l->indexCount);
+        CHECK(l->indexCount <= previous*0.8 + 0.5, "%s level %d cuts less than 20 %%", name, i);
+        CHECK(l->error >= error, "%s level %d: the error shrinks", name, i);
+        previous = l->indexCount;
+        error = l->error;
+        for (int t = 0; t < l->indexCount; t += 3) {
+            const unsigned *x = &l->indices[t];
+            bool inRange = x[0] < (unsigned)b->v && x[1] < (unsigned)b->v && x[2] < (unsigned)b->v;
+            CHECK(inRange, "%s level %d: index out of range", name, i);
+            if (!inRange) continue;
+            float *p = &b->p[x[0]*3], *q = &b->p[x[1]*3], *r = &b->p[x[2]*3];
+            double u[3], v[3];
+            for (int k = 0; k < 3; k++) { u[k] = q[k] - p[k]; v[k] = r[k] - p[k]; }
+            double cx = u[1]*v[2] - u[2]*v[1], cy = u[2]*v[0] - u[0]*v[2], cz = u[0]*v[1] - u[1]*v[0];
+            CHECK(cx*cx + cy*cy + cz*cz > 1e-20, "%s level %d: degenerate triangle", name, i);
+        }
+        printf("  %d (error %.4g", l->indexCount/3, l->error);
+        if (measure) {
+            double dev = Deviation(b, l);
+            printf(", measured %.4g", dev);
+            CHECK(dev <= l->error*2 + 1e-5, "%s level %d: measured %g, reported %g", name, i, dev, l->error);
+        }
+        printf(")");
+    }
+    printf("\n");
+    ML_Level again[ML_MAX_LEVELS];
+    int n2 = ML_BuildLevels(&m, opt, again, ML_MAX_LEVELS);
+    CHECK(n2 == n, "%s: not deterministic (%d, %d levels)", name, n, n2);
+    for (int i = 0; i < n && i < n2; i++)
+        CHECK(again[i].indexCount == out[i].indexCount && again[i].error == out[i].error &&
+              !memcmp(again[i].indices, out[i].indices, (size_t)out[i].indexCount*sizeof(unsigned)),
+              "%s level %d: not deterministic", name, i);
+    ML_FreeLevels(again, n2 > 0 ? n2 : 0);
+    return n;
+}
+
+int main(void)
+{
+    ML_Level out[ML_MAX_LEVELS];
+    Build b = { 0 };
+
+    Sphere(&b, 64, 48);
+    int n = Check("sphere", &b, NULL, out, true);
+    CHECK(n == 4, "sphere: %d levels", n);
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    Grid(&b, 40, 40, 0, 1, 0, 1);
+    n = Check("flat grid", &b, NULL, out, true);
+    CHECK(n > 0 && out[n - 1].indexCount/3 <= 160 && out[n - 1].error < 1e-5f, "flat grid: %d levels", n);
+    ML_FreeLevels(out, n);
+    ML_Options few = { .ratios = { 0.0001f }, .ratioCount = 1 };
+    n = Check("flat grid to the end", &b, &few, out, true);
+    CHECK(n == 1 && out[0].indexCount/3 <= 4 && out[0].error < 1e-5f, "flat grid: not down to the corners");
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // two grids side by side sharing the line x = 1 in position only: uv jumps there
+    Grid(&b, 20, 20, 0, 1, 0, 1);
+    Grid(&b, 20, 20, 1, 2, 5, 6);
+    n = Check("uv seam", &b, &few, out, true);
+    CHECK(n == 1 && out[0].indexCount/3 <= 8 && out[0].error < 1e-5f, "uv seam: %d triangles", n ? out[0].indexCount/3 : -1);
+    for (int t = 0; n == 1 && t < out[0].indexCount; t += 3) {
+        int right = 0;
+        for (int k = 0; k < 3; k++) right += b.uv[out[0].indices[t + k]*2] >= 5;
+        CHECK(right == 0 || right == 3, "uv seam: a triangle crosses the seam");
+    }
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // a cube, flat faces with their own uvs: nothing to gain, nothing damaged
+    static const int face[6][4] = { {0,2,3,1}, {4,5,7,6}, {0,1,5,4}, {2,6,7,3}, {0,4,6,2}, {1,3,7,5} };
+    for (int f = 0; f < 6; f++) {
+        uint32_t v[4];
+        for (int k = 0; k < 4; k++) {
+            int c = face[f][k];
+            v[k] = Vertex(&b, (float)(c & 1), (float)(c >> 1 & 1), (float)(c >> 2), (float)(k == 1 || k == 2), (float)(k >= 2));
+        }
+        Triangle(&b, v[0], v[1], v[2]);
+        Triangle(&b, v[0], v[2], v[3]);
+    }
+    ML_Options all = { .minTriangles = 1 };
+    n = Check("cube", &b, &all, out, true);
+    CHECK(n == 0, "cube: %d levels", n);
+    ML_FreeLevels(out, n);
+    ML_Mesh bare = Mesh(&b);
+    bare.uvs = NULL;
+    n = ML_BuildLevels(&bare, &all, out, ML_MAX_LEVELS);
+    CHECK(n == 0, "smooth cube: %d levels", n);
+    ML_FreeLevels(out, n > 0 ? n : 0);
+    FreeBuild(&b);
+
+    // 400 small separate quads
+    for (int z = 0; z < 20; z++)
+        for (int x = 0; x < 20; x++) {
+            uint32_t a = Vertex(&b, (float)x, 0, (float)z, 0, 0), c = Vertex(&b, (float)x, 0, z + 0.2f, 0, 1);
+            uint32_t d = Vertex(&b, x + 0.2f, 0, z + 0.2f, 1, 1), e = Vertex(&b, x + 0.2f, 0, (float)z, 1, 0);
+            Triangle(&b, a, c, d);
+            Triangle(&b, a, d, e);
+        }
+    n = Check("small quads", &b, NULL, out, false);
+    CHECK(n >= 2, "small quads: %d levels", n);
+    for (int i = 0; i < n; i++) CHECK(out[i].error < 0.3f, "small quads: error %g is above a quad's size", out[i].error);
+    if (n >= 2) CHECK(out[0].indexCount/3 >= 350, "small quads: level 0 lost too much (%d)", out[0].indexCount/3);
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // degenerate triangles only
+    for (int i = 0; i < 200; i++) {
+        uint32_t a = Vertex(&b, (float)i, 0, 0, 0, 0), c = Vertex(&b, i + 1.0f, 0, 0, 1, 0);
+        Triangle(&b, a, c, c);
+        Triangle(&b, a, a, a);
+    }
+    n = Check("degenerate", &b, NULL, out, false);
+    CHECK(n == 0, "degenerate: %d levels", n);
+    FreeBuild(&b);
+
+    ML_Mesh empty = { 0 };
+    CHECK(ML_BuildLevels(&empty, NULL, out, ML_MAX_LEVELS) == 0, "empty input");
+    Grid(&b, 10, 10, 0, 1, 0, 1);
+    b.i[7] = (uint32_t)b.v;
+    ML_Mesh bad = Mesh(&b);
+    CHECK(ML_BuildLevels(&bad, NULL, out, ML_MAX_LEVELS) == ML_ERR_INPUT, "out-of-range index not refused");
+    b.i[7] = 0;
+    b.p[4] = NAN;
+    CHECK(ML_BuildLevels(&bad, NULL, out, ML_MAX_LEVELS) == ML_ERR_INPUT, "NaN position not refused");
+    bad.indexCount = 4;
+    CHECK(ML_BuildLevels(&bad, NULL, out, ML_MAX_LEVELS) == ML_ERR_INPUT, "count not a multiple of 3");
+    FreeBuild(&b);
+
+    CHECK(fabsf(ML_SwitchDistance(0.1f, 1, 1080, 60) - 93.53f) < 0.1f, "switch distance");
+
+    printf(failures ? "lod: %d FAILED\n" : "lod: all passed\n", failures);
+    return failures ? 1 : 0;
+}

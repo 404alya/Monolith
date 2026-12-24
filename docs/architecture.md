@@ -61,7 +61,7 @@ monolith/
 ├── maps/                        # map packages (docs/map-format.md), copied next to the executable by the build (nob.c)
 │   ├── monolith/                # the monolith map (kept outside the repository): monolith.map, MAP.md, shaders/, ...
 │   └── pine_forest/             # pine_forest.map, MAP.md, ASSETS.md, models/ (+ sidecars), textures/
-├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c,
+├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c, monolith_lod.h/.c,
 │                                #   export/ (viewer.c, page.html, nob.c + build.sh templates for --export)
 ├── resources/fonts/             # the editor's fonts (Outfit; Pixelify Sans for titles; SIL OFL 1.1): .ttf sources, licences, ASSETS.md + sidecars
 ├── tools/                       # fetch_asset.py, normalize_model.py, record_asset.py (models and licences);

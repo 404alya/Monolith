@@ -33,6 +33,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 
 | Page | Documents |
 |---|---|
+| [monolith_lod.md](monolith_lod.md) | `runtime/monolith_lod.c` and `.h`: automatic mesh levels of detail (quadric edge collapse onto existing vertices), its API and limits |
 | [monolith_scene.md](monolith_scene.md) | `runtime/monolith_scene.c` and `.h`: overview, minimal use, and the complete `.map` format reference (authoritative) |
 | [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export (Linux, Windows, web) |
 | [nob.md](nob.md) | `nob.c` (repo root): monolith's build program: every `./build.sh` mode, its environment, timing and output |

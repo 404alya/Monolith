@@ -644,6 +644,8 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "| `monolith_scene.h`, `monolith_scene.c` | The scene runtime: loads and draws the package, and answers "
         "collision and ray queries against it. C11, depends only on raylib (raymath, rlgl) and R3D. monolith draws "
         "its maps with the same code. |\n"
+        "| `monolith_lod.h`, `monolith_lod.c` | Automatic mesh levels of detail for the runtime. C11, libc and "
+        "libm only. |\n"
         "| `viewer.c` | A plain example program: opens a window, loads the package, flies the camera and switches "
         "between the map's viewpoints. |\n"
         "| `page.html` | The web page around the viewer (`./build.sh --web`). |\n"
@@ -726,10 +728,10 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "version the libraries were built with (`prebuilt/web/lib/emscripten-version.txt`):\n\n"
         "```sh\n"
         "F=\"-O2 -fwasm-exceptions\"                # the libraries are built so: needed in every compile and the link\n"
-        "for c in main monolith_scene; do\n"
+        "for c in main monolith_scene monolith_lod; do\n"
         "  emcc -std=gnu11 $F -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src -c $c.c -o $c.o\n"
         "done\n"
-        "em++ $F main.o monolith_scene.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
+        "em++ $F main.o monolith_scene.o monolith_lod.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
         "  -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB \\\n"
         "  -sSTACK_SIZE=1MB --preload-file %s --exclude-file '*.map' --exclude-file '*.md'\n"
         "```\n\n"
@@ -775,7 +777,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
 
     fprintf(f,
         "## Use the map in your own program\n\n"
-        "Add `monolith_scene.c` to your sources, this folder to the include path and ship the `%s/` folder with the "
+        "Add `monolith_scene.c` and `monolith_lod.c` to your sources, this folder to the include path and ship the `%s/` folder with the "
         "program (`MS_Load` on the folder opens its `.mapb`; the `.map` can stay behind). The scene only renders and "
         "answers queries: the window, the main loop, the camera, the player and the physics stay yours.\n\n"
         "```c\n"
@@ -839,7 +841,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "set(ASSIMP_BUILD_ZLIB ON CACHE BOOL \"\")\n"
         "set(R3D_BUILD_EXAMPLES OFF CACHE BOOL \"\")\n"
         "add_subdirectory(external/monolith/r3d)\n"
-        "add_executable(game main.c external/monolith/monolith_scene.c)\n"
+        "add_executable(game main.c external/monolith/monolith_scene.c external/monolith/monolith_lod.c)\n"
         "target_include_directories(game PRIVATE external/monolith)\n"
         "target_compile_definitions(game PRIVATE MS_PATCHED_R3D)  # this R3D is the patched one\n"
         "target_link_libraries(game PRIVATE r3d raylib)\n"
@@ -847,7 +849,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "or, from this folder, against the prebuilt static libraries (`prebuilt/linux/lib`; after a build from "
         "source: `build/r3d-linux/lib`):\n\n"
         "```sh\n"
-        "cc -std=c11 -O2 -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src main.c monolith_scene.c -o game \\\n"
+        "cc -std=c11 -O2 -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src main.c monolith_scene.c monolith_lod.c -o game \\\n"
         "   -Lprebuilt/linux/lib -lr3d -lraylib -lassimp -lzlibstatic -lstdc++ -lGL -lm -lpthread -ldl\n"
         "# Windows (MinGW-w64, prebuilt/win/lib): ... -lr3d -lraylib -lassimp -lzlibstatic -lstdc++ "
         "-lopengl32 -lgdi32 -lwinmm -lshell32 -static\n"
@@ -917,7 +919,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "- uthash: BSD licence, `LICENSES/uthash.txt`; tinycthread (zlib licence) and the glad loader carry theirs in "
         "their sources under `r3d/external/`\n"
         "- nob.h: MIT licence or public domain (Unlicense), `LICENSES/nob.txt` (the licence text at the end of `nob.h`)\n"
-        "- The scene runtime (`monolith_scene.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
+        "- The scene runtime (`monolith_scene.h/.c`, `monolith_lod.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
         "The map's own files, from `%s/ASSETS.md` (the package's record of every external file; keep it with the "
         "package and credit CC-BY assets as listed):\n\n", name);
     WriteAssets(f, assetsPath);
@@ -1415,8 +1417,8 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
     // --- The runtime without its editor parts
     if (parts & EXPORT_PART_RUNTIME) {
         P->part = PART_RUNTIME;
-        static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c" };
-        for (int i = 0; i < 2 && !failed; i++) {
+        static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c", "monolith_lod.h", "monolith_lod.c" };
+        for (int i = 0; i < 4 && !failed; i++) {
             char *textPath = MonoStrf("%sruntime/%s", rt, RT[i]);
             char *text = textPath ? LoadFileText(textPath) : NULL;
             free(textPath);

@@ -3,6 +3,7 @@
 // same post-processing), so it needs no window and no GPU. The numbers match what the scene
 // runtime gets from R3D_LoadModel: node transforms baked into the vertices, no unit scale.
 #include "inspect.h"
+#include "monolith_lod.h"
 #include <assimp/cimport.h>
 #include <assimp/material.h>
 #include <assimp/metadata.h>
@@ -17,6 +18,9 @@
 
 #define TRI_BUDGET      50000   // project default per model (.claude/skills/assets-and-licences)
 #define TEX_BUDGET      2048    // px
+#define LOD_PIXELS      1.0f    // the view the printed switch distances are for
+#define LOD_HEIGHT      1080.0f
+#define LOD_FOVY        60.0f
 
 // The post-processing R3D's importer always applies (submodules/r3d/src/r3d_importer.c), so
 // triangle counts match
@@ -30,13 +34,15 @@ typedef struct {
     int lineOrPointMeshes;
 } Totals;
 
-static void Walk(const struct aiScene *sc, const struct aiNode *node, struct aiMatrix4x4 parent, Totals *t, int *meshUse)
+static void Walk(const struct aiScene *sc, const struct aiNode *node, struct aiMatrix4x4 parent, Totals *t, int *meshUse,
+                 struct aiMatrix4x4 *meshAt)
 {
     struct aiMatrix4x4 global = parent;
     aiMultiplyMatrix4(&global, &node->mTransformation);     // global = parent * local
     for (unsigned i = 0; i < node->mNumMeshes; i++) {
         unsigned mi = node->mMeshes[i];
         const struct aiMesh *m = sc->mMeshes[mi];
+        if (meshAt) meshAt[mi] = global;
         // R3D loads each mesh once, with the transform of the last node that uses it
         if (meshUse[mi]++) continue;
         if (!(m->mPrimitiveTypes & aiPrimitiveType_TRIANGLE)) t->lineOrPointMeshes++;
@@ -49,7 +55,41 @@ static void Walk(const struct aiScene *sc, const struct aiNode *node, struct aiM
             t->mx.x = fmaxf(t->mx.x, p.x); t->mx.y = fmaxf(t->mx.y, p.y); t->mx.z = fmaxf(t->mx.z, p.z);
         }
     }
-    for (unsigned c = 0; c < node->mNumChildren; c++) Walk(sc, node->mChildren[c], global, t, meshUse);
+    for (unsigned c = 0; c < node->mNumChildren; c++) Walk(sc, node->mChildren[c], global, t, meshUse, meshAt);
+}
+
+// The automatic levels of detail of one mesh, with its node's transform applied (runtime/monolith_lod.h)
+static void PrintMeshLods(const struct aiMesh *m, unsigned index, struct aiMatrix4x4 at)
+{
+    struct aiVector3D *pos = malloc(((size_t)m->mNumVertices + 1)*sizeof *pos);
+    uint32_t *indices = malloc(((size_t)m->mNumFaces + 1)*3*sizeof *indices);
+    int count = 0;
+    if (pos && indices) {
+        for (unsigned v = 0; v < m->mNumVertices; v++) {
+            pos[v] = m->mVertices[v];
+            aiTransformVecByMatrix4(&pos[v], &at);
+        }
+        for (unsigned f = 0; f < m->mNumFaces; f++)
+            if (m->mFaces[f].mNumIndices == 3)
+                for (int k = 0; k < 3; k++) indices[count++] = m->mFaces[f].mIndices[k];
+    }
+    ML_Mesh mesh = {
+        .positions = pos ? &pos->x : NULL, .positionStride = sizeof *pos,
+        .normals = m->mNormals ? &m->mNormals->x : NULL, .normalStride = sizeof *m->mNormals,
+        .uvs = m->mTextureCoords[0] ? &m->mTextureCoords[0]->x : NULL, .uvStride = sizeof(struct aiVector3D),
+        .vertexCount = (int)m->mNumVertices, .indices = indices, .indexCount = count,
+    };
+    ML_Level levels[ML_MAX_LEVELS];
+    int n = pos && indices ? ML_BuildLevels(&mesh, NULL, levels, ML_MAX_LEVELS) : ML_ERR_MEMORY;
+    printf("  mesh %u \"%s\": %d triangles", index, m->mName.data, count/3);
+    if (n < 0) printf(": %s\n", n == ML_ERR_MEMORY ? "out of memory" : "broken geometry, no levels");
+    else printf("%s\n", n ? "" : ", no levels");
+    for (int i = 0; i < n; i++)
+        printf("    level %d: %d triangles, error %.4f m, from %.1f m\n", i + 1, levels[i].indexCount/3, levels[i].error,
+               ML_SwitchDistance(levels[i].error, LOD_PIXELS, LOD_HEIGHT, LOD_FOVY));
+    if (n > 0) ML_FreeLevels(levels, n);
+    free(pos);
+    free(indices);
 }
 
 // glTF JSON (a .gltf file, or the JSON chunk of a .glb), malloc'd; NULL if not glTF
@@ -288,7 +328,8 @@ int InspectModel(const char *path)
     Totals t = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY }, 0, 0, 0 };
     struct aiMatrix4x4 id;
     aiIdentityMatrix4(&id);
-    Walk(sc, sc->mRootNode, id, &t, meshUse);
+    struct aiMatrix4x4 *meshAt = calloc(sc->mNumMeshes + 1, sizeof *meshAt);
+    Walk(sc, sc->mRootNode, id, &t, meshUse, meshAt);
     int unused = 0;
     for (unsigned i = 0; i < sc->mNumMeshes; i++) unused += meshUse[i] == 0;
     printf("meshes: %u (%d not referenced by any node: not drawn)\n", sc->mNumMeshes, unused);
@@ -389,6 +430,12 @@ int InspectModel(const char *path)
     printf("textures: %d map slot%s use a texture; embedded images in the file: %u\n", textures, textures == 1 ? "" : "s", sc->mNumTextures);
     printf("animations: %u%s\n", sc->mNumAnimations, sc->mNumAnimations ? " (ignored: monolith draws the static pose)" : "");
 
+    printf("levels of detail (automatic; distances for %g px of error, %g px high, fovy %g):\n",
+           LOD_PIXELS, LOD_HEIGHT, LOD_FOVY);
+    for (unsigned i = 0; i < sc->mNumMeshes; i++)
+        if (meshUse[i] && meshAt && (sc->mMeshes[i]->mPrimitiveTypes & aiPrimitiveType_TRIANGLE))
+            PrintMeshLods(sc->mMeshes[i], i, meshAt[i]);
+
     // Warnings
     printf("warnings:\n");
     if (!unlit && strstr(used, "KHR_materials_unlit"))
@@ -417,6 +464,7 @@ int InspectModel(const char *path)
     printf("  origin bottom stands it on y; a 1.8 m person is %.2f model units tall at scale 1\n", 1.8f);
 
     free(meshUse);
+    free(meshAt);
     free(json);
     aiReleaseImport(sc);
     return 0;
