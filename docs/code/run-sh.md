@@ -98,11 +98,11 @@ A scratch folder that is `/`, `$HOME`, or contains `$HOME` or the repo is not us
 
 The code is in the regions "Splitting", "Checking a segment" and "Certain variables and the state of the line".
 
-1. **Segments and words.** The line is cut into segments at `;` `&` `|` `&&` `||`, newlines, `(` `)` `$(` and backticks, but not inside `'…'` or `"…"`. Each segment's words are split at blanks, with the quotes removed; a backslash keeps the next character; `# …` comments are dropped. `>` and `>>` (also `>file`, `2>`, `&>`) take the next word as a file the segment writes; `<`, `<<<` and `2>&1` are dropped; a here-document's body is skipped unread. In arithmetic (`$(( … ))`, `(( … ))`) `<<`, `<` and `>` are operators, not here-documents or files; a `$( … )` in there is still checked. Next to each word run-sh keeps how its characters were quoted, for the variables below.
+1. **Segments and words.** The line is cut into segments at `;` `&` `|` `&&` `||`, newlines, `(` `)` `$(` and backticks, but not inside `'…'` or `"…"`. Each segment's words are split at blanks, with the quotes removed; a backslash keeps the next character; `# …` comments are dropped. `>` and `>>` (also `>file`, `2>`, `&>`) take the next word as a file the segment writes; `<`, `<<<` and `2>&1` are dropped; a here-document's body is skipped unread. In arithmetic (`$(( … ))`, `(( … ))`) `<<`, `<` and `>` are operators, not here-documents or files; a `$( … )` in there is still checked. The same holds in a subscript (`a[1<<2]=1`, `$[1<<2]`) and in `${…}`, which belongs to its word with the quotes and blanks in it. In `$'…'` a backslash escapes (`$'\''`); a `#` right after a substitution (`$(true)#b`) or in `[[ … =~ (#|x) ]]` starts no comment; a line that ends in `\` in an unquoted here-document takes the next one with it, so that one isn't the delimiter; `${ command; }` is read like `$( )`. Next to each word run-sh keeps how its characters were quoted, for the variables below.
 2. **The command word** is the first word after:
-   - a keyword in front (`if` `then` `do` `else` `elif` `while` `until` `!` `{`),
-   - any `NAME=value` words,
-   - and any number of wrappers in a row, each with its options: `sudo` and `env` (and their `NAME=value` words), `doas`, `nice`, `nohup`, `timeout` (and its duration), `time`, `command`, `builtin`, `exec`, `xargs`, `ionice`, `setsid`, `stdbuf`, `taskset` (and its mask or list), `chrt` (and its priority), `strace`, `ltrace`, `valgrind`; `perf stat`, `perf record` and its other subcommands that run a program; `gdb --args`.
+   - keywords in front (`if` `then` `do` `else` `elif` `while` `until` `!` `{` `time` `coproc`, `function f {`),
+   - any `NAME=value`, `NAME+=value` or `NAME[…]=value` words,
+   - and any number of wrappers in a row, each with its options: `sudo` and `env` (and their `NAME=value` words), `doas`, `nice`, `nohup`, `timeout` (and its duration), `time`, `command`, `builtin`, `exec`, `xargs`, `ionice`, `setsid`, `stdbuf`, `taskset` (and its mask or list), `chrt` (and its priority), `strace`, `ltrace`, `valgrind`, `busybox`, `toybox`, `flock` (and its lock file), `unshare`, `systemd-run`, `prlimit`, `watch`, `chronic`, `parallel`; `perf stat`, `perf record` and its other subcommands that run a program; `gdb --args`.
 
    Names are compared by their basename. `perf` has many options, some with values: run-sh knows the common ones. At one it doesn't know, the program is the word after `--`, else the first later word named `monolith` or like a deletion command.
 3. **`cd <dir>`** sets the working directory of the segments after it (`cd` alone: `$HOME`; `cd -` or a directory with `$` etc.: unknown). The end of a `( … )` or `$( … )` restores the directory it started in. A variable whose value is certain counts as a literal directory.
@@ -115,11 +115,26 @@ The code is in the regions "Splitting", "Checking a segment" and "Certain variab
 - **A literal path:** letters, digits and `/ . _ - + , @ % = :`, no blanks, wildcards or quotes in the value, no `-` in front. `~`, `$HOME` or an earlier certain variable may stand in front of it.
 - **Nothing else could set it.** The name may stand nowhere else in the line except as `$S` / `${S…}` (that covers `read S`, `for S in`, `unset S`, `export S=`, `((S=1))`, `printf -v S`; quoted text and unquoted here-documents count too, so a line that only talks about `S` is refused as well). With `eval`, `source`, `.`, a name that comes from an expansion (`declare "$n=x"`, `export $(cat f)`), or a change of `HOME` or `IFS`, no variable of the line is certain. Variables bash sets itself (`PWD`, `REPLY`, `RANDOM`, …) never are.
 - **Used as `$S` or `${S}`**, not in single quotes and not in another form (`${S%x}`).
-- **No text that bash may cut differently than run-sh does:** `$'…\'…'`, quotes or `<<` inside `${…}`, `${ command; }`, a here-document whose delimiter run-sh doesn't find or that follows a line ending in `\`. Then no variable of the line is certain.
+- **No text that run-sh may cut differently than bash:** a `$( )` or backtick inside `${…}`, `${ command; }`, a here-document without its delimiter. Then no variable of the line is certain, and no relative deletion passes.
 
-**A relative path behind it** (`cd $S; rm -f x`, `cd ~/tmp-work/x; rm -f shots/*.png`) also needs a `cd` that has surely run and still holds, else the `rm` could run in the repo. Refused: a `cd` in a condition, a loop, a function, a pipeline or the background, after `||`, or after `&&` once that list has ended (`make && cd $S; rm x`); an `rm` after the `||` of the `cd`'s own list (`cd $S && make || rm x`); a line with `pushd`, `popd`, `trap`, `CDPATH`, a `cd` with two operands or under another name; an `rm` in a loop or a function with a `cd` later in the line; `env -C`. What is left is a `cd` that fails as a statement of its own: write `cd $S && rm …`. A path that starts with the variable (`rm $S/x`) needs none of this.
+### A relative path after a `cd`
 
-**`find` through a variable** takes no `-L`, `-follow` or `-files0-from`, and its `-exec rm` only `{}`. `rmdir -p` takes neither a variable nor a wildcard (it removes the folders above too), and `shred` follows the link a variable names.
+A deletion with a relative path (`cd ~/tmp-work/x; rm -f y`, `cd $S; rm -f shots/*.png`, `find . -delete`) needs a `cd` that has surely run and still holds, else the `rm` could run in the repo. Refused:
+
+- after a `cd` in a condition, a loop, a function, a pipeline or the background, after `||`, or after `&&` once that list has ended (`make && cd ~/tmp-work/x; rm -r build`: write `cd ~/tmp-work/x && rm -r build`, or the whole path);
+- after the `||` of the `cd`'s own list (`cd ~/tmp-work/x && make || rm -r build`);
+- in a line with `pushd`, `popd`, `trap`, `CDPATH`, a `cd` with two operands, with a quoted `~`, to `~-`, or under another name (`C=cd`, `cd() {`);
+- in a loop or a function with a `cd` later in the line (a loop's own `(cd y && make)` is fine), and behind `env -C` or `sudo -D`.
+
+What is left is a `cd` that fails as a statement of its own: write `cd … && rm …`. In a line that names `HOME` bare (it may set it) `~/…` isn't certain. An absolute path needs none of this.
+
+### A substitution among the operands
+
+`rm`, `rmdir`, `unlink`, `shred` and `git worktree remove` with an unquoted `$( )`, `$(( ))`, `<( )` or backtick are refused: what it gives can't be seen, nor the words after it. So is `find … $( ) …` with a deletion before or after it.
+
+### `find`, `rmdir -p` and `shred`
+
+`find` with a deletion takes no `-L`, `-follow` or `-files0-from`, and its `-exec rm` (also behind a wrapper) only `{}`, something under it (`{}/sub`), or a path that may be deleted by itself. `rmdir -p` is refused: it removes the folders above too. `shred` writes through a link, so it is checked where the link points. `fd -x rm` is refused.
 
 ### Wildcards
 
@@ -181,14 +196,15 @@ These pass unchecked:
 - a file named through a wildcard: `cat tools/run-s?.c` or `ls .slo*` isn't recognised as the guard's source or `.slop/`;
 - commands inside nested `bash -c '…'` / `eval` strings, interpreters (`python3 -c`, `awk`), scripts and compiled programs; a command word that only exists after expansion (`$X`, `$(…)`);
 - wrappers other than the listed ones;
-- text it cuts differently than bash, so that commands behind it are not seen at all: after `$'\''` (it doesn't know the escape), after a `<<` that is no here-document (`a[1<<2]=1`, `${x:1<<2}`, `$[1<<2]`, `let x=1<<2`), nested quotes in `"${x#'"'}"`, a `#` right after `)` or a backtick (`$(true)#b`), and `${ command; }`;
-- what `find -exec rm` deletes besides `{}` (`find ~/tmp-work/x -exec rm -rf src \;`), and the links `find -L` follows, when its root is written literally;
-- a folder change it doesn't follow: a function that does `cd`, a `cd` later in a loop, `env -C`, `~-`, `CDPATH`, `HOME=…` before `cd ~/x` (deletions through a variable or a wildcard are refused then, literal relative ones are not);
+- commands disguised by quoting (`$'rm' x`, `{rm,x}`) or options from an expansion (`find x ${o}`);
+- what follows an unbalanced quote inside backticks or inside a `$( )` in double quotes (``echo `echo '`; rm x``, a here-document with one `"` in it in `"$(cat <<E …)"`), and a here-document that ends in an unusual way (its delimiter written with escapes or put together from joined lines, or `)` right after it);
+- a `$( )` in the body of an unquoted here-document;
+- a `cd` in a function or an alias that the line doesn't define, or in a file it sources;
 - a write through a variable other than `$HOME` in front (`echo x > $D/f`), `rsync --delete $D/`, `ln -s x` with one operand, and the target of a command that goes on after a `$( )`;
 - here-documents and here-strings (`bash <<EOF`: the body is skipped), and text inside quotes (`"$(rm x)"`);
 - destroying the content of a file in the repo: `> file`, `truncate`, `cp /dev/null file`, `sed -i`;
 - two-step deletions: `mv <repo file> ~/tmp-work/x` then `rm ~/tmp-work/x`, or a link made and deleted through;
-- a `cd` that fails, or runs in a pipeline, after `||` or in the background (it still counts, except for [work in a scratch repository](#work-in-a-scratch-repository));
+- a `cd` that fails; for the write targets also one that may not have run (in a pipeline, after `||`, in the background: it still counts);
 - windows of other programs (image viewers), a browser started by a script or program, or monolith copied and run under another name.
 
 ## The hook
