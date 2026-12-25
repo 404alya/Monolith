@@ -1282,6 +1282,17 @@ static const UnitTest UNIT_TESTS[] = {
         .args = (const char *[]){"{root}/tests/rotated", NULL},
     },
     {
+        // --walk-to (tests/unit/walkroute_test.c): the walk and the search on small maps the test writes into
+        // {out}. Extra arguments (<package> <from x y z> <to x y z> [straight] [jump]) walk there instead
+        .name = "walkroute",
+        .sources = (const char *[]){"tests/unit/walkroute_test.c", "src/walkroute.c", "src/walksearch.c", "src/player.c", "src/msg.c",
+                                    "runtime/monolith_scene.c", "runtime/monolith_lod.c", NULL},
+        .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
+        .includes = (const char *[]){"runtime", "src", NULL},
+        .r3d = true,
+        .args = (const char *[]){"{out}", NULL},
+    },
+    {
         // the paint unwrap (tests/unit/paintunwrap_test.c: src/paintunwrap.c + the vendored xatlas, built with
         // the sanitizers by PreparePaintunwrap) on the synthetic meshes and every model of maps/*/models/;
         // extra arguments (other model files) go to the test. The GPU driver's own allocations at context

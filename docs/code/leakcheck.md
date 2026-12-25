@@ -63,6 +63,7 @@ Every run uses a hidden window (`--shot`, `--dump-*`, ...) or none: nothing appe
 - The transform modal (`--edit-modal`: open with the HUD, committed, cancelled; `--input-script`: mouse and keys through the input shim, a no-op turn), the rotate gizmo, the R step and reset.
 - Turned boxes: shots with the caches, a reload, live edits.
 - Shapes (`tests/shapes`): a shot with paint on every kind, a compiled copy and its shot, `--tri-report`, and `--edit-script` on shape lines (a preview move and turn, move, turn, scale, `shape-add`, undo / redo, remove).
+- `--walk-to`: a way found, a stuck walk and a wrong point without a window; with `--shot` on a map whose models collide.
 - The model picker (`--model-picker`): thumbnails of the scene's files and of one loaded for the render, a filter, freed and rendered again across a reload and a renderer restart, ENTER and ESC.
 
 **Requests and the AI classifier**

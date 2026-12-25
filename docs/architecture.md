@@ -112,6 +112,7 @@ monolith/
 │   ├── bench.c, windowemu.c     # --bench report; --bench-window stand-in
 │   ├── shotcheck.c              # hidden runs: GPU slots, what fails a --shot
 │   ├── shotwalk.c               # --shot-walk: the mesh levels against every box drawn, step by step
+│   ├── walkroute.c, walksearch.c, walkshots.c   # --walk-to: the player's walk along points, the search for a way, pictures of it
 │   ├── settings.c, settingspanel.c   # graphics settings + file; F2 panel
 │   ├── ui.c, font_*.h           # editor UI: embedded fonts, type scale, colour tokens, text / panel / key-hint helpers (look: ui-design.md)
 │   ├── png.c                    # PNG writer for --shot and request images (zlib level 1, ~4x faster than ExportImage)

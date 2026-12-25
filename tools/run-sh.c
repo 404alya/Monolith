@@ -164,7 +164,7 @@ static char *Adopt(char *heap)
 // built by HintTrash / HintUnseen / HintTmp / HintStay (region "Paths").
 #define HINT_GAME "run monolith only with --shot <file>, --dump-boxes, --dump-scene, --dump-scene-diff, " \
                   "--dump-entities, --tri-report, --apply-edits, --inspect-model, --new-map, --export, --compile, " \
-                  "--classify, --bake-surface, --flatten-variation, --dump-collision or --bench --headless (AGENTS.md)"
+                  "--classify, --bake-surface, --flatten-variation, --dump-collision, --walk-to or --bench --headless (AGENTS.md)"
 #define HINT_SLOP "`.slop/` holds the developer's slop.nvim markers, not project content (AGENTS.md): don't read, " \
                   "search or change it; leave it out of searches (`grep --exclude-dir=.slop`, `rg -g '!.slop'`)"
 
@@ -805,7 +805,7 @@ static void CheckGame(const char *word, const char **a, size_t n, bool vsync)
     static const char *const windowless[] = {"--shot", "--dump-boxes", "--dump-scene", "--dump-scene-diff",
                                              "--dump-entities", "--tri-report", "--apply-edits", "--inspect-model",
                                              "--new-map", "--export", "--compile", "--classify", "--bake-surface",
-                                             "--flatten-variation", "--dump-collision", NULL};
+                                             "--flatten-variation", "--dump-collision", "--walk-to", NULL};
     for (const char *const *f = windowless; *f; f++) {
         if (Has(a, n, *f)) return;
     }
