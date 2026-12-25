@@ -610,6 +610,11 @@ int main(int argc, char **argv)
     RUN("dump-scene", 0, M, "--dump-scene", T("scene.txt"));
     RUN("dump-scene-models", 0, M, "--dump-scene", T("scene-models.txt"), "--map", "tests/models");
     RUN("dump-scene-diff", 0, M, "--dump-scene-diff", T("scene-diff.txt"), "--map", "tests/models");
+    // --walk-to: a way found, none found, a wrong point (no window); a model that collides, and pictures (hidden)
+    RUN("walk-to", 0, M, "--map", "tests/rotated", "--walk-from", "2", "0", "-5", "--walk-to", "17", "5", "-5");
+    RUN("walk-to-stuck", 1, M, "--map", "tests/rotated", "--walk-from", "2", "0", "-5", "--walk-to", "17", "5", "-5", "--walk-via", "17", "0", "-9");
+    RUN("walk-to-inside", 1, M, "--map", "tests/rotated", "--walk-to", "0", "1", "-15");
+    RUN("walk-to-shot", 0, M, "--map", "tests/models", "--walk-to", "0", "0", "3", "--shot", T("walk.png"), "--walk-every", "2");
     RUN("shot-view2", 0, M, "--shot", T("v2.png"), "--view", "2");
     RUN("shot-view5-camera", 0, M, "--shot", T("v5.png"), "--view", "5", "--shadow-camera", "--fog-cache", "1", "2");
     RUN("shot-models", 0, M, "--shot", T("models.png"), "--view", "1", "--map", "tests/models");

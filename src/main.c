@@ -41,6 +41,8 @@
 #include "vision.h"
 #include "shotcheck.h"
 #include "shotwalk.h"
+#include "walkroute.h"
+#include "walkshots.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -723,6 +725,8 @@ static struct {
     RtpScript rtpScript;        // --runtime-paint-script (parsed before the window opens)
     ExportTarget *exports;      // --export <dir> [--export-only <parts>] [--export-overwrite], in order
     int exportCount, exportCap;
+    WalkArgs walk;              // --walk-to (its via points) and what came of it (walkroute.h)
+    WalkResult walkResult;
 } mainHeap;
 
 static void FreeMainHeap(void)
@@ -744,6 +748,8 @@ static void FreeMainHeap(void)
     free(mainHeap.benchShadowUpdates);
     free(mainHeap.poses);
     RtpFree(&mainHeap.rtpScript);
+    free(mainHeap.walk.via);
+    WalkResultFree(&mainHeap.walkResult);
     memset(&mainHeap, 0, sizeof(mainHeap));
 }
 
@@ -902,6 +908,25 @@ int main(int argc, char **argv)
 // #region Main
 // ======================================================================================
 
+// --walk-to: whether the walk needs the GPU load (a model that collides: its size is known only from its file)
+static bool WalkNeedsModels(const MS_Scene *s)
+{
+    for (int i = 0; i < s->modelCount; i++) if (s->models[i].collide != MS_COLLIDE_NONE) return true;
+    return false;
+}
+
+// Walks --walk-to in `s` and prints the result. The exit code: 0: arrived, else 1; *tried false: a point is wrong
+static int WalkTo(MS_Scene *s, bool *tried)
+{
+    MS_Scene *before = scene;
+    scene = s;
+    unsigned char status = WalkRun(&mainHeap.walk, &mainHeap.walkResult);
+    if (status == 2) fprintf(stderr, "monolith: %s\n", MS_LastError());
+    scene = before;
+    *tried = status != 2;
+    return status == 0 ? 0 : 1;
+}
+
 static int Run(int argc, char **argv)
 {
     InitDataPaths();
@@ -1049,6 +1074,10 @@ static int Run(int argc, char **argv)
 #define NEED(n) do { if (!ArgValues(argc, argv, i, (n))) return 1; } while (0)
 #define NUM(k, lo, hi, dst) do { double v_; if (!ArgNumber(argv[i], argv[i + (k)], (lo), (hi), &v_)) return 1; (dst) = v_; } while (0)
 #define INT(k, dst) do { long v_; if (!ArgInt(argv[i], argv[i + (k)], &v_)) return 1; (dst) = (int)v_; } while (0)
+    WalkArgs *walk = &mainHeap.walk;    // --walk-to and its options
+    *walk = (WalkArgs){ .grid = 0.25f, .every = 5.0f };
+    bool walkOption = false;            // one of them was given
+    int walkStatus = 0;                 // the walk's exit code
     const char *inspectPath = NULL;     // --inspect-model (runs after every flag is checked)
     BakeArgs bake = { .size = 2048, .texels = 24.0f, .face = BAKE_FACE_TOP, .levels = 1 };   // --bake-surface (bake.c)
     for (int i = 1; i < argc; i++) {
@@ -1237,6 +1266,27 @@ static int Run(int argc, char **argv)
         else if (strcmp(a, "--tri-report") == 0) { NEED(1); triReportPath = argv[++i]; }
         else if (strcmp(a, "--dump-entities") == 0) { NEED(1); dumpEntitiesPath = argv[++i]; }
         else if (strcmp(a, "--dump-collision") == 0) { NEED(1); dumpCollisionPath = argv[++i]; }
+        // --walk-to (walkroute.c)
+        else if (strcmp(a, "--walk-to") == 0 || strcmp(a, "--walk-from") == 0 || strcmp(a, "--walk-via") == 0) {
+            NEED(3);
+            Vector3 v;
+            NUM(1, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, v.x);
+            NUM(2, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, v.y);
+            NUM(3, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, v.z);
+            i += 3;
+            walkOption = true;
+            if (a[7] == 't') { walk->to = v; walk->on = true; }
+            else if (a[7] == 'f') { walk->from = v; walk->fromSet = true; }
+            else {
+                Vector3 *via = MS_PUSH(walk->via, walk->viaCount, walk->viaCap);
+                if (!via) { fprintf(stderr, "monolith: out of memory\n"); return 1; }
+                *via = v;
+            }
+        }
+        else if (strcmp(a, "--walk-straight") == 0) walk->straight = walkOption = true;
+        else if (strcmp(a, "--walk-jump") == 0) walk->jump = walkOption = true;
+        else if (strcmp(a, "--walk-grid") == 0) { NEED(1); NUM(1, 0.05, 0.5, walk->grid); i++; walkOption = true; }
+        else if (strcmp(a, "--walk-every") == 0) { NEED(1); NUM(1, 0.5, 1000.0, walk->every); i++; walkOption = true; }
         else if (strcmp(a, "--variation") == 0) { NEED(1); variationArg = argv[++i]; }
         else if (strcmp(a, "--flatten-variation") == 0) { NEED(1); flattenArg = argv[++i]; }
         else if (strcmp(a, "--out") == 0) { NEED(1); flattenOut = argv[++i]; }
@@ -1579,7 +1629,17 @@ static int Run(int argc, char **argv)
     // (--edit-script is no mode of its own: it runs before --shot or a --dump-* flag, see below)
     bool windowless = shotPath || (bench && headless) || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
                       mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath ||
-                      dumpCollisionPath || flattenArg;
+                      dumpCollisionPath || flattenArg || walk->on;
+    if (walkOption && !walk->on) {
+        fprintf(stderr, "monolith: --walk-from, --walk-via, --walk-straight, --walk-jump, --walk-grid and --walk-every go with --walk-to <x y z>\n");
+        return 1;
+    }
+    // (the walk is done on the map as it loads: before a script's edits it would answer for the wrong scene)
+    if (walk->on && (bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount || compilePath ||
+                     classifyText || bake.material || triReportPath || dumpCollisionPath || flattenArg || editScriptPath || inputScriptPath)) {
+        fprintf(stderr, "monolith: --walk-to goes alone or with --shot (not with --bench, a --dump-* flag, an edit or input script or another mode)\n");
+        return 1;
+    }
     // --flatten-variation writes a text (flatten.c): it needs the map and the file to write, and loads nothing else
     if ((flattenArg != NULL) != (flattenOut != NULL) || (flattenArg && !mapPath)) {
         fprintf(stderr, "monolith: --flatten-variation <n|name> goes with --map <package or .map file> and --out <file.map>\n");
@@ -1664,8 +1724,8 @@ static int Run(int argc, char **argv)
     if (!windowless && AgentShell()) {
         fprintf(stderr, "monolith: refusing to open the editor window from an AI agent's shell (CLAUDECODE / AI_AGENT is set).\n"
                         "  Use --shot, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --dump-collision, --apply-edits,\n"
-                        "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface or --bench --headless; a\n"
-                        "  person who wants the window from this shell sets\n"
+                        "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface, --walk-to or --bench --headless;\n"
+                        "  a person who wants the window from this shell sets\n"
                         "  MONOLITH_ALLOW_WINDOW=1.\n");
         return 1;
     }
@@ -1678,7 +1738,7 @@ static int Run(int argc, char **argv)
     // --quality, then the single flags: they apply to this run and are never saved.
     // Last --settings-set: a change "as if made in the panel" (applies, and is saved).
     bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
-                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath;
+                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on;
     const char *settingsFile = noSettings ? NULL : settingsPath ? settingsPath : automated ? NULL : GfxDefaultPath();
     GfxSettings gfx = GfxDefaults();
     if (settingsFile) {
@@ -1892,6 +1952,15 @@ static int Run(int argc, char **argv)
             MS_Unload(peek);
             return ok ? 0 : 1;
         }
+        // --walk-to: before the window, and without one when no model collides and no --shot follows
+        if (walk->on && !WalkNeedsModels(peek)) {
+            bool tried;
+            walkStatus = WalkTo(peek, &tried);
+            if (!shotPath || !tried) {
+                MS_Unload(peek);
+                return walkStatus;
+            }
+        }
         // The spawn's angles in double, so 180 degrees lands exactly on the float PI
         if (!posSet && !eyeSet) player.feet = peek->spawnFeet;
         if (!lookSet) {
@@ -1914,7 +1983,7 @@ static int Run(int argc, char **argv)
     // --edit-script with a dump: the edits go live on the GPU scene first (a hidden window)
     // --tri-report: the hidden faces are found by the GPU upload
     // --dump-collision: the model files' triangles (ray hits) and bounds need the GPU load
-    bool hidden = shotPath || (bench && headless) || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath;
+    bool hidden = shotPath || (bench && headless) || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath || walk->on;
     windowFlags |= hidden ? FLAG_WINDOW_HIDDEN : FLAG_WINDOW_RESIZABLE;
     if (!hidden && gfx.vsync) windowFlags |= FLAG_VSYNC_HINT;     // (settings: Performance)
     SetConfigFlags(windowFlags);
@@ -1930,7 +1999,7 @@ static int Run(int argc, char **argv)
         return 1;
     }
     InitWindow(headlessBench ? 1920 : shotPath ? shotW : 1600, headlessBench ? 1006 : shotPath ? shotH : 900,
-               bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath)
+               bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath || walk->on)
                      ? "monolith-shot" : "monolith");
     SetTargetFPS(hidden || bench ? 0 : FpsTarget(gfx.fpsCap));
     // The hardware limits and the VRAM baseline: before R3D and the scene allocate anything
@@ -1985,6 +2054,17 @@ static int Run(int argc, char **argv)
             R3D_Close();
             CloseWindow();
             return 1;
+        }
+        // --walk-to where models collide
+        if (walk->on && WalkNeedsModels(scene)) {
+            bool tried;
+            walkStatus = WalkTo(scene, &tried);
+            if (!shotPath || !tried) {
+                MS_Unload(scene);
+                R3D_Close();
+                CloseWindow();
+                return walkStatus;
+            }
         }
         // (a mistyped name would hide nothing and the shot would prove nothing)
         const char *unknownName = InspectorUnknownName(&inspector, scene);
@@ -3244,6 +3324,17 @@ static int Run(int argc, char **argv)
                     fprintf(stderr, "monolith: %s: %s\n", shotViews ? "--shot-views" : "--shot-walk", MS_LastError());
                     exitStatus = 1;
                 }
+            }
+            // --walk-to: the walk was done at the load; its pictures, and its exit code
+            if (walk->on) {
+                WalkDrawCtx walkCtx = { .target = shotTarget, .aids = &vision };
+                Camera3D walkCam = spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player);
+                if (WalkShots(shotPath, &mainHeap.walkResult, walk->every, walkCam, shotTarget, WalkDraw, &walkCtx) != 0 ||
+                    (ShotCheckPoll(), ShotCheckResult(shotTarget.id)) != 0) {
+                    fprintf(stderr, "monolith: %s\n", MS_LastError());
+                    exitStatus = 1;
+                }
+                if (walkStatus != 0) exitStatus = walkStatus;
             }
             ShotSlotRelease();      // (what follows, a submit, may take long and draws nothing more)
             if (pickFlag) {

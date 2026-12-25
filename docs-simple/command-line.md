@@ -21,13 +21,14 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--uncompressed-textures` | textures stored as the files hold them, to compare: normally those of 128 pixels and more are compressed on load (a quarter of the video memory, a loss you can hardly see) |
 | | `--flatten-variation <n\|name> --out <file.map>` | write the `--map` text with that variation written into its lines (to check it) |
 | | `--dump-collision <file>` | collision and ray probes over the map, as text (compare two variations or builds) |
+| | `--walk-to x y z` | can a player walk there from the start (or from `--walk-from x y z`)? Finds a way and walks it, or says what is in the way; with `--shot` also pictures along the way |
 | Request, no window | `--shot <file> --submit-file <text file>` | send a request from a script or the chat session: the text from a file, the view from `--view` or `--pos`/`--look` ([how it works](how-it-works.md)) |
 | Edit, no window | `--apply-edits <script>` | run an edit script on the `--map` file (it rewrites the map) |
 | Export, compile | `--export <dir>` | write a self-contained folder ([export](export.md)); with `--export-only <parts>` and `--export-overwrite` |
 | | `--compile <out.mapb>` | compile the `--map` text into a compiled map |
 | Benchmark | `--bench --headless` | frame times per viewpoint (`--bench-frames <n>`, `--note "…"`); run one at a time on a quiet machine |
 
-Flags that never open a visible window are `--shot`, the `--dump-*` flags, `--tri-report`, `--apply-edits`, `--inspect-model`, `--new-map`, `--export`, `--compile`, `--classify`, `--bake-surface`, and `--bench` with `--headless`. Anything else opens the editor. In a shell started by Claude Code (or another agent) the editor refuses to open a window unless you set `MONOLITH_ALLOW_WINDOW=1`.
+Flags that never open a visible window are `--shot`, the `--dump-*` flags, `--tri-report`, `--apply-edits`, `--inspect-model`, `--new-map`, `--export`, `--compile`, `--classify`, `--bake-surface`, `--walk-to`, and `--bench` with `--headless`. Anything else opens the editor. In a shell started by Claude Code (or another agent) the editor refuses to open a window unless you set `MONOLITH_ALLOW_WINDOW=1`.
 
 The view-only build (Windows) refuses the flags that edit a map or reach the AI (`--apply-edits`, `--new-map`, `--submit`, and similar); each prints a message and exits 1.
 
