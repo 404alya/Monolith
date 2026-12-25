@@ -10,9 +10,12 @@ Why: a large map takes about 1.4 GB of video memory. On 2026-12-23 (RTX 4050 Lap
 
 The slots are `flock`s on `/tmp/monolith-shot-<uid>-<n>.lock` (freed by the kernel when the process ends, however it ends). A run that gets none in 900 s exits 1. Linux only.
 
+**Waiting runs can be counted.** While a run waits, it locks one byte of `/tmp/monolith-shot-<uid>-wait.lock` (`fcntl`, the byte at its process id). The kernel frees that lock too, so a killed run is never counted. A reader asks with `F_GETLK` which bytes are locked; it takes no lock itself, so counting holds up nobody. A run that just got its slot can be counted for a moment longer; one that can't make the lock waits as usual and isn't counted. `build/tools/request-queue load` shows the number as `shots-waiting=`. With `MONOLITH_SHOT_SLOTS=0` nothing waits, so nothing is counted.
+
 | Variable | Meaning |
 |---|---|
 | `MONOLITH_SHOT_SLOTS` | Number of slots (default 2). `1` if 2 still give wrong pictures (less video memory, other GPU programs), more on a large card, `0`: no waiting |
+| `MONOLITH_SHOT_LOCKS` | Tests: the folder of the lock files instead of `/tmp`. Runs in different folders don't wait for each other |
 
 ## What fails a shot
 

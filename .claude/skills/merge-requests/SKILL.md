@@ -36,7 +36,7 @@ You edit only the copy your prompt names (`<copy>`). It holds the package as it 
 2. The map loads: `build/linux/monolith --dump-scene <bundle>/merge-scene.txt --map <copy>`; exit 0.
 3. No new z-fighting: the same dump of the map without this request (copy the package to your scratch folder: `mkdir -p <scratch>/<package name>`, then `git -C <copy> archive HEAD | tar -x -C <scratch>/<package name>`), then `python3 -I .claude/skills/map-editing/check_zfight.py <bundle>/merge-scene.txt --before <that dump>`.
 4. The scene differs only where the requests meant it: `--dump-scene-diff` of both, compared.
-5. A `--shot` of **each request's spot** that was part of the conflict (the camera is in its `request.md`), with `--map <copy>`, saved into this bundle as `merge-<n>.png`. Look at every image: what that request asked for is there. One that is black or far too dark: render it again first (the GPU is shared, and a shot can come out dark without an error).
+5. A picture of **each request's spot** that was part of the conflict (the camera is in its `request.md`), with `--map <copy>`: all from one load, `--shot <bundle>/merge.png --shot-list <file>` with one line per spot (`map-editing` §3, step 2). Look at every image: what that request asked for is there. One that is black or far too dark: render it again first (the GPU is shared, and a shot can come out dark without an error).
 
 ## 4. Finish
 

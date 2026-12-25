@@ -50,7 +50,7 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **No terminal opens.** The editor uses `MONOLITH_TERMINAL`, else `TERMINAL`, else the first of alacritty, kitty, foot, wezterm, xterm. Set one of them. kitty with `--single-instance` and wezterm's mux hand their window to a daemon and exit at once: the editor can close those windows only on i3 and sway.
 
-**A request stays `queued`.** The coordinator starts as many as the GPU has memory for, up to 6 (`MONOLITH_AI_PARALLEL`). A request that needs code changes runs alone, one marked `@after` waits for the older ones on its map, and an organize request runs alone on its map. `build/tools/request-queue list` says what each one waits for (`ready=…`). If that terminal was closed, the next submit opens a new one, which picks up the queue. `requests/.coordinator/log` shows what the coordinator did.
+**A request stays `queued`.** The coordinator starts as many as the computer can carry, up to 6 (`MONOLITH_AI_PARALLEL`); on a busy one 3 or 4. `build/tools/request-queue load` shows the number (`suggest=`) and what decided it (`by=`). A request that needs code changes runs alone, one marked `@after` waits for the older ones on its map, and an organize request runs alone on its map. `build/tools/request-queue list` says what each one waits for (`ready=…`). If that terminal was closed, the next submit opens a new one, which picks up the queue. `requests/.coordinator/log` shows what the coordinator did.
 
 **Requests with another AI program wait or fail** (`MONOLITH_AI`; [setup](ai-programs.md)). The coordinator's terminal says why:
 - *Codex doesn't run the guard:* run `codex` in the repository, trust the project, type `/hooks`, trust monolith's hooks, then type `resume` in the terminal.

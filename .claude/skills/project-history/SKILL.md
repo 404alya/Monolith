@@ -562,6 +562,17 @@ run-sh's log held 69 000 decisions of real sessions, 334 of them refusals by the
 - **Left out on purpose:** `bash -c` strings, `eval`, scripts, interpreters, `truncate` and `> file`, moving into the scratch folder and deleting there. It is still a guard against mistakes, not a sandbox.
 - **Since then the run-sh test also passes in a worktree under the scratch folder** (it has a scratch folder of its own), unlike what the entry of 2026-12-16 says.
 
+## Map requests finish faster (2026-12-25)
+
+The logs of 25 requests showed that sessions mostly waited: fixed sleeps for pictures 30 %, own scripts that searched dumps 18 %, single shots 15 %. Numbers: the `benchmarking` skill's `measurements.md`.
+- **One load, many pictures (`--shot-list`)** instead of a server that keeps a map loaded: no second program to start, stop or leave stale. Each picture starts from forgotten temporal state, so the order doesn't matter.
+- **monolith finds the camera** (`look-at-line`, `orbit`, `plan`, `section`): sessions guessed eye positions and threw pictures away that stood in a wall.
+- **`--ask` has seven fixed questions**, taken from 144 dump searches in those logs, not a query language: each has one checkable answer.
+- **`--shot-diff` doesn't replace the dump diff:** it sees only what a camera sees.
+- **The checks got faster, not fewer pairs:** the same reports, proven on old bundles, whole maps and made cases. `check_zfight.py --before` still can't see a material whose own keys changed, hence `--area` and the table "which change needs which check".
+- **`suggest` looks at the processor, memory and waiting shots too**, and rises again only after 5 calm minutes: a limit that follows every reading would start requests in each short dip.
+- **Left for later:** dumps from the pictures' load (a request still loads the map about four times for dumps), taking the drawing slot only after the map is parsed.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

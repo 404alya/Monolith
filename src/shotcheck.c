@@ -31,18 +31,42 @@
 #ifdef __linux__
 static int slotFd = -1;
 
+// Opens a lock file, making it when missing; -1: can't
+static int OpenLock(char *path)
+{
+    // (CLOEXEC: a terminal opened by --submit must not inherit and keep the lock)
+    int fd = path ? open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
+    free(path);
+    return fd;
+}
+
+static const char *LockFolder(void)
+{
+    const char *env = getenv("MONOLITH_SHOT_LOCKS");
+    return env && *env ? env : SHOT_LOCK_FOLDER;
+}
+
 // Takes the first free lock file of `count`; -1: all taken (or a file can't be opened)
 static int TryLockSlot(int count)
 {
     for (int k = 0; k < count; k++) {
-        char path[64];
-        snprintf(path, sizeof(path), "/tmp/monolith-shot-%u-%d.lock", (unsigned)getuid(), k);
-        // (CLOEXEC: a terminal opened by --submit must not inherit and keep the lock)
-        int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        int fd = OpenLock(MonoStrf(SHOT_SLOT_FILE, LockFolder(), (unsigned)getuid(), k));
         if (fd < 0) continue;
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
         close(fd);
     }
+    return -1;
+}
+
+// Makes this process countable as one that waits (SHOT_WAIT_FILE), until the descriptor is closed. -1: it can't
+// be counted, which changes nothing for the wait itself
+static int AnnounceWait(void)
+{
+    int fd = OpenLock(MonoStrf(SHOT_WAIT_FILE, LockFolder(), (unsigned)getuid()));
+    if (fd < 0) return -1;
+    struct flock own = { .l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = getpid(), .l_len = 1 };
+    if (fcntl(fd, F_SETLK, &own) == 0) return fd;
+    close(fd);
     return -1;
 }
 #endif
@@ -56,19 +80,23 @@ unsigned char ShotSlotAcquire(void)
 
     double waited = 0.0;
     bool said = false;
+    int waitFd = -1;
     while ((slotFd = TryLockSlot(count)) < 0) {
         if (waited >= SLOT_WAIT_SECONDS) {
             MS_SetError("no GPU slot came free in %.0f s: another monolith shot hangs (MONOLITH_SHOT_SLOTS=0 skips the wait)",
                         SLOT_WAIT_SECONDS);
+            if (waitFd >= 0) close(waitFd);
             return 1;
         }
         if (!said) {
             TraceLog(LOG_INFO, "monolith: waiting for another hidden run to finish with the GPU");
             said = true;
+            waitFd = AnnounceWait();
         }
         nanosleep(&(struct timespec){ .tv_nsec = (long)(SLOT_POLL_SECONDS * 1e9) }, NULL);
         waited += SLOT_POLL_SECONDS;
     }
+    if (waitFd >= 0) close(waitFd);
     if (said) TraceLog(LOG_INFO, "monolith: the GPU is free after %.1f s", waited);
 #endif
     return 0;
@@ -163,6 +191,13 @@ void ShotCheckPoll(void)
         if (glErrors == 0) firstGLError = e;
         glErrors++;
     }
+}
+
+void ShotCheckForget(void)
+{
+    ShotCheckPoll();        // (one still pending in GL is an old one too)
+    glErrors = 0;
+    atomic_store(&logErrors, 0);
 }
 
 unsigned char ShotCheckResult(unsigned int framebuffer)

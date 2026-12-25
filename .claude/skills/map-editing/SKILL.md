@@ -101,6 +101,39 @@ Run every command from the repo root. The binary is `./build/linux/monolith`, an
    ./build/linux/monolith --shot requests/<id>/before.png --shot-size W H --eye X Y Z --look YAW PITCH --map <map>
    ```
    (`--shot` with a relative path writes into the current directory, so always give the bundle path.) `--shot` renders 30 frames and exits; the bundle's command passes `--shot-size W H` with the size of `view.png`, so the image matches `view.png` (pixel-identical in tests; without `--shot-size` shots are 1600 × 900). Add `--pick` to print what the screen centre hits (box or model, group, material, map line, point, normal, distance).
+   **Ask before you take a picture or search a dump** just to find something. Questions go into a file, one per line, and all are answered from one load:
+   ```sh
+   ./build/linux/monolith --map <map> --ask questions.txt | grep '^ask'
+   ```
+   | You want to know | Question |
+   |---|---|
+   | which objects are here | `near 4 1 -7 2` (point, radius), `in 3 0 -8 5 2 -6` (a box) |
+   | what this map line or group is, and where | `line parts/park.map:120` (on a `group` line: the whole group) |
+   | whether a place is indoors, how high the roof is, how far the walls | `around 4 1.6 -7` |
+   | whether one place can be seen from another | `ray 4 1.6 -7 9 1.6 -7` |
+   | whether something floats | `under parts/park.map:120`: ask it for every line you add |
+   | whether a player can stand there | `fits 4 0 -7` |
+   | whether a player can walk there, and what is in the way | not a question but a run of its own: `--walk-to <x y z> [--walk-from <x y z>]` (from the spawn without it; `--walk-jump` lets the player jump); with `--shot`, pictures along the way (`docs/code/walkroute.md`) |
+
+   With `--shot` / `--shot-list` in the same command, answers and pictures cost one load. Models count as their bounds in `near` and `in` (`docs/code/ask.md`). The answers help you find and place things; they replace neither the checks of step 6 nor looking at the pictures.
+   **All pictures come from one run.** One map load takes far longer than one picture (20 pictures of the largest map: 11 s from one load, minutes as single shots), so never loop over single `--shot`s. While you look for the spot, collect your cameras in one file, a line each (names of letters, digits, `_`, `-`; `#` starts a comment; `<w>x<h>` at the end of a line sets its size):
+   ```text
+   front   57.4 1.62 -12 180 -5                       # eye, yaw, pitch
+   bench   look-at-line parts/park.map:120            # monolith finds a free spot with a clear view
+   corner  look-at 113.2 0.5 63
+   around  orbit 113.2 0.5 63 6 4                     # four sides, 6 m away
+   layout  plan 1.5 area 95 45 130 80                 # cut open at y 1.5, seen from above
+   wall    section x 57.4 area -20 0 5 12             # cut open at x 57.4, seen from the side
+   ```
+   | You need | Use |
+   |---|---|
+   | to see an object or a place | `look-at-line [<file>:]<line> [copy <c>]`, `look-at <x y z>`: don't guess a position. "no clear view" names what is in the way |
+   | to understand a room, a gap, a position | `plan <y>`, `section x\|z <at>`: what the cut goes through is red, the metres per pixel are printed |
+   | to know which map line something in a picture is | `--shot-ids`: a second picture with one colour per object, and `…-ids.txt` with each colour's map line, group and material |
+   | to show what your edit changed | `--shot-diff <old map>` (step 5) |
+   | an overview of many pictures | `--sheet <columns>`: all of the run on one picture. Small pictures hide flicker and thin gaps: open the single ones where those matter |
+
+   The same words work as flags for a single picture (`--look-at-line parts/park.map:120`). A camera monolith found is printed as a plain line (`camera: …`). Exit 1: stderr names the pictures that failed, the others are good.
    If the hash matched (step 1), the bundle's `view.png` already shows this state and may serve as the before image; otherwise render `before.png`. **Always** save the scene list before editing (without it you can't prove in step 6 that nothing else changed): `./build/linux/monolith --dump-scene-diff requests/<id>/scene-before.txt --map <map>` (always fine: it names groups, materials and model files instead of indices and line numbers, so after inserted lines its diff shows only the changed objects). `--dump-boxes` (boxes only, hex floats) is the exact check when you split a `repeat` line and must prove the other copies kept their coordinates. Save `--dump-scene requests/<id>/zfight-before.txt --map <map>` too: the z-fighting check (step 6) compares with it. **The argument of `--dump-boxes` is the output file, not the map:** `--dump-boxes requests/<id>/boxes-before.txt --map <map>`. `--dump-boxes <map>` overwrites the map file with the dump, and map files are gitignored, so git can't restore it (it happened on 2026-10-27). The same goes for every `--dump-*` flag: the map always comes through `--map`.
 3. **Edit the map** (in a map with imports, the file that holds each line). In a work copy the developer sees nothing until your change lands. In the real package prefer one write for multi-line edits: the editor reloads on every save, so intermediate states flash on the developer's screen. A broken save keeps the old map loaded and shows a red `file:line: message` in the HUD.
 4. **Check that it parses.** A broken map never crashes the editor, but it also doesn't load, so the developer keeps seeing the old one. To check the file, load it explicitly:
@@ -108,17 +141,33 @@ Run every command from the repo root. The binary is `./build/linux/monolith`, an
    ./build/linux/monolith --dump-scene-diff requests/<id>/scene-after.txt --map <map>; echo "exit $?"
    ```
    **Check the exit status:** 0 = it loads. A parse error prints `file:line: message` and exits with status 1 (both dump modes load every model file too, so a missing, truncated or unreadable model fails here; `--dump-scene-diff` uses a hidden window when the map has models, `--dump-boxes` none). `--map` is also how to try a draft copy before writing it over the real map. `diff` the two dumps (`--dump-boxes` or `--dump-scene-diff`, the same kind before and after) to confirm that only the intended objects changed (with inserted lines, the unchanged ones move as a block).
-5. **After image** from the same camera: `--shot requests/<id>/after.png` with the same `--eye`/`--look`. Then **look at both images** (Read them: the before image too, to be sure the reproduction view matches `view.png`). Add extra views where the reproduction view can't show the change, e.g. from the other side, from above, or walking height `--eye x <ground + 1.62> z`. The map's viewpoints are `--view 1..n`. Use `--off <digits>` to isolate effects (1 volumetric fog, 2 distance fog, 3 SSAO, 4 SSIL, 5 bloom, 6 sun).
-6. **Check:**
+5. **Before and after images**, all in one run once the edit is finished. The map as it was comes from git (after a landed part, HEAD holds that part):
+   ```sh
+   mkdir -p ~/tmp-work/<id>-old/<package name> && git -C <package> archive HEAD | tar -x -C ~/tmp-work/<id>-old/<package name>
+   ./build/linux/monolith --shot requests/<id>/after.png --shot-size W H --eye X Y Z --look YAW PITCH --shot-list requests/<id>/cameras.txt --shot-diff ~/tmp-work/<id>-old/<package name> --sheet 3 --map <map>
+   ```
+   Look at `after-sheet.png` first: a row per camera with before, after and what changed. The files are `after-<name>-before.png`, `after-<name>.png` and `after-<name>-diff.png` (the shot's own: `after-before.png`, `after-after.png`, `after-diff.png`). Go by the pixels that changed *visibly*: an object that moved also changes the light around it faintly. A camera whose view must not change shows 0. A package without its own git repository: copy the folder before you edit. **While you are still trying things out**, take only the after pictures (without `--shot-diff`). It doesn't replace the dump diff, which also finds what no camera sees. Then **look at both images** (Read them: the before image too, to be sure the reproduction view matches `view.png`). Add extra views where the reproduction view can't show the change, e.g. from the other side, from above, or walking height `--eye x <ground + 1.62> z`. The map's viewpoints are `--view 1..n`. Use `--off <digits>` to isolate effects (1 volumetric fog, 2 distance fog, 3 SSAO, 4 SSIL, 5 bloom, 6 sun).
+6. **Check, once, on the finished change.** While you are still trying things out, look at pictures only. After a fix, run again only the check that failed and those the fix can affect. Start checks that don't depend on each other together (`first & second & wait`).
+
+   | Your change | z-fighting | reach check | box dump |
+   |---|---|---|---|
+   | adds, moves, resizes or turns objects | yes | if a player can walk on it, climb it or bump into it | yes |
+   | gives objects another material | yes | only if `collide` differs between the two | yes |
+   | only removes objects | only where a covered surface comes into view: `--area` there | if a player could walk on it, climb it or bump into it | yes |
+   | a material's own keys or shader, now textured, two-sided (`cull none`) or see-through | yes, with `--area` where it is used, or the whole map: `--before` can't see it | no | no |
+   | a material's `collide` | no | yes | no |
+   | any other change to a shader or texture | no | no | no |
+
+   *Box dump* is the before / after `--dump-scene-diff` of steps 2 and 4; parsing (step 4) is checked for every change. *Reach check* is the one the package's `MAP.md` names, if it names one: it looks at the whole map. `--walk-to` (step 2) proves one way: use it for a stair, a door or a ramp you build, and where the package has no reach check. When a change fits several rows, take every check they ask for; when you can't tell, run it.
    - the request is visibly done, at the right spot, at a sensible scale, **in the style of `MAP.md`** (materials, palette, budgets);
-   - no **floating** objects: each new box or model rests on or is attached to something, unless intended (a turned box by its turned corners, not its line's numbers). Compare y0 with the top of the support: `--pick` (or `--pick-at x y`) on the support in a shot, or its bounds in the scene dump — do it, don't assume;
-   - no **z-fighting**, on every edit that adds, moves, resizes or re-materials anything. A still image often doesn't show it, so run the check as well as looking:
+   - no **floating** objects: each new box or model rests on or is attached to something, unless intended (a turned box by its turned corners, not its line's numbers). Ask `under` for each line you added or moved (step 2); don't assume;
+   - no **z-fighting**, where the table above asks for it. A still image often doesn't show it, so run the check as well as looking:
      ```sh
      ./build/linux/monolith --dump-scene requests/<id>/zfight-after.txt --map <map>
      python3 -I .claude/skills/map-editing/check_zfight.py requests/<id>/zfight-after.txt --before requests/<id>/zfight-before.txt
      ```
-     It covers everything the map draws (boxes, turned boxes, shapes, the real triangles of models) and lists every visible overlap of surfaces up to 2 cm apart that involves an object you added, moved or re-materialed: both map lines, the gap, the distance it starts to fight from and a point to look at. Exit 0: none; 1: pairs found; 2: bad input, or an object it could not check. Fix each pair (move one surface clearly apart, or cut the overlap away) and run it again until it finds none; a pair may stay only when the surface is never seen from as far as that distance, or never seen at all (the underside of the ground), and `result.md` says so. Pairs that were there before aren't yours: leave them, unless the request is about flickering. It takes at most 4 worker processes, fewer when memory is short (`--jobs` above that is lowered, said on stderr), and on a large map (dumps over 20 MB) it waits while another such run is going: let it wait, don't stop it or start it again.
-     **A `NOT CHECKED` line** (a model file it can't read) is not a pass: take two shots of where that object meets its neighbours, the second with the eye moved ~5 cm, and look for stripes, dashes or a ragged edge that changes between the two. **What it can't know:** things that move in the game (doors, `movable` lines, groups) are checked only where the map places them, so think their other positions through; a change only inside a material's definition, a shader or a model file (the map line unchanged) doesn't make its objects count as changed: run it without `--before` then and read the pairs of those lines. The same when you removed or moved away something that hid other surfaces: read the pairs around that spot. In a map with variations, run it with `--variation <v>` on both dumps for each variation the change is in;
+     It covers everything the map draws (boxes, turned boxes, shapes, the real triangles of models) and lists every visible overlap of surfaces up to 2 cm apart that involves an object you added, moved or re-materialed: both map lines, the gap, the distance it starts to fight from and a point to look at. Exit 0: none; 1: pairs found; 2: bad input, or an object it could not check. Fix each pair (move one surface clearly apart, or cut the overlap away) and run it again until it finds none; a pair may stay only when the surface is never seen from as far as that distance, or never seen at all (the underside of the ground), and `result.md` says so. Pairs that were there before aren't yours: leave them, unless the request is about flickering. With `--before` or `--area` it takes seconds, without them minutes on a large map. On a large map (dumps over 20 MB) it waits while another run of its kind is going: let it wait, don't stop it or start it again.
+     **A `NOT CHECKED` line** (a model file it can't read) is not a pass: take two shots of where that object meets its neighbours, the second with the eye moved ~5 cm, and look for stripes, dashes or a ragged edge that changes between the two. **What it can't know:** things that move in the game (doors, `movable` lines, groups) are checked only where the map places them, so think their other positions through; a change only inside a material's definition, a shader or a model file (the map line unchanged) doesn't make its objects count as changed: check the places where it is used with `--area <x0 y0 z0 x1 y1 z1>` (repeat it for several places; every pair that touches the area, old ones too), or the whole map without `--before` when it is used all over. **After a removal** that brought a covered surface into view, add `--area` with the removed objects' bounds to the `--before` run. The same `--area` on the before dump shows which pairs were there already. In a map with variations, run it with `--variation <v>` on both dumps for each variation the change is in;
    - walkways not blocked: **headroom ≥ 2.2 m**, stairs **rise ≤ 0.45 m** per step, openings ≥ 0.6 m (better ≥ 1 m), and the routes `MAP.md` names still exist;
    - no unrelated objects moved (the dump diff), and nothing multiplied out of scale (the loader's sanity cap is 1 000 000 objects);
    - **triangles within budget** (§2, "Triangle budget"): the `--tri-report` difference before → after of the changed groups and the total, in `result.md`;

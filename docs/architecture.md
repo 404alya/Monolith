@@ -111,8 +111,17 @@ monolith/
 │   ├── bake.c                   # --bake-surface: a material's surface shader baked into a tile (R3D's G-buffer)
 │   ├── bench.c, windowemu.c     # --bench report; --bench-window stand-in
 │   ├── shotcheck.c              # hidden runs: GPU slots, what fails a --shot
-│   ├── shotwalk.c               # --shot-walk: the mesh levels against every box drawn, step by step
+│   ├── shotwalk.c               # --shot-walk: the mesh levels against every box drawn, step by step; --shot-views
 │   ├── walkroute.c, walksearch.c, walkshots.c   # --walk-to: the player's walk along points, the search for a way, pictures of it
+│   ├── ask.c                    # --ask: questions about places and objects, answered as text
+│   ├── words.c                  # the words of a line of --shot-list and --ask, and the errors in it
+│   ├── shotlist.c               # --shot-list, --look-at, --plan, ...: reads and checks the cameras
+│   ├── shotrun.c                # ... takes their pictures; --shot-ids, --shot-diff, --sheet
+│   ├── shotfind.c               # a camera with a clear view of a place or an object
+│   ├── shotcut.c                # plans and sections: the map cut open
+│   ├── shotids.c                # a colour per object, and their list
+│   ├── shotsheet.c              # all pictures on one sheet; the difference of two
+│   ├── workers.c                # a loop shared among threads
 │   ├── settings.c, settingspanel.c   # graphics settings + file; F2 panel
 │   ├── ui.c, font_*.h           # editor UI: embedded fonts, type scale, colour tokens, text / panel / key-hint helpers (look: ui-design.md)
 │   ├── png.c                    # PNG writer for --shot and request images (zlib level 1, ~4x faster than ExportImage)

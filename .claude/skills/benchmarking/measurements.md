@@ -877,3 +877,29 @@ Start to a saved shot, medians of 3 (caravan-game) and 5 (liminal_voxel) interle
 | caravan-game, on the road, 200 m | 90 / 2 703 | 93 / 3 247 | |
 | caravan-game, steppe, 130 m | 55 / 875 | 55 / 906 | |
 | liminal_voxel, over the city, 60 m | 28 / 1 364 | 28 / 1 358 | 28 / 1 178 |
+
+## Map requests: many pictures from one load, faster checks (2026-12-25, machine: RTX 4050 Laptop)
+
+Setup: NVIDIA RTX 4050 Laptop 6 GB, driver 615.71.09, Ryzen 7 7435HS (16 threads), liminal_voxel, 1600 x 900. Other programs used 10 to 20 of the load average throughout; old and new ran in turns (pictures) or side by side (requests). "old": commit aae8205 with its skills.
+
+| | old | new |
+|---|---:|---:|
+| 20 pictures (2 rounds old, 3 new), request queue paused | 103.4 / 99.0 s | 7.7 / 7.3 / 7.0 s |
+| Reach check of the whole map | 100.0 s | 18.2 s |
+| z-fighting check with `--before`, 4 real changes | 33 to 46 s | 4 to 9 s |
+
+The 20 pictures are pixel-identical, the checks' reports the same.
+
+Two past requests done again by fresh subagents, one run each (a sample: how a session goes about it differs from run to run):
+
+| | small, old | small, new | large, old | large, new |
+|---|---:|---:|---:|---:|
+| Total | 3.5 min | 2.7 min | 21.1 min | 7.8 min |
+| Model | 1.4 | 1.4 | 5.7 | 4.9 |
+| Waiting (sleeps) | 0 | 0 | 3.0 | 0 |
+| Pictures | 0.6 | 0.4 | 2.4 | 0.6 |
+| z-fighting and reach check | 0.9 | 0.3 | 4.4 | 1.4 |
+| Own scripts (some also ran a check) | 0.3 | 0.3 | 5.4 | 0.7 |
+| Map loads (a loop counted once) | 17 | 9 | 20 | 17 |
+
+25 requests of that day before the change, 837 min together: model 17 %, waiting 30 %, own scripts 18 %, pictures 15 %, z-fighting 7 %, dumps 5 %, reach check 4 %.

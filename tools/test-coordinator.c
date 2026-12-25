@@ -3,7 +3,9 @@
 // requests folder; monolith only with --shot, --new-map and --submit). Ends "test-coordinator: OK" or FAILED.
 // Reference: docs/code/test-coordinator.md
 
+#define TOOL_SHARED "src/shotcheck.h",
 #include "tool.h"
+#include "../src/shotcheck.h"
 
 #include <dirent.h>
 #include <signal.h>
@@ -2692,16 +2694,144 @@ static void PartPatches(const char *id, const char *pkg, int want)
     free(patch);
 }
 
+// One `load` with these readings at the time `at`: does its line hold `want`?
+static void LoadCase(const char *gpu, const char *cpu, const char *memory, const char *shots, const char *most, const char *at,
+                     const char *want, const char *what)
+{
+    SavedEnv env[] = {
+        SetEnvFor("MONOLITH_GPU_FREE", gpu), SetEnvFor("MONOLITH_CPU_LOAD", cpu), SetEnvFor("MONOLITH_MEM_AVAILABLE", memory),
+        SetEnvFor("MONOLITH_SHOTS_WAITING", shots), SetEnvFor("MONOLITH_AI_PARALLEL", most), SetEnvFor("MONOLITH_LOAD_TIME", at),
+    };
+    if (Step(0, nob_temp_sprintf("%s\n", want), "load", NULL, NULL, NULL)) Ok("%s: %s", what, want);
+    for (size_t i = NOB_ARRAY_LEN(env); i > 0; i--) RestoreEnv(env[i - 1]);
+}
+
+// A hidden shot that finds both slots taken: its output goes to <scratch>/waiting-<n>.out. Returns once it says that
+// it waits (0: it never did).
+static pid_t WaitingShot(const char *pkg, int n)
+{
+    const char *out = nob_temp_sprintf("%s/waiting-%d.out", gT, n), *png = nob_temp_sprintf("%s/waiting-%d.png", gT, n);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        execl(gGame, gGame, "--map", pkg, "--shot", png, "--shot-size", "64", "64", (char *)NULL);
+        _exit(127);
+    }
+    if (WaitText(out, "waiting for another hidden run", 30)) return pid;
+    Bad("shot %d doesn't wait (see %s)", n, out);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    return 0;
+}
+
+static void ParLoad(void)
+{
+    Echo("14.0 `load`: the smallest of what the GPU, the processors, the memory and the waiting shots allow");
+    const struct { const char *gpu, *cpu, *memory, *shots, *most, *want, *what; } cases[] = {
+        {"20000", "2/16", "16000", "0", "", "load: working=0 most=6 gpu-free=20000 gpu-total=? cpu-load=2.0 cpu-threads=16 mem-available=16000 shots-waiting=0 suggest=6 by=most", "idle"},
+        {"20000", "2/16", "16000", "0", "12", "suggest=12 by=most", "idle, a ceiling of 12"},
+        {"20000", "2/16", "16000", "0", "3", "suggest=3 by=most", "idle, a ceiling of 3"},
+        {"20000", "19.9/16", "16000", "0", "", "suggest=6 by=most", "processors just below the limit"},
+        {"20000", "20/16", "16000", "0", "", "suggest=4 by=cpu", "processors busy"},
+        {"20000", "20/32", "16000", "0", "", "suggest=6 by=most", "the same load on twice the threads"},
+        {"20000", "48/16", "16000", "0", "", "suggest=3 by=cpu", "processors very busy"},
+        {"20000", "48/16", "16000", "0", "12", "suggest=3 by=cpu", "... a ceiling of 12"},
+        {"20000", "48/16", "16000", "0", "2", "suggest=2 by=most", "... a ceiling of 2"},
+        {"20000", "2/16", "5000", "0", "", "suggest=4 by=memory", "memory short"},
+        {"20000", "2/16", "2000", "0", "", "suggest=3 by=memory", "memory very short"},
+        {"20000", "2/16", "16000", "2", "", "suggest=6 by=most", "two shots wait"},
+        {"20000", "2/16", "16000", "3", "", "suggest=4 by=shots", "three shots wait"},
+        {"20000", "2/16", "16000", "5", "", "suggest=3 by=shots", "five shots wait"},
+        {"20000", "20/16", "2000", "3", "", "suggest=3 by=memory", "three are busy: the smallest"},
+        {"100", "48/16", "2000", "5", "", "suggest=2 by=gpu", "too little GPU memory keeps its lower limit"},
+        {"20000", "?", "?", "?", "", "cpu-load=? cpu-threads=? mem-available=? shots-waiting=? suggest=6 by=most", "unknown readings don't limit"},
+        {"20000", "?", "2000", "?", "", "suggest=3 by=memory", "... the known one does"},
+    };
+    for (size_t i = 0; i < NOB_ARRAY_LEN(cases); i++) {
+        ParFolder(nob_temp_sprintf("load-%zu", i));     // (its own folder: no step from the case before)
+        LoadCase(cases[i].gpu, cases[i].cpu, cases[i].memory, cases[i].shots, cases[i].most, "", cases[i].want, cases[i].what);
+    }
+
+    ParFolder("load-steps");
+    const struct { const char *at, *cpu, *shots, *want, *what; } steps[] = {
+        {"10000", "48/16", "0", "suggest=3 by=cpu", "busy"},
+        {"10001", "2/16", "0", "suggest=3 by=cpu-held", "calm a second later: no jump"},
+        {"10200", "31/16", "0", "suggest=3 by=cpu-held", "below the limit, not calm: 300 s from here"},
+        {"10499", "2/16", "0", "suggest=3 by=cpu-held", "299 s"},
+        {"10500", "2/16", "0", "suggest=6 by=most", "300 s: free"},
+        {"10501", "48/16", "0", "suggest=3 by=cpu", "busy again: at once"},
+        {"10801", "18/16", "0", "suggest=4 by=cpu-held", "300 s, calm for 3 but not for 4"},
+        {"10802", "?", "0", "suggest=6 by=most", "the reading is missing: it doesn't limit"},
+        {"10803", "18/16", "0", "suggest=4 by=cpu-held", "... and is remembered"},
+        {"11103", "2/16", "3", "suggest=4 by=shots", "the processors are free, now shots wait"},
+        {"11104", "2/16", "0", "suggest=4 by=shots-held", "none waits at this moment: no jump"},
+        {"9000", "2/16", "0", "suggest=4 by=shots-held", "the clock was set back"},
+        {"9300", "2/16", "0", "suggest=6 by=most", "... 300 s from there"},
+    };
+    for (size_t i = 0; i < NOB_ARRAY_LEN(steps); i++) LoadCase("20000", steps[i].cpu, "?", steps[i].shots, "", steps[i].at, steps[i].want, steps[i].what);
+    const char *record = nob_temp_sprintf("%s/.coordinator/load", gR);
+    if (truncate(record, 0) != 0) Bad("%s: %s", record, strerror(errno));
+    AppendLine(record, "cpu 9 what\nshots");
+    LoadCase("20000", "2/16", "?", "0", "", "", "suggest=6 by=most", "a broken record: as if there were none");
+
+    // real processes that wait, in a lock folder of the test's own whose two slots the test holds
+    ParFolder("load-waiting");
+    char *P = SlotPackage("par_waiting"), *locks = strdup(nob_temp_sprintf("%s/locks", gT));
+    ToolMkdirP(locks);
+    SavedEnv lockFolder = SetEnvFor("MONOLITH_SHOT_LOCKS", locks), slots = SetEnvFor("MONOLITH_SHOT_SLOTS", "2");
+    LoadCase("20000", "?", "?", "", "", "", "shots-waiting=0 suggest=6 by=most", "no run ever waited");
+    int held[2];
+    for (int k = 0; k < 2; k++) {
+        held[k] = open(nob_temp_sprintf(SHOT_SLOT_FILE, locks, (unsigned)getuid(), k), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (held[k] < 0 || flock(held[k], LOCK_EX | LOCK_NB) != 0) Bad("the slot %d of the test's own lock folder: %s", k, strerror(errno));
+    }
+    pid_t shots[4];
+    bool wait = true;
+    for (int i = 0; i < 4; i++) wait = (shots[i] = WaitingShot(P, i)) > 0 && wait;
+    if (wait) {
+        LoadCase("20000", "?", "?", "", "", "", "shots-waiting=4 suggest=4 by=shots", "four shots wait");
+        LoadCase("20000", "?", "?", "", "", "", "shots-waiting=4 suggest=4 by=shots", "counted again: they still wait");
+        kill(shots[1], SIGKILL);
+        waitpid(shots[1], NULL, 0);
+        LoadCase("20000", "?", "?", "", "", "", "shots-waiting=3 suggest=4 by=shots", "one was killed (SIGKILL)");
+        kill(shots[0], SIGKILL);
+        kill(shots[3], SIGTERM);
+        waitpid(shots[0], NULL, 0);
+        waitpid(shots[3], NULL, 0);
+        LoadCase("20000", "?", "?", "", "", "", "shots-waiting=1 suggest=4 by=shots-held", "two more ended");
+        // the last one gets its turn: it stops waiting (and is ended before it draws much)
+        close(held[1]);
+        held[1] = -1;
+        if (WaitText(nob_temp_sprintf("%s/waiting-2.out", gT), "the GPU is free after", 30))
+            LoadCase("20000", "?", "?", "", "", "", "shots-waiting=0 suggest=4 by=shots-held", "the last one took its slot");
+        else Bad("the last waiting shot didn't get the free slot");
+        shots[0] = shots[1] = shots[3] = 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (shots[i] <= 0) continue;
+        kill(shots[i], SIGKILL);
+        waitpid(shots[i], NULL, 0);
+    }
+    for (int k = 0; k < 2; k++) if (held[k] >= 0) close(held[k]);
+    RestoreEnv(slots);
+    RestoreEnv(lockFolder);
+    free(locks);
+    free(P);
+}
+
 static void ParReady(void)
 {
     Echo("14.1 `load`, `ready=` and what `claim` refuses");
     ParFolder("ready");
     const struct { const char *gpu, *most, *want; } loads[] = {
-        {"?", "", "load: working=0 most=6 gpu-free=? gpu-total=? suggest=3\n"},
-        {"4700", "", "gpu-free=4700 gpu-total=? suggest=3\n"},
-        {"20000", "", "suggest=6\n"},
-        {"100", "", "suggest=2\n"},
-        {"20000", "1", "most=1 gpu-free=20000 gpu-total=? suggest=1\n"},
+        {"?", "", "load: working=0 most=6 gpu-free=? gpu-total=? cpu-load=? cpu-threads=? mem-available=? shots-waiting=? suggest=3 by=gpu\n"},
+        {"4700", "", "gpu-free=4700 gpu-total=? cpu-load=? cpu-threads=? mem-available=? shots-waiting=? suggest=3 by=gpu\n"},
+        {"20000", "", "suggest=6 by=most\n"},
+        {"100", "", "suggest=2 by=gpu\n"},
+        {"20000", "1", "load: working=0 most=1 gpu-free=20000 gpu-total=? cpu-load=? cpu-threads=? mem-available=? shots-waiting=? suggest=1 by=most\n"},
     };
     for (size_t i = 0; i < NOB_ARRAY_LEN(loads); i++) {
         SavedEnv g = SetEnvFor("MONOLITH_GPU_FREE", loads[i].gpu), m = SetEnvFor("MONOLITH_AI_PARALLEL", loads[i].most);
@@ -3433,15 +3563,18 @@ static void ParRunner(void)
     Show(first, 3);
     Expect(Overlap(a, b) == 0 && Overlap(a, c) == 0, "three on one package at the same time");
     Expect(StateIs(a, "done") && StateIs(b, "done") && CountIn(edits, a) == 1 && CountIn(edits, b) == 1, "two that change the same file: both are in the map");
-    Expect(FileHas(run.out, Contains, "] b: merge session started on "), "a merge session of its own did it");
+    // (whichever of the two landed second: they start together, and a busy computer decides)
+    bool mergedA = FileHas(run.out, Contains, "] a: merge session started on "), mergedB = FileHas(run.out, Contains, "] b: merge session started on ");
+    const char *merged = mergedA ? a : b;
+    Expect(mergedA != mergedB, "a merge session of its own did it, for the one that landed second (%s)", mergedA ? "a" : "b");
     bool three = true;
     for (int i = 1; i <= 3; i++) three = three && CountIn(nob_temp_sprintf("%s/stub-part-%d.txt", P, i), c) == 1;
     Expect(StateIs(c, "done") && three && FileHas(nob_temp_sprintf("%s/%s/parts.txt", gR, c), StartsWith, "2 "), "PART: two parts landed, the session went on, done");
     PartPatches(c, P, 3);
     ParEnd(P, 5, "after the merge and the parts");
-    char *asks = Slurp(nob_temp_sprintf("%s/%s/session/1-prompt.txt", gR, c)), *merges = Slurp(nob_temp_sprintf("%s/%s/merge/1-prompt.txt", gR, b));
+    char *asks = Slurp(nob_temp_sprintf("%s/%s/session/1-prompt.txt", gR, c)), *merges = Slurp(nob_temp_sprintf("%s/%s/merge/1-prompt.txt", gR, merged));
     Expect(strstr(asks, nob_temp_sprintf("/request-work/%s/par_runner", c)) && strstr(asks, P) && !strstr(asks, "<copy>") && !strstr(asks, "<package>") &&
-               !strstr(asks, "An earlier session") && strstr(merges, nob_temp_sprintf("/request-work/%s/par_runner", b)) && !strstr(merges, "<copy>") &&
+               !strstr(asks, "An earlier session") && strstr(merges, nob_temp_sprintf("/request-work/%s/par_runner", merged)) && !strstr(merges, "<copy>") &&
                !strstr(merges, "has answered"), "the prompts name the copy and the package it stands for, no placeholder is left");
     free(asks);
     free(merges);
@@ -3451,8 +3584,10 @@ static void ParRunner(void)
     ExpectEnd(up, "failed", "Not in the map: ", "FAILED with a result.md: failed");
     Expect(CountIn(edits, up) == 0 && FileHas(nob_temp_sprintf("%s/%s/unlanded.patch", gR, up), Contains, up), "... its half-done edit is not in the map but in unlanded.patch");
 
+    // (from here the second of each pair also has [quiet], 4 more seconds: it must be the one that lands last and
+    // needs the merge, also on a busy computer)
     // the merge session asks; the answer goes to the next one
-    char *d = RunnerBundle(4, "d", P, "[edit] three", NULL), *e = RunnerBundle(5, "e", P, "[edit] [merge-ask] four", NULL);
+    char *d = RunnerBundle(4, "d", P, "[edit] three", NULL), *e = RunnerBundle(5, "e", P, "[edit] [quiet] [merge-ask] four", NULL);
     bool asked = WaitState(e, "question", 40);
     char *dora = RunnerBundle(6, "f", P, "[parts:1] beside it", NULL);
     ExpectEnd(dora, "done", "Stub agent:", "another request lands while the merge's question waits");
@@ -3463,7 +3598,7 @@ static void ParRunner(void)
     ParEnd(P, 8, "after the merge's question");
 
     // two merges fail; then the runner is killed during a merge and started again
-    char *g = RunnerBundle(7, "g", P, "[edit] five", NULL), *h = RunnerBundle(8, "h", P, "[edit] [merge-fail] six", NULL);
+    char *g = RunnerBundle(7, "g", P, "[edit] five", NULL), *h = RunnerBundle(8, "h", P, "[edit] [quiet] [merge-fail] six", NULL);
     ExpectEnd(h, "failed", "", "two merge sessions that fail");
     Expect(StateIs(g, "done") && CountIn(edits, h) == 0 && Exists(h, "unlanded.patch"), "... nothing of it is in the map");
     char *k = RunnerBundle(9, "k", P, "[edit] seven", NULL), *l = RunnerBundle(10, "l", P, "[edit] eight", NULL);
@@ -3478,7 +3613,7 @@ static void ParRunner(void)
     ParEnd(P, 11, "after the runner's restart");
 
     // cancelled during its merge
-    char *m = RunnerBundle(11, "m", P, "[edit] nine", NULL), *n = RunnerBundle(12, "n", P, "[edit] ten", NULL);
+    char *m = RunnerBundle(11, "m", P, "[edit] nine", NULL), *n = RunnerBundle(12, "n", P, "[edit] [quiet] ten", NULL);
     merging = false;
     for (time_t t0 = time(NULL); !merging && time(NULL) - t0 < 40; Sleep(0.1)) merging = RowHas(n, " landing=merging ");
     AppendLine(nob_temp_sprintf("%s/%s/cancel", gR, n), "2026-01-01T00:00:00");
@@ -3507,6 +3642,7 @@ static void ParallelCases(void)
 {
     const char *R = gR, *L = gLog;
     SavedEnv rd = SetEnvFor("MONOLITH_REQUESTS_DIR", gR), tmp = SetEnvFor("MONOLITH_TMP", ToolEnv("MONOLITH_TMP", ""));
+    ParLoad();
     ParReady();
     ParLand();
     ParParts();
@@ -3583,9 +3719,14 @@ int main(int argc, char **argv)
     // the default, which closes an idle coordinator on exit)
     setenv("MONOLITH_CLOSE_ON_EXIT", "0", 1);
     setenv("MONOLITH_NOTIFY", "", 1);   // no notes on the developer's desktop (section 12 has a stub for them)
-    // the work copies in the test's own folder; the graphics memory's reading out of the way (3 requests at once)
+    // the work copies in the test's own folder; the computer's readings out of the way (3 requests at once)
     setenv("MONOLITH_TMP", nob_temp_sprintf("%s/tmp", gT), 1);
     setenv("MONOLITH_GPU_FREE", "?", 1);
+    setenv("MONOLITH_CPU_LOAD", "?", 1);
+    setenv("MONOLITH_MEM_AVAILABLE", "?", 1);
+    setenv("MONOLITH_SHOTS_WAITING", "?", 1);
+    unsetenv("MONOLITH_LOAD_TIME");
+    unsetenv("MONOLITH_SHOT_LOCKS");
     unsetenv("MONOLITH_AI_PARALLEL");
     unsetenv("MONOLITH_LAND_STOP");
     unsetenv("MONOLITH_CLOSE_METHOD");

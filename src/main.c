@@ -40,6 +40,9 @@
 #include "png.h"
 #include "vision.h"
 #include "shotcheck.h"
+#include "ask.h"
+#include "shotrun.h"
+#include "shotsheet.h"
 #include "shotwalk.h"
 #include "walkroute.h"
 #include "walkshots.h"
@@ -142,6 +145,7 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
         if (aids) VisionPushLights(aids, camera, scene->version);
         MS_DrawGeometry(scene);     // (also bakes the --fog-cache volume once per map load)
     if (aids) VisionApply(aids, true, R3D_GetOutputMode() != R3D_OUTPUT_SCENE);  // (F4: the buffers stay exact)
+    ShotRunHoldClock();
     double r3dEndStart = GetTime();
     R3D_SetOutputDepth(depth);
     R3D_End();
@@ -152,12 +156,9 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
 }
 
 // --shot-walk's draw (shotwalk.h): the shot's own scene render from another place
-typedef struct { RenderTexture target; Vision *aids; } WalkDrawCtx;
-
-static void WalkDraw(Camera3D camera, void *user)
+static void WalkDraw(Camera3D camera, RenderTexture target, void *user)
 {
-    const WalkDrawCtx *c = user;
-    DrawScene(camera, c->target, false, c->aids);
+    DrawScene(camera, target, false, user);     // (user: the Vision)
 }
 
 // ======================================================================================
@@ -727,6 +728,8 @@ static struct {
     int exportCount, exportCap;
     WalkArgs walk;              // --walk-to (its via points) and what came of it (walkroute.h)
     WalkResult walkResult;
+    AskList ask;                // --ask
+    ShotRun shotRun;            // --shot-list, --look-at(-line), --orbit, --plan, --section, --sheet, --shot-ids, --shot-diff
 } mainHeap;
 
 static void FreeMainHeap(void)
@@ -750,6 +753,8 @@ static void FreeMainHeap(void)
     RtpFree(&mainHeap.rtpScript);
     free(mainHeap.walk.via);
     WalkResultFree(&mainHeap.walkResult);
+    ShotRunFree(&mainHeap.shotRun);
+    AskFree(&mainHeap.ask);
     memset(&mainHeap, 0, sizeof(mainHeap));
 }
 
@@ -894,6 +899,73 @@ static bool ArgInt(const char *flag, const char *s, long *out)
 
 // #endregion
 
+// #region --shot-diff: the old map's pictures
+// monolith holds one map: this map is only parsed so far, which is enough to choose the cameras (models are
+// their bounds then). It is dropped, the old map is loaded, drawn and unloaded with the renderer closed
+// behind it (its shadow size is an init hint), and this map is parsed again for the run to go on.
+
+typedef struct {
+    MS_Scene **peek;                // the map of the run, parsed: another parse of it afterwards
+    const char *mapPath, *offKeys;
+    const MS_LoadOptions *peekOpt;
+    const MS_LoadOptions *loadOpt;
+    EffectState fx;
+    double rainTime;
+    const Player *player;
+    int view;                       // --view, --eye, --look
+    bool eyeSet, lookSet;
+    Vector3 eye;
+} ShotOld;
+
+#define SHOT_OLD_FRAMES 30          // as the shot itself is drawn before the run's other pictures
+
+// 0: done (a picture that failed is in run->status); 1: a map can't be loaded (MS_LastError(); *peek may be NULL)
+static unsigned char ShotOldPictures(ShotRun *run, ShotOld *o)
+{
+    scene = *o->peek;
+    Camera3D shot = PlayerCamera(o->player);
+    if (o->view >= 1 && o->view <= scene->viewpointCount) {
+        Spectator spec = { .view = -1 };
+        SpectatorJumpTo(&spec, o->view - 1);
+        if (o->eyeSet) spec.pos = o->eye;
+        if (o->lookSet) { spec.yaw = o->player->yaw; spec.pitch = o->player->pitch; }
+        shot = SpectatorCamera(&spec);
+    }
+    ShotRunResolve(run, shot, GetScreenWidth(), GetScreenHeight());
+    MS_Unload(scene);
+    *o->peek = NULL;
+
+    scene = MS_Load(run->oldMap, o->peekOpt);
+    if (!scene) return 1;
+    MS_SetInitHints(scene);
+    R3D_Init(GetScreenWidth(), GetScreenHeight());
+    R3D_SetAntiAliasingMode(R3D_ANTI_ALIASING_MODE_FXAA);
+    MS_InitRenderer();
+    ShotCheckGL();
+    MS_LoadOptions opt = *o->loadOpt;
+    opt.noGpu = false;
+    const bool ok = MS_Upload(scene, &opt);
+    if (ok) {
+        MS_SetRainTime(scene, o->rainTime);
+        for (int k = 0; k < 6; k++) o->fx.flip[k] = strchr(o->offKeys, '1' + k) != NULL;
+        ApplyEnvironment(&o->fx);
+        VisionLoad(&vision);
+        RenderTexture target = LoadRenderTexture(GetScreenWidth(), GetScreenHeight());
+        for (int k = 0; k < SHOT_OLD_FRAMES; k++) DrawScene(run->shot, target, false, &vision);
+        ShotRunBefore(run, target, WalkDraw, &vision);
+        UnloadRenderTexture(target);
+        VisionUnload(&vision);
+    }
+    MS_Unload(scene);
+    scene = NULL;
+    R3D_Close();
+    if (!ok) return 1;
+    *o->peek = MS_Load(o->mapPath, o->peekOpt);
+    return *o->peek ? 0 : 1;
+}
+
+// #endregion
+
 int main(int argc, char **argv)
 {
     int status = Run(argc, argv);
@@ -938,6 +1010,8 @@ static int Run(int argc, char **argv)
     const char *shotPath = NULL;
     ShotWalk shotWalk = { 0 };          // --shot-walk (steps 0: none)
     bool shotViews = false;             // --shot-views
+    const char *shotListPath = NULL;    // --shot-list
+    const char *askPath = NULL;         // --ask
     int shotW = 1600, shotH = 900;  // --shot-size
     const char *offKeys = "";
     double rainTime = -1.0;     // --rain-time; below 0: the wall clock (a --shot: 0)
@@ -1092,6 +1166,28 @@ static int Run(int argc, char **argv)
             i += 2;
         }
         else if (strcmp(a, "--shot-views") == 0) shotViews = true;
+        else if (strcmp(a, "--ask") == 0) { NEED(1); askPath = argv[++i]; }
+        else if (strcmp(a, "--shot-list") == 0) { NEED(1); shotListPath = argv[++i]; }
+        else if (strcmp(a, "--look-at") == 0 || strcmp(a, "--look-at-line") == 0 || strcmp(a, "--orbit") == 0 ||
+                 strcmp(a, "--plan") == 0 || strcmp(a, "--section") == 0) {
+            int used;       // (the words of a list line: shotlist.h)
+            if (ShotListFlag(&mainHeap.shotRun.flags, argc - i, argv + i, &used) != 0) {
+                fprintf(stderr, "%s\n", MS_LastError());
+                return 1;
+            }
+            i += used;
+        }
+        else if (strcmp(a, "--shot-ids") == 0) mainHeap.shotRun.ids = true;
+        else if (strcmp(a, "--shot-diff") == 0) { NEED(1); mainHeap.shotRun.oldMap = argv[++i]; }
+        else if (strcmp(a, "--sheet") == 0) {
+            NEED(1);
+            INT(1, mainHeap.shotRun.columns);
+            if (mainHeap.shotRun.columns < 1 || mainHeap.shotRun.columns > 16) {
+                fprintf(stderr, "monolith: --sheet takes 1 to 16 columns, not '%s'\n", argv[i + 1]);
+                return 1;
+            }
+            i++;
+        }
         else if (strcmp(a, "--shot-walk") == 0) {
             NEED(7);
             NUM(1, -ARG_COORD_LIMIT, ARG_COORD_LIMIT, shotWalk.from.x);
@@ -1629,7 +1725,7 @@ static int Run(int argc, char **argv)
     // (--edit-script is no mode of its own: it runs before --shot or a --dump-* flag, see below)
     bool windowless = shotPath || (bench && headless) || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
                       mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath ||
-                      dumpCollisionPath || flattenArg || walk->on;
+                      dumpCollisionPath || flattenArg || walk->on || askPath;
     if (walkOption && !walk->on) {
         fprintf(stderr, "monolith: --walk-from, --walk-via, --walk-straight, --walk-jump, --walk-grid and --walk-every go with --walk-to <x y z>\n");
         return 1;
@@ -1638,6 +1734,16 @@ static int Run(int argc, char **argv)
     if (walk->on && (bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount || compilePath ||
                      classifyText || bake.material || triReportPath || dumpCollisionPath || flattenArg || editScriptPath || inputScriptPath)) {
         fprintf(stderr, "monolith: --walk-to goes alone or with --shot (not with --bench, a --dump-* flag, an edit or input script or another mode)\n");
+        return 1;
+    }
+    // --ask: read before anything loads
+    if (askPath && (bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount || compilePath ||
+                    classifyText || bake.material || triReportPath || dumpCollisionPath || flattenArg || walk->on)) {
+        fprintf(stderr, "monolith: --ask goes alone or with --shot, not with a benchmark, a dump, --walk-to, --apply-edits, --export or another such run\n");
+        return 1;
+    }
+    if (askPath && AskLoad(&mainHeap.ask, askPath) != 0) {
+        fprintf(stderr, "%s\n", MS_LastError());       // (file:line: message, as a map's errors)
         return 1;
     }
     // --flatten-variation writes a text (flatten.c): it needs the map and the file to write, and loads nothing else
@@ -1664,6 +1770,23 @@ static int Run(int argc, char **argv)
     if (shotPath) ShotCheckBegin();     // (every error logged from here on fails the shot)
     if ((shotWalk.steps > 0 || shotViews) && !shotPath) {
         fprintf(stderr, "monolith: %s goes with --shot <file>\n", shotViews ? "--shot-views" : "--shot-walk");
+        return 1;
+    }
+    // --shot-list and what goes with it (shotrun.h)
+    ShotRun *run = &mainHeap.shotRun;
+    run->shotPath = shotPath;
+    if ((shotListPath || ShotRunWanted(run)) && !shotPath) {
+        fprintf(stderr, "monolith: --shot-list, --look-at, --look-at-line, --orbit, --plan, --section, --sheet, --shot-ids and "
+                        "--shot-diff go with --shot <file>\n");
+        return 1;
+    }
+    if (shotViews && run->flags.count > 0 && run->flags.cameras[0].kind == SHOT_ORBIT) {
+        fprintf(stderr, "monolith: --orbit and --shot-views both name their pictures with numbers: put the orbit into a --shot-list\n");
+        return 1;
+    }
+    if ((shotListPath && ShotListLoad(&run->list, shotListPath, (ShotNames){ .views = shotViews, .ids = run->ids, .sheet = run->columns > 0,
+                                                                             .diff = run->oldMap != NULL }) != 0) || ShotRunCheck(run) != 0) {
+        fprintf(stderr, "%s\n", MS_LastError());       // (file:line: message, as a map's errors)
         return 1;
     }
     if (editScriptPath && !shotPath && !editDump) {
@@ -1723,7 +1846,7 @@ static int Run(int argc, char **argv)
     if (inputScriptPath && !InputScriptLoad(inputScriptPath, 10, shotW, shotH)) return 1;
     if (!windowless && AgentShell()) {
         fprintf(stderr, "monolith: refusing to open the editor window from an AI agent's shell (CLAUDECODE / AI_AGENT is set).\n"
-                        "  Use --shot, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --dump-collision, --apply-edits,\n"
+                        "  Use --shot, --ask, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --dump-collision, --apply-edits,\n"
                         "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface, --walk-to or --bench --headless;\n"
                         "  a person who wants the window from this shell sets\n"
                         "  MONOLITH_ALLOW_WINDOW=1.\n");
@@ -1738,7 +1861,7 @@ static int Run(int argc, char **argv)
     // --quality, then the single flags: they apply to this run and are never saved.
     // Last --settings-set: a change "as if made in the panel" (applies, and is saved).
     bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
-                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on;
+                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on || askPath;
     const char *settingsFile = noSettings ? NULL : settingsPath ? settingsPath : automated ? NULL : GfxDefaultPath();
     GfxSettings gfx = GfxDefaults();
     if (settingsFile) {
@@ -1961,6 +2084,14 @@ static int Run(int argc, char **argv)
                 return walkStatus;
             }
         }
+        if (askPath && !shotPath && peek->modelCount == 0 && poseArgCount == 0 && varArgCount == 0) {
+            // As --dump-scene: without models no window
+            scene = peek;
+            unsigned char status = AskRun(&mainHeap.ask);
+            scene = NULL;
+            MS_Unload(peek);
+            return status;
+        }
         // The spawn's angles in double, so 180 degrees lands exactly on the float PI
         if (!posSet && !eyeSet) player.feet = peek->spawnFeet;
         if (!lookSet) {
@@ -1983,7 +2114,8 @@ static int Run(int argc, char **argv)
     // --edit-script with a dump: the edits go live on the GPU scene first (a hidden window)
     // --tri-report: the hidden faces are found by the GPU upload
     // --dump-collision: the model files' triangles (ray hits) and bounds need the GPU load
-    bool hidden = shotPath || (bench && headless) || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath || walk->on;
+    // --ask on a map with models: their triangles
+    bool hidden = shotPath || (bench && headless) || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath || walk->on || askPath;
     windowFlags |= hidden ? FLAG_WINDOW_HIDDEN : FLAG_WINDOW_RESIZABLE;
     if (!hidden && gfx.vsync) windowFlags |= FLAG_VSYNC_HINT;     // (settings: Performance)
     SetConfigFlags(windowFlags);
@@ -1999,7 +2131,7 @@ static int Run(int argc, char **argv)
         return 1;
     }
     InitWindow(headlessBench ? 1920 : shotPath ? shotW : 1600, headlessBench ? 1006 : shotPath ? shotH : 900,
-               bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath || walk->on)
+               bench ? "monolith-bench" : (shotPath || dumpScenePath || editDump || paintApply || triReportPath || dumpCollisionPath || walk->on || askPath)
                      ? "monolith-shot" : "monolith");
     SetTargetFPS(hidden || bench ? 0 : FpsTarget(gfx.fpsCap));
     // The hardware limits and the VRAM baseline: before R3D and the scene allocate anything
@@ -2018,6 +2150,18 @@ static int Run(int argc, char **argv)
     // size = 2 * radius / shadow map size: range 100 m @ 8192 px -> ~3.7 cm texels. VRAM:
     // 16-bit depth, R3D allocates 2 layers (with C sun cascades 2C layers of 1/sqrt(C) the side: the
     // same memory) -> 8192^2 * 2 B * 2 = 256 MB (each cascade's two tiles use two of them), plus the min/max tiles (2 x 512^2 RG32F, 4 MB).
+    // --shot-diff: the old map's pictures first; it is gone again before this map loads
+    if (run->oldMap) {
+        ShotOld o = { .peek = &peek, .mapPath = mapPath, .peekOpt = &peekOpt, .loadOpt = &loadOpt, .offKeys = offKeys,
+                      .fx = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount }, .rainTime = rainTime >= 0.0 ? rainTime : 0.0,
+                      .player = &player, .view = startView, .eyeSet = eyeSet, .lookSet = lookSet, .eye = eye };
+        if (ShotOldPictures(run, &o) != 0) {
+            fprintf(stderr, "monolith: --shot-diff: %s\n", MS_LastError());
+            MS_Unload(peek);
+            CloseWindow();
+            return 1;
+        }
+    }
     MS_SetInitHints(peek);
 
     R3D_Init(GetScreenWidth(), GetScreenHeight());
@@ -2133,6 +2277,13 @@ static int Run(int argc, char **argv)
             CloseWindow();
             return ok && status == 0 ? 0 : 1;
         }
+        if (askPath && !shotPath) {
+            unsigned char status = AskRun(&mainHeap.ask);
+            MS_Unload(scene);
+            R3D_Close();
+            CloseWindow();
+            return status;
+        }
         if (dumpScenePath || dumpCollisionPath) {
             bool ok = !dumpScenePath || DumpScene(scene, dumpScenePath, dumpSceneDiff, variationDump);
             if (dumpScenePath)
@@ -2184,6 +2335,17 @@ static int Run(int argc, char **argv)
         SpectatorJumpTo(&spec, startView - 1);
         if (eyeSet) spec.pos = eye;
         if (lookSet) { spec.yaw = player.yaw; spec.pitch = player.pitch; }
+    }
+    if (ShotRunWanted(run)) {
+        // (every camera is found before the first picture; --look-at gives the shot itself one)
+        if (ShotRunResolve(run, spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player), GetScreenWidth(), GetScreenHeight()) != 0)
+            TraceLog(LOG_WARNING, "monolith: not every camera of the run was found (see above)");
+        if (run->shotFound) {
+            spec.active = true;
+            spec.pos = run->shot.position;
+            spec.yaw = run->shotYaw;
+            spec.pitch = run->shotPitch;
+        }
     }
 
     // Designer: selection and prompt box (spectator mode)
@@ -3301,6 +3463,7 @@ static int Run(int argc, char **argv)
         // (--model-picker: the shot waits for every listed thumbnail and for --model-picker-key)
         if (shotPath && ++frame >= pickerShotFrame && !(picker.open && ModelPickerPending(&picker) > 0) &&
             !(modelPickerKey && !pickerKeyDone && picker.open)) {
+            if (askPath && AskRun(&mainHeap.ask) != 0) exitStatus = 1;
             // A picture that isn't complete is not written: exit 1 (src/shotcheck.h)
             if (ShotCheckResult(shotTarget.id) != 0) {
                 fprintf(stderr, "monolith: %s not saved: the picture could not be drawn completely: %s\n",
@@ -3308,18 +3471,18 @@ static int Run(int argc, char **argv)
                 exitStatus = 1;
                 break;
             }
-            Image img = ReadTarget(shotTarget);
-            if (!PngWrite(img, shotPath)) {
+            const bool replaced = ShotRunReplacesShot(run);     // (--plan, --section; --look-at without a camera)
+            Image img = replaced ? (Image){ 0 } : ReadTarget(shotTarget);
+            if (!replaced && !PngWrite(img, shotPath)) {
                 TraceLog(LOG_ERROR, "monolith: failed to save %s", shotPath);
                 exitStatus = 1;
-            }
+            } else if (!replaced && !run->oldMap) SheetAdd(&img, "shot");      // (--shot-diff: with its three)
             UnloadImage(img);
             // --shot-views, --shot-walk: after the picture, with the shot's settings (the walk: its view direction)
             if (shotViews || shotWalk.steps > 0) {
-                WalkDrawCtx walkCtx = { .target = shotTarget, .aids = &vision };
                 Camera3D walkCam = spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player);
-                if ((shotViews && ShotViewsRun(shotPath, walkCam, shotTarget, WalkDraw, &walkCtx) != 0) ||
-                    (shotWalk.steps > 0 && ShotWalkRun(&shotWalk, walkCam, shotTarget, WalkDraw, &walkCtx) != 0) ||
+                if ((shotViews && ShotViewsRun(shotPath, walkCam, shotTarget, WalkDraw, &vision) != 0) ||
+                    (shotWalk.steps > 0 && ShotWalkRun(&shotWalk, walkCam, shotTarget, WalkDraw, &vision) != 0) ||
                     (ShotCheckPoll(), ShotCheckResult(shotTarget.id)) != 0) {
                     fprintf(stderr, "monolith: %s: %s\n", shotViews ? "--shot-views" : "--shot-walk", MS_LastError());
                     exitStatus = 1;
@@ -3327,15 +3490,16 @@ static int Run(int argc, char **argv)
             }
             // --walk-to: the walk was done at the load; its pictures, and its exit code
             if (walk->on) {
-                WalkDrawCtx walkCtx = { .target = shotTarget, .aids = &vision };
                 Camera3D walkCam = spec.active ? SpectatorCamera(&spec) : PlayerCamera(&player);
-                if (WalkShots(shotPath, &mainHeap.walkResult, walk->every, walkCam, shotTarget, WalkDraw, &walkCtx) != 0 ||
+                if (WalkShots(shotPath, &mainHeap.walkResult, walk->every, walkCam, shotTarget, WalkDraw, &vision) != 0 ||
                     (ShotCheckPoll(), ShotCheckResult(shotTarget.id)) != 0) {
                     fprintf(stderr, "monolith: %s\n", MS_LastError());
                     exitStatus = 1;
                 }
                 if (walkStatus != 0) exitStatus = walkStatus;
             }
+            // --shot-list and the others: last, as they check every picture for its own errors
+            if (ShotRunWanted(run) && ShotRunPictures(run, shotTarget, WalkDraw, &vision) != 0) exitStatus = 1;
             ShotSlotRelease();      // (what follows, a submit, may take long and draws nothing more)
             if (pickFlag) {
                 DesignerPrintHit(designer.hit);
@@ -3357,7 +3521,11 @@ static int Run(int argc, char **argv)
                 fflush(stdout);
             }
             if (reuse.enabled) TraceLog(LOG_INFO, "monolith: frame reuse: %d of %d frames composited from the cache", reusedFrames, frame);
-            if (submitText || submitFileText) {
+            if ((submitText || submitFileText) && replaced) {
+                printf("submit: failed: the shot has no camera of its own (--plan, --section, or none found)\n");
+                free(submitFileText);
+                submitFileText = NULL;
+            } else if (submitText || submitFileText) {
                 float yaw = spec.active ? spec.yaw : player.yaw, pitch = spec.active ? spec.pitch : player.pitch;
                 // (--submit-file: the text as it is, new lines kept; the chat session's submit)
                 char *text = submitFileText ? submitFileText : Unescape(submitText);
