@@ -13,7 +13,6 @@ How an OpenCode session does what `AGENTS.md` and the skills ask for.
 | wait for it | `build/tools/agent-run wait <id>`: its state, reply and folder; exit 3 means it still runs, wait again. `list` shows them all |
 | continue it | write the message to a file, `build/tools/agent-run resume <id> <message file>`, then `wait` |
 | stop it | `build/tools/agent-run stop <id>` |
-| run the `time-estimator` | `build/tools/agent-run start <brief file> --agent time-estimator`, then `wait` |
 
   Don't call `subagent`.
 - **Commands:** when the developer's message starts with `/task-prompt`, `/simple-task-prompt`, `/finish-task` or `/map-chat`, read `.claude/commands/<name>.md` and do what it says; the rest of their line is its `$ARGUMENTS`.
