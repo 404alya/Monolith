@@ -8,6 +8,7 @@
 #ifndef _GNU_SOURCE  // (UNIT_FLAGS passes -D_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -218,7 +219,8 @@ static void MkdirP(const char *path)
 // #region 1. The rules table
 
 // One command line and its expected decision: `rule` is NULL for "allowed", else the rule's name the
-// refusal must name. <scratch> and <root> are replaced before the check.
+// refusal must name. <scratch>, <root> and <out> (the test's build folder, in the repo) are replaced before the
+// check; the git repositories the rows name are made by MakeRepos.
 typedef struct {
     const char *cmd;
     const char *rule;
@@ -343,6 +345,159 @@ static const Case CASES[] = {
     {"git worktree remove ../wt", DEL},
     {"git worktree remove <scratch>/link-to-repo", DEL},
     {"git -C /tmp worktree remove ../home/x", DEL},
+    // several wrappers in a row, and the ones that have options with values
+    {"sudo env rm x", DEL},
+    {"timeout 5 nice rm x", DEL},
+    {"sudo -u root env A=1 nice -n 5 rm x", DEL},
+    {"nice xargs rm < list", DEL ": xargs rm; "},
+    {"timeout --signal KILL 5 rm x", DEL},
+    {"perf stat -- rm x", DEL},
+    {"perf stat rm x", DEL},
+    {"perf record -o p.data -F 99 -g rm x", DEL},
+    {"perf record -F99 --call-graph dwarf rm x", DEL},
+    {"perf record --unknown value rm x", DEL},  // (not certain: the first later word that deletes)
+    {"ionice -c3 rm x", DEL},
+    {"ionice -c 3 rm x", DEL},
+    {"setsid rm x", DEL},
+    {"setsid -w rm x", DEL},
+    {"stdbuf -oL rm x", DEL},
+    {"stdbuf -o L rm x", DEL},
+    {"taskset -c 0-3 rm x", DEL},
+    {"chrt -f 10 rm x", DEL},
+    {"strace -f -o log rm x", DEL},
+    {"gdb --args rm x", DEL},
+    {"gdb -batch -ex run --args rm x", DEL},
+    // << in arithmetic is a shift, not a here-document: the lines after it are checked
+    {"echo $((1<<n))\nrm -rf src", DEL},
+    {"echo $((1<<2))\nrm -rf src", DEL},
+    {"x=$((a<<b))\nrm -rf src", DEL},
+    {"(( x<<=y ))\nrm -rf src", DEL},
+    {"for ((i=1; i<(1<<n); i++)); do :; done\nrm -rf src", DEL},
+    {"echo $(( $(rm x) + 1 ))", DEL},
+    {"((echo a); cat <<EOF)\nrm y\nEOF\nrm x", DEL ": rm x; "},  // (two subshells, not arithmetic)
+    // rsync --delete into the repo
+    {"rsync -a --delete <scratch>/a/ maps/x/", DEL ": rsync --delete maps/x/; "},
+    {"rsync -a --delete-after <scratch>/a/ <root>/maps/x", DEL},
+    {"rsync -a <scratch>/a/ maps/x --del --exclude .git", DEL},
+    {"cd maps && rsync -a --delete <scratch>/a/ x/", DEL},
+    // a variable (region "Certain variables"): every condition that fails keeps the refusal
+    {"S=<scratch>/x; S=/home; rm -rf $S/y", DEL},                    // assigned twice
+    {"S=<scratch>/x; for i in 1; do S=/home; done; rm -rf $S/y", DEL},
+    {"rm -rf $S/y; S=<scratch>/x", DEL},                             // used before
+    {"S=<scratch>/x rm -rf $S/y", DEL},                              // in front of the command
+    {"S=<scratch>/x cd . && rm -rf $S/y", DEL},
+    {"for i in 1; do S=<scratch>/x; done; rm -rf $S/y", DEL},        // in a loop
+    {"while false; do S=<scratch>/x; done; rm -rf $S/y", DEL},
+    {"if false; then S=<scratch>/x; fi; rm -rf $S/y", DEL},          // in a condition
+    {"case a in b) S=<scratch>/x;; esac; rm -rf $S/y", DEL},
+    {"f() { S=<scratch>/x; }; rm -rf $S/y", DEL},                    // in a function
+    {"function f {\nS=<scratch>/x\n}\nrm -rf $S/y", DEL},
+    {"(S=<scratch>/x); rm -rf $S/y", DEL},                           // in a subshell
+    {"echo $(S=<scratch>/x); rm -rf $S/y", DEL},
+    {"echo `S=<scratch>/x; ls`; rm -rf $S/y", DEL},
+    {"S=<scratch>/x | cat; rm -rf $S/y", DEL},                       // in a pipeline
+    {"echo a | S=<scratch>/x; rm -rf $S/y", DEL},
+    {"false || S=<scratch>/x; rm -rf $S/y", DEL},                    // after ||
+    {"false && S=<scratch>/x; rm -rf $S/y", DEL},                    // (after &&, past the end of the list)
+    {"S=<scratch>/x & rm -rf $S/y", DEL},                            // in the background
+    {"S=<scratch>/x && ls & rm -rf $S/y", DEL},
+    {"S=$(pwd); rm -rf $S/y", DEL},                                  // not a literal path
+    {"S=<scratch>/$D; rm -rf $S/y", DEL},
+    {"S=$D/x; rm -rf $S/y", DEL},
+    {"S=$PWD/x; rm -rf $S/y", DEL},
+    {"S='~/tmp-work/x'; rm -rf $S/y", DEL},                          // (a quoted ~ isn't $HOME)
+    {"S=; rm -rf $S/y", DEL},
+    {"S='<scratch>/a b'; rm -rf $S/y", DEL},                         // blanks, wildcards
+    {"S='<scratch>/x*'; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; read S; rm -rf $S/y", DEL},                     // something else can set it
+    {"S=<scratch>/x; read -aS; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; for S in a b; do rm -rf $S/y; done", DEL},
+    {"S=<scratch>/x; unset S; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; export S=/home; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; declare S=/home; rm -rf $S/y", DEL},
+    {"f() { local S=/home; rm -rf $S/y; }; S=<scratch>/x; f", DEL},
+    {"S=<scratch>/x; printf -v S /home; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; ((S=1)); rm -rf $S/y", DEL},
+    {"S=<scratch>/x; declare \"$n=/home\"; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; export $(cat .env); rm -rf $S/y", DEL},
+    {"S=<scratch>/x; eval \"$c\"; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; source env.sh; rm -rf $S/y", DEL},
+    {"S=<scratch>/x; . env.sh; rm -rf $S/y", DEL},
+    {"HOME=/; S=~/x; rm -rf $S/y", DEL},
+    {"IFS=/; S=<scratch>/x; rm -rf $S", DEL},                        // (would split the path)
+    {"PWD=<scratch>/x; cd /; rm -rf $PWD/y", DEL},                   // (bash sets it itself)
+    {"S=<scratch>/x; rm -rf ${S%x}y", DEL},                          // used in another form
+    {"S=<scratch>/x; rm -rf ${S:-/home}/y", DEL},
+    {"S=<scratch>/x; rm -rf '$S/y'", DEL},
+    {"S=<scratch>/x; rm -rf $'S'/y", DEL},
+    {"S=<scratch>/x; rm -rf $Sx/y", DEL},
+    {"S=<scratch>/x; rm -rf $S/$T", DEL},
+    {"S=<scratch>/x; rm -rf ~$S", DEL},
+    // ... and the path then goes through the same check as a literal one
+    {"S=<scratch>; rm -rf $S", DEL},
+    {"S=<scratch>/../x; rm -rf $S", DEL},
+    {"S=<scratch>/x; rm -rf $S/../../y", DEL},
+    {"S=<scratch>/link-to-root; rm -rf $S/home", DEL},
+    {"S=/tmp/x; rm -rf $S", DEL ": rm $S; /tmp is a tmpfs"},
+    {"S=src; rm -rf $S", DEL},
+    {"S=<scratch>/x; rm -rf $S/a src", DEL ": rm src; "},
+    {"S=src; cd $S && rm -f x", DEL},
+    // ... and a relative one needs a cd that has surely run, in this shell, and that nothing undoes
+    {"S=<scratch>/x; make && cd $S; rm -rf build", DEL},
+    {"S=<scratch>/x; [ -d $S ] && cd $S\nrm -rf build", DEL},
+    {"S=<scratch>/x; true || cd $S; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S && make || rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S || rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S || (ls; rm -rf build)", DEL},
+    {"S=<scratch>/x; if [ -d $S ]; then cd $S; fi; rm -rf build", DEL},
+    {"S=<scratch>/x; { cd $S; make; } | tail -5; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S | cat; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S & rm -rf build", DEL},
+    {"S=<scratch>/x; f() { cd $S; }; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S extra; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S; for i in 1 2; do rm -rf build; cd ..; done", DEL},
+    {"S=<scratch>/x; f() { cd <root>; }; cd $S; f; rm -rf build", DEL},
+    {"S=<scratch>/x; C=cd; cd $S; $C <root>; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S; pushd <root>; rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S; env -C <root> rm -rf build", DEL},
+    {"S=<scratch>/x; cd $S; cd ~-; rm -rf build", DEL},
+    {"S=build; cd <scratch>/x; f() { rm -rf $S; }; cd <root>; f", DEL},
+    {"cd <scratch>/x; f() { rm -rf build/*; }; cd <root>; f", DEL},
+    {"make && cd <scratch>/x; rm -f build/*.o", DEL},
+    // ... find through a variable: only what it finds under the root
+    {"S=<scratch>/x; find $S -exec rm -rf /etc \\;", DEL},
+    {"S=<scratch>/x; find $S -name '*.o' -exec rm -f build/x.o \\;", DEL},
+    {"S=<scratch>/x; find $S -exec rm -rf {}/../../y \\;", DEL},
+    {"S=<scratch>/x; find -L $S -delete", DEL},
+    {"S=<scratch>/x; find $S -follow -delete", DEL},
+    {"S=<scratch>/x; rmdir -p $S/a", DEL},
+    {"S=<scratch>/link-to-repo; shred $S", DEL},
+    // ... text that bash cuts differently: no variable is certain
+    {"cat <<EOF\na \\\nEOF\nS=<scratch>/x\nEOF\nrm -rf $S/y", DEL},
+    {"echo ${ ls; }; S=<scratch>/x; rm -rf $S/y", DEL},
+    {"echo \"${x:-\"a\"}\"; S=<scratch>/x; rm -rf $S/y", DEL},
+    {"if false; then >x fi; S=<scratch>/x; fi; rm -rf $S/y", DEL},
+    {"while false; do <x done; S=<scratch>/x; done; rm -rf $S/y", DEL},
+    {"if false; then A=(\nfi\n); S=<scratch>/x; fi; rm -rf $S/y", DEL},
+    // a wildcard: only in the last part, in a literal folder strictly under the scratch folder
+    {"rm -rf '~/tmp-work/x'/*", DEL},
+    {"HOME=/; rm -rf ~/tmp-work/x/*", DEL},
+    {"rmdir -p <scratch>/x/*", DEL},
+    {"rm -f <scratch>/x/../*.png", DEL},
+    {"rm -f <scratch>/*/a.png", DEL},
+    {"rm -f <scratch>/x*/*.png", DEL},
+    {"rm -rf <scratch>/x/*/", DEL},
+    {"rm -f <scratch>/x/{a,b}", DEL},
+    {"rm -f <scratch>/x/*.{png,jpg}", DEL},
+    {"rm -rf <scratch>/x/.*", DEL},  // (it can match ..)
+    {"rm -f <scratch>/link-to-repo/*.c", DEL},
+    {"rm -f src/*.o", DEL},
+    {"rm -f /tmp/x/*.png", DEL},
+    {"cd <scratch>/x && rm -f *.png", DEL},  // (no folder in front of it)
+    {"S=<scratch>; rm -rf $S/*", DEL},
+    {"S=<scratch>/x; rm -rf $S*", DEL},
+    {"shred <scratch>/x/*", DEL},
+    {"find <scratch>/x/* -delete", DEL},
     // --- no lost work
     {"git reset --hard", LOST},
     {"git reset --hard HEAD~1", LOST},
@@ -356,6 +511,34 @@ static const Case CASES[] = {
     {"git -C /tmp/x checkout -- y", LOST},
     {"git --no-pager reset --hard", LOST},
     {"cd src && git reset --hard", LOST},
+    {"git checkout src/main.c", LOST ": git checkout src/main.c; "},
+    {"git checkout src", LOST},
+    {"cd src && git checkout main.c", LOST},
+    {"git checkout HEAD~2 src", LOST ": git checkout src; "},
+    {"git checkout 'src/*.c'", LOST},
+    {"git -C <out>/repo checkout file", LOST},
+    {"git restore --staged --worktree src", LOST},
+    {"git restore -SW src", LOST},
+    {"git restore -S -W src", LOST},
+    {"git switch --discard-changes main", LOST},
+    {"git switch -f main", LOST},
+    // (in a repository under the scratch folder it is allowed, but only when that is sure)
+    {"cd <scratch> && git reset --hard", LOST},
+    {"cd <scratch>/no-repo && git reset --hard", LOST},
+    {"cd <scratch>/repo/gone; git reset --hard", LOST},         // (the cd fails: git runs where it was)
+    {"cd <scratch>/link-to-repo && git checkout -- .", LOST},
+    {"cd <scratch>/submodule-copy && git reset --hard", LOST},  // (its .git still points into the repo)
+    {"S=<scratch>/repo; cd $S && git reset --hard", LOST},      // (not literal)
+    {"S=<scratch>/repo; git -C $S reset --hard", LOST},
+    {"false && cd <scratch>/repo; git reset --hard", LOST},
+    {"cd <scratch>/repo | cat; git reset --hard", LOST},
+    {"cd <scratch>/repo && cd - && git reset --hard", LOST},
+    {"(cd <scratch>/repo); git reset --hard", LOST},
+    {"cd <scratch>/repo && git --work-tree=<root> checkout -- .", LOST},
+    {"cd <scratch>/repo && GIT_DIR=<root>/.git git reset --hard", LOST},
+    {"cd <scratch>/repo && git -C <root> reset --hard", LOST},
+    {"cd <scratch>/repo && git checkout -f main", LOST},
+    {"cd <scratch>/repo && git stash drop", LOST},
     // --- no visible window
     {"./build/linux/monolith", WIN},
     {"build/linux/monolith --view 2", WIN},
@@ -369,6 +552,12 @@ static const Case CASES[] = {
     {"./build/linux/monolith --bench-window 4", WIN},
     {"nohup ./build/linux/monolith &", WIN},
     {"timeout 10 ./build/linux/monolith --view 1", WIN},
+    {"./build/linux/monolith --help", WIN ": ./build/linux/monolith; monolith has no --help: read docs/command-line.md"},
+    {"for k in boxes scene; do ./build/linux/monolith --dump-$k x.txt; done",
+     WIN ": ./build/linux/monolith; run-sh.o can't see which flag `--dump-$k` becomes: write the flag out"},
+    {"setsid ./build/linux/monolith", WIN},
+    {"gdb --args ./build/linux/monolith --view 2", WIN},
+    {"perf record --unknown -o p.data ./build/linux/monolith", WIN},
     {"MONOLITH_ALLOW_WINDOW=1 ./build/linux/monolith --shot x.png", WIN},
     {"MONOLITH_ALLOW_WINDOW=1", WIN},
     {"export MONOLITH_ALLOW_WINDOW=1", WIN},
@@ -407,6 +596,7 @@ static const Case CASES[] = {
     {"__GL_SYNC_TO_VBLANK=1 ./build/linux/monolith --bench --headless --note x", BENCH},
     {"__GL_SYNC_TO_VBLANK=0 true; ./build/linux/monolith --bench --headless --note x", BENCH},  // only for true
     {"examples/build/linux-test/01_minimal/minimal --bench r.md maps/x", BENCH},
+    {"perf stat -e cycles ./build/linux/monolith --bench --headless --note x", BENCH},
     // --- leave .slop alone
     {"cat .slop/README.md.slop", SLOP},
     {"ls .slop", SLOP},
@@ -415,6 +605,27 @@ static const Case CASES[] = {
     {"cd .slop && ls", SLOP},
     {"echo x > .slop/x", SLOP},
     {"git diff -- .slop/", SLOP},
+    {"grep -v '^./.slop' x; cat .slop/a", SLOP ": .slop/a; "},
+    {"grep -v foo .slop/a", SLOP},
+    {"grep -v .slop/a -e foo", SLOP},
+    {"grep '^./.slop' x", SLOP},
+    {"grep -v -f .slop/a x", SLOP},
+    {"find .slop -not -path './.slop/a'", SLOP ": .slop; "},
+    {"find . -path './.slop/*'", SLOP},
+    {"find . -path ./.slop -o -name x -prune", SLOP},
+    {"rsync -a --exclude=.git .slop/ x/", SLOP},
+    {"git check-ignore .slop > .slop/x", SLOP},
+    {"grep -rn foo . | grep -v '^./.slop'", OK},
+    {"grep -rn foo . | grep -v '^./build\\|^./.slop'", OK},
+    {"git status --short | grep -v .slop", OK},
+    {"ls | grep -vE -e '^./.slop' -e x", OK},
+    {"find . -name '*.c' -not -path './.slop/*'", OK},
+    {"find . ! -path './.slop/*' -name x", OK},
+    {"find . -path ./.slop -prune -o -print", OK},
+    {"find . \\( -path ./build -o -path ./.slop -o -path ./maps \\) -prune -o -name x -print", OK},
+    {"rsync -a --exclude=/.slop --exclude ./.slop ./ <scratch>/x/", OK},
+    {"tar --exclude=./.slop -cf - . | tar -xf - -C <scratch>/x", OK},
+    {"git check-ignore -v .slop", OK},
     {"git add .slop", OK},
     {"git add -A .slop src/x.c", OK},
     {"grep -rn --exclude-dir=.slop foo .", OK},
@@ -448,6 +659,28 @@ static const Case CASES[] = {
     {"echo x > <scratch>/../outside", STAY},
     {"cp a <scratch>/link-to-root/etc/x", STAY},
     {"echo x > ~/run-sh-test-outside", STAY},
+    // relative targets and $HOME, when the working directory is known
+    {"echo x > ../f", STAY},
+    {"cd ~ && echo x > f", STAY},
+    {"cd src && echo x > ../../f", STAY},
+    {"cd <scratch> && echo x > ../f", STAY},
+    {"echo x > $HOME/f", STAY},
+    {"echo x > \"${HOME}/f\"", STAY},
+    {"cp a $HOME/", STAY},
+    {"cp a ../b", STAY},
+    {"mkdir ../b", STAY},
+    {"cp -t ~/ a", STAY},
+    {"cp -rt ~/ a b", STAY},
+    {"mv --target-directory=/opt a", STAY},
+    {"ln -s a ~/link", STAY},
+    {"ln -sfn a /opt/link", STAY},
+    {"install -m 755 a /usr/local/bin/a", STAY},
+    {"install -d /opt/x", STAY},
+    {"rsync -a src/ ~/x/", STAY},
+    {"rsync -a --exclude .git src/ /opt/x", STAY},
+    {"sed -i s/a/b/ ~/x", STAY},
+    {"sed -i.bak -e s/a/b/ ~/x", STAY},
+    {"sed -Ei s/a/b/ x ../y", STAY},
 
     // --- allowed
     // the must-pass list
@@ -482,6 +715,38 @@ static const Case CASES[] = {
     {"mkdir -p <scratch>/new-zz && cd <scratch>/new-zz && rm -rf y", OK},
     {"sudo -u root ls", OK},
     {"ln -s a b", OK},
+    // ... through a variable whose value is certain
+    {"S=<scratch>/x; rm -rf $S/pkg", OK},
+    {"S=<scratch>/x; rm -rf \"${S}/pkg\" \"$S\"/a $S", OK},
+    {"S=<scratch>/x\nrm -rf $S", OK},
+    {"S=<scratch>/x && rm -rf $S && mkdir -p $S; cp -r maps $S/", OK},
+    {"cd src && S=<scratch>/x && rm -rf $S", OK},
+    {"S=<scratch>/x T=$S/b; rm -rf $T", OK},
+    {"B=<scratch>/x; S=$B/y; rm -rf $S/pkg", OK},
+    {"S=<scratch>/x; for i in 1 2; do rm -rf $S/a; done; (rm -rf $S/b)", OK},
+    {"S=<scratch>/x; echo $(date); while IFS= read -r l; do echo $l; done < f; rm -rf $S/a", OK},
+    {"for i in 1; do echo $i; done; if true; then echo; fi; S=<scratch>/x; rm -rf $S/a", OK},
+    {"python3 - <<'EOF'\nS='/home'\nEOF\nS=<scratch>/x; rm -rf $S", OK},  // (another program's S)
+    {"S=<scratch>/x; find $S -name '*.o' -delete", OK},
+    {"S=<scratch>/x; git worktree remove --force $S/wt", OK},
+    {"S=<scratch>/a; cd $S && rm -f x", OK},
+    {"S=<scratch>/a; cd \"$S/b\" && rm -rf ./x ../c", OK},
+    {"S=<scratch>/a; mkdir -p $S && cd $S && rm -f x", OK},
+    {"S=<scratch>/a; cd $S || exit 1; rm -f x; for i in 1 2; do rm -f $i.txt y; done", DEL ": rm $i.txt; "},
+    {"S=<scratch>/a; cd $S || exit 1; rm -f x; for i in 1 2; do ls; (cd z && make); done; rm -f y", OK},
+    {"S=<scratch>/a; (cd $S && rm -f x); cd src; ls", OK},
+    {"S=<scratch>/a; find $S -name '*.o' -exec rm -f {} +", OK},
+    // ... and a wildcard in the last part
+    {"rm -f <scratch>/x/*.png", OK},
+    {"rm -f <scratch>/x/a?.png <scratch>/x/[0-9]*", OK},
+    {"rm -rf <scratch>/x/*", OK},
+    {"rm -f <scratch>/x/.tmp*", OK},
+    {"cd <scratch>/x && rm -f shots/*.png", OK},
+    {"S=<scratch>/x; rm -f $S/*.png", OK},
+    // rsync --delete into the scratch folder, or only shown
+    {"rsync -a --delete maps/x/ <scratch>/x/", OK},
+    {"rsync -an --delete <scratch>/a/ maps/x/", OK},
+    {"rsync -a <scratch>/a/ maps/x/", OK},
     // the build, git, reading
     {"./build.sh", OK},
     {"./build.sh --win", OK},
@@ -498,6 +763,19 @@ static const Case CASES[] = {
     {"git diff --stat", OK},
     {"git checkout main", OK},
     {"git checkout -b feature", OK},
+    {"git checkout -b src origin/main", OK},
+    {"git checkout HEAD~1", OK},
+    {"git checkout $B", OK},
+    {"git -C <out>/repo checkout topic", OK},   // (a branch, though a file has the name too)
+    {"git -C <out>/repo checkout packed", OK},  // (in packed-refs)
+    {"git switch main", OK},
+    {"git switch -c feature", OK},
+    // (work in a repository under the scratch folder is the session's own)
+    {"cd <scratch>/repo && git checkout -- .", OK},
+    {"cd <scratch>/repo && git reset --hard HEAD~1", OK},
+    {"git -C <scratch>/repo reset --hard", OK},
+    {"cd <scratch>/repo/sub && git checkout ../file", OK},
+    {"(cd <scratch>/repo && git checkout .)", OK},
     {"git restore --staged x", OK},
     {"git stash", OK},
     {"git stash pop", OK},
@@ -549,6 +827,21 @@ static const Case CASES[] = {
     {"cp -r maps/x <scratch>/", OK},
     {"mv build/x <scratch>/", OK},
     {"touch build/stamp", OK},
+    {"cd <scratch>/x && echo x > ../something.log", OK},
+    {"cd src && echo x > ../build/x", OK},
+    {"cd \"$D\" && echo x > ../../f", OK},
+    {"cd $(git rev-parse --show-toplevel) && echo x > f", OK},
+    {"echo x > $HOME/$F", OK},
+    {"cp a -t build", OK},
+    {"ln -sfn ../a build/link", OK},
+    {"rsync -a host:/x/ build/x/", OK},
+    {"rsync -a src/ host:/x/", OK},
+    {"sed -i s/a/b/ src/x.c", OK},
+    {"sed -n s/a/b/p ~/x", OK},
+    {"echo $((a > b)) $((a << 2)); (( n > 3 )) && ls", OK},
+    {"perf report -i p.data", OK},
+    {"perf stat -e cycles -- ls", OK},
+    {"sudo env nice ls", OK},
     {"mkdir -p <scratch>/a/b", OK},
     // the rest
     {"python3 -c 'print(1)'", OK},
@@ -574,13 +867,54 @@ static const Case CASES[] = {
     {"", OK},
 };
 
+// Writes a small text file (made with its folders).
+static void WriteText(const char *path, const char *text)
+{
+    char *folder = strdup(path);
+    *strrchr(folder, '/') = '\0';
+    MkdirP(folder);
+    free(folder);
+    FILE *f = fopen(path, "w");
+    if (!f || fputs(text, f) < 0) Expect(false, "can't write %s: %s", path, strerror(errno));
+    if (f) fclose(f);
+}
+
+// The repositories the git rows name, as the few files run-sh.o reads: <scratch>/repo (its own .git folder),
+// <scratch>/submodule-copy (a .git file that points into the checkout), <scratch>/no-repo, and <out>/repo with
+// the branches topic (a file in refs/) and packed (in packed-refs), and files with those names.
+static void MakeRepos(void)
+{
+    char *submodule = Sprintf("gitdir: %s\n", gRoot);
+    const char *files[][3] = {
+        {gScratch, "repo/.git/HEAD", "ref: refs/heads/main\n"},
+        {gScratch, "repo/file", "x\n"},
+        {gScratch, "repo/sub/file", "x\n"},
+        {gScratch, "submodule-copy/.git", submodule},
+        {gScratch, "no-repo/file", "x\n"},
+        {gOut, "repo/.git/HEAD", "ref: refs/heads/main\n"},
+        {gOut, "repo/.git/refs/heads/topic", "0\n"},
+        {gOut, "repo/.git/packed-refs", "# pack-refs\n0 refs/heads/packed\n"},
+        {gOut, "repo/topic", "x\n"},
+        {gOut, "repo/packed", "x\n"},
+        {gOut, "repo/file", "x\n"},
+    };
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char *path = Sprintf("%s/%s", files[i][0], files[i][1]);
+        WriteText(path, files[i][2]);
+        free(path);
+    }
+    free(submodule);
+}
+
 // Runs every case through `--check` with both builds and compares the decision.
 static void TestRules(void)
 {
     for (size_t i = 0; i < sizeof CASES / sizeof CASES[0]; i++) {
         char *a = Replace(CASES[i].cmd, "<scratch>", gScratch);
-        char *cmd = Replace(a, "<root>", gRoot);
+        char *o = Replace(a, "<out>", gOut);
+        char *cmd = Replace(o, "<root>", gRoot);
         free(a);
+        free(o);
         const char *bins[] = {gPlain, gSan};
         for (size_t b = 0; b < 2; b++) {
             char *argv[] = {(char *)bins[b], "--check", cmd, NULL};
@@ -732,23 +1066,163 @@ static void TestBenchLock(void)
 
 // #region 4. The log
 
+// The text of every file in <state>/logs, one after the other (free it); how many files, and whether each is
+// named <YYYY-MM-DD>.log, has mode 0600 and holds only whole lines of that date with five fields.
+static char *ReadLogs(const char *state, int *files, bool *good)
+{
+    Buf all = {0};
+    BufAdd(&all, "", 0);
+    *files = 0;
+    *good = true;
+    char *dir = Sprintf("%s/logs", state);
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        if (e->d_name[0] == '.') continue;
+        (*files)++;
+        char *path = Sprintf("%s/%s", dir, e->d_name);
+        struct stat st;
+        *good = *good && strlen(e->d_name) == 14 && strcmp(e->d_name + 10, ".log") == 0 && stat(path, &st) == 0 &&
+                (st.st_mode & 0777) == 0600;
+        Buf b = {0};
+        int fd = open(path, O_RDONLY);
+        Drain(fd, &b);
+        close(fd);
+        for (char *line = b.s; *line;) {
+            char *end = strchr(line, '\n');
+            int tabs = 0;
+            for (char *c = line; end && c < end; c++) tabs += *c == '\t';
+            *good = *good && end && tabs == 4 && strncmp(line, e->d_name, 10) == 0;
+            line = end ? end + 1 : line + strlen(line);
+        }
+        BufAddC(&all, b.s);
+        free(b.s);
+        free(path);
+    }
+    if (d) closedir(d);
+    free(dir);
+    return all.s;
+}
+
+static size_t CountLines(const char *s)
+{
+    size_t n = 0;
+    for (; *s; s++) n += *s == '\n';
+    return n;
+}
+
+// Removes the log files this test made in <state>/logs, and the folder, so that it is missing.
+static void ClearLogs(const char *state)
+{
+    char *dir = Sprintf("%s/logs", state);
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d)) != NULL;) {
+        if (e->d_name[0] == '.') continue;
+        char *path = Sprintf("%s/%s", dir, e->d_name);
+        unlink(path);
+        free(path);
+    }
+    if (d) closedir(d);
+    rmdir(dir);
+    free(dir);
+}
+
+// Runs `<bin> <mode> <cmd>` in the repo root and drops its output.
+static void RunMode(const char *bin, const char *mode, const char *cmd)
+{
+    char *argv[] = {(char *)bin, (char *)mode, (char *)cmd, NULL};
+    Result r = Run(argv, gRoot, NULL);
+    ResultFree(&r);
+}
+
+// Many writers at once, starting without the logs/ folder: every line is there, and whole.
+static void TestLogWriters(const char *bin, const char *state)
+{
+    enum { WRITERS = 24, EACH = 10, LENGTH = 9000 };
+    ClearLogs(state);
+    char *cmd = malloc(LENGTH + 1);
+    cmd[LENGTH] = '\0';
+    pid_t pids[WRITERS];
+    for (int w = 0; w < WRITERS; w++) {
+        pids[w] = fork();
+        if (pids[w] != 0) continue;
+        memset(cmd, 'a' + w, LENGTH);
+        for (int i = 0; i < EACH; i++) RunMode(bin, "--check", cmd);
+        _exit(0);
+    }
+    for (int w = 0; w < WRITERS; w++) waitpid(pids[w], NULL, 0);
+    int files;
+    bool good;
+    char *text = ReadLogs(state, &files, &good);
+    size_t whole = 0;
+    for (int w = 0; w < WRITERS; w++) {
+        memset(cmd, 'a' + w, LENGTH);
+        char *want = Sprintf("\t%s\n", cmd);
+        for (const char *p = text; (p = strstr(p, want)) != NULL; p++) whole++;
+        free(want);
+    }
+    Expect(good && whole == WRITERS * EACH && CountLines(text) == whole,
+           "log: %d writers: %zu whole lines of %d, %zu lines, %d files, good %d", WRITERS, whole, WRITERS * EACH,
+           CountLines(text), files, good);
+    free(text);
+    free(cmd);
+}
+
 static void TestLog(void)
 {
-    char *path = Sprintf("%s/state/log", gOut);
-    FILE *f = fopen(path, "r");
-    Expect(f != NULL, "the log %s is missing", path);
-    if (f) {
-        Buf b = {0};
-        char tmp[4096];
-        size_t n;
-        while ((n = fread(tmp, 1, sizeof tmp, f)) > 0) BufAdd(&b, tmp, n);
-        fclose(f);
-        Expect(b.s && strstr(b.s, "\t-c\tallowed\t") && strstr(b.s, "\t--check\trun-sh: refused: ") &&
-                   strstr(b.s, "\t--hook Bash\t") && strstr(b.s, "cat <<EOF\\nrm -rf /\\nEOF"),
-               "the log lacks the expected lines");
-        free(b.s);
+    // what the tests above logged
+    char *state = Sprintf("%s/state", gOut);
+    int files;
+    bool good;
+    char *text = ReadLogs(state, &files, &good);
+    Expect(files > 0 && good && strstr(text, "\t-c\trun-sh: refused: ") && strstr(text, "\t--check\trun-sh: refused: ") &&
+               strstr(text, "\t--check\tallowed\t") && strstr(text, "\t--hook Bash\t") &&
+               strstr(text, "cat <<EOF\\nrm -rf /\\nEOF"),
+           "the log lacks the expected lines (%d files, good %d)", files, good);
+    Expect(!strstr(text, "\t-c\tallowed\t"), "the log has a line for an allowed -c");
+    free(text);
+
+    // a state folder of its own, with an old single log in it
+    char *own = Sprintf("%s/log-state", gScratch), *old = Sprintf("%s/log", own);
+    WriteText(old, "an old line\n");
+    char *zone = getenv("TZ") ? strdup(getenv("TZ")) : NULL;
+    setenv("RUN_SH_DIR", own, 1);
+    const char *bins[] = {gPlain, gSan};
+    for (size_t b = 0; b < 2; b++) {
+        ClearLogs(own);
+        chmod(old, 0644);
+        RunMode(bins[b], "-c", "true");
+        text = ReadLogs(own, &files, &good);
+        Expect(files == 0, "log: an allowed -c left a line: %s", text);
+        free(text);
+
+        // logs/ is made; control characters are escaped; the old log only loses the others' access
+        RunMode(bins[b], "--check", "echo a\rb\x1b[0m\x7f\tc\\d\ne");
+        RunMode(bins[b], "-c", "rm -rf /nonexistent-run-sh-test/'a\nb'");
+        text = ReadLogs(own, &files, &good);
+        Expect(files == 1 && good && CountLines(text) == 2 && strstr(text, "\t--check\tallowed\t") &&
+                   strstr(text, "\techo a\\rb\\x1b[0m\\x7f\\tc\\\\d\\ne\n") && strstr(text, "\t-c\trun-sh: refused: "),
+               "log: escapes and modes: %d files, good %d:\n%s", files, good, text);
+        free(text);
+        struct stat st;
+        Expect(stat(old, &st) == 0 && (st.st_mode & 0777) == 0600 && st.st_size == 12, "log: the old log: mode %o, %ld bytes",
+               (unsigned)st.st_mode & 0777, (long)st.st_size);
+
+        // two time zones 26 hours apart never have the same date: two files
+        ClearLogs(own);
+        setenv("TZ", "EAST-14", 1);
+        RunMode(bins[b], "--check", "ls");
+        setenv("TZ", "WEST+12", 1);
+        RunMode(bins[b], "--check", "ls");
+        if (zone) setenv("TZ", zone, 1);
+        else unsetenv("TZ");
+        text = ReadLogs(own, &files, &good);
+        Expect(files == 2 && good && CountLines(text) == 2, "log: two dates: %d files, good %d:\n%s", files, good, text);
+        free(text);
+
+        TestLogWriters(bins[b], own);
     }
-    free(path);
+    setenv("RUN_SH_DIR", state, 1);
+    free(zone), free(old), free(own), free(state);
 }
 
 // #endregion
@@ -1215,6 +1689,7 @@ int main(int argc, char **argv)
     }
     free(link);
 
+    MakeRepos();
     TestRules();
     printf("run_sh_test: rules: %d passed, %d failed (%zu command lines x 2 builds)\n", gPassed, gFailed,
            sizeof CASES / sizeof CASES[0]);
