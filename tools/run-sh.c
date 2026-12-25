@@ -222,26 +222,29 @@ typedef struct {
 // descriptor, not a file). `heredocs` are the delimiters whose bodies start after the next newline, each
 // with a first character '-' (<<-: leading tabs ignored) or ' ' and a second one 'q' (quoted: bash expands
 // nothing in the body) or ' '. `parens` holds one character per open parenthesis: 'a' in an arithmetic
-// (( … )), else 'c'. `quotes` counts the opening and closing quotes (its second bit picks the mask's letter).
+// (( … )), 's' in a substitution ($( ), <( )), 'f' in ${ command; }, else 'c'. `quotes` counts the opening and
+// closing quotes (its second bit picks the mask's letter). `glued` is the position right after a substitution
+// (the word goes on there), `ticks` whether a ` is open, `test` whether a [[ is.
 typedef struct {
     const char *s;
     size_t pos;
     Segments out;
     Segment cur;
     Str word, mask;
-    bool inWord, dup, heredocDash;
+    bool inWord, dup, heredocDash, ticks, test;
     char next;
     Strings heredocs;
     Str parens;
-    size_t quotes;
+    size_t quotes, glued;
 } Splitter;
 
 // The command line for Mentions (region "Certain variables"): the bodies of the here-documents with a quoted
 // delimiter are blanked, since nothing in them reaches this shell. Set by Split.
 static char *gScan;
 
-// True when the line has something this splitter may cut differently than bash does (HasOddQuoting, a
-// here-document it can't be sure of, a `#` right after a parenthesis): then no variable of the line is certain.
+// True when the line has something this splitter may cut differently than bash does (a `${…}` or a subscript with
+// a substitution in it, `${ command; }`, a here-document without its delimiter): then no variable of the line and
+// no folder a relative deletion counts from is certain.
 static bool gOdd;
 
 // Appends a character to the word being read, with its mask.
@@ -272,6 +275,8 @@ static void EndWord(Splitter *sp)
     char next = sp->next;
     sp->next = 'w';
     if (next == 'w') {
+        if (strcmp(w, "[[") == 0) sp->test = true;
+        if (strcmp(w, "]]") == 0) sp->test = false;
         PUSH(&sp->cur.words, w);
         PUSH(&sp->cur.masks, m);
     } else if (next == '>') {
@@ -280,9 +285,9 @@ static void EndWord(Splitter *sp)
             PUSH(&sp->cur.writeMasks, m);
         }
     } else if (next == '<') {
-        PUSH(&sp->heredocs, Fmt("%c%c%s", sp->heredocDash ? '-' : ' ', strpbrk(m, "dDq") ? 'q' : ' ', w));
-        // (`$'E'`, `$[1<<E]`, `a[1<<E]=1`)
-        for (const char *p = w; *p; p++) gOdd = gOdd || (!isalnum((unsigned char)*p) && !strchr("_-.", *p));
+        // (the delimiter of <<$'E' and <<$"E" is E)
+        const char *delim = w[0] == '$' && (m[0] == '-' || m[0] == '_') && m[1] && strchr("dDq", m[1]) ? w + 1 : w;
+        PUSH(&sp->heredocs, Fmt("%c%c%s", sp->heredocDash ? '-' : ' ', strpbrk(m, "dDq") ? 'q' : ' ', delim));
     }
     sp->dup = false;
 }
@@ -335,14 +340,17 @@ static void SkipHeredocs(Splitter *sp)
             if (dash) {
                 while (len > 0 && *line == '\t') line++, len--;
             }
-            if (len == strlen(delim) && strncmp(line, delim, len) == 0) {
+            // (in an unquoted body bash joins a line that ends in a backslash with the next, which then isn't
+            // the delimiter)
+            if (!joined && len == strlen(delim) && strncmp(line, delim, len) == 0) {
                 found = true;
                 break;
             }
-            joined = len > 0 && line[len - 1] == '\\';
+            size_t slashes = 0;
+            while (slashes < len && line[len - 1 - slashes] == '\\') slashes++;
+            joined = slashes % 2 == 1 && sp->heredocs.items[h][1] != 'q';
         }
-        // (in an unquoted body bash joins such a line with the next, so that one isn't the delimiter)
-        gOdd = gOdd || !found || (joined && sp->heredocs.items[h][1] != 'q');
+        gOdd = gOdd || !found;
         if (sp->heredocs.items[h][1] == 'q') memset(gScan + body, ' ', sp->pos - body);
     }
     sp->heredocs.count = 0;
@@ -356,7 +364,6 @@ static void Redirection(Splitter *sp, char c)
         sp->word = sp->mask = (Str){0};
         sp->inWord = false;
     }
-    if (c == '<' && sp->s[sp->pos] == '<' && sp->inWord) gOdd = true;  // `a[1<<2]`, `${x:1<<E}`
     EndWord(sp);
     if (!sp->cur.redirected) {
         sp->cur.redirected = true;
@@ -365,7 +372,7 @@ static void Redirection(Splitter *sp, char c)
     const char *s = sp->s;
     if (s[sp->pos] == '(') {
         sp->pos++;
-        PUSH(&sp->parens, 'c');
+        PUSH(&sp->parens, 's');
         EndSegment(sp, '(');
         return;
     }
@@ -392,19 +399,48 @@ static void Redirection(Splitter *sp, char c)
     sp->next = '>';
 }
 
-// Does the text have quoting this splitter doesn't follow: `$'…\'…'`, quotes or << inside `${…}`, or bash's
-// `${ command; }`?
-static bool HasOddQuoting(const char *s)
+// The position right after the `close` that ends what starts at `pos` (the body of a `${…}`, `$[…]` or a
+// subscript), with bash's quotes and nested pairs inside; 0 when there is none, or when a substitution runs
+// commands in there: those must be read as commands, so the caller falls back to plain splitting (gOdd).
+static size_t SkipBody(const char *s, size_t pos, char close)
 {
-    if (strstr(s, "$'") && strstr(s, "\\'")) return true;
-    for (const char *p = s; (p = strstr(p, "${")) != NULL;) {
-        p += 2;
-        if (*p && strchr(" \t\n|", *p)) return true;
-        size_t n = strcspn(p, "}");
-        if (strcspn(p, "'\"\\<`") < n) return true;
-        p += n;
+    while (s[pos] && s[pos] != close) {
+        char c = s[pos++];
+        if (c == '`' || (c == '$' && s[pos] == '(')) return 0;
+        if (c == '\\' && s[pos]) pos++;
+        if (c == '\'' || c == '"') {
+            bool ansi = c == '\'' && pos > 1 && s[pos - 2] == '$';
+            for (; s[pos] && s[pos] != c; pos++) {
+                if (c == '"' && (s[pos] == '`' || (s[pos] == '$' && s[pos + 1] == '('))) return 0;
+                if (s[pos] == '\\' && s[pos + 1] && (c == '"' || ansi)) pos++;
+            }
+            if (!s[pos++]) return 0;
+        } else if ((c == '$' && s[pos] == '{') || (close == ']' && c == '[')) {
+            pos = SkipBody(s, c == '$' ? pos + 1 : pos, c == '$' ? '}' : ']');
+            if (!pos) return 0;
+        }
     }
-    return false;
+    return s[pos] ? pos + 1 : 0;
+}
+
+// Where the `[` right before sp->pos starts a subscript or `$[…]`, in which nothing is an operator
+// (`a[1 << 2]=1`, `([1<<3]=1)`): the position after its `]`, else 0.
+static size_t Subscript(const Splitter *sp)
+{
+    Str word = sp->word;
+    bool dollar = word.count > 0 && word.items[word.count - 1] == '$' && sp->mask.items[word.count - 1] != 'q';
+    for (size_t i = 0; i < word.count && !dollar; i++) {
+        if (!(isalnum((unsigned char)word.items[i]) || word.items[i] == '_')) return 0;
+    }
+    size_t end = SkipBody(sp->s, sp->pos, ']');
+    if (!end || dollar) return end;
+    return sp->s[end] == '=' || (sp->s[end] == '+' && sp->s[end + 1] == '=') ? end : 0;
+}
+
+// Appends the text up to `end` to the word being read, as it stands.
+static void WordUpTo(Splitter *sp, size_t end, char mask)
+{
+    while (sp->pos < end) WordChar(sp, sp->s[sp->pos++], mask);
 }
 
 // Cuts a command line into segments (docs/code/run-sh.md#how-it-reads-a-command, step 1).
@@ -412,42 +448,83 @@ static Segments Split(const char *s)
 {
     Splitter sp = {.s = s, .next = 'w'};
     gScan = DupC(s);
-    gOdd = HasOddQuoting(s);
+    gOdd = false;
     char quote = 0;
+    bool ansi = false;        // the quote is $'…'
+    bool dollarMath = false;  // the last arithmetic is $(( … )), not (( … )): the word goes on after it
     while (s[sp.pos]) {
         char c = s[sp.pos++];
 
-        // inside quotes: '…' is literal; in "…" a backslash keeps only " \ $ `
+        // inside quotes: '…' is literal, in $'…' a backslash escapes; in "…" it keeps only " \ $ `
         if (quote && c == quote) {
             quote = 0;
             sp.quotes++;
             continue;
         }
         if (quote == '\'') {
+            if (ansi && c == '\\' && s[sp.pos]) c = s[sp.pos++];
             WordChar(&sp, c, 'q');
             continue;
         }
+        char plain = quote ? sp.quotes & 2 ? 'D' : 'd' : sp.quotes & 2 ? '_' : '-';
+        if (quote == '"' && c == '\\' && s[sp.pos] && strchr("\"\\$`", s[sp.pos])) {
+            WordChar(&sp, s[sp.pos++], 'q');
+            continue;
+        }
+
+        // ${…}, with whatever is in it, belongs to the word; ${ command; } runs one (in quotes it isn't seen,
+        // like a $( ) there)
+        if (c == '$' && s[sp.pos] == '{') {
+            bool command = s[sp.pos + 1] && strchr(" \t\n|", s[sp.pos + 1]);
+            size_t end = command ? 0 : SkipBody(s, sp.pos + 1, '}');
+            if (!end) gOdd = true;
+            if (end) {
+                WordChar(&sp, c, plain);
+                WordUpTo(&sp, end, plain);
+                continue;
+            }
+            if (command && !quote) {
+                sp.pos += s[sp.pos + 1] == '|' ? 2 : 1;
+                PUSH(&sp.parens, 'f');
+                EndSegment(&sp, '(');
+                continue;
+            }
+        }
         if (quote == '"') {
-            if (c == '\\' && s[sp.pos] && strchr("\"\\$`", s[sp.pos])) WordChar(&sp, s[sp.pos++], 'q');
-            else WordChar(&sp, c, sp.quotes & 2 ? 'D' : 'd');
+            WordChar(&sp, c, plain);
             continue;
         }
 
         // outside quotes: escapes, quotes, comments, blanks
-        bool arithmetic = sp.parens.count && sp.parens.items[sp.parens.count - 1] == 'a';
+        char inside = sp.parens.count ? sp.parens.items[sp.parens.count - 1] : 0;
+        bool arithmetic = inside == 'a';
         if (c == '\\') {
             if (s[sp.pos] == '\n') sp.pos++;  // a line continuation
             else if (s[sp.pos]) WordChar(&sp, s[sp.pos++], 'q');
             continue;
         }
         if (c == '\'' || c == '"') {
+            // (an odd number of $ in front: `$$'x'` is the process id and a plain '…')
+            size_t dollars = 0;
+            while (dollars < sp.word.count && sp.word.items[sp.word.count - 1 - dollars] == '$' &&
+                   sp.mask.items[sp.word.count - 1 - dollars] == plain) dollars++;
+            ansi = c == '\'' && dollars % 2 == 1;
             quote = c;
             sp.quotes++;
             sp.inWord = true;
             continue;
         }
-        if (c == '#' && !sp.inWord && !arithmetic) {
-            if (sp.pos > 1 && strchr("()`", s[sp.pos - 2])) gOdd = true;  // `$(true)#b` is no comment
+        if (c == '[' && !arithmetic) {
+            size_t end = Subscript(&sp);
+            if (end) {
+                WordChar(&sp, c, plain);
+                WordUpTo(&sp, end, plain);
+                continue;
+            }
+        }
+        // (no comment in `$(true)#b`, nor in `[[ a =~ (#|b) ]]`)
+        if (c == '#' && !sp.inWord && !arithmetic && !(sp.glued && sp.pos - 1 == sp.glued) &&
+            !(sp.test && sp.pos > 1 && strchr("(|", s[sp.pos - 2]))) {
             while (s[sp.pos] && s[sp.pos] != '\n') sp.pos++;
             continue;
         }
@@ -466,18 +543,28 @@ static Segments Split(const char *s)
             // $(( … )) and (( … )): no here-documents, writes or comments in there, but still words (a $( )
             // inside runs commands)
             sp.pos = open + 1;
+            dollarMath = dollar;
             PUSH(&sp.parens, 'a');
             PUSH(&sp.parens, 'a');
             EndSegment(&sp, '(');
             EndSegment(&sp, '(');
         } else if (dollar || c == '(') {
             sp.pos = open;
-            PUSH(&sp.parens, arithmetic && !dollar ? 'a' : 'c');
+            PUSH(&sp.parens, dollar ? 's' : arithmetic ? 'a' : 'c');
             EndSegment(&sp, '(');
         } else if (c == ')') {
             if (sp.parens.count) sp.parens.count--;
+            if (inside == 's' || (inside == 'a' && dollarMath)) sp.glued = sp.pos;
             EndSegment(&sp, ')');
-        } else if (c == ';' || c == '`') {
+        } else if (c == '}' && inside == 'f' && !sp.inWord && !sp.cur.words.count) {
+            sp.parens.count--;
+            sp.glued = sp.pos;
+            EndSegment(&sp, ')');
+        } else if (c == '`') {
+            sp.ticks = !sp.ticks;
+            if (!sp.ticks) sp.glued = sp.pos;
+            EndSegment(&sp, c);
+        } else if (c == ';') {
             EndSegment(&sp, c);
         } else if (c == '|') {
             bool twice = s[sp.pos] == '|';
@@ -490,10 +577,13 @@ static Segments Split(const char *s)
             else EndSegment(&sp, twice ? 'A' : '&');
         } else if ((c == '<' || c == '>') && arithmetic) {
             EndSegment(&sp, ';');  // a comparison or a shift
+        } else if (c == '<' && s[sp.pos] == '<' && sp.test) {
+            WordChar(&sp, c, plain);  // `[[ a =~ (<<E) ]]`
+            WordUpTo(&sp, sp.pos + 1, plain);
         } else if (c == '<' || c == '>') {
             Redirection(&sp, c);
         } else {
-            WordChar(&sp, c, sp.quotes & 2 ? '_' : '-');
+            WordChar(&sp, c, plain);
         }
     }
     EndSegment(&sp, 0);
@@ -671,9 +761,11 @@ static bool UnderRepo(const char *resolved)
     return Under(resolved, gToolRoot) || Under(resolved, gRootReal);
 }
 
-// How far the working directory carries a deletion that only a certain variable or a wildcard makes checkable (set
-// for each segment by CheckSegment). `gDirViaVar`: a variable named the directory. `gDirFirm`: the shell is surely
-// there when the command runs (Firm). A literal relative path in a literal directory doesn't ask for it.
+// True when the line could set any variable or change how a word splits (eval, source, HOME, IFS, …; region
+// "Certain variables").
+static bool gNoVars;
+// How far the working directory carries a relative deletion (set for each segment by CheckSegment). `gDirViaVar`:
+// a variable named the directory. `gDirFirm`: the shell is surely there when the command runs (Firm).
 static bool gDirViaVar, gDirFirm;
 // True when the line names HOME bare (it may set it): then $HOME isn't filled in, and `~` isn't certain.
 static bool gHomeSet;
@@ -691,12 +783,13 @@ static bool ViaVar(const char *w)
 }
 
 // May `path` (the word `w`, with its mask, filled in) be trusted to be the path bash uses? An absolute one yes;
-// one with ~ when bash expands it to the same $HOME; a relative one when the working directory is firm.
+// one with ~ when bash expands it to the same $HOME; a relative one when the working directory is firm (with a
+// variable or a wildcard in it also only when nothing unseen could set a variable: a sourced file may cd, too).
 static bool SurePath(const char *path, const char *w, const char *m)
 {
     if (path[0] == '/') return true;
     if (path[0] == '~') return w[0] == '~' && path[1] == '/' && Unquoted(m[0]) && Unquoted(m[1]) && !gHomeSet;
-    return gDirFirm;
+    return gDirFirm && !(gNoVars && (ViaVar(w) || strpbrk(w, UNSEEN_CHARS)));
 }
 
 // Is `path` a literal folder strictly under the scratch folder, then one last part with a wildcard (`* ? [ ]`)?
@@ -721,7 +814,8 @@ static void CheckDeletePath(const char *cwd, const char *w, const char *m, bool 
     const char *path = Expand(w, m);
     bool sure = SurePath(path, w, m);
     if (wildcard && sure && ScratchWildcard(cwd, path)) return;
-    const char *r = strpbrk(path, UNSEEN_CHARS) || (ViaVar(w) && !sure) ? NULL : Resolve(cwd, Tilde(path), followLast);
+    const char *r = strpbrk(path, UNSEEN_CHARS) ? NULL : Resolve(cwd, Tilde(path), followLast);
+    if (r && !sure && UnderScratch(r)) r = NULL;
     if (!r) Refuse(RULE_DELETE, word, HintUnseen());
     else if (!UnderScratch(r)) Refuse(RULE_DELETE, word, Under(r, "/tmp") ? HintTmp() : HintTrash());
 }
@@ -750,12 +844,12 @@ static void CheckWritePath(const char *cwd, const char *path, bool followLast, c
 
 // The command of a segment: its words from the command word on with their masks (Segment), whether vsync was
 // switched off in front of it (NAME=value or env's), whether xargs runs it (its operands come from stdin),
-// whether it goes on after a $( ) or ` ` (then its last words are missing), and whether a wrapper runs it in
-// another folder (`env -C`, `sudo -D`).
+// whether it goes on after a $( ) or ` ` (`open`: its last words are missing; `tailDeletes`: they hold a deletion,
+// TailDeletes), and whether a wrapper runs it in another folder (`env -C`, `sudo -D`).
 typedef struct {
     const char **w, **m;
     size_t n;
-    bool vsync, xargs, open, moved;
+    bool vsync, xargs, open, tailDeletes, moved;
 } Command;
 
 // Does a list of words contain this flag, as a word of its own or as flag=value?
@@ -794,6 +888,21 @@ static bool IsAssign(const char *w)
     return *w == '=';
 }
 
+// Is the word an assignment in front of a command: NAME=value, NAME+=value or NAME[…]=value?
+static bool IsPrefixAssign(const char *w)
+{
+    if (IsAssign(w)) return true;
+    if (!(isalpha((unsigned char)w[0]) || w[0] == '_')) return false;
+    while (isalnum((unsigned char)*w) || *w == '_') w++;
+    if (*w == '[') {
+        const char *end = strstr(w, "]=");
+        if (!end) end = strstr(w, "]+=");
+        if (!end) return false;
+        w = end + 1;
+    }
+    return *w == '=' || (*w == '+' && w[1] == '=');
+}
+
 // Is the word an assignment that switches vsync off (__GL_SYNC_TO_VBLANK=0, vblank_mode=0)?
 static bool IsVsyncOff(const char *w)
 {
@@ -810,7 +919,8 @@ static bool EnvVsync(void)
 // The wrappers that run the rest of the segment as a command, and their options that take a value.
 static const char *const WRAPPERS[] = {"sudo", "doas", "env", "nice", "nohup", "timeout", "time", "command", "builtin",
                                        "exec", "xargs", "ionice", "setsid", "stdbuf", "taskset", "chrt", "strace",
-                                       "ltrace", "valgrind", NULL};
+                                       "ltrace", "valgrind", "busybox", "toybox", "flock", "unshare", "systemd-run",
+                                       "prlimit", "watch", "chronic", "parallel", NULL};
 static const char *const WRAPPER_VALUES[] = {
     "sudo -u", "sudo -g", "sudo -h", "sudo -p", "sudo -C", "sudo -D", "doas -u", "doas -C", "env -u", "env -C",
     "nice -n", "timeout -s", "timeout -k", "timeout --signal", "timeout --kill-after", "time -f", "time -o", "exec -a",
@@ -818,11 +928,18 @@ static const char *const WRAPPER_VALUES[] = {
     "ionice -n", "ionice -p", "stdbuf -i", "stdbuf -o", "stdbuf -e", "chrt -T", "chrt -P", "chrt -D", "strace -o",
     "strace -e", "strace -p", "strace -s", "strace -u", "strace -E", "strace -P", "strace -a", "strace -I", "strace -b",
     "strace -O", "strace -S", "strace -X", "ltrace -o", "ltrace -e", "ltrace -s", "ltrace -n", "ltrace -u", "ltrace -a",
-    "ltrace -A", "ltrace -D", "ltrace -F", "ltrace -l", "ltrace -p", "ltrace -w", "ltrace -x", NULL};
-// The wrappers with one word of their own before the command (a duration, a CPU mask or list, a priority).
-static const char *const WRAPPER_OPERAND[] = {"timeout", "taskset", "chrt", NULL};
+    "ltrace -A", "ltrace -D", "ltrace -F", "ltrace -l", "ltrace -p", "ltrace -w", "ltrace -x", "env -a", "env --argv0",
+    "env --unset", "env --chdir", "nice --adjustment", "stdbuf --input", "stdbuf --output", "stdbuf --error",
+    "sudo --user", "sudo --group", "sudo --host", "sudo --prompt", "sudo --chdir", "exec -ca", "exec -la",
+    "xargs --max-args", "xargs --max-procs", "xargs --max-chars", "xargs --max-lines", "xargs --arg-file",
+    "xargs --delimiter", "xargs --process-slot-var", "ionice --class", "ionice --classdata", "flock -w", "flock -E",
+    "flock --timeout", "flock --conflict-exit-code", "systemd-run -p", "systemd-run -u", "systemd-run --property",
+    "systemd-run --unit", "systemd-run --slice", "watch -n", "watch --interval", "parallel -j", "parallel -a",
+    "parallel --jobs", "parallel -n", "parallel -N", NULL};
+// The wrappers with one word of their own before the command (a duration, a CPU mask or list, a priority, a lock).
+static const char *const WRAPPER_OPERAND[] = {"timeout", "taskset", "chrt", "flock", NULL};
 // The keywords that may stand in front of a command.
-static const char *const KEYWORDS[] = {"if", "then", "do", "else", "elif", "while", "until", "!", "{", NULL};
+static const char *const KEYWORDS[] = {"if", "then", "do", "else", "elif", "while", "until", "!", "{", "coproc", "time", NULL};
 
 // The deletion commands.
 static const char *const DELETERS[] = {"rm", "rmdir", "unlink", "shred", NULL};
@@ -875,9 +992,14 @@ static bool FindCommand(const Segment *seg, Command *c)
     size_t n = seg->words.count, i = 0;
     *c = (Command){0};
 
-    // keywords and NAME=value words in front
-    while (i < n && OneOf(w[i], KEYWORDS)) i++;
-    for (; i < n && IsAssign(w[i]); i++) c->vsync = c->vsync || IsVsyncOff(w[i]);
+    // keywords (also `function f {`, `coproc NAME {`) and NAME=value words in front, and a {fd} of a redirection
+    while (i < n && (OneOf(w[i], KEYWORDS) || strcmp(w[i], "function") == 0)) {
+        bool named = strcmp(w[i], "function") == 0 || strcmp(w[i], "coproc") == 0;
+        i += named && i + 2 < n && strcmp(w[i + 2], "{") == 0 ? 2 : 1;
+    }
+    for (; i < n && (IsPrefixAssign(w[i]) || (seg->redirected && w[i][0] == '{' && w[i][1] && strchr(w[i], '}'))); i++) {
+        c->vsync = c->vsync || IsVsyncOff(w[i]);
+    }
 
     // the wrappers, one after the other
     while (i < n) {
@@ -889,9 +1011,9 @@ static bool FindCommand(const Segment *seg, Command *c)
             continue;
         }
         if (!OneOf(b, WRAPPERS)) break;
-        c->xargs = c->xargs || strcmp(b, "xargs") == 0;
-        // its options, NAME=value words (env, sudo) and its own operand
-        for (i++; i < n && w[i][0] == '-' && w[i][1];) {
+        c->xargs = c->xargs || strcmp(b, "xargs") == 0 || strcmp(b, "parallel") == 0;
+        // its options (a bare `-` of env too), NAME=value words (env, sudo) and its own operand
+        for (i++; i < n && w[i][0] == '-' && (w[i][1] || strcmp(b, "env") == 0);) {
             if (strcmp(w[i], "--") == 0) {
                 i++;
                 break;
@@ -920,10 +1042,10 @@ static bool FindCommand(const Segment *seg, Command *c)
 // #region Certain variables and the state of the line
 
 // A working directory: its path (NULL: unknown), whether a variable named it, and how sure it is that the shell
-// is there (2 yes; 1 only until the end of its && list; 0 the cd may not have run). A literal relative deletion
-// and "stay in the repo" use the path alone; discarding work in a scratch repository also needs a literal, sure
-// one, and a deletion through a variable or a wildcard a firm one (Firm). `inList`: a cd stands earlier in this
-// && / || list; `orElse`: … and a || after it, so what follows runs when that cd failed.
+// is there (2 yes; 1 only until the end of its && list; 0 the cd may not have run). "Stay in the repo" uses the
+// path alone; a relative deletion needs a firm one (Firm), and discarding work in a scratch repository a literal,
+// sure one. `inList`: a cd stands earlier in this && / || list; `orElse`: … and a || after it, so what follows
+// runs when that cd failed.
 typedef struct {
     const char *path;
     bool viaVar, inList, orElse;
@@ -948,8 +1070,6 @@ typedef struct {
 } Vars;
 
 static Vars gVars;
-// True when something in the line could set any variable or change how a word splits (eval, source, HOME, IFS, …).
-static bool gNoVars;
 // True when the line may change the directory where the walk doesn't see it: a cd in a loop, a condition or a
 // function, pushd / popd, CDPATH, trap, a cd by another name (FindCds). And the place of the line's last cd.
 static bool gCdHidden;
@@ -1139,25 +1259,6 @@ static void CountCompound(Walk *wk, const Segments *segs, size_t i)
     }
 }
 
-// How sure it is that segment i, as a statement of its own, runs in this shell before what follows it: 2 yes;
-// 1 only for the rest of its && list; 0 it may not run, or runs in a subshell (a compound command, a pipeline,
-// after ||, in the background).
-static int Standing(const Walk *wk, const Segments *segs, size_t i)
-{
-    if (wk->compound || wk->lost || wk->ticks) return 0;
-    char before = i > 0 ? segs->items[i - 1].mark : ';';
-    int sure = before == ';' || before == '(' ? 2 : before == 'A' ? 1 : 0;
-    // the rest of its list: one that ends in & runs in the background as a whole
-    for (size_t k = i + 1; k < segs->count; k++) {
-        char mark = segs->items[k].mark;
-        if (k == i + 1 && mark != ';' && mark != 'A' && mark != 'O' && mark != ')') return 0;
-        if (mark == ';' || mark == ')') break;
-        bool compound = !mark && segs->items[k].words.count && OneOf(segs->items[k].words.items[0], OPENERS);
-        if (mark == '&' || mark == '(' || mark == '`' || compound) return sure < 1 ? sure : 1;
-    }
-    return sure;
-}
-
 // Steps over a marker's parentheses and backticks: what a ')' ends no longer counts as open.
 static void CountMark(Walk *wk, char mark)
 {
@@ -1171,6 +1272,29 @@ static void CountMark(Walk *wk, char mark)
     }
 }
 
+// How sure it is that segment i, as a statement of its own, runs in this shell before what follows it: 2 yes;
+// 1 only for the rest of its && list; 0 it may not run, or runs in a subshell (a compound command, a pipeline,
+// after ||, in the background).
+static int Standing(const Walk *wk, const Segments *segs, size_t i)
+{
+    if (wk->compound || wk->lost || wk->ticks) return 0;
+    char before = i > 0 ? segs->items[i - 1].mark : ';';
+    int sure = before == ';' || before == '(' ? 2 : before == 'A' ? 1 : 0;
+    // the rest of its list, over the parentheses and compound commands in it: one that ends in & runs in the
+    // background as a whole
+    Walk list = {0};
+    for (size_t k = i + 1; k < segs->count; k++) {
+        char mark = segs->items[k].mark;
+        if (k == i + 1 && mark != ';' && mark != 'A' && mark != 'O' && mark != ')') return 0;
+        bool top = !list.compound && !list.outside.count && !list.ticks;
+        if (top && (mark == ';' || mark == ')')) break;
+        if ((top && mark == '&') || list.lost) return sure < 1 ? sure : 1;
+        if (mark) CountMark(&list, mark);
+        else CountCompound(&list, segs, k);
+    }
+    return sure;
+}
+
 // Looks through the whole line for the cds the walk can't follow (gCdHidden) and the last one (gLastCd). A cd in
 // a subshell of its own (`for d in a b; do (cd $d && make); done`) moves nothing outside it.
 static void FindCds(const Segments *segs)
@@ -1178,6 +1302,11 @@ static void FindCds(const Segments *segs)
     static const char *const movers[] = {"pushd", "popd", "trap", NULL};
     gCdHidden = Mentions("CDPATH") > 0;
     gLastCd = 0;
+    // (a function called in a subshell runs its body in the subshell's folder)
+    bool functions = Mentions("function") > 0;
+    for (size_t i = 1; i < segs->count; i++) {
+        functions = functions || (segs->items[i - 1].mark == '(' && segs->items[i].mark == ')');
+    }
     Walk wk = {0};
     for (size_t i = 0; i < segs->count; i++) {
         const Segment *s = &segs->items[i];
@@ -1199,7 +1328,7 @@ static void FindCds(const Segments *segs)
             }
         }
         if (!cd) continue;
-        gLastCd = i;
+        if (!wk.outside.count || functions) gLastCd = i;
         if (wk.lost || wk.ticks || wk.compound > Outside(&wk)) gCdHidden = true;
     }
 }
@@ -1208,7 +1337,7 @@ static void FindCds(const Segments *segs)
 // run or only failed, and not in a loop or a function with a cd after it (its body runs again, or later).
 static bool Firm(const Walk *wk, size_t i, const Command *c)
 {
-    return wk->dir.sure && !wk->dir.orElse && !gNoVars && !gCdHidden && !c->moved &&
+    return wk->dir.sure && !wk->dir.orElse && !gOdd && !gCdHidden && !c->moved &&
            !((wk->compound || wk->lost) && gLastCd > i);
 }
 
@@ -1315,6 +1444,36 @@ static void ChangeDir(Walk *wk, const Segments *segs, size_t i, const Command *c
 
 // #region The rules
 
+// Where the deletion command stands that find's -exec at word i runs, also behind wrappers (`-exec env rm`); 0:
+// it runs none.
+static size_t ExecDeleter(const Command *c, size_t i)
+{
+    if (i + 1 >= c->n) return 0;
+    Segment run = {.words = {.items = c->w + i + 1, .count = c->n - i - 1}, .masks = {.items = c->m + i + 1, .count = c->n - i - 1}};
+    Command e;
+    return FindCommand(&run, &e) && OneOf(Base(e.w[0]), DELETERS) ? (size_t)(e.w - c->w) : 0;
+}
+
+// Does the command of segment i, which goes on after a $( ), <( ) or ` `, have a deletion of find's in its later
+// words? They are the segments right after each closing marker.
+static bool TailDeletes(const Segments *segs, size_t i)
+{
+    size_t depth = 0;
+    bool ticks = false;
+    for (size_t k = i + 1; k < segs->count; k++) {
+        const Segment *s = &segs->items[k];
+        if (s->mark == '(') depth++;
+        else if (s->mark == ')' && depth > 0) depth--;
+        else if (s->mark == '`') ticks = !ticks;
+        else if (depth || ticks) continue;
+        else if (s->mark) return false;
+        for (size_t w = 0; w < s->words.count; w++) {
+            if (strcmp(s->words.items[w], "-delete") == 0 || OneOf(Base(s->words.items[w]), DELETERS)) return true;
+        }
+    }
+    return false;
+}
+
 // Rule "no deletion outside the scratch folder" for rm / rmdir / unlink / shred and find (git: RuleGit).
 static void RuleDelete(const char *cwd, const Command *c)
 {
@@ -1325,17 +1484,31 @@ static void RuleDelete(const char *cwd, const Command *c)
             Refuse(RULE_DELETE, Fmt("xargs %s", b), HintUnseen());
             return;
         }
-        // every operand (options until --). shred follows a link: it takes no wildcard, and what a variable names
-        // is checked where the link points. `rmdir -p` removes the folders above too: neither for it.
+        // every operand (options until --). shred follows a link: it takes no wildcard, and is checked where the
+        // link points. `rmdir -p` removes the folders above too.
         bool ended = false, shred = strcmp(b, "shred") == 0;
-        bool parents = strcmp(b, "rmdir") == 0 && (HasShort(c->w, c->n, 'p') || Has(c->w, c->n, "--parents"));
+        bool parents = false;
+        for (size_t i = 1; i < c->n && strcmp(b, "rmdir") == 0; i++) {
+            parents = parents || HasShort(c->w + i, 1, 'p') || strncmp(c->w[i], "--p", 3) == 0;  // (--par is enough)
+        }
+        if (c->open) Refuse(RULE_DELETE, Fmt("%s $(…)", c->w[0]), HintUnseen());
         for (size_t i = 1; i < c->n; i++) {
             const char *a = c->w[i];
             if (!ended && strcmp(a, "--") == 0) ended = true;
             else if (ended || a[0] != '-' || !a[1]) {
                 const char *word = Fmt("%s %s", c->w[0], a);
-                if (parents && ViaVar(a)) Refuse(RULE_DELETE, word, HintUnseen());
-                CheckDeletePath(cwd, a, c->m[i], shred && ViaVar(a), !shred && !parents, word);
+                CheckDeletePath(cwd, a, c->m[i], shred, !shred && !parents, word);
+                if (parents) Refuse(RULE_DELETE, word, "-p removes the folders above it too, up to the scratch folder itself: name each folder");
+            }
+        }
+        return;
+    }
+    // xargs find, parallel git worktree remove, …: not seen; fd's -x / -X with a deletion command
+    if (strcmp(b, "fd") == 0 || strcmp(b, "fdfind") == 0) {
+        static const char *const runs[] = {"-x", "-X", "--exec", "--exec-batch", NULL};
+        for (size_t i = 1; i + 1 < c->n; i++) {
+            if (OneOf(c->w[i], runs) && OneOf(Base(c->w[i + 1]), DELETERS)) {
+                Refuse(RULE_DELETE, Fmt("%s %s %s", b, c->w[i], c->w[i + 1]), HintUnseen());
             }
         }
         return;
@@ -1356,29 +1529,33 @@ static void RuleDelete(const char *cwd, const Command *c)
     bool del = false;
     for (; i < c->n; i++) {
         if (strcmp(c->w[i], "-delete") == 0) del = true;
-        if (OneOf(c->w[i], execs) && i + 1 < c->n && OneOf(Base(c->w[i + 1]), DELETERS)) del = true;
+        if (OneOf(c->w[i], execs) && ExecDeleter(c, i) > 0) del = true;
     }
+    if (c->open && (del || c->tailDeletes)) Refuse(RULE_DELETE, "find … $(…)", HintUnseen());
     if (!del) return;
-    bool viaVar = roots == first && gDirViaVar;
     if (roots == first) CheckDeletePath(cwd, ".", "-", true, false, "find .");
     for (size_t k = first; k < roots; k++) {
-        viaVar = viaVar || ViaVar(c->w[k]);
         CheckDeletePath(cwd, c->w[k], c->m[k], true, false, Fmt("find %s", c->w[k]));
     }
-    if (!viaVar) return;
 
-    // a root through a variable is only good for what find finds under it: no links followed, no other roots,
-    // and a deletion command that gets nothing but {}
+    // the roots are only good for what find finds under them: no links followed, no other roots, and a deletion
+    // command that gets {} (or what is under it), or a path that may be deleted by itself
     for (size_t k = 1; k < c->n; k++) {
         const char *o = c->w[k];
         if (strcmp(o, "-L") == 0 || strcmp(o, "-follow") == 0 || strcmp(o, "-files0-from") == 0) {
-            Refuse(RULE_DELETE, Fmt("find %s", o), HintUnseen());
+            Refuse(RULE_DELETE, Fmt("find %s", o),
+                   strcmp(o, "-files0-from") == 0 ? HintUnseen()
+                                                  : "it would delete what links point to, outside the folder: leave it out");
         }
-        if (!OneOf(o, execs) || k + 1 >= c->n || !OneOf(Base(c->w[k + 1]), DELETERS)) continue;
-        for (k += 2; k < c->n && strcmp(c->w[k], ";") != 0 && strcmp(c->w[k], "+") != 0; k++) {
-            if (strcmp(c->w[k], "{}") != 0 && c->w[k][0] != '-') {
-                Refuse(RULE_DELETE, Fmt("find %s … %s", o, c->w[k]), HintUnseen());
-            }
+        size_t deleter = OneOf(o, execs) ? ExecDeleter(c, k) : 0;
+        if (!deleter) continue;
+        bool inFolder = strcmp(o, "-execdir") == 0 || strcmp(o, "-okdir") == 0;  // (it runs in each file's folder)
+        for (k = deleter + 1; k < c->n && strcmp(c->w[k], ";") != 0 && strcmp(c->w[k], "+") != 0; k++) {
+            const char *a = c->w[k];
+            if (a[0] == '-' || strcmp(a, "{}") == 0) continue;
+            const char *word = Fmt("find %s … %s", o, a);
+            if (strncmp(a, "{}/", 3) == 0 && !strstr(a, "..") && !strpbrk(a + 3, UNSEEN_CHARS)) continue;
+            CheckDeletePath(inFolder ? NULL : cwd, a, c->m[k], true, false, word);
         }
     }
 }
@@ -1386,8 +1563,10 @@ static void RuleDelete(const char *cwd, const Command *c)
 // The index of git's subcommand: the first word after git's own options (-C and -c take a value).
 static size_t GitSub(const Command *c)
 {
+    static const char *const values[] = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env",
+                                         "--attr-source", NULL};
     size_t i = 1;
-    while (i < c->n && c->w[i][0] == '-') i += strcmp(c->w[i], "-C") == 0 || strcmp(c->w[i], "-c") == 0 ? 2 : 1;
+    while (i < c->n && c->w[i][0] == '-') i += OneOf(c->w[i], values) ? 2 : 1;
     return i;
 }
 
@@ -1507,6 +1686,7 @@ static void RuleGit(const Walk *wk, const Command *c)
         Refuse(RULE_DELETE, "git rm",
                "use `git rm --cached <path>` (the file stays), or `gio trash <path>` and let git see it gone");
     } else if (strcmp(sub, "worktree") == 0 && rn > 0 && strcmp(r[0], "remove") == 0) {
+        if (c->open) Refuse(RULE_DELETE, "git worktree remove $(…)", HintUnseen());
         for (size_t k = 1; k < rn; k++) {
             if (r[k][0] != '-') {
                 CheckDeletePath(cwd, r[k], c->m[i + 1 + k], true, false, Fmt("git worktree remove %s", r[k]));
@@ -1882,7 +2062,8 @@ static void CheckSegment(Walk *wk, const Segments *segs, size_t i)
     if (gRefusal || !FindCommand(seg, &c)) return;
     const char *b = Base(c.w[0]);
     char after = i + 1 < segs->count ? segs->items[i + 1].mark : ';';
-    c.open = after == '(' || after == '`';
+    c.open = after == '(' || (after == '`' && !wk->ticks);  // (a second ` ends the command)
+    c.tailDeletes = c.open && TailDeletes(segs, i);
 
     if (strcmp(b, "cd") == 0) {
         ChangeDir(wk, segs, i, &c);
