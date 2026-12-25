@@ -251,19 +251,19 @@ static void TestBasics(const char *program, const char *id)
     agentLog = FileText(log);
     const char *reader = codex ? "exec --json -s read-only" : "--agent readonly --model stub/heavy";
     Check(code == 0 && strstr(agentLog, reader) && (!codex || strstr(agentLog, "-m stub/heavy")), "%s: --read-only --tier heavy: %s", program, reader);
-    Run(&t, Text("start %s --agent time-estimator", Brief("brief-e", "Estimate the task in NO-SUCH-FILE.md\n")), &out);
+    Run(&t, Text("start %s --agent reader", Brief("brief-e", "Read the task in NO-SUCH-FILE.md\n")), &out);
     code = Run(&t, "wait 2", &out);
     free(agentLog);
     agentLog = FileText(log);
     char *line = NULL;     // (the last one: the log is shared by both programs)
-    for (char *p = agentLog; (p = strstr(p, "You estimate how long a task")); p++) line = p;
-    Check(code == 0 && line && strstr(line, "Estimate the task in NO-SUCH-FILE.md") && strstr(agentLog, "worker=1"),
+    for (char *p = agentLog; (p = strstr(p, "READER-AGENT-BODY")); p++) line = p;
+    Check(code == 0 && line && strstr(line, "Read the task in NO-SUCH-FILE.md") && strstr(agentLog, "worker=1"),
           "%s: --agent: the agent's body, then the brief; the helper knows it is one", program);
     // its line in the log: the reader's arguments (tools: Read, Grep, Glob) and no model (model: sonnet, the default tier, unset)
     char *start = line;
     while (start > agentLog && start[-1] != '\n') start--;
     char *row = strndup(start, (size_t)(line - start));
-    Check(strstr(row, codex ? "-s read-only" : "--agent readonly") && !strstr(row, "stub/heavy"), "%s: --agent time-estimator runs read-only on the default tier", program);
+    Check(strstr(row, codex ? "-s read-only" : "--agent readonly") && !strstr(row, "stub/heavy"), "%s: --agent with only reading tools runs read-only on the default tier", program);
     free(row);
     code = Run(&t, "start --tier huge x", &out);
     Check(code == 2, "%s: a wrong tier: a usage error", program);
@@ -496,12 +496,11 @@ int main(int argc, char **argv)
     if (!ToolMkdirP(Text("%s/bin", gT)) || !ToolMkdirP(Text("%s/work", gT)) || !ToolMkdirP(Text("%s/requests", gT))) return 1;
     // the sessions: bash under each program's name
     if (symlink(bash, Text("%s/bin/opencode", gT)) != 0 || symlink(bash, Text("%s/bin/codex", gT)) != 0) ToolDie(1, "symlink: %s", strerror(errno));
-    // the repository the sessions work in, with its agents: the real estimator, one written with CRLF, one without
+    // the repository the sessions work in, with its agents: a reader, one written with CRLF, one without
     // front matter
     char *agents = Text("%s/work/.claude/agents", gT);
     if (!ToolMkdirP(agents)) return 1;
-    char *estimator = FileText(Text("%s/.claude/agents/time-estimator.md", gToolRoot));
-    WriteText(Text("%s/time-estimator.md", agents), estimator);
+    WriteText(Text("%s/reader.md", agents), "---\nname: reader\ntools: Read, Grep, Glob\nmodel: sonnet\n---\n\nREADER-AGENT-BODY\n");
     WriteText(Text("%s/crlf.md", agents), "---\r\nname: crlf\r\ntools: Read, Grep\r\nmodel: opus\r\n---\r\n\r\nCRLF-AGENT-BODY\r\n");
     WriteText(Text("%s/nofront.md", agents), "name: nofront\ntools: Read\n\nNo front matter.\n");
     MUST("git", "-C", Text("%s/work", gT), "init", "-q");

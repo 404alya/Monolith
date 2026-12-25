@@ -32,7 +32,6 @@ The workflows are project skills in `.claude/skills/<name>/SKILL.md`. They load 
 | `leak-check` | `build/tools/leakcheck`, after every code change |
 | `auto-lod` | levels of detail: far geometry, `lod_pixels`, a model that costs too many triangles or simplifies badly, streaming |
 | `large-engine-work` | engine work across modules or with several agents; `/task-prompt` drafts a task prompt |
-| `time-estimation` | when a task prompt or any multi-step task starts: show the prompt's *Time estimate* (`/task-prompt` makes it), or run the `time-estimator` subagent when there is none; record the real times at the end |
 | `project-history` | why something is built the way it is, before changing a rule or design; old bundles or notes naming files that no longer exist |
 | `map-chat` | the developer's chat session above the queue: `/map-chat` turns a conversation into requests, follows them and reports back |
 | `coordinator` | only if your start prompt says you are the request coordinator (read its file) |

@@ -14,7 +14,6 @@ How a Codex session does what `AGENTS.md` and the skills ask for.
 | continue it | write the message to a file, `build/tools/agent-run resume <id> <message file>`, then `wait` |
 | stop it | `build/tools/agent-run stop <id>` |
 | in your sandbox | run every `agent-run` command with `sandbox_permissions` `"require_escalated"` and `prefix_rule` `["build/tools/agent-run"]`: the developer approves it once |
-| run the `time-estimator` | `build/tools/agent-run start <brief file> --agent time-estimator`, then `wait` |
 
   Don't call `spawn_agent`.
 - **Commands:** when the developer's message starts with `/task-prompt`, `/simple-task-prompt`, `/finish-task` or `/map-chat`, read `.claude/commands/<name>.md` and do what it says; the rest of their line is its `$ARGUMENTS`.

@@ -11,7 +11,6 @@ The rules are in `AGENTS.md` (above). This file holds only how a Claude Code ses
 | ask the developer | `AskUserQuestion` |
 | load a skill | the Skill tool, or Read its file. The `coordinator` skill can't be loaded with the Skill tool: Read it |
 | choose a model (the Agent tool's `model`) | fast `haiku`, default `sonnet`, heavy `opus` |
-| run an agent of `.claude/agents/` (the `time-estimator`) | the Agent tool with its name as `subagent_type` |
 | wait for a job in the background | `run_in_background`; you are told when it ends |
 | run a command the developer types (`/task-prompt`) | `.claude/commands/` loads by itself |
 

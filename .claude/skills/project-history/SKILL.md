@@ -443,7 +443,7 @@ Request subagents spent much of their time reading and rewriting one large map t
 - **A check for sessions**, `build/tools/map-lines`, because a session never runs `request-queue`.
 - **Cost of many files** (a scratch liminal_voxel split into 674 files, RTX 4050 laptop, Ryzen 7 7435HS): `--dump-boxes` wall median 1.52 s against 1.51 s with 208 files, no difference. A request bundle grew with the file count (`request.md` listed every file and two hash commands, about 230 bytes a file: 144 KB for one box at 674 files), so bundle format 12 names only the files the request points at and puts the full table into `map-files.txt` (8 KB for that box).
 
-The same day, **the time estimate moved into `/task-prompt`**: the developer wanted it before starting a round, so the drafting session runs the `time-estimator` and writes the table into the draft's last section. The session that runs the prompt shows that section and records the real times. A task without such a section still runs the estimator when it starts.
+**Time estimates** (an agent, a skill and a log of measured times; since 2026-12-11 a section of each `/task-prompt` draft) were **removed on 2026-12-25** at the developer's request. The files are in the git history before that date.
 
 **2026-12-24: `main-cap`** (the developer). `main-cap <number>` in a map's main file multiplies that file's line limit; imported files keep 1 500.
 - **A line in the map text** (the developer's choice), not a file in the package or an environment variable: it travels with the map and is read where the limit is checked.
@@ -482,7 +482,7 @@ Tools, tests, sessions and the classifier kept their scratch files (worktrees, b
 - **What replaced it:** one scratch folder, `$MONOLITH_TMP` when set, else `$HOME/tmp-work` (written `~/tmp-work` in the docs, never a user name). `MonoScratchDir()` in `src/scratch.h` (header-only; `tools/tool.h` and `src/launcher.c` include it, `tools/fetch_asset.py` has a twin) creates it with mode 0700; when it can't be made that is an error, never a fallback to `/tmp`. A tool's scratch is `<scratch>/<tool>-XXXXXX` (`MonoScratchTemp`). `TMPDIR` isn't used, as it is often `/tmp`.
 - **The guard:** the rule `no deletion outside /tmp` became `no deletion outside the scratch folder`: `rm` and its kin only strictly under the scratch folder. Writes (`stay in the repo`) still allow the repo, the scratch folder and `/tmp`.
 - **The developer's call:** deletion under `/tmp` is refused from now on (leftovers there are left alone: they can't be trashed and the reboot empties them), but writes there stay allowed, because the Claude Code harness keeps its own scratchpad in `/tmp/claude-<uid>/` and programs outside our control use `TMPDIR`. The `finish-task` command lists scratch folders older than 7 days and offers to delete the session's own.
-- **Records stay as they were:** dated `/tmp` paths in older entries here and in `time-estimation/rounds.md` name what was true then. A worktree under the scratch folder can't pass the run-sh test (as one under `/tmp` couldn't before): run it in the main checkout.
+- **Records stay as they were:** dated `/tmp` paths in older entries here name what was true then. A worktree under the scratch folder can't pass the run-sh test (as one under `/tmp` couldn't before): run it in the main checkout.
 
 ## Runtime paint: games paint the map's surfaces while they run (2026-12-17)
 
