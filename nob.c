@@ -1347,6 +1347,25 @@ static const UnitTest UNIT_TESTS[] = {
         .libs = (const char *[]){"-lm", NULL},
     },
     {
+        // the camera list of --shot-list (src/shotlist.c, tests/unit/shotlist_test.c): good lines, and the
+        // file:line: message of every kind of bad one; the folder it may write in is build/unit/shotlist/
+        .name = "shotlist",
+        .sources = (const char *[]){"tests/unit/shotlist_test.c", "src/shotlist.c", "src/words.c", "runtime/monolith_scene.c",
+                                    "runtime/monolith_lod.c", NULL},
+        .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
+        .includes = (const char *[]){"runtime", "src", NULL},
+        .r3d = true,
+        .args = (const char *[]){"{out}", NULL},
+    },
+    {
+        // --ask (src/ask.c, tests/unit/ask_test.c): a room written into build/unit/ask/ and asked about with
+        // build/linux/monolith, without --shot: without a window, and with one (hidden) once it has a model;
+        // the file:line: message of every kind of bad question. Needs ./build.sh first
+        .name = "ask",
+        .sources = (const char *[]){"tests/unit/ask_test.c", NULL},
+        .args = (const char *[]){"{root}", "{out}", NULL},
+    },
+    {
         // the editor's message text (src/msg.c, tests/unit/msg_test.c): static vs heap texts, replace,
         // append, long strings, out of memory. Plain C + libc: needs no ./build.sh first.
         .name = "msg",
@@ -2468,7 +2487,7 @@ static void ToolCommand(Nob_Cmd *cmd, const char *source, const char *binary)
 // that this source includes newer than its binary?
 static bool SharedNewer(const char *source, const char *binary)
 {
-    static const char *const SHARED[] = { "src/aiprogram.c", "src/aiprogram.h", "tools/agentproc.h", "tools/mapsize.h" };
+    static const char *const SHARED[] = { "src/aiprogram.c", "src/aiprogram.h", "src/shotcheck.h", "tools/agentproc.h", "tools/mapsize.h" };
     Nob_String_Builder text = {0};
     bool newer = false;
     if (nob_read_entire_file(source, &text)) {

@@ -3,16 +3,22 @@
 Covers everything a map draws: boxes, turned boxes, shapes and models (their real triangles).
 
 Usage: python3 -I .claude/skills/map-editing/check_zfight.py <after.txt> [--before <before.txt>]
-                  [--gap <m>] [--package <folder>] [--jobs <n>]
+                  [--area <x0 y0 z0 x1 y1 z1>]... [--gap <m>] [--package <folder>] [--jobs <n>]
        (exit 0: none found; 1: pairs found; 2: bad input, or something could not be checked)
 
 The inputs are `--dump-scene` files (not `--dump-scene-diff`: those have no map lines). With --before
-only pairs with a new, moved or re-materialed object are reported; without it the whole map (minutes
-on a map of 100 000 boxes). --gap: the largest distance between two surfaces that counts (default
-0.02 m). --package: the map's folder, when the path in the dump doesn't lead there from here.
---jobs: worker processes (default: the CPU count), never more than 4 nor more than the available
-memory holds (said on stderr when --jobs is lowered); at least one process always works. A run whose
-dumps are large (over 20 MB together) waits until no other such run of this user is going.
+only pairs with a new, moved or re-materialed object are reported (seconds); without it the whole map
+(minutes on a map of 100 000 boxes). It can't see a material whose own keys or shader changed (the
+object still names the same one): use --area where it is used, or the whole map.
+--area: the pairs whose overlap touches this box (metres), whether they were there before or not: for
+the surfaces a removed object covered (give its bounds). May be repeated; together with --before both
+kinds of pairs are reported.
+--gap: the largest distance between two surfaces that counts (default 0.02 m). --package: the map's
+folder, when the path in the dump doesn't lead there from here. --jobs: worker processes (default: the
+CPU count), never more than 4 nor more than the available memory holds (said on stderr when --jobs is
+lowered); at least one process always works.
+A run whose dumps are large (over 20 MB together) waits until no other such run of this user is going;
+those of the whole map and those of a change or an area wait only for their own kind.
 
 One depth step is about z^2 / 168 km at z metres (24-bit depth, 1 cm near plane), so a gap starts to
 fight at about sqrt(gap * 168000) m: printed per pair. Pairs are grouped by their two map lines (a
@@ -24,6 +30,8 @@ What counts:
 - Coplanar surfaces of one material are reported only when it is textured (a map, or a shader that
   reads TEXCOORD): computed from the world position, both shade the same.
 - A spot inside an opaque box or shape is buried. See-through materials and models bury nothing.
+  An overlap is asked at some dozens of spots, so a small opening over a large one can be missed: --area asks
+  its part inside the area as well.
 - A model is also checked against itself, up to 1 mm, once per file and scale.
 Objects are checked where the map places them, not where the game moves them.
 
@@ -31,7 +39,7 @@ The geometry repeats the runtime's (RotationYpr, TurnedBoxMake, ShapeBuild, Shap
 runtime/monolith_scene.c): each object is compared with the bounds in the dump, and one that differs,
 or a model file this can't read, is listed as NOT CHECKED.
 """
-import argparse, base64, gc, itertools, json, math, multiprocessing, os, re, struct, sys, urllib.parse
+import argparse, base64, gc, itertools, json, math, mmap, multiprocessing, os, re, struct, sys, urllib.parse
 
 try:
     import fcntl
@@ -39,6 +47,7 @@ except ImportError:                 # (not on Windows: runs don't wait for each 
     fcntl = None
 
 CELL = 4.0              # m: the grid objects are looked up in
+BLOCK = 8.0             # m: objects are worked through in blocks of this size
 BIG = 2048              # an object in more cells is tested against everything
 COS_MAX = math.cos(math.radians(2))
 SAME_PLANE = 1e-4       # m: coplanar but for float rounding
@@ -53,7 +62,12 @@ JOBS_UNKNOWN = 2        # ... where the available memory can't be read
 RESERVE_MB = 2048       # memory left to the rest of the system
 WORKER_MB = 200         # a worker's own memory, on top of its copy of the scene
 LARGE_BYTES = 20e6      # dumps above this together: one such run at a time
+MANY = 150000           # objects around a change or an area: above, the run takes the memory of a whole-map run
+CHUNK = 1 << 23         # characters of a dump read at a time
+REGION_CELL = 8.0       # m: the coarse grid (x, z) that says which objects of the dump are near the ones to check
+REGION_CELLS = 512      # ... at most this many a side
 HEX3 = r'((?: \S+){3})'
+TURN = re.compile(rf'rot{HEX3} center{HEX3} size{HEX3}')
 TAIL = re.compile(r' line (.+?) group (-?\d+) material (-?\d+)')
 
 
@@ -111,7 +125,12 @@ def words(line):
     return [a or b for a, b in re.findall(r'"([^"]*)"|([^\s"#]+)|#.*', line) if a or b]
 
 
+# (a first word that isn't one of these can't matter; most lines are boxes)
+USED = re.compile(r'[\s"]*(?:import|material|in)')
+
+
 def map_lines(path, seen):
+    """The words of the lines that can say something about a material, imports followed."""
     real = os.path.realpath(path)
     if real in seen:
         return
@@ -119,8 +138,8 @@ def map_lines(path, seen):
     with open(path, encoding='utf-8', errors='replace') as f:
         text = f.read().splitlines()
     for line in text:
-        t = words(line)
-        if t[:1] == ['import'] and len(t) > 1:
+        t = words(line) if USED.match(line) else ()
+        if len(t) > 1 and t[0] == 'import':
             yield from map_lines(os.path.join(map_lines.root, t[1]), seen)
         elif t:
             yield t
@@ -433,78 +452,225 @@ def floats(text):
     return tuple(float.fromhex(v) for v in text.split())
 
 
-def load(path, package=None, looks_needed=True):
-    with open(path, encoding='utf-8', errors='replace') as f:
-        lines = f.read().splitlines()
-    if not lines or lines[0].split()[:1] != ['monolith-scene-dump'] or 'diff' in lines[0].split():
-        raise Bad(f'{path}: not a --dump-scene file')
-    map_path = re.match(r'map "(.*)" format', lines[1])[1]
-    if package:
-        map_path = os.path.join(package, os.path.basename(map_path))
-    root, names, files = os.path.dirname(map_path), {}, {}
-    for t in lines:
-        if t.startswith('material '):
-            m = re.match(r'material (\d+) "(.*?)" line', t)
-            names[int(m[1])] = m[2]
-    looks = {}
-    if looks_needed:
-        if map_path.endswith('.mapb'):
-            map_path = map_path[:-1]
-        try:
-            looks = read_looks(map_path)
-        except OSError as e:
-            raise Bad(f'the map text of the dump can\'t be read ({e}): run from the repo root or give --package')
-    for name in names.values():
-        looks.setdefault(name, Look(name))
+class Dump:
+    """A --dump-scene file. Its tables (materials, model files) are read at once, its objects (hundreds of
+    thousands of lines) only as far as a step needs them."""
+    def __init__(self, path):
+        self.path = path
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            first = [m.readline().decode('utf-8', 'replace') for _ in range(2)]
+            if first[0].split()[:1] != ['monolith-scene-dump'] or 'diff' in first[0].split():
+                raise Bad(f'{path}: not a --dump-scene file')
+            found = re.match(r'map "(.*)" format', first[1])
+            if not found:
+                raise Bad(f'{path}: no map in its second line')
+            self.map_path, self.names, self.files = found[1], {}, {}
+            for t in self.table(m, b'material '):
+                g = re.match(r'material (\d+) "(.*?)" line', t)
+                self.names[g[1]] = g[2]
+            for t in self.table(m, b'modelfile '):
+                g = re.match(r'modelfile (\d+) "(.*?)" loaded.* bounds((?: \S+){6})', t)
+                b = floats(g[3])
+                self.files[int(g[1])] = {'path': g[2], 'bounds': (b[:3], b[3:]), 'faces': None, 'error': None}
 
-    objects, unchecked = [], []
-    for t in lines:
-        kind = t.split(' ', 1)[0]
-        if kind == 'modelfile':
-            m = re.match(r'modelfile (\d+) "(.*?)" loaded.* bounds((?: \S+){6})', t)
-            b = floats(m[3])
-            files[int(m[1])] = {'path': m[2], 'bounds': (b[:3], b[3:]), 'faces': None, 'error': None}
-            continue
-        if kind not in ('box', 'shape', 'model'):
-            continue
+    @staticmethod
+    def table(m, word):
+        at = m.find(b'\n' + word)
+        while at >= 0:
+            end = m.find(b'\n', at + 1)
+            end = len(m) if end < 0 else end
+            yield m[at + 1:end].decode('utf-8', 'replace')
+            at = m.find(b'\n' + word, end)
+
+    def objects(self):
+        """The lines of the boxes, shapes and models, in the file's order, in lists."""
+        with open(self.path, encoding='utf-8', errors='replace') as f:
+            while True:
+                text = f.read(CHUNK)
+                if not text:
+                    return
+                yield [t for t in (text + f.readline()).split('\n') if t.startswith(('box ', 'shape ', 'model '))]
+
+    def tail(self, t):
         tail = TAIL.search(t)
         if not tail:
-            raise Bad(f'{path}: a line this can\'t read: {t[:200]}')
-        o = Obj()
-        o.kind, o.line, o.cache, o.data, o.axes = kind, tail[1], None, None, WORLD
-        name = names.get(int(tail[3]), '-')
-        o.look = looks.get(name) or Look(name)
-        if kind == 'model':
-            g = re.search(rf' scale{HEX3} translation{HEX3} rotation((?: \S+){{4}}) bounds((?: \S+){{6}})', t)
-            slots = {int(a): int(b) for a, b in re.findall(r'(-?\d+)=(-?\d+)', t[t.index(' slots '):].split('  #')[0])}
-            F = files[int(re.match(r'model \d+ file (\d+)', t)[1])]
-            o.size, o.center, o.axes = floats(g[1]), floats(g[2]), axes_quat(floats(g[3]))
-            b = floats(g[4])
-            o.box = (b[:3], b[3:])
-            o.data = {'path': F['path'], 'file': F, 'faces': (),
-                      'slots': {k: looks[names[v]] for k, v in slots.items() if v in names},
-                      'all': o.look if int(tail[3]) >= 0 else None}         # (the line's material: every other slot)
-            o.key = (F['path'], g[0], name, tuple(sorted((k, names.get(v)) for k, v in slots.items())))
-            objects.append(o)
-            continue
-        if kind == 'shape':
-            kind = o.kind = t.split()[2]
-            b = floats(re.search(r' bounds((?: \S+){6})', t)[1])
-        else:
-            b = floats(' '.join(t.split()[2:8]))
-        o.box = (tuple(min(b[i], b[i + 3]) for i in range(3)), tuple(max(b[i], b[i + 3]) for i in range(3)))
-        g = re.search(rf' rot{HEX3}', t)
-        if g:
-            o.axes = axes_ypr(floats(g[1]))
-        c, s = re.search(rf' center{HEX3}', t), re.search(rf' size{HEX3}', t)
-        if c and s:
-            o.center, o.size = floats(c[1]), floats(s[1])
-        else:
-            o.center = tuple((o.box[0][i] + o.box[1][i]) * 0.5 for i in range(3))
-            o.size = sub(o.box[1], o.box[0])
-        o.key = (kind, b, o.center, o.size, g and g[1], name)
-        objects.append(o)
-    return objects, root
+            raise Bad(f'{self.path}: a line this can\'t read: {t[:200]}')
+        return tail
+
+    def key(self, t):
+        """What makes a box or shape the same object in two dumps, as text: all of its geometry and its material's
+        name; not its index, map line, group or pivot. (Each number has one spelling (%a), but for zero's sign.)"""
+        head, _, rest = t.partition(' line ')
+        rest = rest.partition(' material ')[2]
+        name, turn = self.names.get(rest), ''
+        if name is None:            # (more than the material's number follows, or it is no number)
+            tail = self.tail(t)
+            turn = TURN.match(t, tail.end() + 1)
+            name, turn = self.names.get(tail[3], '-'), turn[0] if turn else ''
+        key = f"{head.split(' ', 2)[2]} {turn}|{name}"
+        return unsigned_zeros(key) if '-0x0p+0' in key else key
+
+
+def unsigned_zeros(key):
+    """-0 as 0, but in a rotation (compared as it is written)."""
+    key, bar, name = key.partition('|')
+    out, kept = [], 0
+    for w in key.split(' '):
+        out.append('0x0p+0' if w == '-0x0p+0' and not kept else w)
+        kept = 3 if w == 'rot' else max(kept - 1, 0)
+    return ' '.join(out) + bar + name
+
+
+def model_key(t, D):
+    """The same for a model: (its file, its transform and bounds, material, slots), and the parts parsed."""
+    g = re.search(rf' scale{HEX3} translation{HEX3} rotation((?: \S+){{4}}) bounds((?: \S+){{6}})', t)
+    slots = {a: b for a, b in re.findall(r'(-?\d+)=(-?\d+)', t[t.index(' slots '):].split('  #')[0])}
+    F = D.files[int(re.match(r'model \d+ file (\d+)', t)[1])]
+    name = D.names.get(D.tail(t)[3], '-')
+    return (F['path'], g[0], name, tuple(sorted((int(k), D.names.get(v)) for k, v in slots.items()))), g, slots, F
+
+
+def make(t, D, looks):
+    """The object of a line."""
+    o, tail = Obj(), D.tail(t)
+    o.kind, o.line, o.cache, o.data, o.axes, o.key = t.split(' ', 1)[0], tail[1], None, None, WORLD, None
+    name = D.names.get(tail[3], '-')
+    o.look = looks.get(name) or Look(name)
+    if o.kind == 'model':
+        o.key, g, slots, F = model_key(t, D)
+        o.size, o.center, o.axes = floats(g[1]), floats(g[2]), axes_quat(floats(g[3]))
+        b = floats(g[4])
+        o.box = (b[:3], b[3:])
+        o.data = {'path': F['path'], 'file': F, 'faces': (),
+                  'slots': {int(k): looks[D.names[v]] for k, v in slots.items() if v in D.names},
+                  'all': o.look if int(tail[3]) >= 0 else None}         # (the line's material: every other slot)
+        return o
+    turn = TURN.match(t, tail.end() + 1)
+    turn = turn and (turn[1], turn[2], turn[3])
+    if o.kind == 'shape':
+        o.kind = t.split(' ', 3)[2]
+        b = floats(re.search(r' bounds((?: \S+){6})', t)[1])
+        g, c, s = (re.search(rf' {w}{HEX3}', t) for w in ('rot', 'center', 'size'))
+        turn = (g and g[1], c[1], s[1])
+    else:
+        b = floats(t[:tail.start()].split(' ', 2)[2])
+    o.box = (tuple(map(min, b[:3], b[3:])), tuple(map(max, b[:3], b[3:])))
+    if turn:
+        o.axes = axes_ypr(floats(turn[0])) if turn[0] else WORLD
+        o.center, o.size = floats(turn[1]), floats(turn[2])
+    else:           # (a box as it is: nothing asks for more than its bounds)
+        o.center = o.size = None
+    return o
+
+
+class Region:
+    """Where something is to be checked, seen from above: every object of the dump that touches one of the boxes
+    is in `has` (and some that only come near)."""
+    def __init__(self, boxes):
+        self.lo = [min(b[0][a] for b in boxes) for a in range(3)]
+        self.hi = [max(b[1][a] for b in boxes) for a in range(3)]
+        x0, z0, x1, z1 = self.lo[0], self.lo[2], self.hi[0], self.hi[2]
+        self.cell = max(REGION_CELL, (x1 - x0) / REGION_CELLS, (z1 - z0) / REGION_CELLS)
+        self.nx, self.nz = self.at(x1, x0) + 1, self.at(z1, z0) + 1
+        steps = [[0] * (self.nx + 2) for _ in range(self.nz + 2)]
+        for lo, hi in boxes:
+            i0, i1, k0, k1 = self.at(lo[0], x0), self.at(hi[0], x0) + 1, self.at(lo[2], z0), self.at(hi[2], z0) + 1
+            steps[k0][i0] += 1
+            steps[k0][i1] -= 1
+            steps[k1][i0] -= 1
+            steps[k1][i1] += 1
+        # sums[k][i]: how many of the cells before row k and column i have a box
+        self.sums, cover = [[0] * (self.nx + 1)], [0] * (self.nx + 2)
+        for k in range(self.nz):
+            cover = [a + b for a, b in zip(cover, steps[k])]
+            used = [1 if n > 0 else 0 for n in itertools.accumulate(cover)]
+            row = [0, *itertools.accumulate(used[:self.nx])]
+            self.sums.append([a + b for a, b in zip(self.sums[-1], row)])
+
+    def at(self, v, start):
+        return math.floor((v - start) / self.cell)
+
+    def has(self, t):
+        """Does the object of this line touch a box, or come near one?"""
+        number = float.fromhex
+        box = t.partition(' line ')[0] if t[0] != 'm' else ' '.join(t[t.index(' bounds ') + 1:].split(' ', 7)[1:7])
+        x0, y0, z0, x1, y1, z1 = box.rsplit(' ', 6)[-6:]
+        x0, x1 = number(x0), number(x1)
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if x0 > self.hi[0] or x1 < self.lo[0]:
+            return False
+        z0, z1 = number(z0), number(z1)
+        if z0 > z1:
+            z0, z1 = z1, z0
+        if z0 > self.hi[2] or z1 < self.lo[2]:
+            return False
+        y0, y1 = number(y0), number(y1)
+        if min(y0, y1) > self.hi[1] or max(y0, y1) < self.lo[1]:
+            return False
+        i0, i1 = max(self.at(x0, self.lo[0]), 0), min(self.at(x1, self.lo[0]) + 1, self.nx)
+        k0, k1 = max(self.at(z0, self.lo[2]), 0), min(self.at(z1, self.lo[2]) + 1, self.nz)
+        low, high = self.sums[k0], self.sums[k1]
+        return high[i1] - high[i0] - low[i1] + low[i0] > 0
+
+
+def grown(box, by):
+    return tuple(v - by for v in box[0]), tuple(v + by for v in box[1])
+
+
+def reach(box, gap):
+    """The part of the scene that can decide about an object's surfaces: its neighbours, and what buries a spot in
+    front of them. (Amply: the spot is at most gap + FRONT away from the object's faces, and those are within
+    `verify`'s tolerances of the bounds in the dump.)"""
+    size, far = max(sub(box[1], box[0])), max(map(abs, box[0] + box[1]))
+    return grown(box, 2 * gap + 0.1 + 2e-3 * size + 2e-5 * far)
+
+
+def changed(after, before):
+    """The numbers (in the file's order) of the after dump's objects that the before dump doesn't have, and their
+    lines."""
+    old = set()
+    for lines in before.objects():
+        old.update([before.key(t) if t[0] != 'm' else model_key(t, before)[0] for t in lines])
+    new, n = {}, 0
+    for lines in after.objects():
+        for t in lines:
+            if (after.key(t) if t[0] != 'm' else model_key(t, after)[0]) not in old:
+                new[n] = t
+            n += 1
+    return new, n
+
+
+def select(after, boxes, keep):
+    """The objects of the dump that touch one of the boxes (and some near them), and those numbered in keep:
+    {number: line}, and how many objects there are."""
+    region, out, n = Region(boxes), {}, 0
+    for lines in after.objects():
+        for t in lines:
+            if region.has(t) or n in keep:
+                out[n] = t
+            n += 1
+    return out, n
+
+
+def shared(a, b):
+    """The box where two boxes meet (turned the right way where they only come near)."""
+    lo, hi = tuple(map(max, a[0], b[0])), tuple(map(min, a[1], b[1]))
+    return tuple(map(min, lo, hi)), tuple(map(max, lo, hi))
+
+
+def read_map_looks(after, package):
+    map_path = os.path.join(package, os.path.basename(after.map_path)) if package else after.map_path
+    root = os.path.dirname(map_path)
+    if map_path.endswith('.mapb'):
+        map_path = map_path[:-1]
+    try:
+        looks = read_looks(map_path)
+    except OSError as e:
+        raise Bad(f'the map text of the dump can\'t be read ({e}): run from the repo root or give --package')
+    for name in after.names.values():
+        looks.setdefault(name, Look(name))
+    return looks, root
 
 
 def verify(o, root):
@@ -568,7 +734,15 @@ class Grid:
                 for y in r[1]:
                     for z in r[2]:
                         ids.update(self.cells.get((x, y, z), ()))
-        return [i for i in ids if touch(objects[i].box, box, grow)]
+        # (`touch`, written out: this is asked hundreds of times per object)
+        (x0, y0, z0), (x1, y1, z1) = box
+        x1, y1, z1, out = x1 + grow, y1 + grow, z1 + grow, []
+        for i in ids:
+            lo, hi = objects[i].box
+            if (lo[0] <= x1 and x0 <= hi[0] + grow and lo[2] <= z1 and z0 <= hi[2] + grow and
+                    lo[1] <= y1 and y0 <= hi[1] + grow):
+                out.append(i)
+        return out
 
 
 def touch(a, b, grow):
@@ -629,6 +803,17 @@ def overlap(A, B, gap):
     return part, area, 0.0 if min(off) < 0 < max(off) else min(map(abs, off)), max(map(abs, off))
 
 
+def clip_box(points, box):
+    """The part of a convex polygon inside a box, or None."""
+    for a in range(3):
+        n = WORLD[a]
+        for n, d in ((n, box[1][a]), ((-n[0], -n[1], -n[2]), -box[0][a])):
+            points = clip(points, n, d)
+            if not points:
+                return None
+    return points
+
+
 def spots(points):
     """Points spread over a convex polygon."""
     k = 1.0 / len(points)
@@ -672,8 +857,10 @@ class Check:
                     return p
         return None
 
-    def pair(self, a, b, gap, within=False):
-        """The fights of objects a and b (within: of a model with itself): {(look, look): row}."""
+    def pair(self, a, b, gap, within=False, areas=None):
+        """The fights of objects a and b (within: of a model with itself): {(look, look): row}. areas: only
+        those with an overlap that touches one of these boxes (the row is that of all their overlaps)."""
+        touching = set()
         found = {}
         fa, fb = a.faces(), b.faces()
         if not within and len(fa) > 8:
@@ -707,13 +894,19 @@ class Check:
                 if A[5] is B[5] and not A[5].textured and farthest < SAME_PLANE:
                     continue
                 names = (A[5].name, B[5].name)
-                spot = self.visible(A, B, part)         # (each overlap: a buried one adds no gap or area)
+                spot = None
+                if areas:                               # (asked there first: the spots of a large overlap may miss it)
+                    inside = [p for p in (clip_box(part, box) for box in areas) if p]
+                    spot = next(filter(None, (self.visible(A, B, p) for p in inside)), None)
+                spot = spot or self.visible(A, B, part) # (each overlap: a buried one adds no gap or area)
+                if areas and spot and inside:
+                    touching.add(names)
                 row = found.get(names)
                 if spot and row:
                     row[0], row[1] = min(row[0], distance), row[1] + area
                 elif spot:
                     found[names] = [distance, area, A[1], spot]
-        return {k: r for k, r in found.items() if r[1] >= MIN_AREA}
+        return {k: r for k, r in found.items() if r[1] >= MIN_AREA and (not areas or k in touching)}
 
     @staticmethod
     def cells(box, cell, grow, within=None):
@@ -730,14 +923,17 @@ STATE = {}
 
 
 def work(ids):
-    check, new, skip, out = STATE['check'], STATE['new'], STATE['skip'], []
+    """The fights of these objects: with every neighbour, or (an object that is only in an area) with those that
+    are in an area too, there."""
+    check, new, seeds, skip, out = STATE['check'], STATE['new'], STATE['seeds'], STATE['skip'], []
     for i in ids:
-        a = check.objects[i]
+        a, changed_one = check.objects[i], i in new
+        areas = None if changed_one else STATE['areas']
         for k in check.grid.near(a.box, check.gap, check.objects):
-            if k == i or k in skip or (k in new and k < i):
-                continue
+            if k == i or k in skip or (k < i and k in new if changed_one else k < i or k not in seeds):
+                continue                    # (a pair of two of the same kind: once; of both kinds: from the new one)
             b = check.objects[k]
-            for names, row in check.pair(a, b, check.gap).items():
+            for names, row in check.pair(a, b, check.gap, areas=areas).items():
                 out.append((a.label(), b.label(), names, row))
     return out
 
@@ -776,13 +972,14 @@ def workers(asked):
     return jobs
 
 
-def wait_turn(paths):
-    """One large run at a time: each takes GB. Returns the locked file, which must stay open; the
-    kernel releases the lock when the process ends, however it ends."""
-    if not fcntl or sum(os.path.getsize(p) for p in paths if p and os.path.exists(p)) <= LARGE_BYTES:
+def wait_turn(kind):
+    """One large run of a kind ('' the whole map, '-near' a change or an area) at a time: each takes GB or hundreds
+    of MB. Returns the locked file, which must stay open; the kernel releases the lock when the process ends,
+    however it ends."""
+    if not fcntl:
         return None
     # (a fixed path: TMPDIR and XDG_RUNTIME_DIR differ between sessions)
-    name = f'/tmp/monolith-check_zfight-{os.getuid()}.lock'
+    name = f'/tmp/monolith-check_zfight{kind}-{os.getuid()}.lock'
     try:
         lock = os.fdopen(os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), 'r+')
         try:
@@ -807,6 +1004,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('after')
     ap.add_argument('--before')
+    ap.add_argument('--area', type=float, nargs=6, action='append', default=[], metavar=('X0', 'Y0', 'Z0', 'X1', 'Y1', 'Z1'))
     ap.add_argument('--gap', type=float, default=0.02)
     ap.add_argument('--package')
     ap.add_argument('--jobs', type=int, default=0)
@@ -814,20 +1012,52 @@ def main():
     if not (0 <= o.gap <= 1):
         raise Bad('--gap: 0 to 1 m')
 
-    turn = wait_turn((o.after, o.before))       # (held until this returns)
-    objects, root = load(o.after, o.package)
-    old = {x.key for x in load(o.before, looks_needed=False)[0]} if o.before else set()
-    new = [i for i, x in enumerate(objects) if x.key not in old]
-    del old                                     # (hundreds of MB on a large map)
-    check = Check(objects, o.gap)
+    areas = [grown((tuple(map(min, a[:3], a[3:])), tuple(map(max, a[:3], a[3:]))), o.gap + ROUND) for a in o.area]
+    if not all(math.isfinite(v) for box in areas for v in box[0] + box[1]):
+        raise Bad('--area: six numbers in metres')
 
-    # Only what the new objects touch is read and compared with the dump
-    around = set(new)
+    gc.disable()            # (nothing here makes cycles, and it would look at millions of objects again and again)
+    near_only = bool(o.before or areas)
+    large = sum(os.path.getsize(p) for p in (o.after, o.before) if p and os.path.exists(p)) > LARGE_BYTES
+    turn = wait_turn('-near' if near_only else '') if large else None      # (held until this returns)
+    after = Dump(o.after)
+    looks, root = read_map_looks(after, o.package)
+    lines, total, new, seeds = None, 0, set(), set()        # numbers in the dump; seeds: in an area
     if o.before:
-        for i in new:
-            around.update(check.grid.near(objects[i].box, check.gap, objects))
+        lines, total = changed(after, Dump(o.before))
+        new = set(lines)
+    if areas:
+        lines, total = select(after, [grown(box, 0.5) for box in areas], new)
+    if near_only:           # what decides about them: all that is near
+        made = {n: make(t, after, looks) for n, t in lines.items()}
+        seeds = {n for n, x in made.items() if n not in new and any(touch(reach(x.box, 0.0), box, 0.0) for box in areas)}
+        boxes = [reach(made[n].box, o.gap) for n in new]
+        among = [made[n] for n in sorted(seeds)]
+        grid = Grid(among)
+        for x in among:        # (only where it meets others of the area, not all along a large floor)
+            boxes += [reach(shared(x.box, among[k].box), o.gap) for k in grid.near(x.box, o.gap + ROUND, among)
+                      if among[k] is not x or x.kind == 'model']
+        lines = select(after, boxes, new | seeds)[0] if boxes else lines
+        if large and len(lines) > MANY:
+            turn = None                             # (ends that lock: the short runs go on)
+            turn = wait_turn('')
+        numbers = sorted(lines)
+        objects = [made.get(n) or make(lines[n], after, looks) for n in numbers]
+        at = {n: i for i, n in enumerate(numbers)}
+        new, seeds = {at[n] for n in new}, {at[n] for n in seeds}
     else:
-        around = set(range(len(objects)))
+        objects = [make(t, after, looks) for part in after.objects() for t in part]
+        total = len(objects)
+        new = set(range(total))
+    del lines
+    check = Check(objects, o.gap)
+    todo = sorted(new | seeds)
+
+    # Only what these objects touch is read and compared with the dump
+    around = set(todo)
+    if near_only:
+        for i in todo:
+            around.update(k for k in check.grid.near(objects[i].box, check.gap, objects) if i in new or k in seeds)
     unchecked, skip = {}, set()
     for i in sorted(around):
         why = verify(objects[i], root)
@@ -836,20 +1066,21 @@ def main():
             unchecked.setdefault((objects[i].label(), why), []).append(i)
 
     once = {}
-    for i in new:
+    for i in todo:
         if objects[i].kind == 'model' and i not in skip:
             once.setdefault((objects[i].key[0], tuple(round(abs(v), 4) for v in objects[i].size), objects[i].key[2:]), i)
-    STATE.update(check=check, new=set(new), skip=skip)
-    todo = [i for i in new if i not in skip]
+    STATE.update(check=check, new=new, seeds=seeds, areas=areas, skip=skip)
+    # (neighbours together: `faces` then finds most of them in its cache)
+    can = sorted((i for i in todo if i not in skip), key=lambda i: [math.floor(v / BLOCK) for v in objects[i].box[0]])
     jobs = workers(o.jobs)
-    if len(todo) + 200 * len(once) > 2000 and jobs > 1 and 'fork' in multiprocessing.get_all_start_methods():
+    if len(can) + 200 * len(once) > 2000 and jobs > 1 and 'fork' in multiprocessing.get_all_start_methods():
         gc.freeze()         # (the workers' garbage collector would write to, and so copy, every object)
         with multiprocessing.get_context('fork').Pool(jobs) as pool:
             inside = pool.map_async(work_within, once.values(), 1)
-            rows = [r for part in pool.imap_unordered(work, [todo[k:k + 200] for k in range(0, len(todo), 200)]) for r in part]
+            rows = [r for part in pool.imap_unordered(work, [can[k:k + 200] for k in range(0, len(can), 200)]) for r in part]
             rows += [r for part in inside.get() for r in part]
     else:
-        rows = work(todo) + [r for i in once.values() for r in work_within(i)]
+        rows = work(can) + [r for i in once.values() for r in work_within(i)]
 
     found = {}
     for a, b, names, (distance, area, n, spot) in rows:
@@ -868,11 +1099,11 @@ def main():
     for (label, why), ids in unchecked.items():
         print(f'NOT CHECKED: {label}, {len(ids)}x: {why}')
     kinds = {}
-    for i in new:
+    for i in todo:
         k = objects[i]
         k = 'models' if k.kind == 'model' else 'shapes' if k.kind != 'box' else 'boxes' if k.axes is WORLD else 'turned boxes'
         kinds[k] = kinds.get(k, 0) + 1
-    print(f'check_zfight: {len(found)} pairs of lines; checked {len(new)} of {len(objects)} objects'
+    print(f'check_zfight: {len(found)} pairs of lines; checked {len(todo)} of {total} objects'
           + (' (' + ', '.join(f'{n} {k}' for k, n in sorted(kinds.items())) + ')' if kinds else '')
           + (f'; {sum(map(len, unchecked.values()))} NOT CHECKED' if unchecked else ''))
     return 2 if unchecked else 1 if found else 0

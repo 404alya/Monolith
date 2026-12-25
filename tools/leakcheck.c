@@ -621,6 +621,34 @@ int main(int argc, char **argv)
     RUN("shot-models-close", 0, M, "--shot", T("models2.png"), "--view", "2", "--map", "tests/models",
         "--shadow-always", "--no-prepass");
     RUN("shot-courtyard", 0, M, "--shot", T("courtyard.png"), "--view", "1", "--map", "examples/01_minimal/scene");
+    // A list of cameras: two sizes, and a picture that can't be written (a folder has its name); then a bad list
+    MkdirP(T("list-blocked.png"));
+    WriteText(T("cameras.txt"), "one 0 3 8 180 -10\nblocked 0 3 8 0 0\nsmall 4 2 4 -135 0 320x180\n", false);
+    WriteText(T("cameras-bad.txt"), "one 0 3 8 180 -10\none 0 3 8 0 0\n", false);
+    RUN("shot-list", 1, M, "--shot", T("list.png"), "--view", "1", "--map", "tests/models", "--shot-list", T("cameras.txt"));
+    RUN("shot-list-bad", 1, M, "--shot", T("list-bad.png"), "--map", "tests/models", "--shot-list", T("cameras-bad.txt"));
+    // The cameras monolith finds, cuts, object pictures and a sheet; a line without an object; each flag; two maps
+    WriteText(T("cameras-found.txt"), "spot look-at 0 1 3\nrock look-at-line 41 320x180\ntree look-at-line 36 copy 1\n"
+                                      "round orbit -5 1 3 4 3 320x180\nplan plan 1\nside section z -2 area -8 -1 8 7 320x180\n", false);
+    WriteText(T("cameras-lost.txt"), "none look-at-line 1\nold look-at-line old:134\nspot look-at 0 1 -2\n", false);
+    RUN("shot-list-found", 0, M, "--shot", T("found.png"), "--view", "1", "--map", "tests/models", "--shot-list",
+        T("cameras-found.txt"), "--shot-ids", "--sheet", "3");
+    RUN("shot-diff", 1, M, "--shot", T("diff.png"), "--view", "1", "--map", "tests/models", "--shot-list", T("cameras-lost.txt"),
+        "--shot-diff", "examples/01_minimal/scene", "--sheet", "3");
+    RUN("shot-diff-missing", 1, M, "--shot", T("diff2.png"), "--map", "tests/models", "--shot-diff", "no/such/map");
+    RUN("shot-look-at", 0, M, "--shot", T("at.png"), "--map", "tests/models", "--look-at", "0", "1", "3", "--shot-ids");
+    RUN("shot-look-at-line", 1, M, "--shot", T("line.png"), "--map", "tests/models", "--look-at-line", "9999");
+    RUN("shot-orbit", 0, M, "--shot", T("orbit.png"), "--map", "tests/models", "--orbit", "-5", "1", "3", "4", "3");
+    RUN("shot-plan", 0, M, "--shot", T("plan.png"), "--map", "tests/models", "--plan", "1");
+    RUN("shot-section", 0, M, "--shot", T("section.png"), "--map", "tests/models", "--section", "x", "0", "640x360");
+    // Questions: every kind, beside a list of pictures; a map without models needs no window; a bad file
+    WriteText(T("questions.txt"), "near 0 1 -2 5\nin -8 0 -10 8 3 0\nline 36\nline 34\naround 0 1 3\nray 0 1 9 0 1 -12\nunder 40\n"
+                                  "under 36\nfits 0 0 9\nunder 9999\n", false);
+    WriteText(T("questions-bad.txt"), "near 0 1 -2 5\nunder parts/a.map\n", false);
+    RUN("ask-shot", 1, M, "--shot", T("ask.png"), "--map", "tests/models", "--ask", T("questions.txt"), "--shot-list", T("cameras.txt"));
+    RUN("ask-models", 1, M, "--map", "tests/models", "--ask", T("questions.txt"));
+    RUN("ask-no-window", 1, M, "--map", "tests/shapes", "--ask", T("questions.txt"));
+    RUN("ask-bad", 1, M, "--map", "tests/models", "--ask", T("questions-bad.txt"));
     // (maps/pine_forest is a separate package: shot only when it is there)
     {
         struct stat st;

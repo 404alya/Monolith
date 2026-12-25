@@ -230,11 +230,31 @@ When several hold, the first in this order is shown.
 Whether a prompt asks for code stays the coordinator's judgement (§5): such a request is claimed only when nothing else is open.
 
 - **How many at once: the coordinator decides, by the situation** (the developer, 2026-12-22). Before it claims, it runs **`request-queue load`**, which prints one line:
-  `load: working=<n> most=<n> gpu-free=<MiB>|? gpu-total=<MiB>|? suggest=<n>`
+  `load: working=<n> most=<n> gpu-free=<MiB>|? gpu-total=<MiB>|? cpu-load=<n.n>|? cpu-threads=<n>|? mem-available=<MiB>|? shots-waiting=<n>|? suggest=<n> by=<word>`
   - `working`: the `claimed` bundles with `landing=none`, i.e. those whose subagent works.
   - `most`: the ceiling `claim` enforces (`ready=full`): `MONOLITH_AI_PARALLEL`, else 6.
   - `gpu-free`, `gpu-total`: from `nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits` (the first GPU); `?` when it is missing, fails or takes over 2 s. `MONOLITH_GPU_FREE=<MiB>|?` replaces the reading (tests; `gpu-total=?` then).
-  - `suggest`: how many should work at once now (too little GPU memory makes a shot fail, and once, 2026-12-22, two came out dark without an error). With a reading: `working` plus one for each 1 400 MiB that is free beyond a reserve of 500 MiB, at least 2. (One `--shot` of the largest map takes up to 1 409 MiB, measured 2026-12-22.) Without a reading: 3. Never above `most`.
+  - `cpu-load`, `cpu-threads`: the load average over 5 minutes and the number of processors (threads). Tests: `MONOLITH_CPU_LOAD=<load>/<threads>|?`.
+  - `mem-available`: `MemAvailable` of `/proc/meminfo`. Tests: `MONOLITH_MEM_AVAILABLE=<MiB>|?`.
+  - `shots-waiting`: the hidden monolith runs that wait for a drawing slot at this moment ([shotcheck](code/shotcheck.md)). Tests: `MONOLITH_SHOTS_WAITING=<n>|?`.
+  - `suggest`: how many should work at once now: the smallest of what the readings allow, never above `most`. It never stops a running request: with more at work than `suggest`, nothing new starts.
+    - **GPU memory** (too little makes a shot fail, and once, 2026-12-22, two came out dark without an error): `working` plus one for each 1 400 MiB that is free beyond a reserve of 500 MiB, at least 2. (One `--shot` of the largest map takes up to 1 409 MiB, measured 2026-12-22.) Without a reading: 3.
+    - **Processors, memory, waiting shots**: no limit, 4 or 3, by the table below. Without a reading: no limit.
+  - `by`: what decided: `most`, `gpu`, `cpu`, `memory` or `shots` (the first in this order when several give the same number). `cpu-held`, `memory-held`, `shots-held`: the present reading alone would allow more, but the calm time isn't over.
+
+  | | 4 requests | calm for 4 | 3 requests | calm for 3 |
+  |---|---|---|---|---|
+  | `cpu-load` per thread | from 1.25 | below 1.25 × 4 / `most` (0.83) | from 2.5 | below 1.88 |
+  | `mem-available` | up to 6 000 MiB | above 6 000 + 1 500 × (`most` − 4) (9 000) | up to 3 000 MiB | above 4 500 MiB |
+  | `shots-waiting` | from 3 | 0 | from 5 | below 3 |
+
+  (In brackets: with `most` = 6. A `most` under 5 counts as 5 here.)
+
+  **Why it doesn't jump.** The running requests cause much of the load themselves, so a number that followed the readings would fall when many run, rise when few are left, and so on. Instead:
+  - A limit applies at once, and is raised only when the reading has been calm at every `load` for 300 s. So two calls in a row never go down and up again.
+  - "Calm" is what is left when only as many run as the limit allows. If 6 requests cause a load of 1.25 per thread, 4 of them cause 0.83. So the requests' own load going down doesn't end the limit; only when they need less than that, or something else stops, does it end.
+
+  The steps are kept in `requests/.coordinator/load`, one line `<name> <step> <time>` per reading (step 1: 4 requests, 2: 3 requests; the time of the last reading that wasn't calm). A missing or damaged file means no limit yet. `MONOLITH_LOAD_TIME=<seconds>` replaces the clock (tests). The GPU rule keeps no such record: its number follows the free memory of the moment.
   - The coordinator goes by `suggest`, and may take fewer (a session reported a failed shot or too little memory, the account is near its usage limit) or more, up to `most` (the waiting requests hardly render). It says so in one line when it departs from it. It starts one request at a time and runs `load` again before the next.
   - `request-runner` and `stub-coordinator` have no model: they start a request only while `working` < `suggest`.
   - `agent-run` reads `MONOLITH_AI_PARALLEL` too, with its own default of 4.

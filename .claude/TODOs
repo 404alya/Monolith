@@ -47,3 +47,4 @@
 14085706220191328619 - idea: warm up the dissolve shader variant at load R3D geometryFade compiles when first drawn: a possible hitch, not measured. r3d_shader.c load_scene_geometry
 17476013073787129153 - bug: a slab tilted 60 deg about one axis is walkable MS_ColliderTop takes the most upward of all six faces: at 60 deg the box's end. docs/code/walkroute.md, The player
 5929361763809269558 - bug: more liminal_voxel shots differ between runs Also views 13, 16, 28, 41, 54, 56, 59, 68, 88 and --reload-test, old build too (2026-12-25). See 9751637041892785119
+18257038604686806769 - idea: scene dumps from the same load as the pictures each map request still loads the map ~4 times for dumps; project-history, 'Map requests finish faster'

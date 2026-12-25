@@ -13,8 +13,8 @@ typedef struct {
     int steps;
 } ShotWalk;
 
-// Draws the scene from `camera` into the shot's target (the caller's own frame code)
-typedef void (*ShotWalkDraw)(Camera3D camera, void *user);
+// Draws the scene from `camera` into `target` (the caller's own frame code)
+typedef void (*ShotWalkDraw)(Camera3D camera, RenderTexture target, void *user);
 
 // Walks with the camera's view direction and prints the table to stdout: at every place the picture
 // with the mesh levels (the scene's lodPixels) is compared with the one without them (lodPixels 0).

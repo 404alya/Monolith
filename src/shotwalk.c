@@ -5,6 +5,7 @@
 
 #include "shotwalk.h"
 #include "png.h"
+#include "shotsheet.h"
 #include "spectator.h"
 
 #define WALK_VISIBLE 8      // a colour channel must differ by more than this to count as visible (of 255)
@@ -23,7 +24,7 @@ static Image Picture(Camera3D camera, RenderTexture target, float lodPixels, Sho
     MS_RenderSettings rs = MS_GetRenderSettings(scene);
     rs.lodPixels = lodPixels;
     MS_SetRenderSettings(scene, rs);
-    for (int i = 0; i < WALK_SETTLE; i++) draw(camera, user);
+    for (int i = 0; i < WALK_SETTLE; i++) draw(camera, target, user);
     Image img = LoadImageFromTexture(target.texture);
     ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);     // drop alpha
     return img;
@@ -118,29 +119,37 @@ unsigned char ShotWalkRun(const ShotWalk *w, Camera3D camera, RenderTexture targ
     return status;
 }
 
+// The picture in `target` as `<shot path without .png>-<name>.png`. 0: saved; 1: not (MS_LastError())
+static unsigned char SavePicture(RenderTexture target, const char *shotPath, const char *name)
+{
+    int stem = (int)strlen(shotPath);
+    if (stem > 4 && strcmp(shotPath + stem - 4, ".png") == 0) stem -= 4;
+    Image img = LoadImageFromTexture(target.texture);
+    ImageFlipVertical(&img);
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);     // drop alpha
+    char *path = MonoStrf("%.*s-%s.png", stem, shotPath, name);
+    bool ok = path && img.data && PngWrite(img, path);
+    if (ok) SheetAdd(&img, name);
+    UnloadImage(img);
+    if (!ok) MS_SetError("could not save %s", path ? path : "the picture (out of memory)");
+    free(path);
+    return ok ? 0 : 1;
+}
+
 #define VIEW_SETTLE  4      // frames drawn per viewpoint: the last one is saved
 
 unsigned char ShotViewsRun(const char *shotPath, Camera3D camera, RenderTexture target, ShotWalkDraw draw, void *user)
 {
-    int stem = (int)strlen(shotPath);
-    if (stem > 4 && strcmp(shotPath + stem - 4, ".png") == 0) stem -= 4;
     for (int i = 0; i < scene->viewpointCount; i++) {
         const MS_Viewpoint *v = &scene->viewpoints[i];
         float yaw, pitch;
         LookAngles(v->eye, v->target, &yaw, &pitch);
         camera.position = v->eye;
         camera.target = Vector3Add(v->eye, LookDir(yaw, pitch));
-        for (int k = 0; k < VIEW_SETTLE; k++) draw(camera, user);
-
-        Image img = LoadImageFromTexture(target.texture);
-        ImageFlipVertical(&img);
-        ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);     // drop alpha
-        char *path = MonoStrf("%.*s-%d.png", stem, shotPath, i + 1);
-        bool ok = path && img.data && PngWrite(img, path);
-        UnloadImage(img);
-        if (!ok) MS_SetError("could not save the picture of viewpoint %d (%s)", i + 1, path ? path : "out of memory");
-        free(path);
-        if (!ok) return 1;
+        for (int k = 0; k < VIEW_SETTLE; k++) draw(camera, target, user);
+        char number[16];
+        snprintf(number, sizeof(number), "%d", i + 1);
+        if (SavePicture(target, shotPath, number) != 0) return 1;
     }
     return 0;
 }

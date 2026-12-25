@@ -5,9 +5,10 @@
 // copy (docs/request-queue.md section 4b), which goes when the request ends.
 // Reference: docs/code/request-queue.md
 
-#define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h", "tools/mapsize.h",
+#define TOOL_SHARED "src/aiprogram.c", "src/aiprogram.h", "tools/mapsize.h", "src/shotcheck.h",
 #include "tool.h"
 #include "../src/aiprogram.c"
+#include "../src/shotcheck.h"
 #include "mapsize.h"
 
 #include <dirent.h>
@@ -1921,6 +1922,12 @@ static int Finish(const char *d, const char *to, const char *summary, bool inter
 // The GPU memory (MiB) one more request needs for its shots, and what stays free (docs/request-queue.md 4b).
 #define GPU_PER_REQUEST 1400
 #define GPU_RESERVE 500
+// The available memory (MiB) under which 4 and 3 requests are enough, and what one request takes at its peak.
+#define MEM_FOR_FOUR 6000
+#define MEM_FOR_THREE 3000
+#define MEM_PER_REQUEST 1500
+// How long the readings of `load` must stay calm before a limit is raised again.
+#define LOAD_CALM_SECONDS 300
 
 // Whether the file or folder is there (a broken link counts).
 static bool Exists(const char *path)
@@ -2269,17 +2276,136 @@ static void CopyFields(const char *d, const OpenBundles *open, Nob_String_Builde
     free(state);
 }
 
-// `load`: how many requests work now and how many should, by the GPU memory that is free.
+// What one reading of the computer allows. The running requests cause most of the load themselves, so a limit is one
+// of three steps instead of following the reading, and it goes up again only after a calm time (docs/request-queue.md
+// 4b): two calls in a row never go down and up.
+typedef struct {
+    const char *name;           // in the state file and behind by=
+    double value;               // the reading, larger = busier; only when `known`
+    bool known;
+    double enter[3], leave[3];  // [1], [2]: from where on the step holds, and below what the reading is calm for it
+    int step;                   // 0: no limit, 1: 4 requests, 2: 3 requests
+    long busy;                  // when a reading last was not calm for the step (seconds since 1970)
+    bool held;                  // the present reading alone would allow more
+} LoadLimit;
+
+static const long STEP_ALLOWS[3] = {LONG_MAX, 4, 3};
+
+// The step for the present reading, from the one before (`step`, `busy`). An unknown reading doesn't limit and
+// leaves the record as it is.
+static void StepLimit(LoadLimit *l, long now)
+{
+    int want = 0, keep = 0;
+    for (int s = 1; s <= 2; s++) {
+        if (l->value >= l->enter[s]) want = s;
+        if (l->value >= l->leave[s]) keep = s;
+    }
+    if (l->busy > now) l->busy = now;       // (the clock was set back)
+    if (want >= l->step || keep >= l->step) {
+        if (want > l->step) l->step = want;
+        l->busy = l->step ? now : 0;
+    } else if (now - l->busy >= LOAD_CALM_SECONDS) {
+        l->step = keep;
+        l->busy = l->step ? now : 0;
+    }
+    l->held = l->step > want;
+}
+
+// Reads the steps in .coordinator/load, a line "<name> <step> <busy>" each; a missing or odd file: no steps.
+// Returns the text (heap), for WriteSteps.
+static char *ReadSteps(LoadLimit *limits, size_t count)
+{
+    Nob_String_Builder text = {0};
+    ReadFile(nob_temp_sprintf("%s/load", gCo), &text);
+    nob_sb_append_null(&text);
+    for (size_t i = 0; i < count; i++) {
+        const char *at = strstr(text.items, nob_temp_sprintf("%s ", limits[i].name));
+        int step;
+        long busy;
+        if (at && sscanf(at + strlen(limits[i].name), " %d %ld", &step, &busy) == 2 && step >= 0 && step <= 2) {
+            limits[i].step = step;
+            limits[i].busy = busy;
+        }
+    }
+    return text.items;
+}
+
+// Writes them, when they differ from the text read (request-runner asks for the load every second).
+static void WriteSteps(const LoadLimit *limits, size_t count, const char *was)
+{
+    Nob_String_Builder text = {0};
+    for (size_t i = 0; i < count; i++) nob_sb_appendf(&text, "%s %d %ld\n", limits[i].name, limits[i].step, limits[i].busy);
+    if (text.count == strlen(was) && memcmp(text.items, was, text.count) == 0) {
+        nob_sb_free(text);
+        return;
+    }
+    // (the process id: two calls at the same time)
+    const char *tmp = nob_temp_sprintf("%s/load.tmp.%ld", gCo, (long)getpid()), *path = nob_temp_sprintf("%s/load", gCo);
+    if (WriteFile(tmp, text.items, text.count, false) && rename(tmp, path) != 0) ToolErr("%s: %s", path, strerror(errno));
+    nob_sb_free(text);
+}
+
+// The processes that wait for a drawing slot with a process id in from..to: each has locked the byte at its id
+// (src/shotcheck.h). F_GETLK only asks, so it holds up nobody. It names one lock of the range at a time, not always
+// the first, so the parts before and behind it are asked for too. -1: can't tell
+static long WaitingIn(int fd, long from, long to)
+{
+    if (from > to) return 0;
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = from, .l_len = to - from + 1};
+    if (fcntl(fd, F_GETLK, &lock) != 0) return -1;
+    if (lock.l_type == F_UNLCK) return 0;
+    long at = lock.l_start > from ? (long)lock.l_start : from;
+    long before = WaitingIn(fd, from, at - 1), behind = WaitingIn(fd, at + 1, to);
+    return before < 0 || behind < 0 ? -1 : before + 1 + behind;
+}
+
+static long WaitingShots(void)
+{
+    int fd = open(nob_temp_sprintf(SHOT_WAIT_FILE, ToolEnv("MONOLITH_SHOT_LOCKS", SHOT_LOCK_FOLDER), (unsigned)getuid()),
+                  O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;    // (no run ever had to wait)
+    long n = WaitingIn(fd, 0, INT_MAX);
+    close(fd);
+    return n;
+}
+
+// The memory programs can still take without swapping, in MiB (/proc/meminfo); -1: not known
+static long MemAvailable(void)
+{
+    Nob_String_Builder text = {0};
+    long kb = -1;
+    ReadFile("/proc/meminfo", &text);
+    nob_sb_append_null(&text);
+    const char *at = strstr(text.items, "MemAvailable:");
+    if (at && sscanf(at, "MemAvailable: %ld", &kb) != 1) kb = -1;
+    nob_sb_free(text);
+    return kb < 0 ? -1 : kb / 1024;
+}
+
+// A test's replacement of a reading: a number from 0, or anything else ("?") for -1, not known. False: not set.
+static bool FakeReading(const char *name, long *value)
+{
+    const char *fake = ToolEnv(name, "");
+    if (*fake) *value = isdigit((unsigned char)*fake) ? strtol(fake, NULL, 10) : -1;
+    return *fake != 0;
+}
+
+static const char *Reading(long value)
+{
+    return value >= 0 ? nob_temp_sprintf("%ld", value) : "?";
+}
+
+// `load`: how many requests work now and how many should: the smallest number that the ceiling, the free GPU memory,
+// the processors, the memory and the shots that wait allow.
 static void LoadLine(void)
 {
     OpenBundles *open = LoadOpen();
     int working = Working(open), most = MostAtOnce();
     FreeOpen(open);
-    long gpuFree = -1, gpuTotal = -1;       // -1: not known
-    const char *fake = ToolEnv("MONOLITH_GPU_FREE", "");
-    if (*fake) {
-        if (isdigit((unsigned char)*fake)) gpuFree = strtol(fake, NULL, 10);
-    } else if (ToolInPath("nvidia-smi")) {
+
+    // the readings, -1: not known
+    long gpuFree = -1, gpuTotal = -1, memory = -1, waiting = -1, threads = sysconf(_SC_NPROCESSORS_ONLN), now = (long)time(NULL);
+    if (!FakeReading("MONOLITH_GPU_FREE", &gpuFree) && ToolInPath("nvidia-smi")) {
         Nob_Cmd cmd = {0};
         Nob_String_Builder out = {0};
         nob_cmd_append(&cmd, "timeout", "2", "nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits");
@@ -2290,14 +2416,51 @@ static void LoadLine(void)
         nob_sb_free(out);
         nob_cmd_free(cmd);
     }
-    long suggest = 3;
+    if (!FakeReading("MONOLITH_MEM_AVAILABLE", &memory)) memory = MemAvailable();
+    if (!FakeReading("MONOLITH_SHOTS_WAITING", &waiting)) waiting = WaitingShots();
+    FakeReading("MONOLITH_LOAD_TIME", &now);
+    // the average over 5 minutes: slow enough not to follow single commands
+    double averages[3] = {-1, -1, -1}, cpu;
+    const char *fakeCpu = ToolEnv("MONOLITH_CPU_LOAD", "");     // "<load>/<threads>" or "?"
+    if (*fakeCpu) {
+        if (sscanf(fakeCpu, "%lf/%ld", &averages[1], &threads) != 2) averages[1] = -1;
+    } else if (getloadavg(averages, 3) < 2) averages[1] = -1;
+    cpu = threads > 0 ? averages[1] : -1;
+
+    // Each step's `leave` is what is left of its `enter` once only as many requests run as the step allows, so their
+    // own load can't end the step (docs/request-queue.md 4b)
+    double n = most > 5 ? most : 5, t = (double)threads;
+    LoadLimit limits[] = {
+        {.name = "cpu", .value = cpu, .known = cpu >= 0, .enter = {0, 1.25 * t, 2.5 * t}, .leave = {0, 1.25 * t * 4 / n, 2.5 * t * 3 / 4}},
+        // (less memory is busier: negative)
+        {.name = "memory", .value = -(double)memory, .known = memory >= 0, .enter = {0, -MEM_FOR_FOUR, -MEM_FOR_THREE},
+         .leave = {0, -(MEM_FOR_FOUR + (n - 4) * MEM_PER_REQUEST), -(double)(MEM_FOR_THREE + MEM_PER_REQUEST)}},
+        {.name = "shots", .value = (double)waiting, .known = waiting >= 0, .enter = {0, 3, 5}, .leave = {0, 1, 3}},
+    };
+    char *was = ReadSteps(limits, NOB_ARRAY_LEN(limits));
+
+    long suggest = most, gpu = 3;
+    const char *by = "most";
     if (gpuFree >= 0) {
-        suggest = working + (gpuFree > GPU_RESERVE ? (gpuFree - GPU_RESERVE) / GPU_PER_REQUEST : 0);
-        if (suggest < 2) suggest = 2;
+        gpu = working + (gpuFree > GPU_RESERVE ? (gpuFree - GPU_RESERVE) / GPU_PER_REQUEST : 0);
+        if (gpu < 2) gpu = 2;
     }
-    if (suggest > most) suggest = most;
-    printf("load: working=%d most=%d gpu-free=%s gpu-total=%s suggest=%ld\n", working, most,
-           gpuFree >= 0 ? nob_temp_sprintf("%ld", gpuFree) : "?", gpuTotal >= 0 ? nob_temp_sprintf("%ld", gpuTotal) : "?", suggest);
+    if (gpu < suggest) suggest = gpu, by = "gpu";
+    for (size_t i = 0; i < NOB_ARRAY_LEN(limits); i++) {
+        LoadLimit *l = &limits[i];
+        if (!l->known) continue;
+        StepLimit(l, now);
+        if (STEP_ALLOWS[l->step] < suggest) {
+            suggest = STEP_ALLOWS[l->step];
+            by = l->held ? nob_temp_sprintf("%s-held", l->name) : l->name;
+        }
+    }
+    WriteSteps(limits, NOB_ARRAY_LEN(limits), was);
+    free(was);
+
+    printf("load: working=%d most=%d gpu-free=%s gpu-total=%s cpu-load=%s cpu-threads=%s mem-available=%s shots-waiting=%s suggest=%ld by=%s\n",
+           working, most, Reading(gpuFree), Reading(gpuTotal), cpu >= 0 ? nob_temp_sprintf("%.1f", cpu) : "?",
+           Reading(cpu >= 0 ? threads : -1), Reading(memory), Reading(waiting), suggest, by);
 }
 
 // --- the lock
@@ -4501,7 +4664,8 @@ static void Usage(void)
           "                                                 recover bundles a dead coordinator had claimed,\n"
           "                                                 print the load line and the queue\n"
           "  build/tools/request-queue load                 how many requests work now and how many should:\n"
-          "                                                 load: working= most= gpu-free= gpu-total= suggest=\n"
+          "                                                 load: working= most= gpu-free= gpu-total= cpu-load=\n"
+          "                                                 cpu-threads= mem-available= shots-waiting= suggest= by=\n"
           "  build/tools/request-queue list [--all]         the open bundles (state not done / failed /\n"
           "                                                 cancelled), oldest first, with their prompts;\n"
           "                                                 --all: the finished ones too (commit=, patch=);\n"

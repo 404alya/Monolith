@@ -63,8 +63,15 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [profile.md](profile.md) | `tools/profile.c`: CPU profile of a monolith run |
 | [bench-export-ab.md](bench-export-ab.md) | `tools/bench-export-ab.c`: A/B benchmark of two exports |
 | [shotcheck.md](shotcheck.md) | `src/shotcheck.c`: hidden runs take turns on the GPU; what fails a `--shot` |
-| [shotwalk.md](shotwalk.md) | `src/shotwalk.c`: `--shot-walk`, how much the mesh levels show while walking |
+| [shotwalk.md](shotwalk.md) | `src/shotwalk.c`: more pictures from a `--shot`'s load: `--shot-walk`, how much the mesh levels show while walking, and `--shot-views` |
 | [walkroute.md](walkroute.md) | `src/walkroute.c`, `walksearch.c`, `walkshots.c`: `--walk-to`, can a player walk there |
+| [ask.md](ask.md) | `src/ask.c`: `--ask`, questions about the map answered as text |
+| [shotlist.md](shotlist.md) | `src/shotlist.c`: `--shot-list` and the flags with the same words (`--look-at`, `--look-at-line`, `--orbit`, `--plan`, `--section`) |
+| [shotrun.md](shotrun.md) | `src/shotrun.c`: takes those pictures; `--shot-ids`, `--shot-diff`, `--sheet` |
+| [shotfind.md](shotfind.md) | `src/shotfind.c`: a camera with a clear view of a place or an object |
+| [shotcut.md](shotcut.md) | `src/shotcut.c`: plans and sections |
+| [shotids.md](shotids.md) | `src/shotids.c`: a colour per object |
+| [shotsheet.md](shotsheet.md) | `src/shotsheet.c`: the sheet, and the difference of two pictures |
 | [web-shot.md](web-shot.md) | `tools/web-shot.c`: pictures of a web export from a headless browser |
 | [weakpc.md](weakpc.md) | `tools/weakpc.c`: a bench or shot run under CPU, memory, GPU and VRAM limits |
 | [old-monolith.md](old-monolith.md) | `tools/old-monolith.c`: build an older monolith |

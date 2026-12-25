@@ -12,6 +12,15 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--quality low\|medium\|high\|ultra` | graphics preset for this run |
 | Create | `--new-map <name>` | make `maps/<name>/` (ground, default material, two viewpoints, `MAP.md`, own git repository) |
 | Check, no window | `--shot <file>` | render a picture in a hidden window (`--shot-size w h` sets the size). Two draw at a time, others wait; a picture that fails gives exit status 1 |
+| | `--shot <file> --shot-list <cameras.txt>` | many pictures from one load: a line `name eye-x eye-y eye-z yaw pitch` per camera, the pictures are `<file>-<name>.png` |
+| | `--ask <questions.txt>` | questions about the map, answered as text: what is near a place, what a map line made, what it rests on, whether a player fits |
+| | `--shot <file> --look-at <x> <y> <z>` | a clear view of a place; monolith finds the camera |
+| | `--shot <file> --look-at-line <file>:<line>` | a clear view of what a map line made |
+| | `--shot <file> --orbit <x> <y> <z> <distance> <n>` | a place from several sides |
+| | `--shot <file> --plan <y>` / `--section x\|z <at>` | the map cut open, from above or from the side |
+| | `--shot <file> --shot-ids` | also a picture with a colour per object, and a list with their map lines |
+| | `--shot <file> --shot-diff <old map>` | before, after, and what changed |
+| | `--shot <file> … --sheet <columns>` | also all pictures on one |
 | | `--shot-hud`, `--key-hints` | the HUD in the picture; with `--key-hints` its key hints too |
 | | `--flashlight`, `--night-vision` | the picture (or `--bench`) with the flashlight or night vision on (**L**, **Shift+L**) |
 | | `--dump-boxes <file>` | every box, and a full check of the map (exit 1 with `file:line: message` on an error) |

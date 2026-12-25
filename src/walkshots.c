@@ -18,7 +18,7 @@ static unsigned char Save(const char *shotPath, const char *name, Vector3 feet, 
     look.y = Clamp(look.y, -hypotf(look.x, look.z), hypotf(look.x, look.z));
     camera.position = (Vector3){ feet.x, feet.y + EYE_HEIGHT, feet.z };
     camera.target = Vector3Add(camera.position, Vector3Normalize(look));
-    for (int k = 0; k < WALK_SHOTS_SETTLE; k++) draw(camera, user);
+    for (int k = 0; k < WALK_SHOTS_SETTLE; k++) draw(camera, target, user);
 
     int stem = (int)strlen(shotPath);
     if (stem > 4 && strcmp(shotPath + stem - 4, ".png") == 0) stem -= 4;

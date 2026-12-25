@@ -563,6 +563,17 @@ run-sh's log held 69 000 decisions of real sessions, 334 of them refusals by the
 - **Second round: the same care for literal paths.** A relative deletion now always needs a `cd` that has surely run, `find -exec rm` is checked for what it deletes, and the splitter reads `$'…'`, `${…}`, subscripts, `#` after a substitution and joined here-document lines like bash instead of only calling the line uncertain. It refuses 4 more of 32 000 real commands: three times `x && cd ~/tmp-work/y` with the `rm` on a later line, and one deletion that the old guard had let through (`rm -r $(true) /tmp/…`: every word after an unquoted `$( )` was ignored). A second reviewer (956 lines) found that one too. Of its findings only what people write by accident was fixed; deliberate disguises (`$'rm'`, quotes left open inside backticks) are listed in `docs/code/run-sh.md` instead, since the guard is there against mistakes.
 - **Since then the run-sh test also passes in a worktree under the scratch folder** (it has a scratch folder of its own), unlike what the entry of 2026-12-16 says.
 
+## Map requests finish faster (2026-12-25)
+
+The logs of 25 requests showed that sessions mostly waited: fixed sleeps for pictures 30 %, own scripts that searched dumps 18 %, single shots 15 %. Numbers: the `benchmarking` skill's `measurements.md`.
+- **One load, many pictures (`--shot-list`)** instead of a server that keeps a map loaded: no second program to start, stop or leave stale. Each picture starts from forgotten temporal state, so the order doesn't matter.
+- **monolith finds the camera** (`look-at-line`, `orbit`, `plan`, `section`): sessions guessed eye positions and threw pictures away that stood in a wall.
+- **`--ask` has seven fixed questions**, taken from 144 dump searches in those logs, not a query language: each has one checkable answer.
+- **`--shot-diff` doesn't replace the dump diff:** it sees only what a camera sees.
+- **The checks got faster, not fewer pairs:** the same reports, proven on old bundles, whole maps and made cases. `check_zfight.py --before` still can't see a material whose own keys changed, hence `--area` and the table "which change needs which check".
+- **`suggest` looks at the processor, memory and waiting shots too**, and rises again only after 5 calm minutes: a limit that follows every reading would start requests in each short dip.
+- **Left for later:** dumps from the pictures' load (a request still loads the map about four times for dumps), taking the drawing slot only after the map is parsed.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

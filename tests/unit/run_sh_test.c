@@ -946,6 +946,7 @@ static const Case CASES[] = {
     {"./build/linux/monolith --map tests/variations --variation 1 --dump-collision /tmp/c.txt", OK},
     {"./build/linux/monolith --map maps/x --walk-from 0 0 0 --walk-to 1 2 3", OK},
     {"./build/linux/monolith --map maps/x --walk-from 0 0 0", WIN},
+    {"./build/linux/monolith --map tests/variations --ask /tmp/q.txt", OK},
     {"./build/linux/monolith --map tests/variations --variation 1", WIN},
     {"./build.sh run --shot <scratch>/a.png", OK},
     {"timeout 60 ./build/linux/monolith --shot /tmp/x.png", OK},

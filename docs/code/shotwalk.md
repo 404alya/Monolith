@@ -28,3 +28,5 @@ The last line has the largest jump, its step, and the sum of all jumps.
 ## Every viewpoint from one load
 
 `--shot out.png --shot-views` saves `out-1.png`, `out-2.png`, … after the shot itself: one picture per viewpoint, the fourth frame drawn there. For comparing two builds over a whole map without loading it once per picture. Compare such pictures only with pictures made the same way.
+
+For other cameras: `--shot-list` ([shotlist](shotlist.md)).
