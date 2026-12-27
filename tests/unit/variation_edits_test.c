@@ -8,6 +8,7 @@
 //      diff: `-<line> <old text>` / `+<line> <new text>` per changed file);
 //   3. the scene the written files load (--dump-scene-diff, in the variation of `# args:`) equals the
 //      scene the live run ends with (--edit-script ... --dump-scene-diff), and the live run wrote nothing.
+// One more case, live-twice, compares pictures (LiveTwice).
 // `# args: <words>` adds arguments to every run (e.g. --variation winter: the variation on screen).
 // VARIATION_EDITS_WRITE=1 writes the .diff files instead of comparing (then read them before committing).
 // Usage: variation_edits_test <repo root> <scratch folder>; needs build/linux/monolith.
@@ -329,6 +330,44 @@ done:
     free(text);
 }
 
+// Two live edits in a row, no frame between them, draw what the written map draws: no dump shows what the live
+// path keeps on the GPU (the sky's light was lost here: R3D patch 63). A small map of its own: the
+// fewer textures, the sooner GL gives a deleted one's name to the next
+static void LiveTwice(const char *scratch, const char *monolith)
+{
+    static const char MAP[] = "monolith 3\nvariation 0 \"a\"\nvariation 1 \"b\"\nenv sun.direction 0.4 -0.6 -0.5\nspawn 0 0 14 180\n"
+                              "viewpoint \"V\" 0 6 20 0 1 0\ngroup \"g\"\nbox -40 -1 -40 40 0 40\nid 5 box 1 0 -4 2 2 -3\n"
+                              "only \"b\" box 5 0 5 6 1 6\n";
+    static const char SCRIPT[] = "select id 5\nmove 1 0 0\nmove 1 0 0\n";
+    const char *name = "live-twice";
+    char dir[4096], path[4200], log[4200], *shot[2] = { NULL, NULL };
+    size_t len[2] = { 0, 0 };
+    snprintf(dir, sizeof(dir), "%s/%s", scratch, name);
+    bool ok = MkdirP(dir);
+    snprintf(path, sizeof(path), "%s/script.edits", dir);
+    ok = ok && WriteText(path, SCRIPT, strlen(SCRIPT));
+    snprintf(path, sizeof(path), "%s/m.map", dir);
+    ok = ok && WriteText(path, MAP, strlen(MAP));
+    if (!ok) { Fail(name, "cannot write the map"); return; }
+    char *live[] = { "--map", "m.map", "--edit-script", "script.edits", "--shot", "live.png", NULL };
+    char *apply[] = { "--map", "m.map", "--apply-edits", "script.edits", NULL };
+    char *written[] = { "--map", "m.map", "--shot", "apply.png", NULL };
+    char **runs[] = { live, apply, written };
+    for (int i = 0; i < 3 && ok; i++) {
+        snprintf(log, sizeof(log), "%s/run%d.log", dir, i + 1);
+        ok = Run(monolith, dir, log, runs[i]) == 0;
+    }
+    for (int i = 0; i < 2 && ok; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, i == 0 ? "live.png" : "apply.png");
+        shot[i] = ReadText(path, &len[i]);
+    }
+    if (!ok || !shot[0] || !shot[1]) Fail(name, "a run failed (see live-twice/run*.log)");
+    else if (len[0] != len[1] || memcmp(shot[0], shot[1], len[0]) != 0) Fail(name, "the live picture differs from the written map's (live.png, apply.png)");
+    else printf("ok   %s\n", name);
+    free(shot[0]);
+    free(shot[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
@@ -356,7 +395,12 @@ int main(int argc, char **argv)
         failedBefore += gFail;
         gFail = gFail || was;
     }
-    printf("%zu cases, %d failed\n", g.gl_pathc, failedBefore);
+    const int was = gFail;
+    gFail = 0;
+    LiveTwice(scratch, monolith);
+    failedBefore += gFail;
+    gFail = gFail || was;
+    printf("%zu cases, %d failed\n", g.gl_pathc + 1, failedBefore);
     globfree(&g);
     return gFail;
 }

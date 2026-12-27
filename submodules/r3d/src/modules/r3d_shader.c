@@ -2557,6 +2557,7 @@ void r3d_shader_custom_free(r3d_shader_custom_t* custom)
         case R3D_SHADER_CUSTOM_SURFACE:
             DELETE_PROGRAM(custom->program->scene.geometry.id);
             DELETE_PROGRAM(custom->program->scene.geometryPrepass.id);
+            DELETE_PROGRAM(custom->program->scene.geometryFade.id);
             DELETE_PROGRAM(custom->program->scene.forward.id);
             DELETE_PROGRAM(custom->program->scene.unlit.id);
             DELETE_PROGRAM(custom->program->scene.forwardBanks.id);
@@ -2679,6 +2680,24 @@ void r3d_shader_custom_bind_samplers(r3d_shader_custom_t* shader)
         }
 
         r3d_shader_bind_sampler(sampler + i, shader->data.samplers[i].texture);
+    }
+}
+
+void r3d_shader_forget_texture(GLuint texture)
+{
+    if (texture == 0) return;
+#ifdef R3D_WEB
+    for (int unit = 0; unit < R3D_WEB_TEXTURE_UNITS; unit++)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            if (R3D_MOD_SHADER.webBindings[unit][i] == texture) R3D_MOD_SHADER.webBindings[unit][i] = 0;
+        }
+    }
+#endif
+    for (int iSampler = 0; iSampler < R3D_SHADER_SAMPLER_COUNT; iSampler++)
+    {
+        if (R3D_MOD_SHADER.samplerBindings[iSampler] == texture) R3D_MOD_SHADER.samplerBindings[iSampler] = 0;
     }
 }
 

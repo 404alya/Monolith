@@ -2000,4 +2000,10 @@ void r3d_shader_custom_bind_samplers(r3d_shader_custom_t *shader);
  */
 void r3d_shader_invalidate_cache(void);
 
+/*
+ * Local patch 63: call after deleting a texture that shaders sampled: GL may give its name to the next
+ * one, which would then pass for bound already.
+ */
+void r3d_shader_forget_texture(GLuint texture);
+
 #endif // R3D_MODULE_SHADER_H

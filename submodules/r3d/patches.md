@@ -9292,3 +9292,82 @@ index 0adeac9..43def40 100644
 ```
 
 The new files are not repeated here: see the files themselves.
+
+## Patch 63: a deleted cubemap is forgotten, `geometryFade` is freed (2026-12-27)
+
+**Symptoms.** (1) After two live edits in a row of a map with variations, with no frame between them, the scene could lose the light of its sky. (2) Every custom surface shader that had drawn a dissolving object leaked a GPU program when it was unloaded.
+
+**Causes.** (1) `r3d_shader_bind_sampler` skips a texture whose name is bound already and forgets the names only at the end of a frame. Each full upload makes a temporary cubemap for the ambient map and deletes it; GL may give its name to the next one, which was then taken for bound, so the irradiance was computed from no texture. (2) `r3d_shader_custom_free` didn't delete the program patch 58 added.
+
+**Fix.** `R3D_UnloadCubemap` calls the new `r3d_shader_forget_texture`; `r3d_shader_custom_free` deletes `scene.geometryFade`.
+
+**Verification.** `tests/unit/variation_edits_test.c`, case `live-twice`: the live picture equals the written map's (it fails without the fix).
+
+Files: `src/modules/r3d_shader.c`, `src/modules/r3d_shader.h`, `src/r3d_cubemap.c`.
+
+```diff
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 667525b..4ecdd07 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -2557,6 +2557,7 @@ void r3d_shader_custom_free(r3d_shader_custom_t* custom)
+         case R3D_SHADER_CUSTOM_SURFACE:
+             DELETE_PROGRAM(custom->program->scene.geometry.id);
+             DELETE_PROGRAM(custom->program->scene.geometryPrepass.id);
++            DELETE_PROGRAM(custom->program->scene.geometryFade.id);
+             DELETE_PROGRAM(custom->program->scene.forward.id);
+             DELETE_PROGRAM(custom->program->scene.unlit.id);
+             DELETE_PROGRAM(custom->program->scene.forwardBanks.id);
+@@ -2682,6 +2683,24 @@ void r3d_shader_custom_bind_samplers(r3d_shader_custom_t* shader)
+     }
+ }
+ 
++void r3d_shader_forget_texture(GLuint texture)
++{
++    if (texture == 0) return;
++#ifdef R3D_WEB
++    for (int unit = 0; unit < R3D_WEB_TEXTURE_UNITS; unit++)
++    {
++        for (int i = 0; i < 4; i++)
++        {
++            if (R3D_MOD_SHADER.webBindings[unit][i] == texture) R3D_MOD_SHADER.webBindings[unit][i] = 0;
++        }
++    }
++#endif
++    for (int iSampler = 0; iSampler < R3D_SHADER_SAMPLER_COUNT; iSampler++)
++    {
++        if (R3D_MOD_SHADER.samplerBindings[iSampler] == texture) R3D_MOD_SHADER.samplerBindings[iSampler] = 0;
++    }
++}
++
+ void r3d_shader_invalidate_cache(void)
+ {
+     // Disable current program shader
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index dcf3850..68c3b31 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -2000,4 +2000,10 @@ void r3d_shader_custom_bind_samplers(r3d_shader_custom_t *shader);
+  */
+ void r3d_shader_invalidate_cache(void);
+ 
++/*
++ * Local patch 63: call after deleting a texture that shaders sampled: GL may give its name to the next
++ * one, which would then pass for bound already.
++ */
++void r3d_shader_forget_texture(GLuint texture);
++
+ #endif // R3D_MODULE_SHADER_H
+diff --git a/src/r3d_cubemap.c b/src/r3d_cubemap.c
+index 66db32e..212c08c 100644
+--- a/src/r3d_cubemap.c
++++ b/src/r3d_cubemap.c
+@@ -105,6 +105,7 @@ void R3D_UnloadCubemap(R3D_Cubemap cubemap)
+ {
+     glDeleteFramebuffers(1, &cubemap.fbo);
+     glDeleteTextures(1, &cubemap.texture);
++    r3d_shader_forget_texture(cubemap.texture);     // (local patch 63)
+ }
+ 
+ // ========================================
+```

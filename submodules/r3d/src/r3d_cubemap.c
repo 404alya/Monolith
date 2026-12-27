@@ -105,6 +105,7 @@ void R3D_UnloadCubemap(R3D_Cubemap cubemap)
 {
     glDeleteFramebuffers(1, &cubemap.fbo);
     glDeleteTextures(1, &cubemap.texture);
+    r3d_shader_forget_texture(cubemap.texture);     // (local patch 63)
 }
 
 // ========================================
