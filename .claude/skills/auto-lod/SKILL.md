@@ -46,6 +46,7 @@ Don't lower `LOD_SIZE_1` (0.18 m) to make level 1 start nearer on a small map: 0
 `build/linux/monolith --inspect-model <file>` prints, per mesh, each level's triangles, error (model units; multiply by the instance `scale`) and switch distance. The load log has one line per model file: levels, triangles at level 1 and at the coarsest, build time.
 
 Read it as:
+- the error is not only distance: turned normals, shifted uvs and a blade's or leaf's changed area count too, as metres (`docs/code/monolith_lod.md`, "Error"). A level with a large error on a nearly flat model is usually shading;
 - error small next to the model's size and triangles about halving per level: good;
 - "no levels": under 128 triangles, or nothing can be removed within the error limit;
 - levels that barely shrink: see below.
@@ -53,20 +54,21 @@ Read it as:
 ## A model that simplifies badly
 
 - **Faceted / flat-shaded** (every face has its own vertices): nothing can be collapsed without changing the shading, so the levels stay near the full count. Such models are usually cheap already; otherwise smooth the normals or decimate in Blender (`assets-and-licences`).
-- **Foliage, cards, thin parts**: small separate pieces are removed whole, so crowns can thin out. Compare shots far away; if it shows, use a coarser-friendly model (fewer, larger cards), or accept `off` for the check.
+- **Foliage, cards, thin parts**: small separate pieces are removed whole, and a piece that changes its area by a fraction pays that fraction of its size, so levels of grass and crowns start far away. If it still shows, compare shots far away; if it shows, use a coarser-friendly model (fewer, larger cards), or accept `off` for the check.
 - **Double-sided geometry on shared vertices** stays as it is.
-- The error is measured at the original vertices only: look at the shots, not just the number.
+- The error is measured at the original vertices and three points per triangle: look at the shots, not just the number.
 - Changing how a map looks needs the developer's approval (`AGENTS.md`); levels at 1 px are meant to be invisible, larger values are not.
 
 ## Choosing lod_pixels
 
-1 (the default, also in `ultra`): differences are a few pixels. `low` / `medium` presets use 2 / 1.5. Raise it only when triangle count shows in the measurements; `off` for pixel comparisons against a build without levels.
+1 (the default, also in `ultra`): differences are a few pixels. `potato` / `low` / `medium` presets use 4 / 2 / 1.5. Raise it only when triangle count shows in the measurements; `off` for pixel comparisons against a build without levels.
 
 For one run: a settings file with `lod_pixels = off` (or a number) and `--settings <file>`.
 
 ## Measuring
 
 - `--tri-report <file>`: per viewpoint `triangles` (full) and `levels_triangles`. It follows the run's settings (`--settings`).
+- Which part of the look a level changes: the same view with `--output-mode normal` and `albedo`, levels on and off. The normal view shows wrong shading that the lit picture hides, and it doesn't change with `TIME`.
 - Pixel check: `--shot` with `lod_pixels = off` against the same shot with levels, and against the merge base. Run an unchanged binary twice first: some views differ by a few pixels on their own.
 - Frame time: `--bench --headless` A/B (`benchmarking`); `--bench-fly` flies the viewpoints so levels switch on the way; `--bench-still` for one pose.
 - A weak machine: `--limit-gpu`, `--limit-vram`, `build/tools/weakpc` (`docs/code/weakpc.md`).

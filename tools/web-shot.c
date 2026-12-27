@@ -352,7 +352,7 @@ static void Usage(void)
     fprintf(stderr,
             "usage: web-shot <export>/build/web [--out <png>] [--view <n>] [--variation <n|name>]\n"
             "       web-shot <export>/build/web --all [--out <folder>]\n"
-            "                [--quality low|medium|high|ultra] [--size <w> <h>] [--log <file>]\n"
+            "                [--quality potato|low|medium|high|ultra] [--size <w> <h>] [--log <file>]\n"
             "                [--query <a=b&c=d>] [--script <file.js> [--visitor [--scale <f>]]]\n"
             "                [--browser <program>] [--timeout <seconds>]\n");
     exit(2);

@@ -57,6 +57,8 @@ VARIANTS = {
     'scene/depth.frag': [['STAGE_FRAG', 'DEPTH']],
     'scene/depth_cube.frag': [['STAGE_FRAG', 'DEPTH_CUBE']],
     'scene/decal.frag': [['STAGE_FRAG', 'DECAL']],
+    'prepare/ssr.frag': [[], ['PROBE_BOXES']],   # local patch 64: without box probes + with
+    'deferred/ambient.frag': [[], ['NO_PROBE_BOXES']],   # local patch 64: with box probes + without
     'deferred/lighting.frag': [[], ['LIGHT_DISCARD']],   # local patch 31: plain + discard variant
 }
 

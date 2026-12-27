@@ -17,6 +17,15 @@
 #include <lib/math.glsl>
 #include <ubo/fx.glsl>
 
+// Local patch 64: where a box probe gives the reflection, only what stands right at the surface comes from the
+// screen (a tyre on wet asphalt). The rest would change its look when it leaves the screen, as the camera turns
+#ifdef PROBE_BOXES
+#include <ubo/env.glsl>
+#include <lib/probe_box.glsl>
+#define PROBE_SSR_FULL 0.5      //< m from the surface to what it reflects: up to here all from the screen
+#define PROBE_SSR_NONE 2.0      //< m: from here on all from the probe
+#endif
+
 // ================================
 // In - Varyings
 // ================================
@@ -207,6 +216,11 @@ void main()
 
     vec2 distToBorder = min(result.uv, 1.0 - result.uv);
     float edgeFade = smoothstep(0.0, uSsr.edgeFade, min(distToBorder.x, distToBorder.y));
+
+#ifdef PROBE_BOXES
+    float cover = E_ProbeBoxCover(V_GetWorldPosition(viewPos));
+    validity *= 1.0 - cover * smoothstep(PROBE_SSR_FULL, PROBE_SSR_NONE, distance(viewPos, hitPos));
+#endif
 
     FragColor = vec4(C_Tonemap(hitDiff + hitSpec), validity * edgeFade);
 }

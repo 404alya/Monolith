@@ -128,7 +128,7 @@ static const char *Describe(const MS_Scene *s, int e)
 
 static void PrintSummary(const MS_Scene *s)
 {
-    int kinds[MS_OBJ_FOG_BANK + 1] = { 0 }, explicitIds = 0;
+    int kinds[MS_OBJ_PROBE + 1] = { 0 }, explicitIds = 0;
     for (int e = 0; e < s->entityCount; e++) {
         kinds[s->entityObjects[e].kind]++;
         explicitIds += MS_ENTITY_EXPLICIT(s->entityIds[e]);
@@ -138,9 +138,10 @@ static void PrintSummary(const MS_Scene *s)
     if (kinds[MS_OBJ_BARRIER] > 0) printf(", %d barriers", kinds[MS_OBJ_BARRIER]);  // (invisible walls)
     if (kinds[MS_OBJ_SHAPE] > 0) printf(", %d shapes", kinds[MS_OBJ_SHAPE]);        // (generated primitives)
     if (kinds[MS_OBJ_FOG_BANK] > 0) printf(", %d fog banks", kinds[MS_OBJ_FOG_BANK]);
+    if (kinds[MS_OBJ_PROBE] > 0) printf(", %d probes", kinds[MS_OBJ_PROBE]);
     printf("; %d with an `id` line\n", explicitIds);
     // The first entity of each kind
-    for (int k = MS_OBJ_BOX; k <= MS_OBJ_FOG_BANK; k++)
+    for (int k = MS_OBJ_BOX; k <= MS_OBJ_PROBE; k++)
         for (int e = 0; e < s->entityCount; e++)
             if (s->entityObjects[e].kind == (MS_ObjKind)k) { printf("  %s\n", Describe(s, e)); break; }
 }

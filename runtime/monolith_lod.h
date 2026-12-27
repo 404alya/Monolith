@@ -33,7 +33,8 @@ typedef struct {
 typedef struct {
     unsigned int *indices;          // into the input's vertices
     int indexCount;
-    float error;                    // model units: how far the input's vertices are from this level's surface
+    float error;                    // model units: how far this level is from the input in shape, shading, texture
+                                    // and (parts with an open border) covered area
 } ML_Level;
 
 enum { ML_ERR_INPUT = -1, ML_ERR_MEMORY = -2 };

@@ -8,6 +8,7 @@
 
 #include "../ubo/env.glsl"
 #include "../lib/ibl.glsl"
+#include "../lib/probe_box.glsl"
 
 // The split-sum BRDF table. Local patch 38: a WebGL variant without a texture unit left for it
 // (forward_brdf_define in r3d_shader.c) uses Karis' fit of the same function ("Physically Based
@@ -42,14 +43,43 @@ vec4 E_SampleReflectionProbe(E_Probe probe, float roughness, vec3 P, vec3 N, vec
 
     if (weight < 1e-4) return vec4(0.0);
 
-    vec3 prefilter = IBL_SamplePrefilter(uPrefilterTex, probe.layer, V, N, roughness, uNumPrefilterLevels);
+    vec3 prefilter = IBL_SamplePrefilter(uPrefilterTex, probe.layer, V, N, roughness, uNumPrefilterLevels, uPrefilterBase);
 
     return vec4(prefilter * weight, weight);
 }
 
-void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3 orm, vec3 F0, vec3 P, vec3 N, vec3 V, float NoV)
+// Local patch 64: a reflection probe with a box. Its weight is 1 inside the box and falls to 0 over `fade`
+// outside it. The reflected ray is followed to the probe's walls and the picture is read toward that point,
+// so what is on the walls shows where it is
+vec4 E_SampleProbeBox(E_ProbeBox probe, float roughness, vec3 P, vec3 R)
 {
-    float occlusion = orm.x;
+    vec3 axisZ = cross(probe.axisX.xyz, probe.axisY.xyz);
+    vec3 p = E_ProbeBoxLocal(probe, P);
+    float weight = E_ProbeBoxWeight(probe, p);
+    if (weight < 1e-4) return vec4(0.0);
+
+    vec3 r = vec3(dot(R, probe.axisX.xyz), dot(R, probe.axisY.xyz), dot(R, axisZ));
+    r = mix(r, vec3(1e-6), vec3(lessThan(abs(r), vec3(1e-6))));
+    p = clamp(p, probe.wallMin.xyz, probe.wallMax.xyz);
+    vec3 toWall = (mix(probe.wallMin.xyz, probe.wallMax.xyz, vec3(greaterThan(r, vec3(0.0)))) - p) / r;
+    float t = min(toWall.x, min(toWall.y, toWall.z));
+    vec3 dir = probe.center.xyz + probe.axisX.xyz * p.x + probe.axisY.xyz * p.y + axisZ * p.z + R * t - probe.eye.xyz;
+
+    float level = roughness * float(uNumProbeBoxLevels - 1);
+    return vec4(CubeArrayTextureLod(uPrefilterTex, vec4(dir, probe.eye.w), level).rgb * weight, weight);
+}
+
+// Local patch 64: NO_PROBE_BOXES is the program for scenes without box probes, which cost it nothing
+#ifdef NO_PROBE_BOXES
+#define E_PREFILTER_BASE 0
+#else
+#define E_PREFILTER_BASE uPrefilterBase
+#endif
+
+// skyOcclusion: how much of the sky reaches the surface; it dims the ambient map, not what a box probe saw
+void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3 orm, float skyOcclusion, vec3 F0, vec3 P, vec3 N, vec3 V, float NoV)
+{
+    float occlusion = orm.x * skyOcclusion;
     float roughness = orm.y;
     float metalness = orm.z;
 
@@ -88,7 +118,7 @@ void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, 
     {
         if (uAmbient.irradiance >= 0)
         {
-            spec.rgb += (1.0 - spec.w) * IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels);
+            spec.rgb += (1.0 - spec.w) * IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels, E_PREFILTER_BASE);
         }
     }
     else
@@ -98,6 +128,21 @@ void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, 
 
     diff.rgb *= occlusion * uAmbient.energy;
     spec.rgb *= IBL_GetSpecularOcclusion(NoV, occlusion, roughness);
+
+#ifndef NO_PROBE_BOXES
+    // Local patch 64: box probes in front of all of it
+    if (uNumProbeBoxes > 0)
+    {
+        vec4 box = vec4(0.0);
+        vec3 R = reflect(-V, N);
+        // (in their order: each covers those after it)
+        for (int i = 0; i < uNumProbeBoxes && box.w < 0.999; ++i)
+        {
+            box += E_SampleProbeBox(uProbeBoxes[i], roughness, P, R) * (1.0 - box.w);
+        }
+        spec.rgb = spec.rgb * (1.0 - box.w) + box.rgb * IBL_GetSpecularOcclusion(NoV, orm.x, roughness);
+    }
+#endif
 
     vec2 brdf = E_BRDF(NoV, roughness);
     IBL_MultiScattering(diff.rgb, spec.rgb, kD, F0, brdf, NoV);
@@ -127,7 +172,7 @@ void E_ComputeAmbientOnly(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3 
 
     if (uAmbient.prefilter >= 0)
     {
-        spec  = IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels).rgb;
+        spec  = IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels, uPrefilterBase).rgb;
         spec *= IBL_GetSpecularOcclusion(NoV, occlusion, roughness);
     }
 

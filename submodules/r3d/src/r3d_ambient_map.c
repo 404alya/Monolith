@@ -19,6 +19,7 @@
 #include "./modules/r3d_driver.h"
 #include "./modules/r3d_render.h"
 #include "./modules/r3d_env.h"
+#include "./r3d_core_state.h"
 
 // ========================================
 // PUBLIC API
@@ -90,7 +91,7 @@ R3D_AmbientMap R3D_GenAmbientMap(R3D_Cubemap cubemap, R3D_AmbientFlags flags)
             r3d_env_irradiance_release_layer(irradiance);
             return ambientMap;
         }
-        r3d_pass_prepare_prefilter(prefilter, cubemap.texture, cubemap.size);
+        r3d_pass_prepare_prefilter(prefilter, cubemap.texture, cubemap.size, R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
     }
 
     glBindVertexArray(0);
@@ -129,7 +130,7 @@ void R3D_UpdateAmbientMap(R3D_AmbientMap ambientMap, R3D_Cubemap cubemap)
 
     if (R3D_BIT_ANY(ambientMap.flags, R3D_AMBIENT_REFLECTION) && ambientMap.prefilter > 0)
     {
-        r3d_pass_prepare_prefilter((int)ambientMap.prefilter - 1, cubemap.texture, cubemap.size);
+        r3d_pass_prepare_prefilter((int)ambientMap.prefilter - 1, cubemap.texture, cubemap.size, R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
     }
 
     glBindVertexArray(0);

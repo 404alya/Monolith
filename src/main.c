@@ -144,11 +144,13 @@ static bool SaveScreenshot(char *path, size_t size)
 // shader is in R3D's chain only during this render, so no other R3D render (snips, thumbnails, draw
 // mode's reads) ever sees it.
 static double lastR3DEndTime;   // seconds, set by DrawScene
+static int probesWaiting;       // reflection probes still to be taken or fading in, set by DrawScene
 
 static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision *aids)
 {
     float aspect = target.id ? (float)target.texture.width / target.texture.height
                              : (float)GetRenderWidth() / GetRenderHeight();
+    probesWaiting = MS_UpdateProbes(scene, camera);
     MS_FitClipPlanes(scene, camera);
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
         bool update = MS_PushLights(scene, camera, aspect);
@@ -357,6 +359,7 @@ typedef struct {
     unsigned int variationGeneration;   // +1 on every map or group variation switch that took (VarView)
     VisionKey vision;               // the flashlight and night vision, their parameters (zero while off)
     unsigned int streamGeneration;  // what level 0 streaming has in video memory (MS_GetStreamStats)
+    unsigned int probeGeneration;   // the reflection probes' pictures (MS_ProbeGeneration)
 } FrameKey;
 
 typedef struct {
@@ -388,6 +391,7 @@ static void MakeFrameKey(FrameKey *k, Camera3D camera, const GfxSettings *gfx, c
     k->variationGeneration = vv->generation;
     VisionKeyFill(&vision, &k->vision);
     k->streamGeneration = MS_GetStreamStats(scene).generation;
+    k->probeGeneration = MS_ProbeGeneration(scene);
 }
 
 // --pick / --pick-at: where on the surface the ray hits (MS_RaycastSurface: the face or the model
@@ -1795,7 +1799,7 @@ static int Run(int argc, char **argv)
             return 1;
         }
         if (qualityName && (!MS_QualityFromName(qualityName, &qualityArg) || qualityArg == MS_QUALITY_CUSTOM)) {
-            fprintf(stderr, "monolith: unknown --quality '%s' (low, medium, high, ultra)\n", qualityName);
+            fprintf(stderr, "monolith: unknown --quality '%s' (potato, low, medium, high, ultra)\n", qualityName);
             return 1;
         }
         GfxSettings scratchGfx = GfxDefaults();
@@ -3424,8 +3428,9 @@ static int Run(int argc, char **argv)
         else if (reuse.enabled) {
             FrameKey key;
             MakeFrameKey(&key, camera, &gfx, &inspector, &varView);
-            // (meshes still to be streamed in are built by drawing)
-            unchanged = reuse.keyValid && memcmp(&key, &reuse.key, sizeof(key)) == 0 && MS_GetStreamStats(scene).pending == 0;
+            // (meshes still to be streamed in are built by drawing, probes still to be taken with it)
+            unchanged = reuse.keyValid && memcmp(&key, &reuse.key, sizeof(key)) == 0 && MS_GetStreamStats(scene).pending == 0 &&
+                        probesWaiting == 0;
             reuse.key = key;
             reuse.keyValid = true;
             if (!unchanged) reuse.cacheValid = false;

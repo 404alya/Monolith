@@ -290,6 +290,7 @@ int VarViewEntityOf(MS_ObjRef o)
         case MS_OBJ_BARRIER: return o.index < scene->barrierCount ? scene->barrierEntities[o.index] : -1;
         case MS_OBJ_SHAPE: return o.index < scene->shapeCount ? scene->shapeEntities[o.index] : -1;
         case MS_OBJ_FOG_BANK: return o.index < scene->fogBankCount ? scene->fogBankEntities[o.index] : -1;
+        case MS_OBJ_PROBE: return o.index < scene->probeCount ? scene->probeEntities[o.index] : -1;
         default: return -1;
     }
 }

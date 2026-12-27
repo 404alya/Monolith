@@ -11,7 +11,7 @@
 //   --view <n>                   start at the map's viewpoint n (1-based, default 1)
 //   --eye x y z --look yaw pitch start at this eye position / view angles (degrees; yaw 0 looks
 //                                toward +Z, yaw 180 toward -Z), like monolith's --eye / --look
-//   --quality low|medium|high|ultra   graphics quality preset of the scene runtime (MS_Quality;
+//   --quality potato|low|medium|high|ultra   graphics quality preset of the scene runtime (MS_Quality;
 //                                ultra = the map exactly, the same as leaving it out)
 //
 // The camera math, FXAA and depth clamp are monolith's, so a viewpoint looks exactly as in

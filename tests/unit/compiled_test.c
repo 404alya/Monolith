@@ -24,7 +24,7 @@ enum { H_VERSION = 8, H_SIZE = 12, H_ORDER = 16, H_FORMAT = 20, H_COUNT = 24, H_
 enum { S_STRINGS = 1, S_BOXES = 2, S_MATERIALS = 4, S_LIGHTS = 7, S_MODEL_FILES = 9, S_STATEMENTS = 13, S_ENV = 14,
        S_BOX_TURNS = 17, S_PAINT = 18, S_SOURCES = 19, S_FOG_ZONES = 20, S_BARRIERS = 21, S_SHAPES = 22,
        S_VARIATIONS = 25, S_VAR_LISTS = 26, S_VAR_ENV = 27, S_VAR_MATERIALS = 28, S_VAR_SWAPS = 29, S_VAR_GROUP_KEYS = 30,
-       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SKY = 40, S_SKY_BYTES = 41, S_FOG_BANKS = 42, S_SECTIONS = 43 };
+       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SKY = 40, S_SKY_BYTES = 41, S_FOG_BANKS = 42, S_PROBES = 44, S_SECTIONS = 45 };
 // A material record and its line files, face layout, filter and padding bytes, its paint atlas path,
 // paint filter and padding, noPrepass, drawDistance, paintGrid, the paint key's line and file, noShadow,
 // paintRuntime and its padding
@@ -51,6 +51,9 @@ enum { SHAPE_SIZE = 68, SHAPE_KIND = 0, SHAPE_MIN = 4, SHAPE_MAX = 16, SHAPE_ROT
 // source reference (line, file, statement, group, material, copy, part)
 enum { BANK_SIZE = 96, BANK_POSITION = 0, BANK_EXTENT = 12, BANK_ROT = 24, BANK_DENSITY = 40, BANK_SOFT = 44, BANK_NOISE = 48,
        BANK_NOISE_SIZE = 52, BANK_DRIFT = 56, BANK_FILE = 72, BANK_STATEMENT = 76, BANK_GROUP = 80 };
+// A probe record: position, size, rotation, eye, fade, then the source reference
+enum { PROBE_SIZE = 80, PROBE_POSITION = 0, PROBE_EXTENT = 12, PROBE_ROT = 24, PROBE_EYE = 36, PROBE_FADE = 48, PROBE_FILE = 56,
+       PROBE_STATEMENT = 60, PROBE_GROUP = 64 };
 enum { PAINT_SIZE = 44, PAINT_KIND = 4, PAINT_OBJECT = 8, PAINT_FACES = 12 };
 // A source record: path, the import line's file and line, padding, size, hash
 enum { SRC_PATH = 0, SRC_IMPORT_FILE = 4, SRC_IMPORT_LINE = 8, SRC_PAD = 12, SRC_SIZE = 16, SRC_HASH = 24 };
@@ -68,6 +71,14 @@ static uint32_t Section(const unsigned char *b, int id, uint32_t *entry)
             return Rd32(b, table + 16 * i + 4);
         }
     return 0;
+}
+
+// How many records section `id` has
+static uint32_t SectionCount(const unsigned char *b, int id)
+{
+    uint32_t entry = 0;
+    Section(b, id, &entry);
+    return entry ? Rd32(b, entry + 8) : 0;
 }
 
 // Writes the bytes as fuzz.mapb and loads it without the GPU: true if it loaded. A refused file
@@ -341,13 +352,13 @@ int main(int argc, char **argv)
         VCASE("variant of variation 0", Wr32(c, stmts, 0));
         VCASE("variant making another box count", Wr32(c, stmts + 32, Rd32(c, stmts + 32) + 1));
         VCASE("variant keys out of range", Wr32(c, stmts + 56, 4096));
-        VCASE("variation env of variation 0", Wr32(c, env, 0));
-        VCASE("variation material out of range", Wr32(c, mats + 4, 0x7FFFFFFFu));
-        VCASE("variation material of variation 0", Wr32(c, mats, 0));
-        VCASE("swap to itself", Wr32(c, swaps + 12, Rd32(c, swaps + 8)));
-        VCASE("swap of variation 0", Wr32(c, swaps, 0));
-        VCASE("group key without a key", Wr32(c, keys + 8, 0));
-        VCASE("group key of variation 0", Wr32(c, keys, 0));
+        if (SectionCount(orig, S_VAR_ENV) > 0) VCASE("variation env of variation 0", Wr32(c, env, 0));
+        if (SectionCount(orig, S_VAR_MATERIALS) > 0) VCASE("variation material out of range", Wr32(c, mats + 4, 0x7FFFFFFFu));
+        if (SectionCount(orig, S_VAR_MATERIALS) > 0) VCASE("variation material of variation 0", Wr32(c, mats, 0));
+        if (SectionCount(orig, S_VAR_SWAPS) > 0) VCASE("swap to itself", Wr32(c, swaps + 12, Rd32(c, swaps + 8)));
+        if (SectionCount(orig, S_VAR_SWAPS) > 0) VCASE("swap of variation 0", Wr32(c, swaps, 0));
+        if (SectionCount(orig, S_VAR_GROUP_KEYS) > 0) VCASE("group key without a key", Wr32(c, keys + 8, 0));
+        if (SectionCount(orig, S_VAR_GROUP_KEYS) > 0) VCASE("group key of variation 0", Wr32(c, keys, 0));
         #undef VCASE
         printf("ok   %u variations in the file\n", varCount);
         printf("%s: %d loads, %d valid scenes, %d failures\n", fails ? "FAILED" : "PASSED", loads, accepted, fails);
@@ -545,6 +556,27 @@ int main(int argc, char **argv)
         CASE("fog banks out of map order", Wr32(c, banks + BANK_SIZE + BANK_STATEMENT, Rd32(orig, banks + BANK_STATEMENT) - 1));
         CASE("more fog banks than MS_MAX_OBJECTS", Wr32(c, bankE + 8, 1000001u));
         printf("ok   %u fog banks in the file\n", bankCount);
+    }
+    uint32_t probeE, probes = Section(orig, S_PROBES, &probeE), probeCount = Rd32(orig, probeE + 8);
+    if (probeCount >= 2) {
+        // Probes: as the fog banks, and the eye inside the box
+        uint32_t stmtE, last = probes + PROBE_SIZE * (probeCount - 1);
+        Section(orig, S_STATEMENTS, &stmtE);
+        CASE("probe position NaN", Wr32(c, probes + PROBE_POSITION + 4, 0x7FC00000u));
+        CASE("probe size 0", Wr32(c, probes + PROBE_EXTENT, 0));
+        CASE("probe size infinite", Wr32(c, last + PROBE_EXTENT + 8, 0x7F800000u));
+        CASE("probe rotation NaN", Wr32(c, probes + PROBE_ROT, 0x7FC00000u));
+        CASE("probe eye NaN", Wr32(c, probes + PROBE_EYE, 0x7FC00000u));
+        CASE("probe eye under the box", Wr32(c, probes + PROBE_EYE + 4, 0xBF800000u));
+        CASE("probe eye beside the box", Wr32(c, probes + PROBE_EYE, 0x42C80000u));
+        CASE("probe fade -1", Wr32(c, probes + PROBE_FADE, 0xBF800000u));
+        CASE("probe fade NaN", Wr32(c, last + PROBE_FADE, 0x7FC00000u));
+        CASE("probe file = the source count", Wr32(c, probes + PROBE_FILE, srcCount));
+        CASE("probe statement = the statement count", Wr32(c, probes + PROBE_STATEMENT, Rd32(orig, stmtE + 8)));
+        CASE("probe group -2", Wr32(c, probes + PROBE_GROUP, 0xFFFFFFFEu));
+        CASE("probes out of map order", Wr32(c, probes + PROBE_SIZE + PROBE_STATEMENT, Rd32(orig, probes + PROBE_STATEMENT) - 1));
+        CASE("more probes than MS_MAX_OBJECTS", Wr32(c, probeE + 8, 1000001u));
+        printf("ok   %u probes in the file\n", probeCount);
     }
     uint32_t shapeE, shapes = Section(orig, S_SHAPES, &shapeE), shapeCount = Rd32(orig, shapeE + 8);
     if (shapeCount >= 2) {

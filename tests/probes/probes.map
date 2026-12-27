@@ -1,0 +1,97 @@
+monolith 4
+variation 0 "all"
+variation 1 "closer"
+variation 2 "one"
+# probes.map: reflection probes (docs/reflection-probes.md). A wet street between two house fronts with
+# glowing signs, and a room beside it with a polished floor. Night, so the reflections are what one sees.
+
+material "default" albedo 60 60 66 roughness 0.8 metalness 0
+material "wet" albedo 16 17 20 roughness 0.08 metalness 0
+material "damp" albedo 30 31 34 roughness 0.35 metalness 0
+material "wall" albedo 84 78 76 roughness 0.85 metalness 0
+material "brick" albedo 110 58 44 roughness 0.9 metalness 0
+material "polished" albedo 60 44 32 roughness 0.12 metalness 0
+material "chrome" albedo 230 230 235 roughness 0.03 metalness 1
+material "red" albedo 20 4 4 roughness 0.6 metalness 0 emission 255 40 50 emission_energy 6
+material "cyan" albedo 4 16 20 roughness 0.6 metalness 0 emission 40 220 255 emission_energy 6
+material "yellow" albedo 20 16 4 roughness 0.6 metalness 0 emission 255 190 60 emission_energy 6
+material "green" albedo 4 20 8 roughness 0.6 metalness 0 emission 60 255 110 emission_energy 6
+
+env sky.mode procedural
+env sky.skyTopColor 6 8 18
+env sky.skyHorizonColor 28 24 44
+env sky.groundBottomColor 6 6 10
+env sky.groundHorizonColor 28 24 44
+env sky.sunEnergy 0
+env ambientSky.mode procedural
+env ambientSky.skyTopColor 120 130 190
+env ambientSky.skyHorizonColor 130 120 170
+env ambientSky.groundBottomColor 60 56 70
+env sun.enabled off
+env ssr.enabled on
+env ssr.maxIterations 64
+env ssr.thickness 0.5
+env ssr.edgeFade 0.25
+env fog.mode disabled
+env volumetricFog.enabled off
+
+spawn 0 0 20 0 0
+viewpoint "Street" 0 1.7 9 0 1.7 -20
+viewpoint "Street down" 0 1.7 9 0 0 7
+viewpoint "Room" 13 1.7 5 13 1 -5
+viewpoint "Ball" 0 1.6 -3 0 1 -8
+
+# --- The street: x -5 to 5, z -24 to 24, fronts 9 m high
+use "wet"
+block 0 -0.5 0 10 0.5 48
+use "wall"
+block -6 0 0 2 9 48
+use "brick"
+box 5 0 -24 7 9 2
+box 5 0 4 7 9 24
+box 5 3 2 7 9 4
+use "wall"
+block 0 0 -25 14 9 2
+block 0 0 25 14 9 2
+
+# Signs on the fronts
+use "red"
+block -4.9 3 4 0.2 1.6 3
+use "cyan"
+block 4.9 4 -6 0.2 3 1
+use "yellow"
+block -4.9 2.5 -8 0.2 1 4
+use "green"
+block 4.9 3.6 10 0.2 1 3
+use "red"
+block 0 4 -23.9 5 1.5 0.2
+
+# --- The room: x 7 to 19, z -7 to 9, 4 m high, its door to the street at z 2 to 4
+use "polished"
+block 13 -0.5 1 12 0.5 16
+use "wall"
+block 13 4 1 14 0.4 18
+block 13 0 -7.5 12 4 1
+block 13 0 9.5 12 4 1
+block 19.5 0 1 1 4 18
+use "damp"
+box 5 -0.5 2 7 0 4
+use "cyan"
+block 13 1.4 -6.9 4 1.2 0.2
+use "yellow"
+block 18.9 1.2 3 0.2 1.6 2
+use "chrome"
+block 13 0 -3 1 1.2 1
+block 0 0 -8 1.2 1.2 1.2
+
+light point 13 3.6 1 color 255 220 180 energy 12 range 16
+light point 0 6 -14 color 200 210 255 energy 14 range 26
+light point 0 6 14 color 200 210 255 energy 14 range 26
+
+# --- The probes: two along the street, one in the room
+id 1 probe 0 0 -12 10 9 24 fade 2 variant "closer" 0 0 -10 10 9 20 fade 1 eye 0 3 0
+id 2 except "one" probe 0 0 12 10 9 24 fade 2
+id 3 probe 13 0 1 12 4 16 fade 0.3
+# Away from everything: a turned, repeated one and one only a variation has (nothing of them is in a view)
+id 4 repeat 2 0 0 80 probe 60 0 -40 4 4 6 rot 30 0 0 eye 0 2 1
+id 5 only "closer" probe -60 0 0 4 4 6

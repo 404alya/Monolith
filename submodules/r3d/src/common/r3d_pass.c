@@ -47,7 +47,7 @@ void r3d_pass_prepare_irradiance(int layerMap, GLuint srcCubemap)
     r3d_driver_enable(GL_CULL_FACE);
 }
 
-void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize)
+void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize, int dstSize)
 {
     Matrix matProj = MatrixPerspective(90.0 * DEG2RAD, 1.0, 0.1, 10.0);
     int srcNumLevels = r3d_get_mip_levels_1d(srcSize);
@@ -63,7 +63,8 @@ void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize)
     R3D_SHADER_SET_FLOAT(prepare.cubemapPrefilter, uSourceFaceSize, (float)srcSize);
     R3D_SHADER_SET_MAT4(prepare.cubemapPrefilter, uMatProj, matProj);
 
-    int numLevels = r3d_get_mip_levels_1d(R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+    int numLevels = r3d_get_mip_levels_1d(dstSize);
+    int base = r3d_env_prefilter_level(dstSize);
 
     for (int mip = 0; mip < numLevels; mip++)
     {
@@ -72,7 +73,7 @@ void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize)
 
         for (int i = 0; i < 6; i++)
         {
-            r3d_env_prefilter_bind_fbo(layerMap, i, mip);
+            r3d_env_prefilter_bind_fbo(layerMap, i, base + mip);
             R3D_SHADER_SET_MAT4(prepare.cubemapPrefilter, uMatView, R3D.matCubeViews[i]);
             R3D_RENDER_CUBE();
         }

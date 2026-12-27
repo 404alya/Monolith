@@ -39,12 +39,12 @@
 // ======================================================================================
 
 typedef enum {
-    MS_OBJ_NONE = 0, MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_LIGHT, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK
+    MS_OBJ_NONE = 0, MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_LIGHT, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK, MS_OBJ_PROBE
 } MS_ObjKind;
 
 // An object of the scene: a box (index into boxes[]), a model instance (into models[]), a light
-// (into lights[]), a barrier (into barriers[]), a shape (into shapes[]) or a fog bank (into fogBanks[]).
-// MS_Raycast never returns lights, barriers or fog banks.
+// (into lights[]), a barrier (into barriers[]), a shape (into shapes[]), a fog bank (into fogBanks[]) or a
+// reflection probe (into probes[]). MS_Raycast never returns lights, barriers, fog banks or probes.
 typedef struct { MS_ObjKind kind; int index; } MS_ObjRef;
 
 // Where an object came from in the map text
@@ -316,6 +316,17 @@ typedef struct {
     MS_Ref ref;
 } MS_FogBank;
 
+// A `probe` line: a reflection probe (docs/reflection-probes.md). Surfaces in its box take from a picture,
+// taken once from its eye, the reflections that the screen can't give. With the patched R3D only.
+typedef struct {
+    Vector3 position;           // the middle of the box's floor
+    Vector3 size;               // m, each above 0
+    Vector3 rotationDeg;        // yaw, pitch, roll about `position`
+    Vector3 eye;                // where the picture is taken, from `position` along the box's own axes
+    float fade;                 // m outside the box over which it fades out
+    MS_Ref ref;
+} MS_Probe;
+
 // The sun: the one directional light with the static shadow tiles
 typedef struct {
     bool enabled, shadow;
@@ -415,14 +426,16 @@ typedef struct {
     int fogZoneCount;
     const MS_FogBank *fogBanks;     // `fogbank` lines, in map order
     int fogBankCount;
+    const MS_Probe *probes;         // `probe` lines, in map order
+    int probeCount;
 
-    BoundingBox bounds;             // everything drawn or lit (boxes, models, lights; not barriers or fog banks)
+    BoundingBox bounds;             // everything drawn or lit (boxes, models, lights; not barriers, fog banks, probes)
 
     // Entities (see "Entities" above): components indexed by entity, in map order
     int entityCount;                // = boxCount + modelCount + lightCount + barrierCount + shapeCount +
-                                    // fogBankCount
+                                    // fogBankCount + probeCount
     const MS_EntityId *entityIds;   // stable id
-    const MS_ObjRef *entityObjects; // the box, model instance, light, barrier, shape or fog bank it is
+    const MS_ObjRef *entityObjects; // the box, model instance, light, barrier, shape, fog bank or probe it is
     const MS_Transform *entityTransforms;
     const MS_Source *entitySources;
     const int *entityModels;        // model file (index into modelFiles[]), -1 for the other kinds
@@ -432,6 +445,7 @@ typedef struct {
     const int *barrierEntities;
     const int *shapeEntities;
     const int *fogBankEntities;
+    const int *probeEntities;
     const MS_Pivot *entityPivots;   // per entity: the pivot of its line's copy (written or the default)
     const int *entityMovables;      // per entity: the movable unit that moves it, -1 = none
 
@@ -892,6 +906,7 @@ typedef struct {
                             // code reads it ("Map code" below)
     int fogBankSteps;       // steps of a view ray through the fog banks (4..128, 0 = 18): fewer cost less and
                             // are grainier (MS_PATCHED_R3D)
+    bool probesOff;         // no reflection probes: neither taken nor shown (MS_PATCHED_R3D)
 } MS_RenderSettings;
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
@@ -915,7 +930,9 @@ void MS_SetRenderSettings(MS_Scene *scene, MS_RenderSettings settings);
 // Changing shadowSize, shadowCascades or shadowTaps later needs R3D_Close / R3D_Init (and a new MS_Load);
 // everything else applies live with MS_ApplyEnvironment + MS_ApplyQuality + MS_ApplyRenderResolution.
 
-typedef enum { MS_QUALITY_LOW = 0, MS_QUALITY_MEDIUM, MS_QUALITY_HIGH, MS_QUALITY_ULTRA, MS_QUALITY_CUSTOM } MS_QualityLevel;
+typedef enum {
+    MS_QUALITY_POTATO = 0, MS_QUALITY_LOW, MS_QUALITY_MEDIUM, MS_QUALITY_HIGH, MS_QUALITY_ULTRA, MS_QUALITY_CUSTOM
+} MS_QualityLevel;
 
 // Screen-space AO / indirect light: what the map sets up (full), less of it, or the baked volume
 typedef enum {
@@ -959,6 +976,7 @@ typedef struct {
     bool bloom;                     // false: bloom off, exposure x env bloom.offExposure (default 1.19)
     float bloomIntensityScale;      // x the map's bloom intensity
     int ssr, ssgi;                  // -1 off, 0 the map's, 1 on (with the map's parameters)
+    bool probes;                    // false: no reflection probes (MS_RenderSettings.probesOff)
     // Display trims on top of the map's grading (multipliers, 1 = the map's)
     float exposure, brightness, contrast, saturation;
     // Performance (same image)
@@ -971,10 +989,10 @@ typedef struct {
     int fogBankSteps;               // steps of a view ray through the fog banks, 0 = 18 (MS_RenderSettings)
 } MS_Quality;
 
-// Low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
-// 1.5, low 2); MS_QUALITY_CUSTOM returns ultra
+// Potato / low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
+// 1.5, low 2, potato 4); MS_QUALITY_CUSTOM returns ultra
 MS_Quality MS_QualityPreset(MS_QualityLevel level);
-// "low" .. "ultra", "custom"; a level outside the enum is a bug: an assert, NULL under NDEBUG
+// "potato" .. "ultra", "custom"; a level outside the enum is a bug: an assert, NULL under NDEBUG
 const char *MS_QualityName(MS_QualityLevel level);
 bool MS_QualityFromName(const char *name, MS_QualityLevel *level);
 // The preset q equals field by field, else MS_QUALITY_CUSTOM
@@ -1004,6 +1022,14 @@ bool MS_Draw(MS_Scene *scene, Camera3D camera, RenderTexture target);
 // The map has a fog bank whose patches drift: its image moves while the camera is still. The banks run
 // on the effect clock (MS_SetEffectTime).
 bool MS_FogBanksMoving(const MS_Scene *scene);
+
+// Takes the pictures of the map's reflection probes that are missing or out of date, one of a probe's six
+// sides a call, those nearest to `camera` first; all of them after MS_StreamSettle. Call it once a frame
+// before R3D_Begin*, never between it and R3D_End (each side is an R3D frame of its own). MS_Draw does it
+// itself. Nothing to do for a map without probes. Returns how many probes still wait or fade in.
+int MS_UpdateProbes(MS_Scene *scene, Camera3D camera);
+// Goes up whenever a probe's part in the picture changed (a program that reuses its last picture asks this)
+unsigned int MS_ProbeGeneration(const MS_Scene *scene);
 
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,

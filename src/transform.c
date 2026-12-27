@@ -136,7 +136,7 @@ static Vector3 TurnPivot(const MS_ObjRef *objs, const unsigned char *cls, int n)
 static bool CanTurn(int c) { return EditClassBoxLike(c) || c == EDIT_CLASS_MODEL || c == EDIT_CLASS_FOG_BANK; }
 
 // The active object's axes (R = Ry Rx Rz of its rotationDeg, as the runtime turns it): the first
-// box, block, model or fog bank of objs[]; false (and the world axes) when there is none
+// box, block, model, fog bank or probe of objs[]; false (and the world axes) when there is none
 static bool ActiveAxes(const MS_ObjRef *objs, const unsigned char *cls, int n, Vector3 axes[3])
 {
     for (int a = 0; a < 3; a++) axes[a] = Unit(a);

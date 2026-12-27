@@ -305,6 +305,48 @@ void R3D_BeginPro(R3D_View view)
     r3d_fogbank_clear();
 }
 
+// Local patch 64: the face of a box probe that the frame between R3D_BeginProbeFace() and R3D_End() becomes
+static struct {
+    bool active;
+    int layer, face;
+} probeFace;
+
+void R3D_BeginProbeFace(uint32_t handle, int face, R3D_Camera camera)
+{
+    // (square whatever the aspect mode: the frame's pixels are wider than high then, the face averages them)
+    R3D_AspectMode mode = R3D.aspectMode;
+    R3D.aspectMode = R3D_ASPECT_EXPAND;
+    R3D_BeginPro((R3D_View) { .camera = camera, .viewport = { 0.0f, 0.0f, 1.0f, 1.0f } });
+    R3D.aspectMode = mode;
+
+    probeFace.active = true;
+    probeFace.layer = (int)handle - 1;
+    probeFace.face = face;
+}
+
+// The rendered scene into its face; after the last one the filtered picture into the probe's layer
+static void pass_probe_face(r3d_target_t sceneTarget)
+{
+    r3d_driver_disable(GL_STENCIL_TEST);
+    r3d_driver_disable(GL_DEPTH_TEST);
+    r3d_driver_disable(GL_CULL_FACE);
+    r3d_driver_disable(GL_BLEND);
+
+    r3d_env_box_bind_fbo(probeFace.face);
+    R3D_SHADER_USE(prepare.probeFace);
+    R3D_SHADER_BIND_SAMPLER(prepare.probeFace, uSceneTex, r3d_target_get(sceneTarget));
+    float texel = 1.0f / (float)R3D_MOD_ENV.boxSize;
+    R3D_SHADER_SET_VEC2(prepare.probeFace, uTexel, (Vector2) { texel, texel });
+    R3D_RENDER_SCREEN();
+
+    if (probeFace.face == 5 && r3d_env_prefilter_layer_is_valid(probeFace.layer))
+    {
+        r3d_env_box_gen_mipmaps();
+        r3d_pass_prepare_prefilter(probeFace.layer, R3D_MOD_ENV.boxCapture.texture, R3D_MOD_ENV.boxSize, R3D_MOD_ENV.boxSize);
+    }
+    r3d_target_invalidate_cache();
+}
+
 void R3D_End(void)
 {
     PROF_FRAME_BEGIN();
@@ -351,7 +393,7 @@ void R3D_End(void)
 
     /* --- Update all visible environment probes and render their cubemaps --- */
 
-    if (r3d_env_has_any_probes() || R3D.environment.ambient.map.flags != 0)
+    if (r3d_env_has_any_probes() || R3D_MOD_ENV.boxCount > 0 || R3D.environment.ambient.map.flags != 0)
     {
         r3d_shader_bind_sampler(R3D_SHADER_SAMPLER_IBL_IRRADIANCE, r3d_env_irradiance_get());
         r3d_shader_bind_sampler(R3D_SHADER_SAMPLER_IBL_PREFILTER, r3d_env_prefilter_get());
@@ -479,6 +521,17 @@ void R3D_End(void)
     }
 
     PROF_PASS(R3D_PROFILER_FORWARD, pass_scene_forward(sceneTarget, bankGroups > 0));
+
+    // Local patch 64: a probe's face is the scene itself
+    if (probeFace.active)
+    {
+        PROF_PASS(R3D_PROFILER_PROBES, pass_probe_face(sceneTarget));
+        probeFace.active = false;
+        r3d_stack_reset(R3D.stack);
+        cleanup_after_render();
+        PROF_FRAME_END();
+        return;
+    }
 
     /* --- Applying effects over the scene and final blit --- */
 
@@ -1356,6 +1409,31 @@ void upload_env_block(void)
         env->uNumIlluminationProbes = iIlluminationProbe;
         env->uNumReflectionProbes   = iReflectionProbe;
         env->uNumPrefilterLevels    = r3d_get_mip_levels_1d(R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+
+        // Local patch 64: the box probes
+        env->uPrefilterBase = 0;
+        env->uNumProbeBoxes = R3D_MOD_ENV.boxCount;
+        env->uNumProbeBoxLevels = 1;
+        if (R3D_MOD_ENV.boxSize > 0)
+        {
+            env->uPrefilterBase = r3d_env_prefilter_level(R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+            env->uNumProbeBoxLevels = r3d_get_mip_levels_1d(R3D_MOD_ENV.boxSize);
+        }
+        for (int i = 0; i < R3D_MOD_ENV.boxCount; i++)
+        {
+            const R3D_ProbeBox* b = &R3D_MOD_ENV.boxes[i];
+            Vector3 x = Vector3RotateByQuaternion((Vector3) { 1.0f, 0.0f, 0.0f }, b->rotation);
+            Vector3 y = Vector3RotateByQuaternion((Vector3) { 0.0f, 1.0f, 0.0f }, b->rotation);
+            env->uProbeBoxes[i] = (r3d_shader_block_env_probe_box_t) {
+                .eye    = { b->eye.x, b->eye.y, b->eye.z, (float)(b->handle - 1) },
+                .center = { b->center.x, b->center.y, b->center.z, 1.0f / R3D_MAX(b->fade, 1e-3f) },
+                .half   = { 0.5f * b->size.x, 0.5f * b->size.y, 0.5f * b->size.z, b->strength },
+                .axisX  = { x.x, x.y, x.z, 0.0f },
+                .axisY  = { y.x, y.y, y.z, 0.0f },
+                .wallMin = { b->walls.min.x, b->walls.min.y, b->walls.min.z, 0.0f },
+                .wallMax = { b->walls.max.x, b->walls.max.y, b->walls.max.z, 0.0f },
+            };
+        }
 
         r3d_shader_set_uniform_block(R3D_SHADER_BLOCK_ENV, env, false);
     }
@@ -2537,7 +2615,7 @@ void pass_scene_probes(void)
                 r3d_env_probe_capture_gen_mipmaps(job->probeType);
                 GLuint captureTex = r3d_env_probe_capture_get(job->probeType);
                 int captureSize   = r3d_env_probe_capture_size(job->probeType);
-                r3d_pass_prepare_prefilter(job->layer, captureTex, captureSize);
+                r3d_pass_prepare_prefilter(job->layer, captureTex, captureSize, captureSize);
             }
             break;
 
@@ -2895,12 +2973,13 @@ r3d_target_t pass_prepare_ssr(void)
     /* --- Calculate SSR --- */
 
     R3D_TARGET_BIND_CLEAR(minLevel, true, R3D_TARGET_SSR);
-    R3D_SHADER_USE(prepare.ssr);
+    int boxes = R3D_MOD_ENV.boxCount > 0;   // (local patch 64)
+    R3D_SHADER_USE(prepare.ssr[boxes]);
 
-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 1));
-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 1));
-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 1));
-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, minLevel, maxLevel));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 1));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 1));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 1));
+    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, minLevel, maxLevel));
 
     R3D_RENDER_SCREEN();
 
@@ -3097,6 +3176,7 @@ void pass_deferred_lights(void)
 
         // Set scissors rect
         r3d_rect_t dst = r3d_light_screen_rect(light, R3D_TARGET_SIZE_W, R3D_TARGET_SIZE_H);
+        if (dst.w <= 0 || dst.h <= 0) continue;    // off the screen after all (local patch 65)
         r3d_driver_set_scissor(dst.x, dst.y, dst.w, dst.h);
 
         // Send light data to the GPU
@@ -3155,64 +3235,66 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
         r3d_driver_set_blend_func(GL_FUNC_ADD, GL_ONE, GL_ONE);
         R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_RADIANCE, R3D_TARGET_SPECULAR);
     }
-    R3D_SHADER_USE(deferred.ambient);
+    // Local patch 64: [1] knows the box probes and where the ambient map lies beside their pictures
+    int boxes = R3D_MOD_ENV.boxSize > 0;
+    R3D_SHADER_USE(deferred.ambient[boxes]);
 
-    R3D_SHADER_SET_INT(deferred.ambient, uCompose, compose ? 1 : 0);
+    R3D_SHADER_SET_INT(deferred.ambient[boxes], uCompose, compose ? 1 : 0);
     if (compose)
     {
-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 0));
-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 0));
+        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 0));
+        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 0));
     }
 
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uAlbedoTex, r3d_target_get_level(R3D_TARGET_ALBEDO, 0));
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSsaoTex, r3d_target_get_or_null(ssaoSource));
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSsilTex, r3d_target_get_or_null(ssilSource));
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSsgiTex, r3d_target_get_or_null(ssgiSource));
-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uOrmTex, r3d_target_get_level(R3D_TARGET_ORM, 0));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uAlbedoTex, r3d_target_get_level(R3D_TARGET_ALBEDO, 0));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSsaoTex, r3d_target_get_or_null(ssaoSource));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSsilTex, r3d_target_get_or_null(ssilSource));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSsgiTex, r3d_target_get_or_null(ssgiSource));
+    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uOrmTex, r3d_target_get_level(R3D_TARGET_ORM, 0));
 
     // Local patch 11: baked world occlusion
-    R3D_SHADER_SET_INT(deferred.ambient, uWorldAoEnabled, worldAo.texture != 0 ? 1 : 0);
+    R3D_SHADER_SET_INT(deferred.ambient[boxes], uWorldAoEnabled, worldAo.texture != 0 ? 1 : 0);
     if (worldAo.texture != 0)
     {
-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uWorldAoTex, worldAo.texture);
-        R3D_SHADER_SET_VEC3(deferred.ambient, uWorldAoMin, worldAo.min);
-        R3D_SHADER_SET_VEC3(deferred.ambient, uWorldAoInvExtent, worldAo.invExtent);
-        R3D_SHADER_SET_VEC2(deferred.ambient, uWorldAoDecode, worldAo.decode);
-        R3D_SHADER_SET_FLOAT(deferred.ambient, uWorldAoIntensity, worldAo.intensity);
+        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uWorldAoTex, worldAo.texture);
+        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uWorldAoMin, worldAo.min);
+        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uWorldAoInvExtent, worldAo.invExtent);
+        R3D_SHADER_SET_VEC2(deferred.ambient[boxes], uWorldAoDecode, worldAo.decode);
+        R3D_SHADER_SET_FLOAT(deferred.ambient[boxes], uWorldAoIntensity, worldAo.intensity);
     }
 
     // Local patch 52: baked sky visibility
-    R3D_SHADER_SET_INT(deferred.ambient, uSkyVisEnabled, skyVis.texture != 0 ? 1 : 0);
+    R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyVisEnabled, skyVis.texture != 0 ? 1 : 0);
     if (skyVis.texture != 0)
     {
-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyVisTex, skyVis.texture);
-        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisMin, skyVis.min);
-        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisInvExtent, skyVis.invExtent);
-        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisParams, skyVis.params);
+        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSkyVisTex, skyVis.texture);
+        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisMin, skyVis.min);
+        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisInvExtent, skyVis.invExtent);
+        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisParams, skyVis.params);
         // Local patch 53: the read that doesn't cross walls
-        R3D_SHADER_SET_INT(deferred.ambient, uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
-        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyEdgeTex, skyVis.edges);
+        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
+        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSkyEdgeTex, skyVis.edges);
     }
 
     // Local patch 25: the sun, see deferred_sun()
     const r3d_light_data_t* sun = deferred_sun();
-    R3D_SHADER_SET_INT(deferred.ambient, uSunEnabled, sun != NULL ? 1 : 0);
+    R3D_SHADER_SET_INT(deferred.ambient[boxes], uSunEnabled, sun != NULL ? 1 : 0);
     if (sun != NULL)
     {
         GLuint minMax = r3d_light_shadow_minmax_map();
         upload_light_block(sun);
-        R3D_SHADER_SET_INT(deferred.ambient, uSunMinMax, minMax != 0 ? 1 : 0);
-        if (minMax != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uShadowDirMinMaxTex, minMax);
+        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSunMinMax, minMax != 0 ? 1 : 0);
+        if (minMax != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uShadowDirMinMaxTex, minMax);
         // Local patch 50: the sun's far map (layer < 0: none, the shader skips it)
         bool far = sun->shadowLayer >= 0 && sun->farLayer >= 0;
-        R3D_SHADER_SET_VEC4(deferred.ambient, uSunFar, far
+        R3D_SHADER_SET_VEC4(deferred.ambient[boxes], uSunFar, far
             ? (Vector4){ sun->farDepthBias, sun->farSlopeBias, sun->farSoftness, (float)sun->farLayer }
             : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
-        if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
-        if (far) R3D_SHADER_SET_FLOAT(deferred.ambient, uSunFarFogDist, sun_far_fog_dist());
-        R3D_SHADER_SET_FLOAT(deferred.ambient, uSunNormalOffset, sunNormalOffset);     // local patch 54
+        if (far) R3D_SHADER_SET_MAT4(deferred.ambient[boxes], uSunFarViewProj, sun->farViewProj);
+        if (far) R3D_SHADER_SET_FLOAT(deferred.ambient[boxes], uSunFarFogDist, sun_far_fog_dist());
+        R3D_SHADER_SET_FLOAT(deferred.ambient[boxes], uSunNormalOffset, sunNormalOffset);     // local patch 54
     }
 
     R3D_RENDER_SCREEN();
@@ -3240,6 +3322,12 @@ void pass_deferred_compose(r3d_target_t sceneTarget, r3d_target_t ssrSource)
     R3D_SHADER_BIND_SAMPLER(deferred.compose, uSsrTex, R3D_TEXTURE_SELECT(r3d_target_get_or_null(ssrSource), BLANK));
 
     R3D_SHADER_SET_FLOAT(deferred.compose, uSsrNumLevels, (float)r3d_target_get_num_levels(R3D_TARGET_SSR));
+
+    // Local patch 64
+    R3D_SHADER_BIND_SAMPLER(deferred.compose, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
+    R3D_SHADER_BIND_SAMPLER(deferred.compose, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 0));
+    if (R3D_MOD_ENV.boxCount > 0) R3D_SHADER_BIND_SAMPLER(deferred.compose, uBrdfLutTex, r3d_texture_get(R3D_TEXTURE_BRDF_LUT));
+    R3D_SHADER_SET_INT(deferred.compose, uProbeBoxes, R3D_MOD_ENV.boxCount > 0);
 
     R3D_RENDER_SCREEN();
 }
@@ -3304,6 +3392,7 @@ void pass_deferred_volumetric_fog(r3d_target_t sceneTarget)
         if (light->fogEnergy == 0.0f) continue;
 
         r3d_rect_t dst = r3d_light_screen_rect(light, R3D_TARGET_SIZE_W / 2, R3D_TARGET_SIZE_H / 2);
+        if (dst.w <= 0 || dst.h <= 0) continue;    // off the screen after all (local patch 65)
         r3d_driver_set_scissor(dst.x, dst.y, dst.w, dst.h);
 
         upload_light_block(light);   // (local patch 25: shared helper)

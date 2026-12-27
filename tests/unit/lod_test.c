@@ -1,5 +1,6 @@
 // `./build.sh test lod`: the mesh levels of detail (runtime/monolith_lod.c) on synthetic meshes: valid output,
-// kept borders and seams, the reported error against the measured one, determinism, refused input.
+// kept borders and seams, the reported error against the measured one, shading and texture that must not
+// change unreported, determinism, refused input.
 // Extra arguments are ignored. Reference: docs/code/monolith_lod.md
 #include "monolith_lod.h"
 
@@ -15,7 +16,8 @@ static int failures;
     do { if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 // A mesh under construction (position, uv per vertex)
-typedef struct { float *p, *uv; uint32_t *i; int v, vCap, n, nCap; } Build;
+// nrm: optional, 3 per vertex, set by the case once the vertices are there
+typedef struct { float *p, *uv, *nrm; uint32_t *i; int v, vCap, n, nCap; } Build;
 
 static uint32_t Vertex(Build *b, float x, float y, float z, float u, float w)
 {
@@ -43,10 +45,10 @@ static void Triangle(Build *b, uint32_t x, uint32_t y, uint32_t z)
 
 static ML_Mesh Mesh(const Build *b)
 {
-    return (ML_Mesh){ .positions = b->p, .uvs = b->uv, .vertexCount = b->v, .indices = b->i, .indexCount = b->n };
+    return (ML_Mesh){ .positions = b->p, .normals = b->nrm, .uvs = b->uv, .vertexCount = b->v, .indices = b->i, .indexCount = b->n };
 }
 
-static void FreeBuild(Build *b) { free(b->p); free(b->uv); free(b->i); *b = (Build){ 0 }; }
+static void FreeBuild(Build *b) { free(b->p); free(b->uv); free(b->nrm); free(b->i); *b = (Build){ 0 }; }
 
 // n x n cells on y = 0 over [x0, x1] x [0, 1], uv u from u0 to u1
 static void Grid(Build *b, int nx, int nz, float x0, float x1, float u0, float u1)
@@ -182,6 +184,44 @@ static int Check(const char *name, const Build *b, const ML_Options *opt, ML_Lev
     return n;
 }
 
+static float *Normals(Build *b)
+{
+    b->nrm = calloc((size_t)b->v*3, sizeof(float));
+    if (!b->nrm) exit(2);
+    return b->nrm;
+}
+
+// Of the level's area that faces up (within 25 degrees), the share whose corner normals do too (5 degrees)
+static double FlatShare(const Build *b, const ML_Level *l)
+{
+    double all = 0, flat = 0;
+    for (int t = 0; t < l->indexCount; t += 3) {
+        const unsigned *x = &l->indices[t];
+        const float *p = &b->p[x[0]*3], *q = &b->p[x[1]*3], *r = &b->p[x[2]*3];
+        double u[3], v[3];
+        for (int k = 0; k < 3; k++) { u[k] = q[k] - p[k]; v[k] = r[k] - p[k]; }
+        double cx = u[1]*v[2] - u[2]*v[1], cy = u[2]*v[0] - u[0]*v[2], cz = u[0]*v[1] - u[1]*v[0];
+        double area = sqrt(cx*cx + cy*cy + cz*cz);
+        if (cy < 0.9*area) continue;
+        all += area;
+        if (b->nrm[x[0]*3 + 1] > 0.996f && b->nrm[x[1]*3 + 1] > 0.996f && b->nrm[x[2]*3 + 1] > 0.996f) flat += area;
+    }
+    return all > 0 ? flat/all : 0;
+}
+
+static double Area(const Build *b, const unsigned *indices, int count)
+{
+    double all = 0;
+    for (int t = 0; t < count; t += 3) {
+        const float *p = &b->p[indices[t]*3], *q = &b->p[indices[t + 1]*3], *r = &b->p[indices[t + 2]*3];
+        double u[3], v[3];
+        for (int k = 0; k < 3; k++) { u[k] = q[k] - p[k]; v[k] = r[k] - p[k]; }
+        double cx = u[1]*v[2] - u[2]*v[1], cy = u[2]*v[0] - u[0]*v[2], cz = u[0]*v[1] - u[1]*v[0];
+        all += 0.5*sqrt(cx*cx + cy*cy + cz*cz);
+    }
+    return all;
+}
+
 int main(void)
 {
     ML_Level out[ML_MAX_LEVELS];
@@ -250,6 +290,85 @@ int main(void)
     CHECK(n >= 2, "small quads: %d levels", n);
     for (int i = 0; i < n; i++) CHECK(out[i].error < 0.3f, "small quads: error %g is above a quad's size", out[i].error);
     if (n >= 2) CHECK(out[0].indexCount/3 >= 350, "small quads: level 0 lost too much (%d)", out[0].indexCount/3);
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // 300 blades of grass, 0.3 high and 8 mm wide at most: far away a blade is thinner than a pixel, so what it
+    // covers counts. A level that covers a tenth more or less must say so in its error
+    for (int g = 0; g < 300; g++) {
+        uint32_t first = (uint32_t)b.v;
+        for (int k = 0; k <= 6; k++) {
+            float t = k/6.0f, half = 0.004f*(1 - t*t), x = (float)(g%20), z = (float)(g/20) + 0.1f*t*t;
+            Vertex(&b, x - half, 0.3f*t, z, 0, t);
+            if (k < 6) Vertex(&b, x + half, 0.3f*t, z, 1, t);
+        }
+        for (uint32_t k = 0; k < 5; k++) {
+            Triangle(&b, first + k*2, first + k*2 + 1, first + k*2 + 2);
+            Triangle(&b, first + k*2 + 1, first + k*2 + 3, first + k*2 + 2);
+        }
+        Triangle(&b, first + 10, first + 11, first + 12);
+    }
+    double full = Area(&b, b.i, b.n);
+    n = Check("grass", &b, NULL, out, false);
+    CHECK(n > 0, "grass: no levels");
+    for (int i = 0; i < n; i++) {
+        double part = Area(&b, out[i].indices, out[i].indexCount)/full;
+        CHECK(fabs(part - 1) < 0.1 || out[i].error > 0.02f, "grass level %d: covers %.0f %%, error %g", i, part*100,
+              out[i].error);
+    }
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // the sphere with smooth normals: they follow the surface, so the levels stay as useful as without
+    Sphere(&b, 64, 48);
+    memcpy(Normals(&b), b.p, (size_t)b.v*3*sizeof(float));
+    n = Check("smooth sphere", &b, NULL, out, true);
+    CHECK(n >= 3 && out[1].error < 0.05f, "smooth sphere: %d levels, level 2 error %g", n, n > 1 ? out[1].error : -1);
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // a flat slab with a rounded rim, smooth normals: folding the rim onto the top's border moves the surface
+    // by millimetres, but would shade the whole top round. The top stays flat, or the error says so
+    enum { RINGS = 6, AROUND = 64 };
+    for (int k = 0; k <= RINGS; k++)
+        for (int i = 0; i < AROUND; i++) {
+            double ph = 2*3.14159265358979*i/AROUND, th = 0.5*3.14159265358979*k/RINGS;
+            double rad = 1 + 0.02*sin(th);
+            Vertex(&b, (float)(rad*cos(ph)), (float)(0.02*(cos(th) - 1)), (float)(rad*sin(ph)), 0, 0);
+        }
+    uint32_t centre = Vertex(&b, 0, 0, 0, 0, 0);
+    float *nrm = Normals(&b);
+    nrm[centre*3 + 1] = 1;
+    for (int k = 0; k <= RINGS; k++)
+        for (int i = 0; i < AROUND; i++) {
+            double ph = 2*3.14159265358979*i/AROUND, th = 0.5*3.14159265358979*k/RINGS;
+            float *o = &nrm[(k*AROUND + i)*3];
+            o[0] = (float)(sin(th)*cos(ph)); o[1] = (float)cos(th); o[2] = (float)(sin(th)*sin(ph));
+        }
+    for (int i = 0; i < AROUND; i++) {
+        uint32_t j = (uint32_t)(i + 1)%AROUND;
+        Triangle(&b, centre, j, (uint32_t)i);
+        for (uint32_t k = 0; k < RINGS; k++) {
+            Triangle(&b, k*AROUND + (uint32_t)i, k*AROUND + j, (k + 1)*AROUND + (uint32_t)i);
+            Triangle(&b, k*AROUND + j, (k + 1)*AROUND + j, (k + 1)*AROUND + (uint32_t)i);
+        }
+    }
+    n = Check("rounded rim", &b, NULL, out, true);
+    CHECK(n > 0, "rounded rim: no levels");
+    for (int i = 0; i < n; i++) {
+        double flat = FlatShare(&b, &out[i]);
+        CHECK(flat > 0.85 || out[i].error > 0.05f, "rounded rim level %d: %.0f %% of the top is flat, error %g",
+              i, flat*100, out[i].error);
+    }
+    ML_FreeLevels(out, n);
+    FreeBuild(&b);
+
+    // flat, with a texture stretched unevenly: the surface doesn't move, the texture on it does
+    Grid(&b, 40, 40, 0, 1, 0, 1);
+    for (int i = 0; i < b.v; i++) b.uv[i*2] = b.uv[i*2]*b.uv[i*2];
+    ML_Options one = { .ratios = { 0.02f }, .ratioCount = 1 };
+    n = Check("stretched uv", &b, &one, out, true);
+    CHECK(n == 0 || out[0].error > 0.001f, "stretched uv: the shift isn't in the error (%g)", n ? out[0].error : -1);
     ML_FreeLevels(out, n);
     FreeBuild(&b);
 

@@ -337,14 +337,15 @@ void main()
         orm.x *= WorldOcclusion(P, N);
     }
 
+    float sky = 1.0;    // (apart from the rest: local patch 64)
     if (uSkyVisEnabled)
     {
-        orm.x *= SkyVisibility(P, N);
+        sky = SkyVisibility(P, N);
     }
 
     vec3 diff = vec3(0.0);
     vec3 spec = vec3(0.0);
-    E_ComputeAmbientAndProbes(diff, spec, kD, orm.rgb, F0, P, N, V, NoV);
+    E_ComputeAmbientAndProbes(diff, spec, kD, orm.rgb, sky, F0, P, N, V, NoV);
 
     vec3 outDiff = diff + io.rgb + sunDiff;
     vec3 outSpec = spec + sunSpec;

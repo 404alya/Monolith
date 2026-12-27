@@ -38,6 +38,7 @@ waffle -30 30 12 92 -100 2 4 4                  # a facade with fins and ledges
 shape cylinder 4 0 -6 1.2 3 1.2                 # sphere, cone, capsule, cube, plane work too
 barrier -20 0 -20 -19 4 20                      # an invisible wall: stops the player, never drawn
 fogbank 0 0 -40 60 7 25 density 0.12             # a bank of mist, 60 x 25 m, 7 m high, floor at y 0
+probe 13 0 1 12 4 16                             # reflections in a room, 12 x 16 m, 4 m high
 ```
 
 **Placement prefixes** go in front of a statement on the same line:
@@ -50,7 +51,7 @@ id 12 box 0 0 0 1 1 1                           # a stable name for the line
 
 `repeat n dx dy dz` shifts position numbers only, never sizes or rotations. `id n` (1 to 2147483647, unique in the whole map) gives the line's objects an id that survives edits; without one the id comes from the line's text. The editor adds ids to lines it changes (**Ctrl+I** adds one by hand).
 
-**Groups.** A `group "name"` line collects every box, model, light, barrier, shape and fog bank after it, until the next `group`. Requests and the editor refer to things by group name. Use `id 40 group "door: east"` to give a group a number game code can find ([movable objects](movable-objects.md)).
+**Groups.** A `group "name"` line collects every box, model, light, barrier, shape, fog bank and probe after it, until the next `group`. Requests and the editor refer to things by group name. Use `id 40 group "door: east"` to give a group a number game code can find ([movable objects](movable-objects.md)).
 
 **Materials.** A material is defined once, then selected with `use`:
 
@@ -77,6 +78,8 @@ env color.contrast 1                            # keep at 1 in dark maps
 Keys cover the sky, the sun, ambient light, fog, bloom, exposure and more. `shadow.cascades` (1 to 4, default 4) splits the sun's shadow into shells around the eye: finer shadow texels near the camera, the same soft edges as one map; `1` is the old single shadow map. Like `shadow.size`, it is read at start-up. A `fogzone x0 y0 z0 x1 y1 z1 fade 25 fog.density 0.015` line changes the fog while the camera is inside a box; with `sun.color` or `sun.energy` it changes the sun's colour or strength there too (`fogzone … fade 1 sun.color 255 40 28`: a red sun while you are in that room). A dusk or night map copies a similar map's `env` block and changes colours. Dark maps: keep contrast at 1, lower exposure instead, and keep the ambient sky brighter than the visible sky or shadows go black. `env skyLight.enabled on` makes places that see no sky dark: the sky's ambient light is dimmed by how much sky each spot sees (directly or through a window), so closed rooms and deep corridors go dark while the street stays as it was; `skyLight.floor` (default 0.1) is how much is left with no sky, `skyLight.full` (default 0.5) the visibility that keeps all of it. It is computed when the map loads and after every box edit (about a second on a very large map).
 
 A `fogbank` line places separate mist: over a lake, in a hollow. `density` is how thick it is (0.05 thin, 0.12 a clear bank, 0.3 hides what is behind). Optional keys: `rot`, `color r g b`, `soft` (edge, 0 to 1), `noise <amount> <size>` (patches) and `drift <x> <y> <z>` (metres per second). Sun and shadows light it; lamps don't.
+
+A `probe` line keeps reflections when the camera looks away from what is reflected. Its box is the room, or a piece of the street from house front to house front: `probe 13 0 1 12 4 16`. Surfaces inside it reflect what stands around them. For a long street use several boxes in a row, and small ones along shop windows: a small box covers a large one. Optional keys: `eye` (where the picture is taken), `rot` and `fade` (how far it reaches past the box, in metres). Moving objects aren't in the reflection.
 
 Rain and other weather are not `env` keys: they are effects of a map's own code, a C file in the package's `runtime/` folder. See [map code](map-code.md).
 
@@ -127,7 +130,7 @@ No file of a map's text should have more than 1 500 lines. When one grows longer
 
 ## Limits you will hit
 
-- At most 1 000 000 objects (boxes, models, lights, barriers, shapes, fog banks) per map, and 4 MB per map-text file; imports nest at most 256 deep.
+- At most 1 000 000 objects (boxes, models, lights, barriers, shapes, fog banks, probes) per map, and 4 MB per map-text file; imports nest at most 256 deep.
 - A `repeat` that multiplies past the object limit fails with a clear message.
 - Positions are limited to plus or minus 1 000 000 m; a spot light's `inner` angle must not exceed `outer`.
 - Errors show as `file:line: message`; while the map has an error, the last good version stays loaded.

@@ -32,7 +32,7 @@ Terms used across these pages, in alphabetical order.
 
 **Edit mode, manual edit:** key M in spectator mode: move, turn, remove, duplicate or add the selected objects yourself. Each edit is a minimal text edit to the map file (with undo / redo); no request is made ([user-guide.md](user-guide.md)).
 
-**Entity, entity id:** every box, model instance, light, barrier, shape and fog bank of a loaded map, with its data (transform, source line, model file) attached as components. Its id stays the same across reloads: the line's `id n` (or a key from the line's text) plus the object's index within the line ([map-format.md](map-format.md) §2.9).
+**Entity, entity id:** every box, model instance, light, barrier, shape, fog bank and probe of a loaded map, with its data (transform, source line, model file) attached as components. Its id stays the same across reloads: the line's `id n` (or a key from the line's text) plus the object's index within the line ([map-format.md](map-format.md) §2.9).
 
 **Face groups** (`uv_faces`): which of a box's six faces share texture space. Faces with the same number share one cell of the material's texture; without the key every face shows the whole texture ([map-format.md](map-format.md)). In draw mode the faces of one `paint` entry share one rectangle of the paint atlas (the draw panel's Faces section; [painting.md](painting.md)).
 
@@ -81,6 +81,8 @@ Terms used across these pages, in alphabetical order.
 **R3D:** the renderer monolith uses, a deferred PBR renderer on top of raylib, vendored in `submodules/r3d`.
 
 **R3D pitfall N:** a numbered R3D behaviour found by debugging (fog in shadow turning black, clipped shadow casters, …), in `.claude/skills/lighting-fog-shadows/r3d-pitfalls.md`. Read it before changing lighting, fog or shadows.
+
+**Reflection probe:** a picture of its surroundings in all directions, taken by the runtime from the eye point of a `probe x y z sx sy sz` line. Surfaces inside its box reflect it; screen-space reflections (SSR) add only what stands right at them, so a wet street keeps its signs when the camera looks down ([reflection-probes.md](reflection-probes.md)).
 
 **Regions, snip mode:** rectangles dragged over the screen (key C in spectator mode) to point at an area rather than an object.
 

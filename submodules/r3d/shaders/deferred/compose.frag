@@ -15,6 +15,7 @@
 // Includes
 // ================================
 
+#include <wrap/view.glsl>
 #include <lib/color.glsl>
 #include <lib/pbr.glsl>
 
@@ -42,6 +43,13 @@ uniform sampler2D uSsrTex;
 
 uniform float uSsrNumLevels;
 
+// Local patch 64: with box probes the reflection found on the screen weighs what the probe's does, or it would
+// change its brightness where one takes over from the other
+uniform sampler2D uNormalTex;
+uniform sampler2D uDepthTex;
+uniform sampler2D uBrdfLutTex;
+uniform bool uProbeBoxes;
+
 // ================================
 // Main Function
 // ================================
@@ -57,6 +65,14 @@ void main()
 
     vec3 F0 = PBR_F0(orm.z, orm.w, albedo);
     vec3 kS_approx = F0 * (1.0 - orm.y * 0.5);
+
+    if (uProbeBoxes)
+    {
+        vec3 N = V_GetViewNormal(uNormalTex, ivec2(gl_FragCoord.xy));
+        vec3 V = -normalize(V_GetViewPosition(vTexCoord, texelFetch(uDepthTex, ivec2(gl_FragCoord.xy), 0).r));
+        vec2 brdf = texture(uBrdfLutTex, vec2(max(dot(N, V), 1e-4), orm.y)).xy;
+        kS_approx = F0 * brdf.x + brdf.y;
+    }
 
     specular = mix(specular, kS_approx * ssr.rgb, ssr.a);
 

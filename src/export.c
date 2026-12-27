@@ -690,7 +690,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "`mingw-w64`; Arch: `mingw-w64-gcc`).\n\n"
         "In the viewer: hold the right mouse button to look around, `W` `A` `S` `D` to move, `E` / `Q` up and down, "
         "`SHIFT` faster, `LEFT` / `RIGHT` for the map's viewpoints (their names are shown at the top; `--view <n>` "
-        "starts at viewpoint n). `--quality low|medium|high|ultra` applies a quality preset (below); without it the map "
+        "starts at viewpoint n). `--quality potato|low|medium|high|ultra` applies a quality preset (below); without it the map "
         "is drawn as written.\n\n", name,
         libraries ? libraries : "");
     free(libraries);
@@ -838,6 +838,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "`scene->barriers` (those walls: world bounds, a turned one's exact shape in `shape`), `scene->shapes` (the "
         "drawn primitives: kind, world bounds, the box they fill in `shape`; `MS_ShapeKindName`), "
         "`scene->fogBanks` (the `fogbank` lines: patches of mist, no colliders), "
+        "`scene->probes` (the `probe` lines: reflection probes, no colliders), "
         "`scene->turnedBoxes` / `scene->boxTurned` (boxes written with `rot`: centre, size along their own axes, "
         "rotation and axes; `boxTurned[i]` is box i's index in `turnedBoxes`, -1 for an axis-aligned box, and the "
         "array is NULL when no box is turned), `scene->bounds`. **Queries**: `MS_Collides(scene, box)` (strict "
@@ -909,7 +910,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
 
     fprintf(f,
         "## Graphics quality presets\n\n"
-        "`MS_QualityPreset(MS_QUALITY_LOW / MEDIUM / HIGH / ULTRA)` gives an `MS_Quality` (render scale and upscale "
+        "`MS_QualityPreset(MS_QUALITY_POTATO / LOW / MEDIUM / HIGH / ULTRA)` gives an `MS_Quality` (render scale and upscale "
         "filter, anti-aliasing, sun shadow size / range / softness / mode, AO mode and the baked occlusion volume, "
         "SSAO/SSIL samples and radius, volumetric fog step / length / cache, distance fog, bloom, SSR/SSGI, exposure "
         "and colour trims, depth pre-pass). Every value is relative to the map, so ultra renders exactly what the map "

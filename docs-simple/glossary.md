@@ -44,6 +44,8 @@ A `note "text" x y z` line: text for whoever edits the map, shown at that point 
 One PNG per material (`textures/paint/<material>.png`) that holds what you painted; each painted face or model part has its own rectangle of texels (texture pixels) in it. See [painting](painting.md).
 ### Pivot
 The point an object or group turns about: a world point or a point of its own box, such as a door's hinge edge. See [movable objects](movable-objects.md).
+### Reflection probe
+A picture of its surroundings, written as a `probe` line. Shiny surfaces inside its box reflect it, also what is off the screen. See [map format](map-format.md).
 ### Request
 A change you ask for in words: you point at a spot in spectator mode, type what you want and send it. The editor queues it, and Claude edits the map. See [user guide](user-guide.md).
 ### Shape

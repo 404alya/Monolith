@@ -51,6 +51,10 @@ typedef enum {
                             // end of the main map file's `# fog banks` block (made as `# barriers` is); selected
     EDIT_FOG_BANK_SET,      // the selected `fogbank` lines' own keys (whole lines, every copy): each key of matKeys
                             // replaces the same key or is added, "-key" removes one
+    // Reflection probes (docs/reflection-probes.md)
+    EDIT_PROBE_ADD,         // a new line `id N probe pos[0..2] size[0..2] <matKeys>`: placed as EDIT_FOG_BANK_ADD,
+                            // its block `# reflection probes`; selected
+    EDIT_PROBE_SET,         // the selected `probe` lines' own keys, as EDIT_FOG_BANK_SET
     EDIT_GROUP_RENAME,      // every `group "<groupName>"` line in every file becomes `group "<groupNew>"`
     EDIT_GROUP_DELETE,      // every object line of group groupName, its `group` lines, the comments right
                             // above deleted lines in its blocks, `use` lines left without objects, the
@@ -158,7 +162,7 @@ typedef struct {
     int noteColor[3];       // EDIT_NOTE_ADD: `color R G B` when noteHasColor
     bool noteHasColor;
     const char *matName;    // EDIT_MATERIAL_SET: the material (EDIT_IN_SWAP: the material swapped; EDIT_IN_MATERIAL)
-    const char *matKeys;    // its keys (EDIT_FOG_BANK_*: the bank's) as written, e.g. "paint_filter nearest" ("-key" removes one)
+    const char *matKeys;    // its keys (EDIT_FOG_BANK_*, EDIT_PROBE_*: the line's) as written, e.g. "paint_filter nearest" ("-key" removes one)
     // The variation on screen (docs/variations.md 8.3): an edit of a value this variation (or a parent of it)
     // writes in a `variant` goes into that variant; a value it doesn't override is edited on the base line
     // (the step's note says so). 0: the map as written (every op as before). The editor sets it from
@@ -429,11 +433,11 @@ typedef enum {
     EDIT_CLASS_NONE,                                            // not from a line of the map text
     EDIT_CLASS_BARRIER,                                         // `barrier` (edited like a `box` line)
     EDIT_CLASS_SHAPE,                                           // `shape <kind>` (edited like a `block` line)
-    EDIT_CLASS_FOG_BANK,                                        // `fogbank` (turns about its floor's middle)
+    EDIT_CLASS_FOG_BANK,                                        // `fogbank`, `probe` (turns about its floor's middle)
 } EditObjClass;
-// Lights and fog banks: the pointer meets no surface of theirs, so they can't be selected in the view, hold
+// Lights, fog banks and probes: the pointer meets no surface of theirs, so they can't be selected in the view, hold
 // nothing, and count for "the whole group" only when it has nothing else
-static inline bool EditKindNoSurface(MS_ObjKind k) { return k == MS_OBJ_LIGHT || k == MS_OBJ_FOG_BANK; }
+static inline bool EditKindNoSurface(MS_ObjKind k) { return k == MS_OBJ_LIGHT || k == MS_OBJ_FOG_BANK || k == MS_OBJ_PROBE; }
 // A class whose line is two corners or a block (`box`, `block`, `barrier`, `shape`): moves, turns, scales
 // and resizes
 static inline bool EditClassBoxLike(int c)

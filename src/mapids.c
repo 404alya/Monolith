@@ -82,6 +82,7 @@ static const char *LineKind(const MS_Scene *s, int id)
             case MS_OBJ_BARRIER: return "barrier";
             case MS_OBJ_SHAPE: return "shape";
             case MS_OBJ_FOG_BANK: return "fog bank";
+            case MS_OBJ_PROBE: return "probe";
             default: return "line";
         }
     }

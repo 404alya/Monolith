@@ -372,7 +372,15 @@ Cache rules: `skyVersion` is the scene version it was baked for (`skyLoaded`: R3
 - **Object kind** `MS_OBJ_FOG_BANK` (appended); `objEntities` holds the banks last, so a map without them keeps every index. `MS_ObjectBounds` is the world AABB of its turned box. No collider, not in any cache, not in `scene->bounds`; it counts for a group's bounds only when the group holds nothing else (as a light).
 - **Units.** A posed group turns its banks along (`UnitRest.fogBank`); a bank's line takes no `pivot` or `movable`.
 - **Drawing.** `PushFogBanks` hands the present banks to `R3D_PushFogBanks` each frame, with `MS_Quality.fogBankSteps`; `drift` follows the effect clock. `MS_FogBanksMoving(scene)` says whether a present bank drifts: a program that keeps a still image must draw again then. Needs `MS_PATCHED_R3D`.
-- **Compiled map.** Sections 42 and 43 (`CmFogBank`), `CM_VERSION` 21.
+- **Compiled map.** Sections 42 and 43 (`CmFogBank`).
+
+**Reflection probes.** `probe x y z sx sy sz ...` (any file; [reflection-probes.md](../reflection-probes.md) has the keys, the capture and the lookup):
+
+- **Record.** `MS_Probe` (`scene->probes`, `probeCount`): position (the middle of its floor), size, rotation, eye, fade. `ParseProbe` and `CmReadProbes` check the same ranges (`ProbeInRange`). Compiled sections 44 and 45 (`CmProbe`).
+- **Object kind** `MS_OBJ_PROBE` (appended; last in `objEntities`), otherwise as a fog bank: no collider, not in `scene->bounds`, no `pivot` or `movable`. A posed group leaves its probes where they are: their pictures are of what stands still.
+- **Pictures** (region "Reflection probes"; needs `MS_PATCHED_R3D`). `MS_UpdateProbes(scene, camera)` runs once a frame before `R3D_Begin` (`MS_Draw` calls it) and returns how many pictures are still missing or fading in. It draws one cube face per call, first the probe that matters most (`ProbeRank`: distance in box sizes); in a load's first frame and after `MS_StreamSettle` the nearest `PROBE_ACTIVE` (16) whole. `ProbeKey` says what a picture was taken of: the scene's version, the sun, its shadows, the fogs. At most `PROBE_KEPT` (32) pictures exist, in the same order. `PushProbes` hands them to R3D smallest box first: the smaller covers the larger.
+- **While a face is drawn** `p->capturing` is set: no movable units, no map code, no streaming decisions, no dissolving. Anything new that belongs to the player's view only must check it too.
+- **Off:** `MS_RenderSettings.probesOff` / `MS_Quality.probes`. A program that keeps a still image must draw again when `MS_ProbeGeneration` changes.
 
 ### Player and cameras
 
@@ -404,7 +412,7 @@ Parsed into `MS_Scene.notes` / `noteCount` (`MS_Note`: text, point, `size` and `
 
 **Source lines.** Every box remembers the map line of the statement that made it and that line's map-text file (`boxRefs[]`: `line`, `file`).
 
-**Entities.** Every box, model, light, barrier, shape and fog bank is an entity (the `MS_Scene` `entity*` arrays) with a stable id: the line's `id` (or a key derived from the statement's text) and its index within the line.
+**Entities.** Every box, model, light, barrier, shape, fog bank and probe is an entity (the `MS_Scene` `entity*` arrays) with a stable id: the line's `id` (or a key derived from the statement's text) and its index within the line.
 
 **Errors** are reported as `file:line: message`. Besides syntax errors (unknown keyword, wrong argument count, bad number) these include a missing file, a path outside the package, an undefined material, too many objects, a spot light whose `inner` angle exceeds `outer` (`spot light: inner must be <= outer`), and a map with no boxes, models or shapes (`map is empty (no boxes, models or shapes)`; the compiled-map reader refuses it too). A line in an imported file is reported with that file's path (`maps/x/parts/lake.map:41: …`); the imports' own messages are in the next section.
 

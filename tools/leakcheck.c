@@ -673,7 +673,7 @@ int main(int argc, char **argv)
 
     // Graphics settings (settings.c, settingspanel.c, MS_Quality): every preset, a settings file written / read /
     // rejected, live changes incl. the renderer restart (shadow map size), the panel
-    static const char *QUALITIES[] = {"low", "medium", "high", "ultra"};
+    static const char *QUALITIES[] = {"potato", "low", "medium", "high", "ultra"};
     for (size_t i = 0; i < NOB_ARRAY_LEN(QUALITIES); i++) {
         const char *q = QUALITIES[i];
         RUN(nob_temp_sprintf("shot-quality-%s", q), 0, M, "--shot", T(nob_temp_sprintf("q-%s.png", q)), "--view", "1",
@@ -788,6 +788,15 @@ int main(int argc, char **argv)
     // placing a cylinder at the crosshair, a cone on the work plane with ALT (input shim) and its undo,
     // strokes on every kind's parts (first strokes allocate), face groups on a cylinder, save, a stroke
     // through the screen, the draw panel over a shape, --pick on one, a shape selected by a click
+    // reflection probes (docs/reflection-probes.md): their pictures, a compiled copy, a reload, a variation switch, live edits
+    RUN("shot-probes", 0, M, "--shot", T("probes.png"), "--view", "2", "--map", "tests/probes", "--reload-test", "tests/probes");
+    CopyTree("tests/probes", T("probes"));
+    RUN("compile-probes", 0, M, "--map", T("probes"), "--compile", T("probes/probes.mapb"));
+    RUN("shot-probes-compiled", 0, M, "--shot", T("probes-c.png"), "--view", "2", "--variation", "1", "--map", T("probes/probes.mapb"));
+    WriteText(T("probes-live.txt"),
+              "probe-add 0 0 40 10 9 20 fade 1\nundo\nredo\nselect id 2\nprobe-set fade 3 eye 0 4 0\nscale 1 0.5 1\nturn 90 0 0\nremove\n", false);
+    RUN("edit-script-probes", 0, M, "--shot", T("probes-live.png"), "--view", "1", "--map", "tests/probes", "--edit-script",
+        T("probes-live.txt"));
     CopyTree("tests/shapes", T("shapes-place"));
     RUN("picker-shape", 0, M, "--shot", T("shapes-pick.png"), "--view", "2", "--shot-hud", "--map", T("shapes-place"),
         "--model-picker", "cylinder", "--model-picker-key", "enter");

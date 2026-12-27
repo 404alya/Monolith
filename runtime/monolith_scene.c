@@ -358,6 +358,7 @@ typedef struct {
     int meshFirst, meshCount;   // its level meshes, one per material
     bool far, shown;            // selection: far enough for its level (hysteresis) / drawn this frame
     bool ready;                 // level 1: all of its level 0 can be drawn (streaming)
+    bool farKept;               // `far` of the camera's frames while a probe's picture is taken
 } LodNode;
 
 typedef struct {
@@ -457,7 +458,7 @@ typedef struct {
 // (ResolveVariation). A map without `variation` lines has none of it (VarData.count 0).
 
 // The kinds of a variant's records (VarStmt.first / count)
-enum { VR_BOX, VR_MODEL, VR_LIGHT, VR_SHAPE, VR_BARRIER, VR_FOG_BANK, VR_PIVOT, VR_COUNT };
+enum { VR_BOX, VR_MODEL, VR_LIGHT, VR_SHAPE, VR_BARRIER, VR_FOG_BANK, VR_PROBE, VR_PIVOT, VR_COUNT };
 
 // What the variants of a line set along a variation's chain (VarStmt.keys): which keys, so a group key
 // can tell whether a variant already set it, and MS_EntityVaries what changes
@@ -562,6 +563,8 @@ typedef struct {
     int barrierCount, barrierCap, barrierWrittenCap;
     MS_FogBank *fogBanks;
     int fogBankCount, fogBankCap;
+    MS_Probe *probes;
+    int probeCount, probeCap;
     PivotDef *pivots;
     int pivotCount, pivotCap;
 } VarData;
@@ -644,6 +647,8 @@ typedef struct SceneData {
     int fogZoneCount, fogZoneCap;
     MS_FogBank *fogBanks;               // `fogbank` lines
     int fogBankCount, fogBankCap;
+    MS_Probe *probes;                   // `probe` lines
+    int probeCount, probeCap;
     MS_Barrier *barriers;               // `barrier` lines (invisible walls; MS_Barrier)
     int barrierCount, barrierCap;
     BoundingBox *barrierWritten;        // parallel to barriers[]: each as written (corners ordered), for
@@ -723,7 +728,7 @@ typedef struct SceneData {
     MS_Source *entitySources;
     int *entityModels;
     int entityCount;
-    int *objEntities;                   // boxes, models, lights, barriers, shapes, then fog banks
+    int *objEntities;                   // boxes, models, lights, barriers, shapes, fog banks, then probes
     int *entityHash;
     int entityHashCap;
     // Pivots, groups and movable units (BuildPivots, after BuildEntities): per entity its pivot and its
@@ -746,7 +751,7 @@ typedef struct SceneData {
     // it out there (NULL: every object of the kind is present); per entity the same (NULL: all present)
     VarData var;
     int variation;
-    unsigned char *boxGone, *modelGone, *lightGone, *shapeGone, *barrierGone, *fogBankGone;
+    unsigned char *boxGone, *modelGone, *lightGone, *shapeGone, *barrierGone, *fogBankGone, *probeGone;
     bool *entityPresent;
     unsigned char *stmtVaries;          // per statement and variation (stmt * var.count + v): MS_VARIES_* bits
                                         // against variation 0, plus VARIES_LINE in [stmt * var.count + 0]
@@ -984,6 +989,7 @@ struct EditPreview {
     MS_LightDef *lightOrig;             // lights
     MS_Barrier *barrierOrig;            // barriers
     MS_FogBank *fogBankOrig;            // fog banks
+    MS_Probe *probeOrig;                // probes
     MS_Shape *shapeOrig;                // shapes
     BoundingBox *shapeRangeOrig;        // shape range bounds at Begin (grown while shapes move)
     MS_Transform *entityOrig;
@@ -1166,7 +1172,14 @@ struct MS_Private {
 #ifdef MS_PATCHED_R3D
     R3D_FogBank *bankPush;                      // this frame's fog banks for R3D (PushFogBanks)
     int bankPushCap;
+    struct ProbeState *probes;                  // region "Reflection probes": one per probe of the scene shown
+    int probeCap;
+    int probeTaking, probeFace;                 // the probe being taken (-1: none) and its next side
+    unsigned int probeGeneration;
+    double probeTime;                           // of the last MS_UpdateProbes, for the fade in
 #endif
+    int probeCount;                             // of `probes`; without the R3D patches there are never any
+    bool probeSettle, capturing;                // take all at once; a side is being drawn now
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
     unsigned int frameVersion;                  // scene version MS_PushLights last saw
@@ -2431,25 +2444,44 @@ static const char *FogBankInRange(const MS_FogBank *b)
     return NULL;
 }
 
-// A fog bank's world AABB: its box stands on `position` and turns about it
-static BoundingBox FogBankBounds(const MS_FogBank *b)
+static BoundingBox FloorBoxBounds(Vector3 position, Vector3 size, Vector3 rotationDeg);
+
+// A probe's world AABB
+static BoundingBox ProbeBounds(const MS_Probe *b) { return FloorBoxBounds(b->position, b->size, b->rotationDeg); }
+
+// What is wrong with a probe's numbers, NULL for nothing
+static const char *ProbeInRange(const MS_Probe *b)
 {
-    Quaternion q = RotationYpr(b->rotationDeg);
+    for (int k = 0; k < 3; k++) {
+        float size = Vector3ToFloatV(b->size).v[k], eye = Vector3ToFloatV(b->eye).v[k];
+        if (!(size > 0.0f && size <= 10000.0f)) return "the size must be above 0 and at most 10000";
+        if (!(k == 1 ? eye >= 0.0f && eye <= size : fabsf(eye) <= 0.5f * size)) return "eye must lie inside the box";
+    }
+    if (!(b->fade >= 0.0f && b->fade <= 100.0f)) return "fade takes 0 to 100";
+    return NULL;
+}
+
+// The world AABB of a box that stands on `position` and turns about it (a fog bank's, a probe's)
+static BoundingBox FloorBoxBounds(Vector3 position, Vector3 size, Vector3 rotationDeg)
+{
+    Quaternion q = RotationYpr(rotationDeg);
     BoundingBox r = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
     for (int c = 0; c < 8; c++) {
-        Vector3 v = { (c & 1 ? 0.5f : -0.5f) * b->size.x, c & 2 ? b->size.y : 0.0f, (c & 4 ? 0.5f : -0.5f) * b->size.z };
-        v = Vector3Add(b->position, Vector3RotateByQuaternion(v, q));
+        Vector3 v = { (c & 1 ? 0.5f : -0.5f) * size.x, c & 2 ? size.y : 0.0f, (c & 4 ? 0.5f : -0.5f) * size.z };
+        v = Vector3Add(position, Vector3RotateByQuaternion(v, q));
         r.min = Vector3Min(r.min, v);
         r.max = Vector3Max(r.max, v);
     }
     return r;
 }
 
+static BoundingBox FogBankBounds(const MS_FogBank *b) { return FloorBoxBounds(b->position, b->size, b->rotationDeg); }
+
 // The objects a map has made so far (what MS_MAX_OBJECTS caps): boxes, models, lights, barriers, shapes,
 // fog banks
 static inline int ObjectCount(const SceneData *d)
 {
-    return d->boxCount + d->modelCount + d->lightCount + d->barrierCount + d->shapeCount + d->fogBankCount;
+    return d->boxCount + d->modelCount + d->lightCount + d->barrierCount + d->shapeCount + d->fogBankCount + d->probeCount;
 }
 
 // A barrier from its box as written (corners ordered) and its rotation, with the box's float math: a
@@ -3901,6 +3933,7 @@ static const MS_Ref *VarRefOf(const SceneData *d, int kind, int i)
         case VR_LIGHT: return &d->lights[i].ref;
         case VR_SHAPE: return &d->shapes[i].ref;
         case VR_FOG_BANK: return &d->fogBanks[i].ref;
+        case VR_PROBE: return &d->probes[i].ref;
         default: return &d->barriers[i].ref;
     }
 }
@@ -3912,7 +3945,7 @@ static int VarPrimOf(const SceneData *d, int kind, int i) { return VarRefOf(d, k
 static int VarKindCount(const SceneData *d, int kind)
 {
     return kind == VR_BOX ? d->boxCount : kind == VR_MODEL ? d->modelCount : kind == VR_LIGHT ? d->lightCount :
-           kind == VR_SHAPE ? d->shapeCount : kind == VR_FOG_BANK ? d->fogBankCount : d->barrierCount;
+           kind == VR_SHAPE ? d->shapeCount : kind == VR_FOG_BANK ? d->fogBankCount : kind == VR_PROBE ? d->probeCount : d->barrierCount;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -4150,6 +4183,7 @@ static void VarFree(VarData *V)
     free(V->barriers);
     free(V->barrierWritten);
     free(V->fogBanks);
+    free(V->probes);
     free(V->pivots);
     *V = (VarData){ 0 };
 }
@@ -4970,6 +5004,64 @@ static bool ParseFogBank(Parser *P, Token *args, int n, const Placement *pl)
         slot->ref = P->cur;
         if (!(isfinite(slot->position.x) && isfinite(slot->position.y) && isfinite(slot->position.z)))
             return Fail(P, "fogbank: a copy's position is out of range", NULL);
+    }
+    return true;
+}
+
+// probe x y z sx sy sz [eye <dx> <dy> <dz>] [rot <yaw> <pitch> <roll>] [fade <m>]
+// (docs/reflection-probes.md; args = the tokens after "probe")
+static bool ParseProbe(Parser *P, Token *args, int n, const Placement *pl)
+{
+    static const char *USAGE = "probe takes a place and a size: probe x y z sx sy sz";
+    if (n < 6) return Fail(P, "%s", USAGE);
+    float v[6];
+    for (int i = 0; i < 6; i++) {
+        if (!IsNumber(args[i])) return Fail(P, "%s", USAGE);
+        if (!(i < 3 ? NumPos(P, args[i], &v[i]) : NumF(P, args[i], &v[i]))) return false;
+    }
+    MS_Probe b = { .position = { v[0], v[1], v[2] }, .size = { v[3], v[4], v[5] },
+                   .eye = { 0.0f, fminf(0.5f * v[4], 1.7f), 0.0f }, .fade = 0.5f };
+
+    static const struct { const char *key; int values; } KEYS[] = { { "eye", 3 }, { "rot", 3 }, { "fade", 1 } };
+    unsigned int seen = 0;
+    for (int t = 6; t < n; ) {
+        int k = 0;
+        while (k < COUNT(KEYS) && strcmp(args[t].s, KEYS[k].key) != 0) k++;
+        if (k == COUNT(KEYS)) return Fail(P, "unknown probe key '%s' (eye rot fade)", args[t].s);
+        if (seen >> k & 1) return Fail(P, "probe: %s given twice", args[t].s);
+        seen |= 1u << k;
+        int nv = 0;
+        while (t + 1 + nv < n && IsNumber(args[t + 1 + nv])) nv++;
+        if (nv != KEYS[k].values) return FailF(P, "probe key '%s' takes %d number%s, got %d", KEYS[k].key, KEYS[k].values, KEYS[k].values == 1 ? "" : "s", nv);
+        float f[3] = { 0 };
+        for (int i = 0; i < nv; i++) if (!NumF(P, args[t + 1 + i], &f[i])) return false;
+        if (k == 0) b.eye = (Vector3){ f[0], f[1], f[2] };
+        else if (k == 1) b.rotationDeg = (Vector3){ f[0], f[1], f[2] };
+        else b.fade = f[0];
+        t += 1 + nv;
+    }
+    const char *wrong = ProbeInRange(&b);
+    if (wrong) return Fail(P, "probe: %s", wrong);
+
+    int cnt[MS_REPEATS_MAX] = { 1, 1, 1 };
+    for (int r = 0; r < pl->reps; r++) cnt[r] = pl->repN[r];
+    for (int i0 = 0; i0 < cnt[0]; i0++)
+    for (int i1 = 0; i1 < cnt[1]; i1++)
+    for (int i2 = 0; i2 < cnt[2]; i2++) {
+        SceneData *d = P->d;
+        if (ObjectCount(d) >= MS_MAX_OBJECTS)
+            return Fail(P, "too many objects (a map makes at most 1000000 boxes, models and lights)", NULL);
+        int idx[MS_REPEATS_MAX] = { i0, i1, i2 };
+        float off[3];
+        CopyOffset(pl, idx, off);
+        BeginCopy(P, cnt, i0, i1, i2);
+        MS_Probe *slot = MS_PUSH(d->probes, d->probeCount, d->probeCap);
+        if (!slot) return Fail(P, "out of memory", NULL);
+        *slot = b;
+        slot->position = (Vector3){ off[0] + v[0], off[1] + v[1], off[2] + v[2] };
+        slot->ref = P->cur;
+        if (!(isfinite(slot->position.x) && isfinite(slot->position.y) && isfinite(slot->position.z)))
+            return Fail(P, "probe: a copy's position is out of range", NULL);
     }
     return true;
 }
@@ -6535,15 +6627,16 @@ static bool ParseNote(Parser *P, const Placement *pl, Token *tok, int n)
 
 // The object lines' keywords, and per kind the keys a variant may set (for its checks and messages) and
 // how many positional numbers the line has (a light's: by its type)
-enum { OBJ_BOX, OBJ_BLOCK, OBJ_STAIRS, OBJ_WAFFLE, OBJ_BARRIER, OBJ_SHAPE, OBJ_MODEL, OBJ_LIGHT, OBJ_FOG_BANK, OBJ_KINDS };
-static const char *const OBJ_NAMES[] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light", "fogbank" };
+enum { OBJ_BOX, OBJ_BLOCK, OBJ_STAIRS, OBJ_WAFFLE, OBJ_BARRIER, OBJ_SHAPE, OBJ_MODEL, OBJ_LIGHT, OBJ_FOG_BANK, OBJ_PROBE, OBJ_KINDS };
+static const char *const OBJ_NAMES[] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light", "fogbank", "probe" };
 static const char *const OBJ_VARY_KEYS[] = {
     "rot material pivot", "rot material pivot", "material pivot", "material pivot", "rot pivot",
     "shape rot material pivot", "model rot scale origin material material.N collide shadow pivot",
     "color energy range falloff specular fogEnergy inner outer shadow depthBias slopeBias clip",
     "density rot color soft noise drift",
+    "eye rot fade",
 };
-static const int OBJ_NUMBERS[] = { 6, 6, 7, 8, 6, 6, 3, 3, 6 };
+static const int OBJ_NUMBERS[] = { 6, 6, 7, 8, 6, 6, 3, 3, 6, 6 };
 _Static_assert(COUNT(OBJ_NAMES) == OBJ_KINDS && COUNT(OBJ_VARY_KEYS) == OBJ_KINDS && COUNT(OBJ_NUMBERS) == OBJ_KINDS,
                "a list per object kind");
 
@@ -6621,7 +6714,7 @@ static unsigned VarKeyBit(int kind, const char *key)
     if (strcmp(key, "material") == 0 || strncmp(key, "material.", 9) == 0) return VK_MATERIAL;
     if (strcmp(key, "shadow") == 0) return VK_SHADOW;
     if (strcmp(key, "depthBias") == 0 || strcmp(key, "slopeBias") == 0) return VK_BIAS;
-    return kind == OBJ_LIGHT || kind == OBJ_FOG_BANK ? VK_LOOK : 0;
+    return kind == OBJ_LIGHT || kind == OBJ_FOG_BANK || kind == OBJ_PROBE ? VK_LOOK : 0;
 }
 
 // "unknown variation" for a name no `variation` line declares (before this line)
@@ -6937,6 +7030,11 @@ static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl
         if (!NoStrings(P, tok, t + 1, n)) return false;
         return ParseLight(P, &tok[t + 1], n - t - 1, pl);
     }
+    if (strcmp(prim, "probe") == 0) {
+        if (pv.form || movable) return Fail(P, "a probe takes no pivot or movable", NULL);
+        if (!NoStrings(P, tok, t + 1, n)) return false;
+        return ParseProbe(P, &tok[t + 1], n - t - 1, pl);
+    }
     if (strcmp(prim, "fogbank") == 0) {
         if (pv.form || movable) return Fail(P, "a fogbank takes no pivot or movable", NULL);
         if (!NoStrings(P, tok, t + 1, n)) return false;
@@ -6956,7 +7054,7 @@ static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl
             if (i == COUNT(PRIMS)) {
                 P->cur.material = use;
                 return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                               "fogbank, material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or "
+                               "fogbank, probe, material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or "
                                "repeat)", prim);
             }
             ok = ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, pl);
@@ -6971,12 +7069,12 @@ static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl
 }
 
 // The object records' counts (what a line made: the counts after it minus before)
-typedef struct { int box, turned, model, light, shape, barrier, fogBank, pivot, colliders; } ObjCounts;
+typedef struct { int box, turned, model, light, shape, barrier, fogBank, probe, pivot, colliders; } ObjCounts;
 
 static ObjCounts CountsOf(const SceneData *d)
 {
     return (ObjCounts){ d->boxCount, d->turnedCount, d->modelCount, d->lightCount, d->shapeCount, d->barrierCount,
-                        d->fogBankCount, d->pivotDefCount, d->modelColliderCount };
+                        d->fogBankCount, d->probeCount, d->pivotDefCount, d->modelColliderCount };
 }
 
 // Moves the records a variant's parse appended (after *c) from the map's arrays into the variations'
@@ -6986,7 +7084,7 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
     VarData *V = &d->var;
     int nb = d->boxCount - c->box, nm = d->modelCount - c->model, nl = d->lightCount - c->light;
     int ns = d->shapeCount - c->shape, na = d->barrierCount - c->barrier, np = d->pivotDefCount - c->pivot;
-    int nf = d->fogBankCount - c->fogBank;
+    int nf = d->fogBankCount - c->fogBank, nr = d->probeCount - c->probe;
     if (!MS_RESERVE(V->boxes, V->boxCap, V->boxCount + nb) || !MS_RESERVE(V->boxRefs, V->boxRefCap, V->boxCount + nb) ||
         !MS_RESERVE(V->boxTurn, V->boxTurnCap, V->boxCount + nb) ||
         !MS_RESERVE(V->turned, V->turnedCap, V->turnedCount + nb) ||
@@ -6998,6 +7096,7 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
         !MS_RESERVE(V->barriers, V->barrierCap, V->barrierCount + na) ||
         !MS_RESERVE(V->barrierWritten, V->barrierWrittenCap, V->barrierCount + na) ||
         !MS_RESERVE(V->fogBanks, V->fogBankCap, V->fogBankCount + nf) ||
+        !MS_RESERVE(V->probes, V->probeCap, V->probeCount + nr) ||
         !MS_RESERVE(V->pivots, V->pivotCap, V->pivotCount + np))
         return false;
     s->first[VR_BOX] = V->boxCount;
@@ -7028,9 +7127,11 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
     }
     s->first[VR_FOG_BANK] = V->fogBankCount;
     for (int i = c->fogBank; i < d->fogBankCount; i++) V->fogBanks[V->fogBankCount++] = d->fogBanks[i];
+    s->first[VR_PROBE] = V->probeCount;
+    for (int i = c->probe; i < d->probeCount; i++) V->probes[V->probeCount++] = d->probes[i];
     s->first[VR_PIVOT] = V->pivotCount;
     for (int i = c->pivot; i < d->pivotDefCount; i++) V->pivots[V->pivotCount++] = d->pivotDefs[i];
-    int count[VR_COUNT] = { nb, nm, nl, ns, na, nf, np };
+    int count[VR_COUNT] = { nb, nm, nl, ns, na, nf, nr, np };
     memcpy(s->count, count, sizeof(count));
     d->boxCount = c->box;
     d->turnedCount = c->turned;
@@ -7040,6 +7141,7 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
     d->shapeCount = c->shape;
     d->barrierCount = c->barrier;
     d->fogBankCount = c->fogBank;
+    d->probeCount = c->probe;
     d->pivotDefCount = c->pivot;
     return true;
 }
@@ -7221,7 +7323,7 @@ static bool ParseVariants(Parser *P, int kind, int bn, int t, int vn, const Plac
     ObjCounts base = CountsOf(d);
     int lineMade[VR_COUNT - 1] = { base.box - made->box, base.model - made->model, base.light - made->light,
                                    base.shape - made->shape, base.barrier - made->barrier,
-                                   base.fogBank - made->fogBank };
+                                   base.fogBank - made->fogBank, base.probe - made->probe };
     int need = OBJ_NUMBERS[kind];
     if (kind == OBJ_LIGHT && bn > t + 1 && strcmp(P->btok[t + 1].s, "spot") == 0) need = 6;
     VarSpec *specs;
@@ -7249,8 +7351,8 @@ static bool ParseVariants(Parser *P, int kind, int bn, int t, int vn, const Plac
         ObjCounts after = CountsOf(d);
         int got[VR_COUNT - 1] = { after.box - before.box, after.model - before.model, after.light - before.light,
                                   after.shape - before.shape, after.barrier - before.barrier,
-                                  after.fogBank - before.fogBank };
-        static const char *const WHAT[] = { "boxes", "models", "lights", "shapes", "barriers", "fog banks" };
+                                  after.fogBank - before.fogBank, after.probe - before.probe };
+        static const char *const WHAT[] = { "boxes", "models", "lights", "shapes", "barriers", "fog banks", "probes" };
         for (int k = 0; ok && k < VR_COUNT - 1; k++)
             if (got[k] != lineMade[k])
                 ok = FailF(P, "variant \"%s\" makes %d %s, the line %d (a variant keeps the line's objects: a stairs its "
@@ -7485,9 +7587,9 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
         for (int i = 0; i < n; i++) variant = variant || (!tok[i].quoted && strcmp(tok[i].s, "variant") == 0);
         if (pres && !object && strcmp(kw, "fogzone") != 0)
             return Fail(P, "only and except are for object lines and fogzone lines (box, block, stairs, waffle, barrier, "
-                           "shape, model, light, fogbank, fogzone)", NULL);
+                           "shape, model, light, fogbank, probe, fogzone)", NULL);
         if (variant && !object)
-            return Fail(P, "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light, fogbank)", NULL);
+            return Fail(P, "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light, fogbank, probe)", NULL);
     }
 
     if (strcmp(kw, "monolith") == 0) {
@@ -7659,7 +7761,7 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          21         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          22         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
 #define SKY_STORED_MAX      16384       // voxels per axis of a stored sky light volume (usual 3D texture limit)
@@ -7812,6 +7914,13 @@ typedef struct {
     float drift[3];
     CmRef ref;
 } CmFogBank;
+
+// A `probe` line's copy (section "probes", map order), its position after repeat
+typedef struct {
+    float position[3], size[3], rotationDeg[3], eye[3];
+    float fade;
+    CmRef ref;
+} CmProbe;
 
 // A `shape` line's copy (section "shapes", map order): its kind (MS_ShapeKind), the box as written (the
 // block's box, after repeat), its rotation as written (0 0 0: not turned) and its source reference
@@ -7974,7 +8083,8 @@ enum {
     CM_VARIATIONS, CM_VAR_LISTS, CM_VAR_ENV, CM_VAR_MATERIALS, CM_VAR_SWAPS, CM_VAR_GROUP_KEYS, CM_VAR_PRESENCE,
     CM_VAR_STMTS, CM_VAR_BOXES, CM_VAR_MODELS, CM_VAR_LIGHTS, CM_VAR_SHAPES, CM_VAR_BARRIERS, CM_VAR_PIVOTS,
     CM_VAR_BOX_TURNS, CM_SKY, CM_SKY_BYTES, CM_FOG_BANKS, CM_VAR_FOG_BANKS,
-    CM_SECTIONS = CM_VAR_FOG_BANKS
+    CM_PROBES, CM_VAR_PROBES,
+    CM_SECTIONS = CM_VAR_PROBES
 };
 
 // What the code knows about one section: its name (for messages), its record size and the most
@@ -8030,6 +8140,8 @@ static const CmSectionInfo CM_SECTION[CM_SECTIONS + 1] = {
     [CM_SKY_BYTES]   = { "sky light bytes", 1, MS_MAX_COMPILED_BYTES },
     [CM_FOG_BANKS]   = { "fog banks", sizeof(CmFogBank), MS_MAX_OBJECTS },
     [CM_VAR_FOG_BANKS] = { "variant fog banks", sizeof(CmFogBank), MS_MAX_OBJECTS },
+    [CM_PROBES]      = { "probes", sizeof(CmProbe), MS_MAX_OBJECTS },
+    [CM_VAR_PROBES]  = { "variant probes", sizeof(CmProbe), MS_MAX_OBJECTS },
 };
 
 // --- Reader
@@ -8998,6 +9110,28 @@ static bool CmReadBarriers(CmReader *R, int id)
     return true;
 }
 
+// The probes as ParseProbe leaves them, checked as the fog banks are
+static bool CmReadProbes(CmReader *R, int id)
+{
+    SceneData *d = R->d;
+    uint32_t n = R->sec[id].count;
+    if (n == 0) return true;
+    if ((int64_t)ObjectCount(d) + n > MS_MAX_OBJECTS)
+        return CmFail(R, "compiled map: too many objects (at most %d)", MS_MAX_OBJECTS);
+    if (!MS_RESERVE(d->probes, d->probeCap, (int)n)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < n; i++) {
+        CmProbe c;
+        CmRecord(R, id, i, &c);
+        MS_Probe b = { .position = V3(c.position), .size = V3(c.size), .rotationDeg = V3(c.rotationDeg), .eye = V3(c.eye), .fade = c.fade };
+        bool ok = Finite3(c.position) && Finite3(c.rotationDeg) && ProbeInRange(&b) == NULL;
+        if (!ok) return CmFail(R, "probe %u: value out of range", i);
+        if (!CmReadRef(R, &c.ref, false, "probe", i, &b.ref)) return false;
+        if (i > 0 && b.ref.prim < d->probes[i - 1].ref.prim) return CmFail(R, "probe %u: out of map order", i);
+        d->probes[d->probeCount++] = b;
+    }
+    return true;
+}
+
 // The fog banks as ParseFogBank leaves them: finite numbers in the statement's ranges, a source reference,
 // in map order; and within MS_MAX_OBJECTS with the other objects
 static bool CmReadFogBanks(CmReader *R, int id)
@@ -9183,7 +9317,7 @@ static bool CmReadDeps(CmReader *R)
 }
 
 // The copies of lines that write `pivot` or `movable` (after every object: a statement's objects must
-// be known), with the parser's checks: a statement in range that makes no light or fog bank, (statement, copy)
+// be known), with the parser's checks: a statement in range that makes no light, fog bank or probe, (statement, copy)
 // strictly increasing, a valid pivot, movable 0 or 1, at least one of them
 static bool CmReadPivots(CmReader *R, int id)
 {
@@ -9196,6 +9330,8 @@ static bool CmReadPivots(CmReader *R, int id)
         if (d->lights[i].ref.prim >= 0 && d->lights[i].ref.prim < d->stmtCount) light[d->lights[i].ref.prim] = 1;
     for (int i = 0; light && i < d->fogBankCount; i++)
         if (d->fogBanks[i].ref.prim >= 0 && d->fogBanks[i].ref.prim < d->stmtCount) light[d->fogBanks[i].ref.prim] = 1;
+    for (int i = 0; light && i < d->probeCount; i++)
+        if (d->probes[i].ref.prim >= 0 && d->probes[i].ref.prim < d->stmtCount) light[d->probes[i].ref.prim] = 1;
     bool ok = true;
     for (uint32_t i = 0; ok && i < n; i++) {
         CmPivot c;
@@ -9299,6 +9435,7 @@ static void VarSwapRecords(SceneData *d)
     VAR_SWAP(d->barriers, V->barriers); VAR_SWAP(d->barrierWritten, V->barrierWritten); VAR_SWAP(d->barrierCount, V->barrierCount);
     VAR_SWAP(d->barrierCap, V->barrierCap); VAR_SWAP(d->barrierWrittenCap, V->barrierWrittenCap);
     VAR_SWAP(d->fogBanks, V->fogBanks); VAR_SWAP(d->fogBankCount, V->fogBankCount); VAR_SWAP(d->fogBankCap, V->fogBankCap);
+    VAR_SWAP(d->probes, V->probes); VAR_SWAP(d->probeCount, V->probeCount); VAR_SWAP(d->probeCap, V->probeCap);
     VAR_SWAP(d->pivotDefs, V->pivots); VAR_SWAP(d->pivotDefCount, V->pivotCount); VAR_SWAP(d->pivotDefCap, V->pivotCap);
 }
 #undef VAR_SWAP
@@ -9318,7 +9455,7 @@ static bool CmReadVariants(CmReader *R)
     VarSwapRecords(d);
     bool ok = CmReadBoxes(R, CM_VAR_BOXES) && CmReadBoxTurns(R, CM_VAR_BOX_TURNS) && CmReadModels(R, CM_VAR_MODELS) &&
               CmReadShapes(R, CM_VAR_SHAPES) && CmReadLights(R, CM_VAR_LIGHTS) && CmReadBarriers(R, CM_VAR_BARRIERS) &&
-              CmReadFogBanks(R, CM_VAR_FOG_BANKS) && CmReadPivots(R, CM_VAR_PIVOTS);
+              CmReadFogBanks(R, CM_VAR_FOG_BANKS) && CmReadProbes(R, CM_VAR_PROBES) && CmReadPivots(R, CM_VAR_PIVOTS);
     VarSwapRecords(d);
     d->modelColliderCount = colliders;
     d->pivotData = pivotData;
@@ -9341,7 +9478,7 @@ static bool CmReadVariants(CmReader *R)
     uint32_t ns = R->sec[CM_VAR_STMTS].count;
     int used[VR_COUNT] = { 0 };
     int have[VR_COUNT] = { V->boxCount, V->modelCount, V->lightCount, V->shapeCount, V->barrierCount, V->fogBankCount,
-                           V->pivotCount };
+                           V->probeCount, V->pivotCount };
     ok = MS_RESERVE(V->stmts, V->stmtCap, (int)ns);
     if (!ok) CmFail(R, "out of memory");
     for (uint32_t i = 0; ok && i < ns; i++) {
@@ -9362,7 +9499,7 @@ static bool CmReadVariants(CmReader *R)
             for (int q = x.first[k]; ok && q < x.first[k] + x.count[k]; q++) {
                 int prim = k == VR_BOX ? V->boxRefs[q].prim : k == VR_MODEL ? V->models[q].ref.prim : k == VR_LIGHT ? V->lights[q].ref.prim :
                            k == VR_SHAPE ? V->shapes[q].ref.prim : k == VR_BARRIER ? V->barriers[q].ref.prim :
-                           k == VR_FOG_BANK ? V->fogBanks[q].ref.prim : V->pivots[q].prim;
+                           k == VR_FOG_BANK ? V->fogBanks[q].ref.prim : k == VR_PROBE ? V->probes[q].ref.prim : V->pivots[q].prim;
                 ok = prim == x.stmt;
             }
         }
@@ -9577,6 +9714,7 @@ static bool ReadCompiled(SceneData *d, const char *bytes, int size)
            CmReadFogZones(&R) &&
            CmReadBarriers(&R, CM_BARRIERS) &&       // (after boxes, models and lights: the object cap)
            CmReadFogBanks(&R, CM_FOG_BANKS) &&
+           CmReadProbes(&R, CM_PROBES) &&
            CmReadPivots(&R, CM_PIVOTS) &&           // (after every object: a light's or bank's line takes none)
            CmReadSpawn(&R) &&
            CmReadEnv(&R) &&
@@ -10061,6 +10199,17 @@ static CmFogBank CmFogBankOf(const MS_FogBank *b)
     };
 }
 
+static void CmPutProbes(CmWriter *W, const SceneData *d)
+{
+    for (int k = 0; k < d->probeCount + d->var.probeCount; k++) {
+        bool own = k < d->probeCount;
+        const MS_Probe *b = own ? &d->probes[k] : &d->var.probes[k - d->probeCount];
+        CmProbe c = { .position = CM_XYZ(b->position), .size = CM_XYZ(b->size), .rotationDeg = CM_XYZ(b->rotationDeg),
+                      .eye = CM_XYZ(b->eye), .fade = b->fade, .ref = CmRefOf(b->ref) };
+        CmPut(W, own ? CM_PROBES : CM_VAR_PROBES, &c);
+    }
+}
+
 static void CmPutFogBanks(CmWriter *W, const SceneData *d)
 {
     for (int i = 0; i < d->fogBankCount; i++) {
@@ -10286,6 +10435,7 @@ static unsigned char *WriteCompiled(const SceneData *d, int *outSize)
     CmPutBarriers(&W, d);
     CmPutShapes(&W, d);
     CmPutFogBanks(&W, d);
+    CmPutProbes(&W, d);
     CmPutSpawn(&W, d);
     CmPutEnvironment(&W, &d->env);
     CmPutDeps(&W, d);
@@ -11406,6 +11556,8 @@ static void SkyAheadStart(MS_Private *p)
     else p->skyAhead = A;
 }
 
+static void ProbesFree(MS_Private *p);
+
 // Ends a bake nobody collected
 static void SkyAheadDrop(MS_Private *p)
 {
@@ -11988,8 +12140,8 @@ static unsigned int EntityHash(MS_EntityId id, int cap)
     return (h ^ (h >> 15)) & (unsigned int)(cap - 1);
 }
 
-// The entities (after ResolveModels): every box, model, light, barrier, shape and fog bank in map order (the
-// six arrays merged by statement), each with its components and its id: the statement's key and
+// The entities (after ResolveModels): every box, model, light, barrier, shape, fog bank and probe in map order (the
+// seven arrays merged by statement), each with its components and its id: the statement's key and
 // the object's index within the statement
 static bool BuildEntities(SceneData *d)
 {
@@ -12007,7 +12159,7 @@ static bool BuildEntities(SceneData *d)
     if (!d->entityIds || !d->entityObjects || !d->entityTransforms || !d->entitySources || !d->entityModels ||
         !d->objEntities || !d->entityHash)
         return false;
-    int ib = 0, im = 0, il = 0, ia = 0, is = 0, ik = 0, lastPrim = -1, index = 0;
+    int ib = 0, im = 0, il = 0, ia = 0, is = 0, ik = 0, ir = 0, lastPrim = -1, index = 0;
     for (int e = 0; e < n; e++) {
         int pb = ib < d->boxCount ? d->boxRefs[ib].prim : INT_MAX;
         int pm = im < d->modelCount ? d->models[im].ref.prim : INT_MAX;
@@ -12015,16 +12167,24 @@ static bool BuildEntities(SceneData *d)
         int pa = ia < d->barrierCount ? d->barriers[ia].ref.prim : INT_MAX;
         int ps = is < d->shapeCount ? d->shapes[is].ref.prim : INT_MAX;
         int pk = ik < d->fogBankCount ? d->fogBanks[ik].ref.prim : INT_MAX;
+        int pr = ir < d->probeCount ? d->probes[ir].ref.prim : INT_MAX;
         const MS_Ref *r;
         MS_Transform tr = { .scale = { 1, 1, 1 } };
         int model = -1;
-        if (pk < pb && pk < pm && pk < pli && pk < pa && pk < ps) {
+        if (pr < pb && pr < pm && pr < pli && pr < pa && pr < ps && pr < pk) {
+            // a probe: the middle of its floor, its rotation, its size
+            const MS_Probe *b = &d->probes[ir];
+            r = &b->ref;
+            tr = (MS_Transform){ b->position, b->rotationDeg, b->size };
+            d->entityObjects[e] = (MS_ObjRef){ MS_OBJ_PROBE, ir };
+            d->objEntities[n - d->probeCount + ir++] = e;
+        } else if (pk < pb && pk < pm && pk < pli && pk < pa && pk < ps) {
             // a fog bank: the middle of its floor, its rotation, its size
             const MS_FogBank *b = &d->fogBanks[ik];
             r = &b->ref;
             tr = (MS_Transform){ b->position, b->rotationDeg, b->size };
             d->entityObjects[e] = (MS_ObjRef){ MS_OBJ_FOG_BANK, ik };
-            d->objEntities[n - d->fogBankCount + ik++] = e;
+            d->objEntities[n - d->probeCount - d->fogBankCount + ik++] = e;
         } else if (ps < pb && ps < pm && ps < pli && ps < pa) {
             // a shape: its box's centre, its rotation as written, its size (a plane: height 0)
             const MS_TurnedBox *t = &d->shapes[is].shape;
@@ -12090,6 +12250,7 @@ static const MS_Ref *EntityRef(const SceneData *d, int e)
         case MS_OBJ_LIGHT: return &d->lights[o.index].ref;
         case MS_OBJ_BARRIER: return &d->barriers[o.index].ref;
         case MS_OBJ_FOG_BANK: return &d->fogBanks[o.index].ref;
+        case MS_OBJ_PROBE: return &d->probes[o.index].ref;
         default: return &d->shapes[o.index].ref;
     }
 }
@@ -12104,18 +12265,19 @@ static BoundingBox EntityBounds(const SceneData *d, int e)
         case MS_OBJ_LIGHT: return (BoundingBox){ d->lights[o.index].light.position, d->lights[o.index].light.position };
         case MS_OBJ_BARRIER: return d->barriers[o.index].box;
         case MS_OBJ_FOG_BANK: return FogBankBounds(&d->fogBanks[o.index]);
+        case MS_OBJ_PROBE: return ProbeBounds(&d->probes[o.index]);
         default: return d->shapes[o.index].box;
     }
 }
 
-// Whether an object counts in the bounds of its group or unit only when that holds nothing else: a light
-// and a fog bank, which are no solid part of it
-static bool BoundsOnlyAlone(MS_ObjKind kind) { return kind == MS_OBJ_LIGHT || kind == MS_OBJ_FOG_BANK; }
+// Whether an object counts in the bounds of its group or unit only when that holds nothing else: a light,
+// a fog bank and a probe, which are no solid part of it
+static bool BoundsOnlyAlone(MS_ObjKind kind) { return kind == MS_OBJ_LIGHT || kind == MS_OBJ_FOG_BANK || kind == MS_OBJ_PROBE; }
 
 // Entity e's own box as an oriented box (centre, axes, size), for a relative pivot: a box as written
 // turned by its rot, a barrier's and a shape's box, a model's file bounds as placed (a file that isn't
 // loaded: a point at its position); and its default pivot (*def: a box's, barrier's, shape's centre, a
-// model's position as written, a light's position, a fog bank's: the middle of its floor)
+// model's position as written, a light's position, a fog bank's and a probe's: the middle of its floor)
 static void EntityOwnBox(const SceneData *d, int e, Vector3 *center, Vector3 axis[3], Vector3 *size, Vector3 *def)
 {
     MS_ObjRef o = d->entityObjects[e];
@@ -12150,6 +12312,7 @@ static void EntityOwnBox(const SceneData *d, int e, Vector3 *center, Vector3 axi
         *def = M->position;
         return;
     } else if (o.kind == MS_OBJ_FOG_BANK) *center = d->fogBanks[o.index].position;
+    else if (o.kind == MS_OBJ_PROBE) *center = d->probes[o.index].position;
     else *center = d->lights[o.index].light.position;
     if (t) {
         *center = t->center;
@@ -15543,7 +15706,7 @@ static void StreamUpdate(MS_Private *p, SceneData *d, float sunRange, float sunN
             nodes[count++] = (StreamNode){ dist, dist * (Vector3DotProduct(to, p->viewDir) > 0.0f ? 1.0f : 1.5f), n };
         }
         if (count > 0) qsort(nodes, (size_t)count, sizeof(StreamNode), CompareStreamNodes);
-        double budget = on && p->rs.streamBudgetMB > 0 ? p->rs.streamBudgetMB * 1048576.0 : INFINITY, used = 0.0;
+        double budget = on && p->rs.streamBudgetMB > 0 && !p->capturing ? p->rs.streamBudgetMB * 1048576.0 : INFINITY, used = 0.0;
         double t0 = GetTime();
         for (int i = 0; i < count; i++) {
             int n = nodes[i].node;
@@ -15565,6 +15728,7 @@ static void StreamUpdate(MS_Private *p, SceneData *d, float sunRange, float sunN
                              p->rs.streamBudgetMB);
                 }
             }
+            if (!wanted && p->capturing) continue;      // (a probe's picture releases nothing the camera uses)
             if (!wanted) {
                 for (int k = L->nodeStart[n]; k < L->nodeStart[n + 1]; k++) {
                     R3D_Mesh *m = &L->l0[L->nodeRanges[k]];
@@ -15630,7 +15794,7 @@ MS_StreamStats MS_GetStreamStats(const MS_Scene *s)
 // PUBLIC API
 void MS_StreamSettle(MS_Scene *s)
 {
-    if (s && s->priv) ((MS_Private *)s->priv)->streamSettle = true;
+    if (s && s->priv) ((MS_Private *)s->priv)->streamSettle = ((MS_Private *)s->priv)->probeSettle = true;
 }
 
 // #endregion
@@ -16972,6 +17136,7 @@ static void FreeData(SceneData *d)
     free(d->viewpoints);
     free(d->fogZones);
     free(d->fogBanks);
+    free(d->probes);
     free(d->barriers);
     free(d->barrierWritten);
     free(d->shapes);
@@ -17002,6 +17167,7 @@ static void FreeData(SceneData *d)
     free(d->shapeGone);
     free(d->barrierGone);
     free(d->fogBankGone);
+    free(d->probeGone);
     free(d->entityPresent);
     free(d->stmtVaries);
     free(d->path);
@@ -17090,6 +17256,8 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->fogZoneCount = d->fogZoneCount;
     s->fogBanks = d->fogBanks;
     s->fogBankCount = d->fogBankCount;
+    s->probes = d->probes;
+    s->probeCount = d->probeCount;
     s->bounds = d->bounds;
     s->entityCount = d->entityCount;
     s->entityIds = d->entityIds;
@@ -17103,6 +17271,7 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->barrierEntities = d->objEntities + d->boxCount + d->modelCount + d->lightCount;
     s->shapeEntities = d->objEntities + d->boxCount + d->modelCount + d->lightCount + d->barrierCount;
     s->fogBankEntities = s->shapeEntities + d->shapeCount;
+    s->probeEntities = s->fogBankEntities + d->fogBankCount;
     s->entityPivots = d->entityPivots;
     s->entityMovables = d->entityMovables;
     s->movables = d->movables;
@@ -17514,6 +17683,7 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
                     d->shapeWritten[k] = V->shapeWritten[j];
                     d->shapeHull[k] = V->shapeHull[j];
                 } else if (kind == VR_FOG_BANK) d->fogBanks[k] = V->fogBanks[j];
+                else if (kind == VR_PROBE) d->probes[k] = V->probes[j];
                 else {
                     d->barriers[k] = V->barriers[j];
                     d->barrierWritten[k] = V->barrierWritten[j];
@@ -17523,7 +17693,8 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
         }
 
     // What only / except leave out, per object (an array only for a kind that has such an object)
-    unsigned char **gone[VR_PIVOT] = { &d->boxGone, &d->modelGone, &d->lightGone, &d->shapeGone, &d->barrierGone, &d->fogBankGone };
+    unsigned char **gone[VR_PIVOT] = { &d->boxGone, &d->modelGone, &d->lightGone, &d->shapeGone, &d->barrierGone, &d->fogBankGone,
+                                       &d->probeGone };
     for (int kind = VR_BOX; ok && kind < VR_PIVOT; kind++) {
         int n = VarKindCount(d, kind);
         free(*gone[kind]);
@@ -17701,6 +17872,7 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
         for (int i = 0; ok && i < d->lightCount; i++) REMAP(d->lights[i].ref.material);
         for (int i = 0; ok && i < d->barrierCount; i++) REMAP(d->barriers[i].ref.material);
         for (int i = 0; ok && i < d->fogBankCount; i++) REMAP(d->fogBanks[i].ref.material);
+        for (int i = 0; ok && i < d->probeCount; i++) REMAP(d->probes[i].ref.material);
         for (int i = 0; ok && i < d->paintCount; i++) REMAP(d->paints[i].material);
         #undef REMAP
         free(order); free(to); free(mm); free(md);
@@ -17719,14 +17891,16 @@ static bool VarEntityPresence(SceneData *d)
 {
     free(d->entityPresent);
     d->entityPresent = NULL;
-    if (!d->boxGone && !d->modelGone && !d->lightGone && !d->shapeGone && !d->barrierGone && !d->fogBankGone) return true;
+    if (!d->boxGone && !d->modelGone && !d->lightGone && !d->shapeGone && !d->barrierGone && !d->fogBankGone &&
+        !d->probeGone) return true;
     d->entityPresent = malloc(sizeof(bool) * (size_t)(d->entityCount > 0 ? d->entityCount : 1));
     if (!d->entityPresent) return false;
     for (int e = 0; e < d->entityCount; e++) {
         MS_ObjRef o = d->entityObjects[e];
         const unsigned char *g = o.kind == MS_OBJ_BOX ? d->boxGone : o.kind == MS_OBJ_MODEL ? d->modelGone :
                                  o.kind == MS_OBJ_LIGHT ? d->lightGone : o.kind == MS_OBJ_SHAPE ? d->shapeGone :
-                                 o.kind == MS_OBJ_FOG_BANK ? d->fogBankGone : d->barrierGone;
+                                 o.kind == MS_OBJ_FOG_BANK ? d->fogBankGone : o.kind == MS_OBJ_PROBE ? d->probeGone :
+                                 d->barrierGone;
         d->entityPresent[e] = !(g && g[o.index]);
     }
     return true;
@@ -18004,6 +18178,7 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->d = d;
     p->streamFrozen = p->streamPushed = p->streamBudgetLogged = p->streamFailLogged = p->streamLogged = false;   // (streams again)
     p->streamSettle = true;
+    p->probeSettle = p->probeSettle || p->probeCount == 0;      // (a new map starts with its probes; a reload keeps the pictures it has until the new ones are there)
     s->version++;
 #ifdef MONOLITH_EDITOR
     s->loadVersion++;
@@ -18214,6 +18389,7 @@ void MS_Unload(MS_Scene *s)
         free(p->cmBytes);
 #ifdef MS_PATCHED_R3D
         free(p->bankPush);
+        ProbesFree(p);
 #endif
 #ifdef MS_PATCHED_R3D
         SkyAheadDrop(p);
@@ -19366,6 +19542,7 @@ static bool UnitsRecords(SceneData *d, int first)
             case MS_OBJ_LIGHT: R->light = d->lights[o.index]; break;
             case MS_OBJ_BARRIER: R->barrier = d->barriers[o.index]; break;
             case MS_OBJ_FOG_BANK: R->fogBank = d->fogBanks[o.index]; break;
+            case MS_OBJ_PROBE: break;       // (stays where it is: its picture is of what stands still)
             case MS_OBJ_SHAPE:
                 R->shape = d->shapes[o.index];
                 R->hull = d->shapeHull[o.index];
@@ -19850,6 +20027,7 @@ static void UnitPose(SceneData *d, int m, Quaternion q, Vector3 t)
             lights = BoundsUnion(lights, (BoundingBox){ L->light.position, L->light.position });
             continue;
         }
+        case MS_OBJ_PROBE: continue;
         case MS_OBJ_FOG_BANK: {
             MS_FogBank *B = &d->fogBanks[i];
             *B = R->fogBank;
@@ -21511,7 +21689,7 @@ static void PreviewFree(struct EditPreview *v)
     BoxDrawFree(&v->draw);
     DrawOutFree(&v->out);
     free(v->objs); free(v->boxOrig); free(v->turnOrig); free(v->modelOrig); free(v->localFirst); free(v->colliderOrig); free(v->colliderAt);
-    free(v->lightOrig); free(v->barrierOrig); free(v->fogBankOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel);
+    free(v->lightOrig); free(v->barrierOrig); free(v->fogBankOrig); free(v->probeOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel);
     free(v->modelRangeOrig);
     free(v);
 }
@@ -21578,7 +21756,8 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     for (int i = 0; i < count; i++) {
         int n = objs[i].kind == MS_OBJ_BOX ? d->boxCount : objs[i].kind == MS_OBJ_MODEL ? d->modelCount
               : objs[i].kind == MS_OBJ_LIGHT ? d->lightCount : objs[i].kind == MS_OBJ_BARRIER ? d->barrierCount
-              : objs[i].kind == MS_OBJ_SHAPE ? d->shapeCount : objs[i].kind == MS_OBJ_FOG_BANK ? d->fogBankCount : 0;
+              : objs[i].kind == MS_OBJ_SHAPE ? d->shapeCount : objs[i].kind == MS_OBJ_FOG_BANK ? d->fogBankCount
+              : objs[i].kind == MS_OBJ_PROBE ? d->probeCount : 0;
         if (objs[i].index < 0 || objs[i].index >= n) return false;
         if (objs[i].kind == MS_OBJ_SHAPE && (!d->shapeRangeOf || !d->shapeSlotOf)) return false;
         if (objs[i].kind == MS_OBJ_BOX && (!d->boxOrder || !d->boxRangeOf)) return false;
@@ -21597,6 +21776,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     v->lightOrig = calloc(nc, sizeof(MS_LightDef));
     v->barrierOrig = calloc(nc, sizeof(MS_Barrier));
     v->fogBankOrig = calloc(nc, sizeof(MS_FogBank));
+    v->probeOrig = calloc(nc, sizeof(MS_Probe));
     v->shapeOrig = calloc(nc, sizeof(MS_Shape));
     v->shapeRangeOrig = malloc(sizeof(BoundingBox) * (d->shapeRangeCount > 0 ? (size_t)d->shapeRangeCount : 1));
     v->entityOrig = calloc(nc, sizeof(MS_Transform));
@@ -21607,7 +21787,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     v->out.trisDrawn = d->boxTrisDrawn;     // (what DrawOutUndo restores, also when DrawOutTake never ran)
     v->out.meshCount = d->boxMeshCount;
     bool ok = v->objs && v->boxOrig && v->turnOrig && v->modelOrig && v->localFirst && v->colliderAt && v->lightOrig && v->barrierOrig &&
-              v->fogBankOrig && v->shapeOrig && v->shapeRangeOrig && v->entityOrig && v->reach && v->boxSel && v->modelRangeOrig && boxes;
+              v->fogBankOrig && v->probeOrig && v->shapeOrig && v->shapeRangeOrig && v->entityOrig && v->reach && v->boxSel && v->modelRangeOrig && boxes;
     // What everything was at Begin
     int colliders = 0;
     for (int i = 0; ok && i < count; i++) {
@@ -21617,7 +21797,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
                                : o.kind == MS_OBJ_LIGHT ? d->boxCount + d->modelCount + o.index
                                : o.kind == MS_OBJ_BARRIER ? d->boxCount + d->modelCount + d->lightCount + o.index
                                : d->boxCount + d->modelCount + d->lightCount + d->barrierCount + o.index
-                                 + (o.kind == MS_OBJ_FOG_BANK ? d->shapeCount : 0)];
+                                 + (o.kind == MS_OBJ_FOG_BANK ? d->shapeCount : o.kind == MS_OBJ_PROBE ? d->shapeCount + d->fogBankCount : 0)];
         v->entityOrig[i] = d->entityTransforms[e];
         if (o.kind == MS_OBJ_BOX) {
             v->boxOrig[i] = v->reach[i] = d->boxes[o.index];
@@ -21636,6 +21816,8 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
             v->reach[i] = d->barriers[o.index].box;
         } else if (o.kind == MS_OBJ_FOG_BANK) {
             v->fogBankOrig[i] = d->fogBanks[o.index];
+        } else if (o.kind == MS_OBJ_PROBE) {
+            v->probeOrig[i] = d->probes[o.index];
         } else if (o.kind == MS_OBJ_SHAPE) {
             v->shapeOrig[i] = d->shapes[o.index];
             v->reach[i] = d->shapes[o.index].box;
@@ -21761,6 +21943,16 @@ bool MS_EditPreviewSet(MS_Scene *s, const MS_Transform *tr)
             B->size = tr[i].scale;
             d->entityTransforms[s->fogBankEntities[o.index]] = tr[i];
             continue;       // (in no static cache)
+        } else if (o.kind == MS_OBJ_PROBE) {
+            // (the picture is taken again when the edit is done; the eye keeps its place in the box)
+            MS_Probe *B = &d->probes[o.index];
+            const MS_Probe *was = &v->probeOrig[i];
+            B->position = tr[i].position;
+            B->rotationDeg = tr[i].rotationDeg;
+            B->size = tr[i].scale;
+            B->eye = Vector3Multiply(was->eye, Vector3Divide(B->size, was->size));
+            d->entityTransforms[s->probeEntities[o.index]] = tr[i];
+            continue;
         } else {
             MS_LightDef *L = &d->lights[o.index];
             e = d->objEntities[d->boxCount + d->modelCount + o.index];
@@ -21833,6 +22025,10 @@ void MS_EditPreviewEnd(MS_Scene *s)
         } else if (o.kind == MS_OBJ_FOG_BANK) {
             d->fogBanks[o.index] = v->fogBankOrig[i];
             d->entityTransforms[s->fogBankEntities[o.index]] = v->entityOrig[i];
+            continue;
+        } else if (o.kind == MS_OBJ_PROBE) {
+            d->probes[o.index] = v->probeOrig[i];
+            d->entityTransforms[s->probeEntities[o.index]] = v->entityOrig[i];
             continue;
         } else if (o.kind == MS_OBJ_LIGHT) {
             d->lights[o.index] = v->lightOrig[i];
@@ -23194,7 +23390,8 @@ void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
 // sun's far shadow map past its range (R3D patch 50), on in every preset); high trades SSAO + SSIL for the baked
 // occlusion volume and bakes the fog's sun visibility; medium also halves the fog march steps
 // with a 4096 shadow map; low has no AO (SSAO turned back on takes 8 samples), bloom or SSR
-// and a 2048 shadow map. The sun's
+// and a 2048 shadow map; potato is low without volumetric fog and reflection probes, with one 1024 shadow map
+// and coarser far geometry. The sun's
 // cascades and wide-edge taps scale too (R3D patch 44, measured 2026-12-13): ultra the map's
 // cascades and 16 taps (R3D patch 47), high 3 cascades and 16 taps, medium 2 and 16, low 2 and 8 (one map would bring back
 // the penumbra stripes near the camera for ~3 % of low's GPU time: the developer's choice). Every preset
@@ -23215,8 +23412,19 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         .streaming = true,
         .effectDetail = 3,
         .fogBankSteps = 18,
+        .probes = true,
     };
     switch (level) {
+    case MS_QUALITY_POTATO:
+        q = MS_QualityPreset(MS_QUALITY_LOW);
+        q.volumetricFog = false;    // the most expensive pass of low
+        q.probes = false;
+        q.lodPixels = 4.0f;
+        q.shadowSize = 1024;
+        q.shadowCascades = 1;
+        q.sunShadowFar = false;
+        q.fogBankSteps = 6;
+        break;
     case MS_QUALITY_LOW:
         q.lodPixels = 2.0f;
         q.ao = MS_AO_OFF;
@@ -23259,7 +23467,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
 }
 
 // One name per MS_QualityLevel, in enum order: a level added without a name fails the assert
-static const char *const QUALITY_NAMES[] = { "low", "medium", "high", "ultra", "custom" };
+static const char *const QUALITY_NAMES[] = { "potato", "low", "medium", "high", "ultra", "custom" };
 _Static_assert(sizeof(QUALITY_NAMES) / sizeof(QUALITY_NAMES[0]) == MS_QUALITY_CUSTOM + 1,
                "QUALITY_NAMES must name every MS_QualityLevel");
 
@@ -23267,14 +23475,14 @@ _Static_assert(sizeof(QUALITY_NAMES) / sizeof(QUALITY_NAMES[0]) == MS_QUALITY_CU
 // asserts are compiled out (NDEBUG), never another level's name
 const char *MS_QualityName(MS_QualityLevel level)
 {
-    assert((int)level >= MS_QUALITY_LOW && level <= MS_QUALITY_CUSTOM);
-    if ((int)level < MS_QUALITY_LOW || level > MS_QUALITY_CUSTOM) return NULL;
+    assert((int)level >= MS_QUALITY_POTATO && level <= MS_QUALITY_CUSTOM);
+    if ((int)level < MS_QUALITY_POTATO || level > MS_QUALITY_CUSTOM) return NULL;
     return QUALITY_NAMES[level];
 }
 
 bool MS_QualityFromName(const char *name, MS_QualityLevel *level)
 {
-    for (int i = MS_QUALITY_LOW; i <= MS_QUALITY_CUSTOM; i++)
+    for (int i = MS_QUALITY_POTATO; i <= MS_QUALITY_CUSTOM; i++)
         if (strcmp(name, QUALITY_NAMES[i]) == 0) { *level = (MS_QualityLevel)i; return true; }
     return false;
 }
@@ -23289,7 +23497,7 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
            EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(lodPixels) &&
-           EQ(streaming) && EQ(streamBudgetMB) && EQ(effectDetail) && EQ(fogBankSteps);
+           EQ(streaming) && EQ(streamBudgetMB) && EQ(effectDetail) && EQ(fogBankSteps) && EQ(probes);
 #undef EQ
 }
 
@@ -23302,7 +23510,7 @@ void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt)
 
 MS_QualityLevel MS_QualityMatch(const MS_Quality *q)
 {
-    for (int i = MS_QUALITY_LOW; i < MS_QUALITY_CUSTOM; i++) {
+    for (int i = MS_QUALITY_POTATO; i < MS_QUALITY_CUSTOM; i++) {
         MS_Quality p = MS_QualityPreset((MS_QualityLevel)i);
         if (MS_QualityEqual(q, &p)) return (MS_QualityLevel)i;
     }
@@ -23365,6 +23573,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.streamBudgetMB = q->streamBudgetMB;
     rs.effectDetail = q->effectDetail;
     rs.fogBankSteps = q->fogBankSteps;
+    rs.probesOff = !q->probes;
     if (q->ao == MS_AO_BAKED) {
         // 0.6 matched the mean brightness of full SSAO + SSIL in views 1-3 within 1.3/255
         rs.aoVolumeVoxel = q->aoVolumeVoxel > 0.0f ? q->aoVolumeVoxel : 0.5f;
@@ -23833,6 +24042,324 @@ static void PushFogBanks(const MS_Scene *s)
 #endif
 }
 
+// #region Reflection probes (docs/reflection-probes.md; R3D patch 64)
+
+#ifdef MS_PATCHED_R3D
+
+#define PROBE_FACE      256         // px, one side of a picture
+#define PROBE_ACTIVE    16          // most the renderer takes at once
+#define PROBE_KEPT      32          // most pictures in video memory (about 4 MB each): the nearest probes'
+#define PROBE_FADE_IN   0.25f       // s, after the first picture
+
+// What a picture shows besides the map itself: another key means it is out of date
+typedef struct {
+    unsigned int version;
+    int sun, sunShadow, fog, volumetricFog;
+} ProbeKey;
+
+// One probe of the scene shown
+struct ProbeState {
+    uint32_t handle;            // R3D's
+    bool taken;                 // has a picture (maybe an old one)
+    ProbeKey key;               // what it was taken of
+    float shown;                // 0 .. 1, the fade in
+    BoundingBox walls;          // from the box's middle along its axes (ProbeWalls)
+};
+
+static ProbeKey ProbeKeyNow(const MS_Scene *s)
+{
+    const MS_Private *p = s->priv;
+    const R3D_Environment *env = R3D_GetEnvironment();
+    ProbeKey k = { .version = s->version, .sun = SunOn(p), .sunShadow = p->rs.sunShadow, .fog = (int)env->fog.mode,
+                   .volumetricFog = env->volumetricFog.enabled };
+    return k;
+}
+
+static bool ProbeKeySame(ProbeKey a, ProbeKey b)
+{
+    return a.version == b.version && a.sun == b.sun && a.sunShadow == b.sunShadow && a.fog == b.fog &&
+           a.volumetricFog == b.volumetricFog;
+}
+
+static void ProbesDrop(MS_Private *p)
+{
+    for (int i = 0; p->gpu && i < p->probeCount; i++) R3D_UnloadProbeBoxes(&p->probes[i].handle, 1);
+    p->probeCount = 0;
+    p->probeTaking = -1;
+}
+
+static void ProbesFree(MS_Private *p)
+{
+    ProbesDrop(p);
+    free(p->probes);
+    p->probes = NULL;
+    p->probeCap = 0;
+}
+
+// A picture reserved per probe of the scene shown, at most PROBE_KEPT (ProbeFarthest then says whose goes). The same
+// number of probes keeps the old pictures until their successors are there
+static void ProbesReserve(MS_Private *p, int count)
+{
+    if (p->probeCount == count) return;
+    ProbesDrop(p);
+    p->probeGeneration++;
+    if (count == 0) return;
+    uint32_t handles[PROBE_KEPT] = { 0 };
+    int kept = count < PROBE_KEPT ? count : PROBE_KEPT;
+    if (MS_RESERVE(p->probes, p->probeCap, count) && R3D_LoadProbeBoxes(handles, kept, PROBE_FACE)) {
+        for (int i = 0; i < count; i++) p->probes[i] = (struct ProbeState){ .handle = i < kept ? handles[i] : 0 };
+        p->probeCount = count;
+    }
+}
+
+static Vector3 ProbeEye(const MS_Probe *b)
+{
+    return Vector3Add(b->position, Vector3RotateByQuaternion(b->eye, RotationYpr(b->rotationDeg)));
+}
+
+// Where a probe's walls are, from its box's middle along the box's axes: the box's sides, but where most rays from
+// the eye through a side meet nothing there, the side is open (the end of a box in the middle of a street) and the
+// wall is what they do meet farther out. Without it a reflection would show what is behind an open side too near
+static BoundingBox ProbeWalls(const MS_Scene *s, const MS_Probe *b)
+{
+    enum { RAYS = 5 };
+    const float far = 2000.0f;
+    Quaternion q = RotationYpr(b->rotationDeg);
+    // (arrays, to go by the axis: an index past a Vector3's x reads something else in a WebAssembly build)
+    float3 half = Vector3ToFloatV(Vector3Scale(b->size, 0.5f));
+    float3 eye = Vector3ToFloatV(Vector3Subtract(b->eye, (Vector3){ 0.0f, half.v[1], 0.0f }));
+    float3 walls[2] = { { { -half.v[0], -half.v[1], -half.v[2] } }, half };     // toward - and +
+    for (int side = 0; side < 6; side++) {
+        int a = side / 2, u = (a + 1) % 3, v = (a + 2) % 3;
+        float sign = side % 2 ? -1.0f : 1.0f;
+        float at[RAYS * RAYS];
+        for (int k = 0; k < RAYS * RAYS; k++) {
+            float3 to;
+            to.v[a] = sign * half.v[a];
+            to.v[u] = half.v[u] * 0.8f * ((float)(k % RAYS) / (RAYS - 1) * 2.0f - 1.0f);
+            to.v[v] = half.v[v] * 0.8f * ((float)(k / RAYS) / (RAYS - 1) * 2.0f - 1.0f);
+            Vector3 dir = Vector3Normalize((Vector3){ to.v[0] - eye.v[0], to.v[1] - eye.v[1], to.v[2] - eye.v[2] });
+            MS_Hit hit = MS_Raycast(s, ProbeEye(b), Vector3RotateByQuaternion(dir, q), far);
+            float d = hit.obj.kind == MS_OBJ_NONE ? far : fabsf(eye.v[a] + Vector3ToFloatV(dir).v[a] * hit.dist);
+            int i = k;                                  // (sorted as they come: the median counts)
+            for (; i > 0 && at[i - 1] > d; i--) at[i] = at[i - 1];
+            at[i] = d;
+        }
+        walls[side % 2 ? 0 : 1].v[a] = sign * fmaxf(at[RAYS * RAYS / 2], half.v[a]);
+    }
+    return (BoundingBox){ { walls[0].v[0], walls[0].v[1], walls[0].v[2] }, { walls[1].v[0], walls[1].v[1], walls[1].v[2] } };
+}
+
+// How far a point is outside a probe's box (0: inside)
+static float ProbeDistance(const MS_Probe *b, Vector3 at)
+{
+    Vector3 q = Vector3RotateByQuaternion(Vector3Subtract(at, b->position), QuaternionInvert(RotationYpr(b->rotationDeg)));
+    Vector3 in = { Clamp(q.x, -0.5f * b->size.x, 0.5f * b->size.x), Clamp(q.y, 0.0f, b->size.y),
+                   Clamp(q.z, -0.5f * b->size.z, 0.5f * b->size.z) };
+    return Vector3Distance(q, in);
+}
+
+// How little a probe matters from a place: how far it is, in box sizes. A small box is only worth its picture
+// nearby; the large one of a street is still in view from afar
+static float ProbeRank(const MS_Probe *b, Vector3 at)
+{
+    return ProbeDistance(b, at) / Vector3Length(b->size);
+}
+
+// One side of probe i's picture: a frame of the scene from its eye. Without the effects that only know what is on
+// the screen: they would show the borders between the sides
+static void ProbeTakeFace(MS_Scene *s, int i, int face)
+{
+    MS_Private *p = s->priv;
+    SceneData *d = p->d;
+    R3D_Environment *env = R3D_GetEnvironment();
+    bool ssao = env->ssao.enabled, ssil = env->ssil.enabled, ssgi = env->ssgi.enabled, ssr = env->ssr.enabled;
+    env->ssao.enabled = env->ssil.enabled = env->ssgi.enabled = env->ssr.enabled = false;
+    BoxLevels *L = d->lod;
+    for (int n = 0; L && n < L->nodeCount; n++) {
+        L->nodes[n].farKept = L->nodes[n].far;
+        L->nodes[n].far = false;
+    }
+
+    p->capturing = true;
+    Camera3D camera = R3D_GetProbeFaceCamera(ProbeEye(&d->probes[i]), face);
+    MS_FitClipPlanes(s, camera);
+    R3D_BeginProbeFace(p->probes[i].handle, face, R3D_CameraFromRL(camera));
+        MS_PushLights(s, camera, 1.0f);
+        MS_DrawGeometry(s);
+    R3D_End();
+    p->capturing = false;
+
+    if (L == d->lod) for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].farKept;
+    env->ssao.enabled = ssao;
+    env->ssil.enabled = ssil;
+    env->ssgi.enabled = ssgi;
+    env->ssr.enabled = ssr;
+}
+
+// The probe with a picture's place that matters least from the eye, *dist its ProbeRank; -1 when every probe has one
+static int ProbeFarthest(const MS_Private *p, const SceneData *d, Vector3 eye, float *dist)
+{
+    int from = -1;
+    *dist = 0.0f;
+    if (p->probeCount <= PROBE_KEPT) return -1;
+    for (int i = 0; i < p->probeCount; i++) {
+        if (p->probes[i].handle == 0) continue;
+        float at = Gone(d->probeGone, i) ? INFINITY : ProbeRank(&d->probes[i], eye);
+        if (from >= 0 && at <= *dist) continue;
+        *dist = at;
+        from = i;
+    }
+    return from;
+}
+
+int MS_UpdateProbes(MS_Scene *s, Camera3D camera)
+{
+    MS_Private *p = s ? s->priv : NULL;
+    if (!p || !p->d || !p->gpu) return 0;
+    const SceneData *d = p->d;
+    bool settle = p->probeSettle;
+    p->probeSettle = false;
+    if (d->probeCount == 0 && p->probeCount == 0) return 0;
+#ifdef MONOLITH_EDITOR
+    if (p->filterOn || p->clipOn || p->pv) return 0;    // (not the whole map is drawn now: the pictures stay)
+#endif
+    if (p->rs.probesOff) return 0;
+    ProbesReserve(p, d->probeCount);
+
+    double now = GetTime();
+    float step = p->probeTime > 0.0 ? (float)(now - p->probeTime) : 0.0f;
+    p->probeTime = now;
+    for (int i = 0; i < p->probeCount; i++) {
+        struct ProbeState *b = &p->probes[i];
+        if (!b->taken || b->shown >= 1.0f) continue;
+        b->shown = settle ? 1.0f : fminf(1.0f, b->shown + step / PROBE_FADE_IN);
+        p->probeGeneration++;
+    }
+
+    ProbeKey key = ProbeKeyNow(s);
+    double t0 = GetTime();
+    int waiting, done = 0;
+    do {
+        // The nearest one that needs a picture, unless one is half done
+        waiting = 0;
+        int next = -1;
+        float nearest = INFINITY, farthest;
+        int from = ProbeFarthest(p, d, camera.position, &farthest);
+        for (int i = 0; i < p->probeCount; i++) {
+            if (Gone(d->probeGone, i) || (p->probes[i].taken && ProbeKeySame(p->probes[i].key, key))) continue;
+            float dist = ProbeRank(&d->probes[i], camera.position);
+            // (without a place: only in that of one clearly farther away, or two alike would take turns)
+            if (p->probes[i].handle == 0 && dist * 1.1f + 0.1f >= farthest) continue;
+            waiting++;
+            if (dist < nearest) {
+                nearest = dist;
+                next = i;
+            }
+        }
+        if (next < 0) break;
+        if (p->probeTaking < 0 || p->probeTaking >= p->probeCount || !ProbeKeySame(p->probes[p->probeTaking].key, key)) {
+            if (p->probes[next].handle == 0) {
+                p->probes[next].handle = p->probes[from].handle;
+                p->probes[from] = (struct ProbeState){ 0 };
+            }
+            p->probeTaking = next;
+            p->probeFace = 0;
+            p->probes[next].key = key;
+            p->probes[next].walls = ProbeWalls(s, &d->probes[next]);
+        }
+        int i = p->probeTaking;
+        do ProbeTakeFace(s, i, p->probeFace++); while (settle && p->probeFace < 6);
+        if (p->probeFace >= 6) {
+            if (settle) p->probes[i].shown = 1.0f;
+            p->probes[i].taken = true;
+            p->probeTaking = -1;
+            p->probeGeneration++;
+            waiting--;
+            done++;
+        }
+    } while (settle && waiting > 0 && done < PROBE_ACTIVE);     // (no more than count at once; the rest follow frame by frame)
+    if (settle && done > 0)
+        TraceLog(LOG_INFO, "monolith_scene: reflection probes: %d taken in %.1f ms", done, (GetTime() - t0) * 1000.0);
+    for (int i = 0; i < p->probeCount; i++) waiting += p->probes[i].taken && p->probes[i].shown < 1.0f;
+    return waiting;
+}
+
+// The probes that count in this frame. Which ones depends on where the eye is, not on where it looks: the
+// PROBE_ACTIVE first by ProbeRank, the last of them fading out before another takes its place
+static void PushProbes(const MS_Scene *s, Vector3 eye)
+{
+    MS_Private *p = s->priv;
+    const SceneData *d = p->d;
+    if (p->probeCount == 0 || p->probeCount != d->probeCount || p->capturing || p->rs.probesOff) return;
+    int near[PROBE_ACTIVE], n = 0;      // sorted by distance
+    float dist[PROBE_ACTIVE], next = INFINITY;
+    for (int i = 0; i < p->probeCount; i++) {
+        if (Gone(d->probeGone, i) || !p->probes[i].taken || p->probes[i].shown <= 0.0f) continue;
+        float at = ProbeRank(&d->probes[i], eye);
+        if (n == PROBE_ACTIVE && at >= dist[n - 1]) {
+            next = fminf(next, at);
+            continue;
+        }
+        if (n == PROBE_ACTIVE) next = fminf(next, dist[--n]);
+        int k = n++;
+        for (; k > 0 && dist[k - 1] > at; k--) {
+            dist[k] = dist[k - 1];
+            near[k] = near[k - 1];
+        }
+        dist[k] = at;
+        near[k] = i;
+    }
+    // The smallest box first: it covers the larger ones around it (of equal ones the first in the map)
+    int order[PROBE_ACTIVE];
+    for (int k = 0; k < n; k++) {
+        int j = k;
+        for (; j > 0; j--) {
+            const MS_Probe *a = &d->probes[near[order[j - 1]]], *b = &d->probes[near[k]];
+            float va = a->size.x * a->size.y * a->size.z, vb = b->size.x * b->size.y * b->size.z;
+            if (va < vb || (va == vb && near[order[j - 1]] < near[k])) break;
+            order[j] = order[j - 1];
+        }
+        order[j] = k;
+    }
+    R3D_ProbeBox boxes[PROBE_ACTIVE];
+    for (int o = 0; o < n; o++) {
+        int k = order[o];
+        const MS_Probe *b = &d->probes[near[k]];
+        Quaternion q = RotationYpr(b->rotationDeg);
+        boxes[o] = (R3D_ProbeBox){
+            .handle = p->probes[near[k]].handle, .eye = ProbeEye(b), .rotation = q, .size = b->size, .fade = b->fade,
+            .walls = p->probes[near[k]].walls,
+            .center = Vector3Add(b->position, Vector3RotateByQuaternion((Vector3){ 0.0f, 0.5f * b->size.y, 0.0f }, q)),
+            .strength = p->probes[near[k]].shown * (isfinite(next) && next > 0.0f ? Clamp((next - dist[k]) / (0.25f * next), 0.0f, 1.0f) : 1.0f),
+        };
+    }
+    R3D_PushProbeBoxes(boxes, n);
+}
+
+unsigned int MS_ProbeGeneration(const MS_Scene *s)
+{
+    return s && s->priv ? ((const MS_Private *)s->priv)->probeGeneration : 0;
+}
+
+#else
+
+int MS_UpdateProbes(MS_Scene *s, Camera3D camera)
+{
+    (void)s; (void)camera;
+    return 0;
+}
+
+unsigned int MS_ProbeGeneration(const MS_Scene *s)
+{
+    (void)s;
+    return 0;
+}
+
+#endif
+
+// #endregion
+
 bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 {
     MS_Private *p = s->priv;
@@ -23840,11 +24367,15 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     bool update = false;
     ApplyFogZones(p, camera.position);
     PushFogBanks(s);
+#ifdef MS_PATCHED_R3D
+    PushProbes(s, camera.position);
+#endif
     // The first frames after a load compile the shader variants they draw with (some only in the
     // second frame): the first two are logged, each from this call to the next one (the whole
     // frame, its present included)
     double now = GetTime();
-    if (p->frameVersion != s->version) {
+    if (p->capturing) {}        // (a probe's side is no frame of its own)
+    else if (p->frameVersion != s->version) {
         p->frameVersion = s->version;
         p->firstFrames = 0;
     } else if (p->firstFrames < 2) {
@@ -23856,7 +24387,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             MS_LogGLErrors(LOG_WARNING, "in the load and the first frames");
         }
     }
-    p->frameStart = now;
+    if (!p->capturing) p->frameStart = now;
     p->viewPos = camera.position;
     MS_FitClipPlanes(s, camera);    // (for a program that didn't call it before R3D_Begin: the next frame's)
     p->shadowFrame = false;
@@ -23872,8 +24403,8 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             range = p->rs.shadowRange > 0.0f ? p->rs.shadowRange : d->sunLight.range;
             near = CascadeGeometry(range, SunCascades(), 0).end;
         }
-        bool settle = p->streamSettle;
-        if (!p->warming) p->streamSettle = false;
+        bool settle = p->streamSettle || p->capturing;
+        if (!p->warming && !p->capturing) p->streamSettle = false;
         StreamUpdate(p, d, range, near, settle);
     }
 #else
@@ -24582,7 +25113,7 @@ void MS_DrawGeometry(MS_Scene *s)
 #ifdef MONOLITH_EDITOR
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);      // the boxes of a transform preview
 #endif
-    UnitsDraw(p, d);                // the movable units' objects
+    if (!p->capturing) UnitsDraw(p, d);     // the movable units' objects (a probe's picture is of what stands still)
     DrawStaticObjects(p, d);
 #ifdef MONOLITH_EDITOR
     }
@@ -24629,13 +25160,14 @@ void MS_DrawGeometry(MS_Scene *s)
         p->stats.fogCacheBakes++;
     }
 #endif
-    CodeDraw(s);
+    if (!p->capturing) CodeDraw(s);
 }
 
 bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
 {
     float aspect = target.id ? (float)target.texture.width / target.texture.height
                              : (float)GetRenderWidth() / GetRenderHeight();
+    MS_UpdateProbes(s, camera);
     MS_FitClipPlanes(s, camera);
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
         bool update = MS_PushLights(s, camera, aspect);
@@ -24661,6 +25193,9 @@ static void UnitsStamp(MS_Scene *s)
     if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
     if (p->skyVersion && p->skyVersion == old) p->skyVersion = s->version;
+#ifdef MS_PATCHED_R3D
+    for (int i = 0; i < p->probeCount; i++) if (p->probes[i].key.version == old) p->probes[i].key.version = s->version;
+#endif
     if (p->code.version && p->code.version == old) p->code.version = s->version;
 #ifdef MONOLITH_EDITOR
     if (p->clip && p->clip->version == old) p->clip->version = s->version;
@@ -24967,7 +25502,7 @@ static bool SetFaceCubes(SceneData *d, const SceneData *b)
     return true;
 }
 
-// Whether object `obj` of x (its index in objEntities: boxes, models, lights, barriers, shapes, fog banks) is in one of
+// Whether object `obj` of x (its index in objEntities: boxes, models, lights, barriers, shapes, fog banks, probes) is in one of
 // x's movable units (its draws there; its static draw has a zero scale or left its mesh)
 static bool InUnit(const SceneData *x, int obj)
 {
@@ -26489,7 +27024,7 @@ bool MS_EntityVariantText(const MS_Scene *s, int e, int v, char **b, int *len, i
     int prim = s->entitySources[e].prim, start = *len;
     MS_ObjKind ok = s->entityObjects[e].kind;
     int kind = ok == MS_OBJ_BOX ? VR_BOX : ok == MS_OBJ_MODEL ? VR_MODEL : ok == MS_OBJ_LIGHT ? VR_LIGHT
-             : ok == MS_OBJ_SHAPE ? VR_SHAPE : ok == MS_OBJ_FOG_BANK ? VR_FOG_BANK : VR_BARRIER;
+             : ok == MS_OBJ_SHAPE ? VR_SHAPE : ok == MS_OBJ_FOG_BANK ? VR_FOG_BANK : ok == MS_OBJ_PROBE ? VR_PROBE : VR_BARRIER;
     const VarStmt *vs = VarStmtOf(V, prim, v);
     unsigned keys = vs ? vs->keys : 0;
     int at = vs && vs->count[kind] > 0 ? vs->first[kind] + (s->entityIds[e].index < vs->count[kind] ? s->entityIds[e].index : 0) : -1;
@@ -26970,6 +27505,7 @@ const MS_Ref *MS_ObjectRef(const MS_Scene *s, MS_ObjRef obj)
     if (obj.kind == MS_OBJ_BARRIER && obj.index >= 0 && obj.index < s->barrierCount) return &s->barriers[obj.index].ref;
     if (obj.kind == MS_OBJ_SHAPE && obj.index >= 0 && obj.index < s->shapeCount) return &s->shapes[obj.index].ref;
     if (obj.kind == MS_OBJ_FOG_BANK && obj.index >= 0 && obj.index < s->fogBankCount) return &s->fogBanks[obj.index].ref;
+    if (obj.kind == MS_OBJ_PROBE && obj.index >= 0 && obj.index < s->probeCount) return &s->probes[obj.index].ref;
     return NULL;
 }
 
@@ -26982,6 +27518,7 @@ BoundingBox MS_ObjectBounds(const MS_Scene *s, MS_ObjRef obj)
     if (obj.kind == MS_OBJ_BARRIER && obj.index >= 0 && obj.index < s->barrierCount) return s->barriers[obj.index].box;
     if (obj.kind == MS_OBJ_SHAPE && obj.index >= 0 && obj.index < s->shapeCount) return s->shapes[obj.index].box;
     if (obj.kind == MS_OBJ_FOG_BANK && obj.index >= 0 && obj.index < s->fogBankCount) return FogBankBounds(&s->fogBanks[obj.index]);
+    if (obj.kind == MS_OBJ_PROBE && obj.index >= 0 && obj.index < s->probeCount) return ProbeBounds(&s->probes[obj.index]);
     return (BoundingBox){ 0 };
 }
 
@@ -26993,6 +27530,7 @@ int MS_ObjectEntity(const MS_Scene *s, MS_ObjRef obj)
     if (obj.kind == MS_OBJ_BARRIER && obj.index >= 0 && obj.index < s->barrierCount) return s->barrierEntities[obj.index];
     if (obj.kind == MS_OBJ_SHAPE && obj.index >= 0 && obj.index < s->shapeCount) return s->shapeEntities[obj.index];
     if (obj.kind == MS_OBJ_FOG_BANK && obj.index >= 0 && obj.index < s->fogBankCount) return s->fogBankEntities[obj.index];
+    if (obj.kind == MS_OBJ_PROBE && obj.index >= 0 && obj.index < s->probeCount) return s->probeEntities[obj.index];
     return -1;
 }
 

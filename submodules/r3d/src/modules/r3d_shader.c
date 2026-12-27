@@ -53,6 +53,7 @@
 #include <shaders/cubemap_from_equirectangular.frag.h>
 #include <shaders/cubemap_irradiance.frag.h>
 #include <shaders/cubemap_prefilter.frag.h>
+#include <shaders/probe_face.frag.h>
 #include <shaders/cubemap_procedural_sky.frag.h>
 #include <shaders/cubemap_custom_sky.frag.h>
 #include <shaders/scene.vert.h>
@@ -607,15 +608,30 @@ bool r3d_shader_load_prepare_ssgi(r3d_shader_custom_t* custom)
     return true;
 }
 
-bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t* custom)
+// boxes: 1 the program that knows the box probes (local patch 64)
+static bool load_prepare_ssr(int boxes)
 {
-    R3D_UNUSED(custom);
+    char defNumIlluminationProbes[32] = {0};
+    char defNumReflectionProbes[32]   = {0};
 
-    DECL_SHADER(r3d_shader_prepare_ssr_t, prepare, ssr);
-    LOAD_SHADER(ssr, SCREEN_VERT, SSR_FRAG);
+    r3d_string_format(defNumIlluminationProbes, sizeof(defNumIlluminationProbes), "MAX_ILLUMINATION_PROBES %i", R3D_SHADER_PROBE_ILLUMINATION_UBO_CAP);
+    r3d_string_format(defNumReflectionProbes, sizeof(defNumReflectionProbes), "MAX_REFLECTION_PROBES %i", R3D_SHADER_PROBE_REFLECTION_UBO_CAP);
+
+    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes, "PROBE_BOXES"};
+
+    shader_source_desc_t desc = {
+        .vsTemplate    = SCREEN_VERT,
+        .fsTemplate    = SSR_FRAG,
+        .fsDefines     = FS_DEFINES,
+        .fsDefineCount = boxes ? R3D_ARRAY_SIZE(FS_DEFINES) : 0,
+    };
+
+    DECL_SHADER_INDEXED(r3d_shader_prepare_ssr_t, prepare, ssr, boxes);
+    LOAD_SHADER_EX(ssr, desc);
 
     SET_UNIFORM_BUFFER(ssr, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
     SET_UNIFORM_BUFFER(ssr, FxBlock, R3D_SHADER_BLOCK_SLOT_FX);
+    if (boxes) SET_UNIFORM_BUFFER(ssr, EnvBlock, R3D_SHADER_BLOCK_SLOT_ENV);
 
     USE_SHADER(ssr);
 
@@ -625,6 +641,18 @@ bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t* custom)
     SET_SAMPLER(ssr, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
 
     return true;
+}
+
+bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+    return load_prepare_ssr(0);
+}
+
+bool r3d_shader_load_prepare_ssr_boxes(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+    return load_prepare_ssr(1);
 }
 
 bool r3d_shader_load_prepare_dof_coc(r3d_shader_custom_t* custom)
@@ -872,6 +900,22 @@ bool r3d_shader_load_prepare_cubemap_irradiance(r3d_shader_custom_t* custom)
 
     USE_SHADER(cubemapIrradiance);
     SET_SAMPLER(cubemapIrradiance, uSourceTex, R3D_SHADER_SAMPLER_SOURCE_CUBE_0);
+
+    return true;
+}
+
+// Local patch 64: a rendered frame becomes a face of a box probe
+bool r3d_shader_load_prepare_probe_face(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+
+    DECL_SHADER(r3d_shader_prepare_probe_face_t, prepare, probeFace);
+    LOAD_SHADER(probeFace, SCREEN_VERT, PROBE_FACE_FRAG);
+
+    GET_LOCATION(probeFace, uTexel);
+
+    USE_SHADER(probeFace);
+    SET_SAMPLER(probeFace, uSceneTex, R3D_SHADER_SAMPLER_BUFFER_SCENE);
 
     return true;
 }
@@ -1598,26 +1642,25 @@ bool r3d_shader_load_scene_decal(r3d_shader_custom_t* custom)
     return true;
 }
 
-bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
+// boxes: 1 the program that knows the box probes (local patch 64)
+static bool load_deferred_ambient(int boxes)
 {
-    R3D_UNUSED(custom);
-
     char defNumIlluminationProbes[32] = {0};
     char defNumReflectionProbes[32]   = {0};
 
     r3d_string_format(defNumIlluminationProbes, sizeof(defNumIlluminationProbes), "MAX_ILLUMINATION_PROBES %i", R3D_SHADER_PROBE_ILLUMINATION_UBO_CAP);
     r3d_string_format(defNumReflectionProbes, sizeof(defNumReflectionProbes), "MAX_REFLECTION_PROBES %i", R3D_SHADER_PROBE_REFLECTION_UBO_CAP);
 
-    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes};
+    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes, "NO_PROBE_BOXES"};
 
     shader_source_desc_t desc = {
         .vsTemplate    = SCREEN_VERT,
         .fsTemplate    = AMBIENT_FRAG,
         .fsDefines     = FS_DEFINES,
-        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES),
+        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES) - boxes,
     };
 
-    DECL_SHADER(r3d_shader_deferred_ambient_t, deferred, ambient);
+    DECL_SHADER_INDEXED(r3d_shader_deferred_ambient_t, deferred, ambient, boxes);
     LOAD_SHADER_EX(ambient, desc);
 
     SET_UNIFORM_BUFFER(ambient, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
@@ -1671,6 +1714,18 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
     GET_LOCATION(ambient, uSkyEdgeEnabled);     // local patch 53
 
     return true;
+}
+
+bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+    return load_deferred_ambient(0);
+}
+
+bool r3d_shader_load_deferred_ambient_boxes(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+    return load_deferred_ambient(1);
 }
 
 // The blocks and samplers of a loaded lights pass program (local patch 31: two variants)
@@ -1743,7 +1798,10 @@ bool r3d_shader_load_deferred_compose(r3d_shader_custom_t* custom)
     DECL_SHADER(r3d_shader_deferred_compose_t, deferred, compose);
     LOAD_SHADER(compose, SCREEN_VERT, COMPOSE_FRAG);
 
+    SET_UNIFORM_BUFFER(compose, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);     // (local patch 64)
+
     GET_LOCATION(compose, uSsrNumLevels);
+    GET_LOCATION(compose, uProbeBoxes);
 
     USE_SHADER(compose);
 
@@ -1752,6 +1810,9 @@ bool r3d_shader_load_deferred_compose(r3d_shader_custom_t* custom)
     SET_SAMPLER(compose, uSpecularTex, R3D_SHADER_SAMPLER_BUFFER_SPECULAR);
     SET_SAMPLER(compose, uOrmTex, R3D_SHADER_SAMPLER_BUFFER_ORM);
     SET_SAMPLER(compose, uSsrTex, R3D_SHADER_SAMPLER_BUFFER_SSR);
+    SET_SAMPLER(compose, uNormalTex, R3D_SHADER_SAMPLER_BUFFER_NORMAL);
+    SET_SAMPLER(compose, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
+    SET_SAMPLER(compose, uBrdfLutTex, R3D_SHADER_SAMPLER_IBL_BRDF_LUT);
 
     return true;
 }
@@ -2279,7 +2340,7 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(prepare.ssaoBlur);
     UNLOAD_SHADER(prepare.ssil);
     UNLOAD_SHADER(prepare.ssgi);
-    UNLOAD_SHADER(prepare.ssr);
+    UNLOAD_SHADERS(prepare.ssr);
     UNLOAD_SHADER(prepare.dofCoc);
     UNLOAD_SHADER(prepare.dofDown);
     UNLOAD_SHADER(prepare.dofBlur);
@@ -2290,6 +2351,7 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(prepare.cubemapFromEquirectangular);
     UNLOAD_SHADER(prepare.cubemapIrradiance);
     UNLOAD_SHADER(prepare.cubemapPrefilter);
+    UNLOAD_SHADER(prepare.probeFace);
     UNLOAD_SHADER(prepare.cubemapProceduralSky);
 
     UNLOAD_SHADER(scene.geometry);
@@ -2307,7 +2369,7 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(scene.probeUnlit);
     UNLOAD_SHADER(scene.decal);
 
-    UNLOAD_SHADER(deferred.ambient);
+    UNLOAD_SHADERS(deferred.ambient);
     UNLOAD_SHADER(deferred.lighting);
     UNLOAD_SHADER(deferred.lightingDiscard);
     UNLOAD_SHADER(deferred.lightVolume);

@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "./modules/r3d_env.h"
+#include "./r3d_core_state.h"
 
 // ========================================
 // PUBLIC API
@@ -70,4 +71,41 @@ void R3D_UnloadProbe(R3D_Probe probe)
 bool R3D_IsProbeValid(R3D_Probe probe)
 {
     return r3d_env_probe_layer_is_valid(probe.type, (int)probe.handle - 1);
+}
+
+// Local patch 64: probes with a box (R3D_BeginProbeFace is in r3d_draw.c)
+
+bool R3D_LoadProbeBoxes(uint32_t* handles, int count, int faceSize)
+{
+    int size = R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE);
+    while (size < faceSize) size *= 2;
+    return r3d_env_box_load(handles, count, size);
+}
+
+void R3D_UnloadProbeBoxes(const uint32_t* handles, int count)
+{
+    r3d_env_box_unload(handles, count);
+}
+
+Camera3D R3D_GetProbeFaceCamera(Vector3 eye, int face)
+{
+    static const Vector3 DIRS[6] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
+    static const Vector3 UPS[6] = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, -1, 0 } };
+    return (Camera3D) {
+        .position = eye,
+        .target = Vector3Add(eye, DIRS[face]),
+        .up = UPS[face],
+        .fovy = 90.0f,
+        .projection = CAMERA_PERSPECTIVE,
+    };
+}
+
+void R3D_PushProbeBoxes(const R3D_ProbeBox* probes, int count)
+{
+    R3D_MOD_ENV.boxCount = 0;
+    for (int i = 0; i < count && R3D_MOD_ENV.boxCount < R3D_SHADER_PROBE_REFLECTION_UBO_CAP; i++)
+    {
+        if (!r3d_env_prefilter_layer_is_valid((int)probes[i].handle - 1)) continue;
+        R3D_MOD_ENV.boxes[R3D_MOD_ENV.boxCount++] = probes[i];
+    }
 }

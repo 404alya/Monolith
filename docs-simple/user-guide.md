@@ -94,12 +94,15 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 | high | baked ambient occlusion instead of SSAO + SSIL, baked fog lighting, 3 sun cascades, 16 shadow taps |
 | medium | high + half the fog steps, 4096 shadow map, 2 sun cascades |
 | low | no AO (SSAO turned back on uses 8 samples), no bloom, no SSR, half the fog steps, 2048 shadow map, 2 sun cascades, 8 shadow taps |
+| potato | for very slow computers: low without volumetric fog and reflection probes, 1024 shadow map, 1 sun cascade |
 
 **Far shadows** keeps the sun's shadows past the shadow range, coarser (off: no shadows there). **Sun cascades** (fewer: cheaper, coarser near shadows) and **Shadow taps** (8 / 16 / 32: grainier to smoother soft edges) restart the renderer, about a second.
 
-**LOD pixels** sets how early far boxes are drawn simplified (off: never); **Streaming** keeps only the nearby detail in video memory (**Stream budget** caps it); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
+**LOD pixels** sets how early far boxes and models are drawn simplified (off: never); **Streaming** keeps only the nearby detail in video memory (**Stream budget** caps it); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
 **Effect detail** (1 to 3) trades details of a map's own effects for speed: in a map with rain the splashes, drips and far drops.
+
+**Reflection probes** lets maps with `probe` lines reflect what is off the screen, so reflections stay when you look down.
 
 ## The view-only build
 

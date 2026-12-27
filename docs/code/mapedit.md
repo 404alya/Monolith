@@ -167,6 +167,8 @@ A group is its **name** ([editor-tools.md](../editor-tools.md) 3.1, [map-format.
 
 **Fog bank lines** (`fogbank x y z sx sy sz ...`, `ST_FOG_BANK`) are written like a `block` but turn and scale about the middle of their floor, so they take a model's transform (`RwTransformObj`: the position orbits the pivot, `rot` as a model's) with a block's sizes; `size` keeps the floor. Like lights they can't be picked in the view and don't count for "the whole group" (`EditKindNoSurface`), and their line refuses `pivot` and `movable`.
 
+**Probe lines** (`probe x y z sx sy sz ...`, `ST_PROBE`) are edited as fog bank lines, class and all; a scale or `size` also scales their written `eye`, so it keeps its place in the box (`RwProbeEye`).
+
 ## Notes
 
 `note` lines ([map-format.md](../map-format.md) §2.11) are editor-only text, not objects: they have no entity id and are never in the object selection. The ops `EDIT_NOTE_ADD`, `EDIT_NOTE_TEXT`, `EDIT_NOTE_MOVE`, `EDIT_NOTE_DUPLICATE`, `EDIT_NOTE_REMOVE` and `EDIT_NOTE_ID` (`NoteOp`) name the note by its `MS_Scene.notes` index (`EditOp.note`) and its text when the op was made (`noteWas`): a rebase onto a file that changed finds the same note by the index if its text still matches, else the first note with that text, else the step fails ("the note is gone"). `Analyze` knows a note line (`ST_NOTE`: the text token after the keyword, the point's numbers `posTok[0..2]`). Each op changes the least it can, and undo gives the file back byte for byte:
@@ -206,6 +208,8 @@ After a note edit `MapEditor.noteFile` / `noteLine` say where the note is now (l
 | `barrier-add <x0> <y0> <z0> <x1> <y1> <z1> [rot <yaw> <pitch> <roll>]` | a new `barrier` line (an invisible wall): after the line of the first selected object, with nothing selected at the end of the main file's `# barriers` block (see *Edits*) |
 | `fogbank-add <x> <y> <z> <sx> <sy> <sz> density <d> [<keys...>]` | a new `fogbank` line ([fog-banks.md](../fog-banks.md)): after the line of the first selected object, with nothing selected at the end of the main file's `# fog banks` block (`EDIT_FOG_BANK_ADD`: as `barrier-add`; the keys are written as given, the parser checks them) |
 | `fogbank-set <keys...>` | on the selected `fogbank` lines (`EDIT_FOG_BANK_SET`; whole lines, every copy): each key replaces the line's or is added after its last one, `"-key"` removes it. The line's variants keep theirs (`variant` changes those) |
+| `probe-add <x> <y> <z> <sx> <sy> <sz> [<keys...>]` | a new `probe` line ([reflection-probes.md](../reflection-probes.md)), placed as `fogbank-add` does, its block `# reflection probes` (`EDIT_PROBE_ADD`) |
+| `probe-set <keys...>` | on the selected `probe` lines, as `fogbank-set` (`EDIT_PROBE_SET`) |
 | `id [<n>]` | the selection's line gets `id n` (one line), or without n each selected line without an id gets the next free one |
 | `id remove` | the selection's lines lose their `id n` prefix (objects stay) |
 | `note-add "<text>" <x> <y> <z> [size <px>] [color <r> <g> <b>]` | a new `note` line: after the selected note's line, else the first selected object's, else at the end of the main file; the new note is selected: [Notes](#notes) |

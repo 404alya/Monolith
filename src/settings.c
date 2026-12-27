@@ -67,7 +67,7 @@ typedef struct {
 static const Row ROWS[] = {
     // --- Display
     { GFX_GROUP_DISPLAY, GFX_ROW_PRESET, "Preset", "preset",
-      "low / medium / high / ultra (= the map exactly); a manual change makes it custom", .type = V_NONE },
+      "potato / low / medium / high / ultra (= the map exactly); a manual change makes it custom", .type = V_NONE },
     { GFX_GROUP_DISPLAY, 0, "Render scale", "render_scale",
       "R3D renders at this fraction of the window and upscales: 0.75 ~ -39% frame time, 0.5 ~ -55%",
       V_FLOAT, OFF(q.renderScale), OPTS(0.5f, 0.6f, 0.67f, 0.75f, 0.85f, 1.0f), .fmt = "%.2f", .min = 0.25f, .max = 1.0f },
@@ -85,7 +85,7 @@ static const Row ROWS[] = {
       V_INT, OFF(q.effectDetail), OPTS(1, 2, 3), .fmt = "%.0f", .min = 1, .max = 3 },
     { GFX_GROUP_DISPLAY, 0, "Fog bank steps", "fog_bank_steps",
       "maps with fog banks: steps of a view ray through them; fewer cost less and are grainier",
-      V_INT, OFF(q.fogBankSteps), OPTS(8, 10, 14, 18, 28), .fmt = "%.0f", .min = 4, .max = 128 },
+      V_INT, OFF(q.fogBankSteps), OPTS(6, 8, 10, 14, 18, 28), .fmt = "%.0f", .min = 4, .max = 128 },
     { GFX_GROUP_DISPLAY, 0, "Upscale filter", "upscale", "filter for render scale < 1 (bicubic: soft but stable)",
       V_ENUM, OFF(q.upscale), .names = NAMES("nearest", "linear", "bicubic", "lanczos") },
     { GFX_GROUP_DISPLAY, 0, "Anti-aliasing", "anti_aliasing", "R3D's post AA: FXAA (default) or SMAA (sharper, a bit more GPU)",
@@ -163,6 +163,8 @@ static const Row ROWS[] = {
       V_BOOL, OFF(q.bloom) },
     { GFX_GROUP_POST, 0, "Bloom intensity", "bloom_intensity", "x the map's bloom intensity",
       V_FLOAT, OFF(q.bloomIntensityScale), OPTS(0.5f, 0.75f, 1, 1.5f, 2), .fmt = "x%.2f", .min = 0, .max = 10 },
+    { GFX_GROUP_POST, 0, "Reflection probes", "probes", "maps with probe lines: reflections of what is off the screen",
+      V_BOOL, OFF(q.probes) },
     { GFX_GROUP_POST, 0, "SSR", "ssr", "screen-space reflections (off in the default map)",
       V_ENUM, OFF(q.ssr), .names = NAMES("off", "map's", "on"), .nameBase = -1 },
     { GFX_GROUP_POST, 0, "SSGI", "ssgi", "screen-space global illumination (off in the default map)",
@@ -269,7 +271,7 @@ bool GfxRowStep(GfxSettings *s, int r, int dir)
         // From custom, the first press goes back to the preset it came from
         MS_QualityLevel cur = GfxPreset(s);
         int next = cur == MS_QUALITY_CUSTOM ? (int)s->base : (int)cur + dir;
-        if (next < MS_QUALITY_LOW || next > MS_QUALITY_ULTRA) return false;
+        if (next < MS_QUALITY_POTATO || next > MS_QUALITY_ULTRA) return false;
         GfxSetPreset(s, (MS_QualityLevel)next);
         return true;
     }
@@ -509,7 +511,7 @@ bool GfxSave(const GfxSettings *s, const char *path)
     FILE *f = fopen(path, "w");
     if (!f) return false;
     fprintf(f, "# monolith graphics settings: written by the editor (F2 opens the settings panel).\n"
-               "# preset low|medium|high|ultra sets every scene setting; keys after it override single\n"
+               "# preset potato|low|medium|high|ultra sets every scene setting; keys after it override single\n"
                "# ones (custom = only the keys). Command-line flags override these for one run.\n");
     fprintf(f, "preset = %s\n", presetName);
     if (p == MS_QUALITY_CUSTOM) fprintf(f, "base = %s\n", baseName);

@@ -17,6 +17,7 @@
 // ========================================
 
 void r3d_pass_prepare_irradiance(int layerMap, GLuint srcCubemap);
-void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize);
+// dstSize: the face size of the layer's chain (local patch 64: the array may have larger faces)
+void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize, int dstSize);
 
 #endif // R3D_COMMON_PASS_H

@@ -118,7 +118,7 @@ static void FormatNum(double v, int decimals, char *out, int outSize)
 
 typedef struct { int s, e; bool quoted; } LTok;    // [s, e) of the line; quoted: with the quotes
 
-enum { ST_BOX, ST_LIGHT, ST_MODEL, ST_FOG_BANK, ST_NOTE };     // ST_NOTE: a `note` line (no object: its point is posTok[0..2])
+enum { ST_BOX, ST_LIGHT, ST_MODEL, ST_FOG_BANK, ST_PROBE, ST_NOTE };     // ST_NOTE: a `note` line (no object: its point is posTok[0..2])
 #define POS_MAX 16          // positional numbers of a statement: waffle 5, light 3 + clip 6
 
 typedef struct {
@@ -528,7 +528,7 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
         return true;
     }
     if (!TokIs(st, t, "group") && !TakeMacroTokens(st, t + 1, why)) return false;
-    if (!TokIs(st, t, "light") && !TokIs(st, t, "fogbank") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
+    if (!TokIs(st, t, "light") && !TokIs(st, t, "fogbank") && !TokIs(st, t, "probe") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
     for (int k = t + 1; k + 1 < st->n; k++) if (TokIs(st, k, "macro")) st->macroTok = k;
     if (TokIs(st, t, "light")) {
         st->kind = ST_LIGHT;
@@ -540,14 +540,14 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
         for (int k = t + 2 + nPos + nDir; k < st->n; k++)
             if (TokIs(st, k, "clip"))
                 for (int a = 0; a < 6; a++) { st->posTok[st->posCount] = k + 1 + a; st->posAxis[st->posCount++] = a % 3; }
-    } else if (TokIs(st, t, "fogbank")) {      // x y z sx sy sz, then keys
-        st->kind = ST_FOG_BANK;
+    } else if (TokIs(st, t, "fogbank") || TokIs(st, t, "probe")) {      // x y z sx sy sz, then keys
+        st->kind = TokIs(st, t, "probe") ? ST_PROBE : ST_FOG_BANK;
         for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = t + 1 + a; st->posAxis[st->posCount++] = a; }
         st->numFirst = t + 1;
         st->numCount = 6;
         for (int a = 0; a < 6; a++) {
             st->numAxis[a] = (signed char)(a < 3 ? a : -1);
-            if (!TokNum(st, t + 1 + a, NULL, NULL)) { *why = "unexpected fogbank line layout"; return false; }
+            if (!TokNum(st, t + 1 + a, NULL, NULL)) { *why = st->kind == ST_PROBE ? "unexpected probe line layout" : "unexpected fogbank line layout"; return false; }
         }
         for (int k = t + 7; k < st->n; k++) if (TokIs(st, k, "rot")) st->rotTok = k;
         for (int a = 0; st->rotTok >= 0 && a < 3; a++)
@@ -1396,6 +1396,14 @@ static bool LinePivot(const Ctx *C, const Stmt *st, const double *vals, double o
     return true;
 }
 
+// A probe whose size along axis a changes by factor f: its written `eye` keeps its place in the box
+static void RwProbeEye(Rewrite *w, const Stmt *st, int a, double f)
+{
+    if (st->kind != ST_PROBE || f == 1.0) return;
+    for (int k = st->kw + 7; k + 3 < st->n; k++)
+        if (TokIs(st, k, "eye")) RwNumber(w, st, k + 1 + a, TokValue(st, k + 1 + a) * f, NumDecimals(st, k + 1 + a));
+}
+
 // EDIT_ROTATE, EDIT_SET_ROTATION, EDIT_SCALE, EDIT_SIZE on a box / block / model line: vals[]
 // (positional numbers: the line's own (whole) or one copy's world numbers) become the new ones
 // (the caller writes them); everything else is spliced into C->rw. False with the refusal in MS_LastError().
@@ -1405,7 +1413,7 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
     const EditOp *op = C->op;
     Rewrite *w = &C->rw;
     bool box = st->kind == ST_BOX && CornerPrim(st->prim), block = st->kind == ST_BOX && BlockPrim(st->prim);
-    bool bank = st->kind == ST_FOG_BANK;
+    bool bank = st->kind == ST_FOG_BANK || st->kind == ST_PROBE;       // (a box on its floor)
     bool turn = op->kind == EDIT_ROTATE || op->kind == EDIT_SET_ROTATION;
     const char *what = turn ? "turn" : op->kind == EDIT_SCALE ? "scale" : "resize";
     if (st->kind == ST_LIGHT) { Refuse(C, "lights can't %s (only their position moves)", what); return false; }
@@ -1418,8 +1426,8 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
         return false;
     }
     if (op->kind == EDIT_SIZE && st->kind == ST_MODEL) { Refuse(C, "size is for boxes (models: scale)"); return false; }
-    int sz = st->kw + 4;    // block, fogbank: the first size token (sx sy sz)
-    // The object's own centre (box, block), origin (model) or floor's middle (fogbank): the pivot when the op has none
+    int sz = st->kw + 4;    // block, fogbank, probe: the first size token (sx sy sz)
+    // The object's own centre (box, block), origin (model) or floor's middle (fogbank, probe): the pivot when the op has none
     double own[3];
     if (box) for (int a = 0; a < 3; a++) own[a] = (vals[a] + vals[a + 3]) * 0.5;
     else if (block) { own[0] = vals[0]; own[1] = vals[1] + TokValue(st, sz + 1) * 0.5; own[2] = vals[2]; }
@@ -1437,7 +1445,7 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
             RwBoxTurn(C, st, vals, P, steps);
             return true;
         }
-        // a model or fog bank: its position orbits the pivot (global), its `rot` composes with the turn
+        // a model, fog bank or probe: its position orbits the pivot (global), its `rot` composes with the turn
         Mat3 R = op->kind == EDIT_ROTATE ? OpRotation(op) : MatYpr(0, 0, 0);
         bool orbit = op->kind == EDIT_ROTATE && !op->local;   // local: each model about its own origin
         if (orbit) {
@@ -1497,10 +1505,11 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
             for (int a = 0; a < 3; a++) {
                 double v = TokValue(st, sz + a) * f[a];
                 if (TokValue(st, sz + a) != 0.0 && fabs(Written(v)) < 1e-6) {
-                    Refuse(C, bank ? "the fog bank would be thinner than 0.000001 m along %c" : "the block would be thinner than 0.000001 m along %c", "xyz"[a]);
+                    Refuse(C, st->kind == ST_PROBE ? "the probe would be thinner than 0.000001 m along %c" : bank ? "the fog bank would be thinner than 0.000001 m along %c" : "the block would be thinner than 0.000001 m along %c", "xyz"[a]);
                     return false;
                 }
                 if (f[a] != 1.0) RwNumber(w, st, sz + a, v, NumDecimals(st, sz + a));
+                if (f[a] != 1.0) RwProbeEye(w, st, a, f[a]);
             }
         if (steps && about) {
             Mat3 D = { { { F[0], 0, 0 }, { 0, F[1], 0 }, { 0, 0, F[2] } } };
@@ -1525,7 +1534,8 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
             vals[a] = flip ? hi : lo;
             vals[a + 3] = flip ? lo : hi;
         } else {
-            if (a == 1 && !bank) vals[1] = own[1] - S[1] * 0.5;     // (a fog bank stays on its floor)
+            if (a == 1 && !bank) vals[1] = own[1] - S[1] * 0.5;     // (a fog bank or probe stays on its floor)
+            if (TokValue(st, sz + a) != 0.0) RwProbeEye(w, st, a, S[a] / TokValue(st, sz + a));
             if (S[a] != TokValue(st, sz + a)) RwNumber(w, st, sz + a, S[a], NumDecimals(st, sz + a));
         }
     }
@@ -1895,7 +1905,7 @@ static unsigned char ViewOf(Ctx *C, const Stmt *st, Stmt *view, const char *wher
         for (int i = 0; i < x->numCount; i++) view->tok[st->numFirst + i] = st->tok[x->numFirst + i];
         C->sharedVariant |= x->nameCount > 1;
     }
-    // `rot` (a box's, block's, shape's, barrier's, model's, fog bank's)
+    // `rot` (a box's, block's, shape's, barrier's, model's, fog bank's, probe's)
     k = ChainSeg(st, chain, depth, 0, VW_ROT, &rm);
     if (k >= 0 && rm && turn) { Refuse(C, "%s: \"%s\"'s variant removes its rot (no rot): change that variant (variant \"%s\" rot ...)", where, vname, vname); goto done; }
     if (k >= 0 && rm) view->rotTok = -1;
@@ -2402,6 +2412,8 @@ static bool PivotLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         if (CopyCount(st) != S->copies) return Refuse(C, "line %s%s%d: the copies don't match the loaded map", LINE_AT(S->file, S->line));
         if (st->kind == ST_FOG_BANK)
             return Refuse(C, "line %s%s%d: a fogbank takes no pivot or movable (it moves with its group)", LINE_AT(S->file, S->line));
+        if (st->kind == ST_PROBE)
+            return Refuse(C, "line %s%s%d: a probe takes no pivot or movable (it moves with its group)", LINE_AT(S->file, S->line));
         if (st->kind == ST_LIGHT)
             return Refuse(C, "line %s%s%d: a light turns with its group: it takes no pivot or movable", LINE_AT(S->file, S->line));
         Rewrite *w = &C->rw;
@@ -3284,7 +3296,7 @@ static bool GroupSelection(const MS_ObjRef *sel, int selCount, StmtSel **out, in
         *turnedBoxes += (sel[i].kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[sel[i].index] >= 0) ||
                         (sel[i].kind == MS_OBJ_BARRIER && scene->barriers[sel[i].index].turned) ||
                         (sel[i].kind == MS_OBJ_SHAPE && scene->shapes[sel[i].index].turned) ||
-                        sel[i].kind == MS_OBJ_FOG_BANK;     // (its patches: half a turn is not the same bank)
+                        sel[i].kind == MS_OBJ_FOG_BANK || sel[i].kind == MS_OBJ_PROBE;     // (half a turn is not the same patches, nor the same eye)
         *models += sel[i].kind == MS_OBJ_MODEL;
         *lights += sel[i].kind == MS_OBJ_LIGHT;
         StmtSel *S = NULL;
@@ -3939,45 +3951,53 @@ static bool BarrierAdd(Ctx *C, Patch *P)
     return BlockLineAdd(C, P, text, id, "# barriers", "barriers", what);
 }
 
-// --- fogbank-add, fogbank-set (EDIT_FOG_BANK_ADD, EDIT_FOG_BANK_SET; docs/fog-banks.md) ------------
+// --- fogbank-add, fogbank-set, probe-add, probe-set (EDIT_FOG_BANK_*, EDIT_PROBE_*; docs/fog-banks.md,
+// docs/reflection-probes.md) ---
 
 // A new `id N fogbank x y z sx sy sz <keys>` line (BlockLineAdd). The keys are the parser's to check: the
 // edited text is loaded before it counts
 static bool FogBankAdd(Ctx *C, Patch *P)
 {
     const EditOp *op = C->op;
+    bool probe = op->kind == EDIT_PROBE_ADD;
     char v[6][NUMBER_MAX];
     for (int i = 0; i < 6; i++) {
         double x = i < 3 ? op->pos[i] : op->size[i - 3];
-        if (!isfinite(x) || fabs(x) > 1e6) return Refuse(C, "fogbank place or size out of range");
+        if (!isfinite(x) || fabs(x) > 1e6) return Refuse(C, probe ? "probe place or size out of range" : "fogbank place or size out of range");
         FormatNum(x, 4, v[i], sizeof(v[i]));
     }
     int id = C->nextId++;
     StrBuf b = { 0 };
-    SbFmt(&b, "id %d fogbank %s %s %s %s %s %s %s", id, v[0], v[1], v[2], v[3], v[4], v[5], op->matKeys ? op->matKeys : "");
+    bool keys = op->matKeys && op->matKeys[0];
+    SbFmt(&b, "id %d %s %s %s %s %s %s %s%s%s", id, probe ? "probe" : "fogbank", v[0], v[1], v[2], v[3], v[4], v[5], keys ? " " : "", keys ? op->matKeys : "");
     char what[6 * NUMBER_MAX + 32];
-    snprintf(what, sizeof(what), "a fog bank %s %s %s, %s x %s x %s m", v[0], v[1], v[2], v[3], v[4], v[5]);
-    bool ok = !b.oom ? BlockLineAdd(C, P, b.s, id, "# fog banks", "fog banks", what) : Refuse(C, "out of memory");
+    snprintf(what, sizeof(what), "%s %s %s %s, %s x %s x %s m", probe ? "a probe" : "a fog bank", v[0], v[1], v[2], v[3], v[4], v[5]);
+    bool ok = !b.oom ? BlockLineAdd(C, P, b.s, id, probe ? "# reflection probes" : "# fog banks", probe ? "reflection probes" : "fog banks", what) : Refuse(C, "out of memory");
     free(b.s);
     return ok;
 }
 
-// The selected fogbank lines' own keys (not their variants'): each key of op->matKeys replaces the line's,
+// The selected fogbank or probe lines' own keys (not their variants'): each key of op->matKeys replaces the line's,
 // or is written after its last key; "-key" removes it
 static bool FogBankSet(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
 {
     const EditOp *op = C->op;
     Stmt ks = { .text = op->matKeys ? op->matKeys : "", .len = op->matKeys ? (int)strlen(op->matKeys) : 0 };
-    bool ok = false;
+    bool ok = false, probe = op->kind == EDIT_PROBE_SET;
+    const char *name = probe ? "probe" : "fogbank";
     int changed = 0;
-    if (!Tokenize(&ks) || ks.n == 0) { Refuse(C, "fogbank-set needs keys: density 0.12 soft 0.6 (\"-key\" removes one)"); goto done; }
+    if (!Tokenize(&ks) || ks.n == 0) {
+        Refuse(C, probe ? "probe-set needs keys: eye 0 1.7 0 fade 1 (\"-key\" removes one)"
+                        : "fogbank-set needs keys: density 0.12 soft 0.6 (\"-key\" removes one)");
+        goto done;
+    }
     for (int a = 0; a < ks.n; a += 1 + VarKeyValues(&ks, a, ks.n))
         for (int b = a + 1 + VarKeyValues(&ks, a, ks.n); b < ks.n; b += 1 + VarKeyValues(&ks, b, ks.n)) {
             // ("soft 0.1 -soft": which one counts?)
             int ma = ks.text[ks.tok[a].s] == '-', mb = ks.text[ks.tok[b].s] == '-';
             int la = ks.tok[a].e - ks.tok[a].s - ma, lb = ks.tok[b].e - ks.tok[b].s - mb;
             if (la != lb || memcmp(ks.text + ks.tok[a].s + ma, ks.text + ks.tok[b].s + mb, (size_t)la) != 0) continue;
-            Refuse(C, "fogbank-set: %.*s given twice", la, ks.text + ks.tok[a].s + ma);
+            Refuse(C, "%s-set: %.*s given twice", name, la, ks.text + ks.tok[a].s + ma);
             goto done;
         }
     for (int k = 0; k < ssCount; k++) {
@@ -3987,7 +4007,7 @@ static bool FogBankSet(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         const LineSpan *ls = &F->lines[S->line - 1];
         const char *bad;
         if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) { Refuse(C, "line %s%s%d: %s", LINE_AT(S->file, S->line), bad); goto done; }
-        if (st->kind != ST_FOG_BANK) { Refuse(C, "line %s%s%d is no fogbank line", LINE_AT(S->file, S->line)); goto done; }
+        if (st->kind != (probe ? ST_PROBE : ST_FOG_BANK)) { Refuse(C, "line %s%s%d is no %s line", LINE_AT(S->file, S->line), name); goto done; }
         Rewrite *w = &C->rw;
         RwReset(w);
         for (int kk = 0; kk < ks.n; kk += 1 + VarKeyValues(&ks, kk, ks.n)) {
@@ -4018,8 +4038,8 @@ static bool FogBankSet(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         if (!o || w->oom || o->text.oom) { Refuse(C, "out of memory"); goto done; }
         changed++;
     }
-    if (changed == 0) { Refuse(C, "fogbank-set: no selected line has such a key"); goto done; }
-    PatchWhat(P, "%d fogbank line%s: %.150s", changed, changed == 1 ? "" : "s", ks.text);
+    if (changed == 0) { Refuse(C, "%s-set: no selected line has such a key", name); goto done; }
+    PatchWhat(P, "%d %s line%s: %.150s", changed, name, changed == 1 ? "" : "s", ks.text);
     ok = true;
 done:
     StmtFree(&ks);
@@ -5871,7 +5891,7 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         ok = BarrierAdd(C, P);
         goto done;
     }
-    if (op->kind == EDIT_FOG_BANK_ADD) {
+    if (op->kind == EDIT_FOG_BANK_ADD || op->kind == EDIT_PROBE_ADD) {
         ok = FogBankAdd(C, P);
         goto done;
     }
@@ -5989,7 +6009,7 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         ok = PivotLines(C, P, ss, ssCount, &st);
         goto doneSel;
     }
-    if (op->kind == EDIT_FOG_BANK_SET) {
+    if (op->kind == EDIT_FOG_BANK_SET || op->kind == EDIT_PROBE_SET) {
         ok = FogBankSet(C, P, ss, ssCount, &st);
         goto doneSel;
     }
@@ -6564,6 +6584,7 @@ static bool TakeSnapshot(Snapshot *S, const char *dropGroup)
             g = HashBytes(g, &sh->turned, sizeof(sh->turned));
             g = HashBytes(g, &sh->shape, sizeof(MS_TurnedBox));
         } else if (o.kind == MS_OBJ_FOG_BANK) g = HashBytes(g, &scene->fogBanks[o.index], offsetof(MS_FogBank, ref));
+        else if (o.kind == MS_OBJ_PROBE) g = HashBytes(g, &scene->probes[o.index], offsetof(MS_Probe, ref));
         l = HashName(l, r ? MaterialName(r->material) : NULL);
         const char *group = r && r->group >= 0 && r->group < scene->groupCount ? scene->groups[r->group] : NULL;
         // (the pivot field by field: the struct's padding is not compared)
@@ -6626,7 +6647,7 @@ static const char *IdText(MS_EntityId id)
 // TextFormat string)
 static const char *SnapshotDiff(const Snapshot *a, const Snapshot *b)
 {
-    static const char *const KIND[] = { "object", "box", "model", "light", "barrier", "shape", "fogbank" };
+    static const char *const KIND[] = { "object", "box", "model", "light", "barrier", "shape", "fogbank", "probe" };
     for (int i = 0, j = 0; i < a->n || j < b->n; ) {
         if (i < a->n && a->v[i].dropped) {
             // (expected gone: an entity of the same id after it is no match)
@@ -7035,11 +7056,11 @@ static bool KeepOp(EditStep *step, const EditOp *op)
         int e = MS_ObjectEntity(scene, op->anchor);
         if (e >= 0) step->anchorId = scene->entityIds[e];
     }
-    if (op->kind == EDIT_FOG_BANK_ADD || op->kind == EDIT_FOG_BANK_SET) {
+    if (op->kind == EDIT_FOG_BANK_ADD || op->kind == EDIT_FOG_BANK_SET || op->kind == EDIT_PROBE_ADD || op->kind == EDIT_PROBE_SET) {
         if (!(step->matKeys = MS_StrDup(op->matKeys ? op->matKeys : ""))) return false;
         step->op.matKeys = step->matKeys;
     }
-    if (op->kind == EDIT_BARRIER_ADD || op->kind == EDIT_SHAPE_ADD || op->kind == EDIT_FOG_BANK_ADD) {
+    if (op->kind == EDIT_BARRIER_ADD || op->kind == EDIT_SHAPE_ADD || op->kind == EDIT_FOG_BANK_ADD || op->kind == EDIT_PROBE_ADD) {
         int e = op->anchor.kind != MS_OBJ_NONE ? MS_ObjectEntity(scene, op->anchor) : -1;
         if (e >= 0) step->anchorId = scene->entityIds[e];
         else step->op.anchor = (MS_ObjRef){ MS_OBJ_NONE, -1 };
@@ -7743,8 +7764,8 @@ unsigned char MapEditRebase(MapEditor *E, MS_EntityId **outSel, int *outSelCount
                 why = MonoStrf("what it stood on (entity %08x:%d) is gone", st->anchorId.stmt, st->anchorId.index);
             } else op.anchor = scene->entityObjects[e];
         }
-        if (!bad && (op.kind == EDIT_BARRIER_ADD || op.kind == EDIT_SHAPE_ADD || op.kind == EDIT_FOG_BANK_ADD || op.kind == EDIT_NOTE_ADD) && st->anchorId.stmt) {
-            // (after the object it was put after; without one: the main file's `# barriers` / `# fog banks` block, or
+        if (!bad && (op.kind == EDIT_BARRIER_ADD || op.kind == EDIT_SHAPE_ADD || op.kind == EDIT_FOG_BANK_ADD || op.kind == EDIT_PROBE_ADD || op.kind == EDIT_NOTE_ADD) && st->anchorId.stmt) {
+            // (after the object it was put after; without one: the main file's `# barriers` / `# fog banks` / `# reflection probes` block, or
             // for a shape the main file's end)
             MS_EntityId id = MapId(map, mapCount, st->anchorId);
             int e = id.stmt ? MS_FindEntity(scene, id) : -1;
@@ -7861,6 +7882,7 @@ void MapEditAnchor(MS_ObjRef o, double out[3])
     else if (o.kind == MS_OBJ_BARRIER && o.index >= 0 && o.index < scene->barrierCount) p = scene->barriers[o.index].box.min;
     else if (o.kind == MS_OBJ_SHAPE && o.index >= 0 && o.index < scene->shapeCount) p = scene->shapes[o.index].box.min;
     else if (o.kind == MS_OBJ_FOG_BANK && o.index >= 0 && o.index < scene->fogBankCount) p = scene->fogBanks[o.index].position;
+    else if (o.kind == MS_OBJ_PROBE && o.index >= 0 && o.index < scene->probeCount) p = scene->probes[o.index].position;
     out[0] = Round4(p.x);
     out[1] = Round4(p.y);
     out[2] = Round4(p.z);
@@ -7919,7 +7941,7 @@ void MapEditClassify(const MS_ObjRef *objs, int count, unsigned char *classes)
         int e = MS_ObjectEntity(scene, objs[i]);
         unsigned char c = EDIT_CLASS_NONE;
         if (objs[i].kind == MS_OBJ_MODEL) c = EDIT_CLASS_MODEL;
-        else if (objs[i].kind == MS_OBJ_FOG_BANK) c = EDIT_CLASS_FOG_BANK;
+        else if (objs[i].kind == MS_OBJ_FOG_BANK || objs[i].kind == MS_OBJ_PROBE) c = EDIT_CLASS_FOG_BANK;
         else if (objs[i].kind == MS_OBJ_LIGHT)
             c = scene->lights[objs[i].index].light.type == R3D_LIGHT_DIR ? EDIT_CLASS_DIR_LIGHT : EDIT_CLASS_LIGHT;
         else if (e >= 0 && scene->entitySources[e].prim == lastPrim) c = lastClass;
@@ -7972,12 +7994,12 @@ static void SelectIds(ObjList *l, const MS_EntityId *ids, int n)
 }
 
 // One name per MS_ObjKind, in enum order; a kind outside the enum is a bug: the assert, NULL under NDEBUG
-static const char *const OBJ_KIND_NAMES[] = { "none", "box", "model", "light", "barrier", "shape", "fogbank" };
-_Static_assert(sizeof(OBJ_KIND_NAMES) / sizeof(OBJ_KIND_NAMES[0]) == MS_OBJ_FOG_BANK + 1, "every MS_ObjKind needs its name");
+static const char *const OBJ_KIND_NAMES[] = { "none", "box", "model", "light", "barrier", "shape", "fogbank", "probe" };
+_Static_assert(sizeof(OBJ_KIND_NAMES) / sizeof(OBJ_KIND_NAMES[0]) == MS_OBJ_PROBE + 1, "every MS_ObjKind needs its name");
 static const char *KindName(MS_ObjKind k)
 {
-    assert((int)k >= 0 && k <= MS_OBJ_FOG_BANK);
-    return (int)k >= 0 && k <= MS_OBJ_FOG_BANK ? OBJ_KIND_NAMES[k] : NULL;
+    assert((int)k >= 0 && k <= MS_OBJ_PROBE);
+    return (int)k >= 0 && k <= MS_OBJ_PROBE ? OBJ_KIND_NAMES[k] : NULL;
 }
 
 // Script words: whitespace-separated, "..." one word, '#' ends the line (in place)
@@ -8344,6 +8366,19 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             op.matKeys = RawRest(raw, 1);
             isEdit = n >= 2;
             if (!isEdit) MsgSetStatic(&msg, "fogbank-set <keys...> (on the selected fogbank lines; \"-key\" removes one)");
+        } else if (strcmp(w[0], "probe-add") == 0) {
+            // probe-add <x> <y> <z> <sx> <sy> <sz> [<keys...>]: placed as fogbank-add, the block `# reflection probes`
+            op.kind = EDIT_PROBE_ADD;
+            isEdit = n >= 7;
+            for (int i = 0; isEdit && i < 3; i++) isEdit = ScriptNum(w[1 + i], &op.pos[i]) && ScriptNum(w[4 + i], &op.size[i]);
+            op.anchor = sel.n > 0 ? sel.v[0] : (MS_ObjRef){ MS_OBJ_NONE, -1 };
+            if (isEdit) op.matKeys = n > 7 ? RawRest(raw, 7) : "";
+            else MsgSetStatic(&msg, "probe-add <x> <y> <z> <sx> <sy> <sz> [eye <dx> <dy> <dz>] [rot ..] [fade <m>]");
+        } else if (strcmp(w[0], "probe-set") == 0) {
+            op.kind = EDIT_PROBE_SET;
+            op.matKeys = RawRest(raw, 1);
+            isEdit = n >= 2;
+            if (!isEdit) MsgSetStatic(&msg, "probe-set <keys...> (on the selected probe lines; \"-key\" removes one)");
         } else if (strcmp(w[0], "material-set") == 0) {
             // material-set "<name>" <keys...> (docs/painting.md 10.3)
             op.kind = EDIT_MATERIAL_SET;
@@ -8631,7 +8666,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                  ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom);
             MsgSetf(&msg, ok ? "preview: %d object%s shifted" : "preview move <dx> <dy> <dz> (needs a selection; refused?)",
                     sel.n, sel.n == 1 ? "" : "s");
-        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add fogbank-add fogbank-set note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id variation variant presence variation-add variation-rename variation-remove in-env in-swap in-material undo redo print%s)", w[0],
+        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add fogbank-add fogbank-set probe-add probe-set note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id variation variant presence variation-add variation-rename variation-remove in-env in-swap in-material undo redo print%s)", w[0],
                        live ? " save disk preview" : "");
 
         if (isEdit && previewOp) {

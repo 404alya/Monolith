@@ -9371,3 +9371,1402 @@ index 66db32e..212c08c 100644
  
  // ========================================
 ```
+
+## Patch 64: reflection probes with a box (2026-12-27)
+
+**Symptom.** Reflections went when the camera looked down: SSR shows only what is on the screen, and R3D's own probes draw the scene with its forward shader (16 lights a mesh, the camera's shadow maps and mesh levels, no fog), have a round reach and no parallax correction.
+
+**Fix** (design: `docs/reflection-probes.md`). A second kind of probe beside R3D's own, which stay as they are:
+- `R3D_LoadProbeBoxes` / `R3D_UnloadProbeBoxes` reserve pictures. They are layers of the ambient maps' prefilter array, so no program needs another sampler: while any are loaded the array's faces grow to their size (256 px), and an ambient map is the same chain of levels as before, from level `uPrefilterBase` on.
+- `R3D_GetProbeFaceCamera` and `R3D_BeginProbeFace` … `R3D_End` take one face with an ordinary deferred frame. `R3D_End` stops after the forward pass and averages the scene into the face (`prepare/probe_face.frag`); after the sixth it filters the picture for each roughness. `r3d_pass_prepare_prefilter` takes the target's size for that.
+- `R3D_PushProbeBoxes` says which count in a frame (at most `R3D_SHADER_PROBE_REFLECTION_UBO_CAP`, 16). `E_SampleProbeBox` (`wrap/env.glsl`) weighs them (1 inside the box, down to 0 over `fade` outside it), reads each in the direction corrected for its walls, and leaves the rest to the ambient map. They count in the order pushed: each covers those after it, and the loop ends at a covered pixel. Box probes get the specular occlusion without the sky's visibility: they know what hides the sky.
+- `ssr.frag` has two programs too: `prepare.ssr[1]` (`PROBE_BOXES`) while box probes count. It fades a hit out by its distance from the reflecting point (0.5 to 2 m, `PROBE_SSR_FULL` / `PROBE_SSR_NONE`) times the cover of the boxes there (`lib/probe_box.glsl`, shared with `env.glsl`): farther things come from the probe at every angle, or their reflection would change as they leave the screen.
+- `compose.frag` weighs SSR with the BRDF table when box probes count, as the probes are, or a reflection would change its brightness where SSR hands over to them. Without any it is as before.
+- The ambient pass has two programs: `deferred.ambient[1]` while pictures are loaded, `[0]` (`NO_PROBE_BOXES`) otherwise. One program for both cost maps without probes 0.02 ms (4 % of the pass).
+
+Without loaded probes the array, the levels read and the picture are the same as before the patch.
+
+**Verification.** `check_r3d_shaders.py`, plain and `--es`; `tests/probes`: camera from level to straight down, two runs with the same pixels; maps without probes: 0 pixels different from the build before.
+
+Files: `shaders/prepare/probe_face.frag` (new), `CMakeLists.txt`, `include/r3d/r3d_probe.h`, `shaders/deferred/ambient.frag`, `shaders/deferred/compose.frag`, `shaders/include/lib/ibl.glsl`, `shaders/include/ubo/env.glsl`, `shaders/include/wrap/env.glsl`, `shaders/prepare/ssr.frag`, `shaders/scene/forward.frag`, `src/common/r3d_pass.c`, `src/common/r3d_pass.h`, `src/modules/r3d_env.c`, `src/modules/r3d_env.h`, `src/modules/r3d_shader.c`, `src/modules/r3d_shader.h`, `src/r3d_ambient_map.c`, `src/r3d_draw.c`, `src/r3d_probe.c`.
+
+```diff
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 62a3aaa..ab26f4b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -345,6 +345,7 @@ embed_shaders(${PROJECT_NAME}
+     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_from_equirectangular.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_irradiance.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_prefilter.frag"
++    "${R3D_ROOT_PATH}/shaders/prepare/probe_face.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_procedural_sky.frag"
+     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_custom_sky.frag"
+     # Scene
+diff --git a/include/r3d/r3d_probe.h b/include/r3d/r3d_probe.h
+index 7b2d395..2917f2f 100644
+--- a/include/r3d/r3d_probe.h
++++ b/include/r3d/r3d_probe.h
+@@ -10,6 +10,7 @@
+ #define R3D_PROBE_H
+ 
+ #include "./r3d_platform.h"
++#include "./r3d_camera.h"
+ #include <raylib.h>
+ #include <stdint.h>
+ 
+@@ -47,6 +48,23 @@ typedef struct R3D_Probe {
+     bool shadows;           ///< Whether shadows are included in the capture
+ } R3D_Probe;
+ 
++/**
++ * @brief A reflection probe with a box (local patch 64).
++ *
++ * Surfaces inside the box take their reflections from its picture, corrected as if everything the picture
++ * shows were on its walls: the box's own sides, or farther out where a side is open. Where boxes overlap they mix; where none reaches, the ambient map counts.
++ */
++typedef struct R3D_ProbeBox {
++    uint32_t handle;        ///< From R3D_LoadProbeBoxes()
++    Vector3 eye;            ///< Where the picture was taken
++    Vector3 center;         ///< Middle of the box
++    Vector3 size;           ///< Full size along its own axes
++    Quaternion rotation;    ///< Turn of the box about its middle
++    BoundingBox walls;      ///< Where the walls are, from `center` along the box's own axes; holds the box
++    float fade;             ///< How far outside the box it fades out
++    float strength;         ///< 0 to 1, times its weight
++} R3D_ProbeBox;
++
+ // ========================================
+ // PUBLIC API
+ // ========================================
+@@ -74,6 +92,38 @@ R3DAPI void R3D_UnloadProbe(R3D_Probe probe);
+  */
+ R3DAPI bool R3D_IsProbeValid(R3D_Probe probe);
+ 
++/**
++ * @brief Reserves pictures for `count` box probes (local patch 64).
++ *
++ * `faceSize` is a power of two, at least the ambient maps' (R3D_HINT_IBL_PREFILTER_SIZE); while any are loaded
++ * the first call's counts. Load all of a scene in one call: each call may move every picture there is.
++ */
++R3DAPI bool R3D_LoadProbeBoxes(uint32_t* handles, int count, int faceSize);
++
++/** @brief Releases them. With the last one the memory for the larger faces goes too. */
++R3DAPI void R3D_UnloadProbeBoxes(const uint32_t* handles, int count);
++
++/** @brief The camera (90 degrees) that sees face 0 to 5 of a probe's picture. */
++R3DAPI Camera3D R3D_GetProbeFaceCamera(Vector3 eye, int face);
++
++/**
++ * @brief Begins a frame that becomes one face of a box probe's picture, instead of R3D_Begin().
++ *
++ * Push and draw the scene as for any frame, then R3D_End(): it stops before the effects of the picture as a
++ * whole (screen shaders, depth of field, bloom, exposure, tonemapping, anti-aliasing) and draws nothing on the
++ * screen. After face 5 the picture is filtered and replaces the probe's last one. Take the six faces of one
++ * probe in order; other frames may come between them.
++ */
++R3DAPI void R3D_BeginProbeFace(uint32_t handle, int face, R3D_Camera camera);
++
++/**
++ * @brief The box probes of this frame, between R3D_Begin() and R3D_End(). `probes` is copied.
++ *
++ * At most 16 count (the last call's first 16). Where boxes overlap the earlier one covers the later: push small
++ * boxes before the large ones around them.
++ */
++R3DAPI void R3D_PushProbeBoxes(const R3D_ProbeBox* probes, int count);
++
+ #ifdef __cplusplus
+ } // extern "C"
+ #endif
+diff --git a/shaders/deferred/ambient.frag b/shaders/deferred/ambient.frag
+index cb1524f..6fb0470 100644
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -337,14 +337,15 @@ void main()
+         orm.x *= WorldOcclusion(P, N);
+     }
+ 
++    float sky = 1.0;    // (apart from the rest: local patch 64)
+     if (uSkyVisEnabled)
+     {
+-        orm.x *= SkyVisibility(P, N);
++        sky = SkyVisibility(P, N);
+     }
+ 
+     vec3 diff = vec3(0.0);
+     vec3 spec = vec3(0.0);
+-    E_ComputeAmbientAndProbes(diff, spec, kD, orm.rgb, F0, P, N, V, NoV);
++    E_ComputeAmbientAndProbes(diff, spec, kD, orm.rgb, sky, F0, P, N, V, NoV);
+ 
+     vec3 outDiff = diff + io.rgb + sunDiff;
+     vec3 outSpec = spec + sunSpec;
+diff --git a/shaders/deferred/compose.frag b/shaders/deferred/compose.frag
+index f4117d7..252c320 100644
+--- a/shaders/deferred/compose.frag
++++ b/shaders/deferred/compose.frag
+@@ -15,6 +15,7 @@
+ // Includes
+ // ================================
+ 
++#include <wrap/view.glsl>
+ #include <lib/color.glsl>
+ #include <lib/pbr.glsl>
+ 
+@@ -42,6 +43,13 @@ uniform sampler2D uSsrTex;
+ 
+ uniform float uSsrNumLevels;
+ 
++// Local patch 64: with box probes the reflection found on the screen weighs what the probe's does, or it would
++// change its brightness where one takes over from the other
++uniform sampler2D uNormalTex;
++uniform sampler2D uDepthTex;
++uniform sampler2D uBrdfLutTex;
++uniform bool uProbeBoxes;
++
+ // ================================
+ // Main Function
+ // ================================
+@@ -58,6 +66,14 @@ void main()
+     vec3 F0 = PBR_F0(orm.z, orm.w, albedo);
+     vec3 kS_approx = F0 * (1.0 - orm.y * 0.5);
+ 
++    if (uProbeBoxes)
++    {
++        vec3 N = V_GetViewNormal(uNormalTex, ivec2(gl_FragCoord.xy));
++        vec3 V = -normalize(V_GetViewPosition(vTexCoord, texelFetch(uDepthTex, ivec2(gl_FragCoord.xy), 0).r));
++        vec2 brdf = texture(uBrdfLutTex, vec2(max(dot(N, V), 1e-4), orm.y)).xy;
++        kS_approx = F0 * brdf.x + brdf.y;
++    }
++
+     specular = mix(specular, kS_approx * ssr.rgb, ssr.a);
+ 
+     FragColor = vec4(radiance + specular, 1.0);
+diff --git a/shaders/include/lib/ibl.glsl b/shaders/include/lib/ibl.glsl
+index b2050ed..1d9cf49 100644
+--- a/shaders/include/lib/ibl.glsl
++++ b/shaders/include/lib/ibl.glsl
+@@ -24,15 +24,16 @@ vec3 IBL_SampleIrradiance(CubeArray irradiance, int index, vec3 N, vec4 rotation
+     return CubeArrayTexture(irradiance, vec4(M_Rotate3D(N, rotation), float(index))).rgb;
+ }
+ 
+-vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, float roughness, int numLevels)
++vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, float roughness, int numLevels, int base)
+ {
+-    float mipLevel = roughness * float(numLevels - 1);
++    float mipLevel = float(base) + roughness * float(numLevels - 1);
+     return CubeArrayTextureLod(prefilter, vec4(reflect(-V, N), float(index)), mipLevel).rgb;
+ }
+ 
+-vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, vec4 rotation, float roughness, int numLevels)
++// base: the level its chain starts at (local patch 64)
++vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, vec4 rotation, float roughness, int numLevels, int base)
+ {
+-    float mipLevel = roughness * float(numLevels - 1);
++    float mipLevel = float(base) + roughness * float(numLevels - 1);
+     return CubeArrayTextureLod(prefilter, vec4(M_Rotate3D(reflect(-V, N), rotation), float(index)), mipLevel).rgb;
+ }
+ 
+diff --git a/shaders/include/ubo/env.glsl b/shaders/include/ubo/env.glsl
+index 4fc2027..7ee75cb 100644
+--- a/shaders/include/ubo/env.glsl
++++ b/shaders/include/ubo/env.glsl
+@@ -13,6 +13,17 @@ struct E_Probe {
+     int   layer;
+ };
+ 
++// Local patch 64: a reflection probe with a box
++struct E_ProbeBox {
++    vec4 eye;       //< where its picture was taken; w: layer
++    vec4 center;    //< middle of the box; w: 1 / fade
++    vec4 halfSize;  //< w: strength, 0 to 1
++    vec4 axisX;     //< the box's own axes in the world (z = x cross y)
++    vec4 axisY;
++    vec4 wallMin;   //< where the walls are, from the center along those axes
++    vec4 wallMax;
++};
++
+ struct E_Ambient {
+     vec4  rotation;
+     vec4  color;
+@@ -29,4 +40,10 @@ layout(std140) uniform EnvBlock {
+     int uNumIlluminationProbes;
+     int uNumReflectionProbes;
+     int uNumPrefilterLevels;
++
++    // Local patch 64
++    int uPrefilterBase;     //< level of the prefilter array the ambient map's chain starts at
++    E_ProbeBox uProbeBoxes[MAX_REFLECTION_PROBES];
++    int uNumProbeBoxes;
++    int uNumProbeBoxLevels;
+ };
+diff --git a/shaders/include/wrap/env.glsl b/shaders/include/wrap/env.glsl
+index b117479..baf623b 100644
+--- a/shaders/include/wrap/env.glsl
++++ b/shaders/include/wrap/env.glsl
+@@ -8,6 +8,7 @@
+ 
+ #include "../ubo/env.glsl"
+ #include "../lib/ibl.glsl"
++#include "../lib/probe_box.glsl"
+ 
+ // The split-sum BRDF table. Local patch 38: a WebGL variant without a texture unit left for it
+ // (forward_brdf_define in r3d_shader.c) uses Karis' fit of the same function ("Physically Based
+@@ -42,14 +43,43 @@ vec4 E_SampleReflectionProbe(E_Probe probe, float roughness, vec3 P, vec3 N, vec
+ 
+     if (weight < 1e-4) return vec4(0.0);
+ 
+-    vec3 prefilter = IBL_SamplePrefilter(uPrefilterTex, probe.layer, V, N, roughness, uNumPrefilterLevels);
++    vec3 prefilter = IBL_SamplePrefilter(uPrefilterTex, probe.layer, V, N, roughness, uNumPrefilterLevels, uPrefilterBase);
+ 
+     return vec4(prefilter * weight, weight);
+ }
+ 
+-void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3 orm, vec3 F0, vec3 P, vec3 N, vec3 V, float NoV)
++// Local patch 64: a reflection probe with a box. Its weight is 1 inside the box and falls to 0 over `fade`
++// outside it. The reflected ray is followed to the probe's walls and the picture is read toward that point,
++// so what is on the walls shows where it is
++vec4 E_SampleProbeBox(E_ProbeBox probe, float roughness, vec3 P, vec3 R)
+ {
+-    float occlusion = orm.x;
++    vec3 axisZ = cross(probe.axisX.xyz, probe.axisY.xyz);
++    vec3 p = E_ProbeBoxLocal(probe, P);
++    float weight = E_ProbeBoxWeight(probe, p);
++    if (weight < 1e-4) return vec4(0.0);
++
++    vec3 r = vec3(dot(R, probe.axisX.xyz), dot(R, probe.axisY.xyz), dot(R, axisZ));
++    r = mix(r, vec3(1e-6), vec3(lessThan(abs(r), vec3(1e-6))));
++    p = clamp(p, probe.wallMin.xyz, probe.wallMax.xyz);
++    vec3 toWall = (mix(probe.wallMin.xyz, probe.wallMax.xyz, vec3(greaterThan(r, vec3(0.0)))) - p) / r;
++    float t = min(toWall.x, min(toWall.y, toWall.z));
++    vec3 dir = probe.center.xyz + probe.axisX.xyz * p.x + probe.axisY.xyz * p.y + axisZ * p.z + R * t - probe.eye.xyz;
++
++    float level = roughness * float(uNumProbeBoxLevels - 1);
++    return vec4(CubeArrayTextureLod(uPrefilterTex, vec4(dir, probe.eye.w), level).rgb * weight, weight);
++}
++
++// Local patch 64: NO_PROBE_BOXES is the program for scenes without box probes, which cost it nothing
++#ifdef NO_PROBE_BOXES
++#define E_PREFILTER_BASE 0
++#else
++#define E_PREFILTER_BASE uPrefilterBase
++#endif
++
++// skyOcclusion: how much of the sky reaches the surface; it dims the ambient map, not what a box probe saw
++void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3 orm, float skyOcclusion, vec3 F0, vec3 P, vec3 N, vec3 V, float NoV)
++{
++    float occlusion = orm.x * skyOcclusion;
+     float roughness = orm.y;
+     float metalness = orm.z;
+ 
+@@ -88,7 +118,7 @@ void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD,
+     {
+         if (uAmbient.irradiance >= 0)
+         {
+-            spec.rgb += (1.0 - spec.w) * IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels);
++            spec.rgb += (1.0 - spec.w) * IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels, E_PREFILTER_BASE);
+         }
+     }
+     else
+@@ -99,6 +129,21 @@ void E_ComputeAmbientAndProbes(inout vec3 outDiff, inout vec3 outSpec, vec3 kD,
+     diff.rgb *= occlusion * uAmbient.energy;
+     spec.rgb *= IBL_GetSpecularOcclusion(NoV, occlusion, roughness);
+ 
++#ifndef NO_PROBE_BOXES
++    // Local patch 64: box probes in front of all of it
++    if (uNumProbeBoxes > 0)
++    {
++        vec4 box = vec4(0.0);
++        vec3 R = reflect(-V, N);
++        // (in their order: each covers those after it)
++        for (int i = 0; i < uNumProbeBoxes && box.w < 0.999; ++i)
++        {
++            box += E_SampleProbeBox(uProbeBoxes[i], roughness, P, R) * (1.0 - box.w);
++        }
++        spec.rgb = spec.rgb * (1.0 - box.w) + box.rgb * IBL_GetSpecularOcclusion(NoV, orm.x, roughness);
++    }
++#endif
++
+     vec2 brdf = E_BRDF(NoV, roughness);
+     IBL_MultiScattering(diff.rgb, spec.rgb, kD, F0, brdf, NoV);
+ 
+@@ -127,7 +172,7 @@ void E_ComputeAmbientOnly(inout vec3 outDiff, inout vec3 outSpec, vec3 kD, vec3
+ 
+     if (uAmbient.prefilter >= 0)
+     {
+-        spec  = IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels).rgb;
++        spec  = IBL_SamplePrefilter(uPrefilterTex, uAmbient.prefilter, V, N, uAmbient.rotation, roughness, uNumPrefilterLevels, uPrefilterBase).rgb;
+         spec *= IBL_GetSpecularOcclusion(NoV, occlusion, roughness);
+     }
+ 
+diff --git a/shaders/prepare/ssr.frag b/shaders/prepare/ssr.frag
+index 5ffe5ef..c53b8ab 100644
+--- a/shaders/prepare/ssr.frag
++++ b/shaders/prepare/ssr.frag
+@@ -17,6 +17,15 @@
+ #include <lib/math.glsl>
+ #include <ubo/fx.glsl>
+ 
++// Local patch 64: where a box probe gives the reflection, only what stands right at the surface comes from the
++// screen (a tyre on wet asphalt). The rest would change its look when it leaves the screen, as the camera turns
++#ifdef PROBE_BOXES
++#include <ubo/env.glsl>
++#include <lib/probe_box.glsl>
++#define PROBE_SSR_FULL 0.5      //< m from the surface to what it reflects: up to here all from the screen
++#define PROBE_SSR_NONE 2.0      //< m: from here on all from the probe
++#endif
++
+ // ================================
+ // In - Varyings
+ // ================================
+@@ -208,5 +217,10 @@ void main()
+     vec2 distToBorder = min(result.uv, 1.0 - result.uv);
+     float edgeFade = smoothstep(0.0, uSsr.edgeFade, min(distToBorder.x, distToBorder.y));
+ 
++#ifdef PROBE_BOXES
++    float cover = E_ProbeBoxCover(V_GetWorldPosition(viewPos));
++    validity *= 1.0 - cover * smoothstep(PROBE_SSR_FULL, PROBE_SSR_NONE, distance(viewPos, hitPos));
++#endif
++
+     FragColor = vec4(C_Tonemap(hitDiff + hitSpec), validity * edgeFade);
+ }
+diff --git a/shaders/scene/forward.frag b/shaders/scene/forward.frag
+index 049fd5c..f1998ce 100644
+--- a/shaders/scene/forward.frag
++++ b/shaders/scene/forward.frag
+@@ -228,7 +228,7 @@ void main()
+     if (uProbeInterior) E_ComputeAmbientColor(diff, kD, OCCLUSION);
+     else E_ComputeAmbientOnly(diff, spec, kD, ORM.rgb, F0, vPosition, N, V, NoV);
+ #else
+-    E_ComputeAmbientAndProbes(diff, spec, kD, ORM.rgb, F0, vPosition, N, V, NoV);
++    E_ComputeAmbientAndProbes(diff, spec, kD, ORM.rgb, 1.0, F0, vPosition, N, V, NoV);
+ #endif
+ 
+     /* Compute the final fragment color */
+diff --git a/src/common/r3d_pass.c b/src/common/r3d_pass.c
+index 24be640..6f4c54c 100644
+--- a/src/common/r3d_pass.c
++++ b/src/common/r3d_pass.c
+@@ -47,7 +47,7 @@ void r3d_pass_prepare_irradiance(int layerMap, GLuint srcCubemap)
+     r3d_driver_enable(GL_CULL_FACE);
+ }
+ 
+-void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize)
++void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize, int dstSize)
+ {
+     Matrix matProj = MatrixPerspective(90.0 * DEG2RAD, 1.0, 0.1, 10.0);
+     int srcNumLevels = r3d_get_mip_levels_1d(srcSize);
+@@ -63,7 +63,8 @@ void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize)
+     R3D_SHADER_SET_FLOAT(prepare.cubemapPrefilter, uSourceFaceSize, (float)srcSize);
+     R3D_SHADER_SET_MAT4(prepare.cubemapPrefilter, uMatProj, matProj);
+ 
+-    int numLevels = r3d_get_mip_levels_1d(R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
++    int numLevels = r3d_get_mip_levels_1d(dstSize);
++    int base = r3d_env_prefilter_level(dstSize);
+ 
+     for (int mip = 0; mip < numLevels; mip++)
+     {
+@@ -72,7 +73,7 @@ void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize)
+ 
+         for (int i = 0; i < 6; i++)
+         {
+-            r3d_env_prefilter_bind_fbo(layerMap, i, mip);
++            r3d_env_prefilter_bind_fbo(layerMap, i, base + mip);
+             R3D_SHADER_SET_MAT4(prepare.cubemapPrefilter, uMatView, R3D.matCubeViews[i]);
+             R3D_RENDER_CUBE();
+         }
+diff --git a/src/common/r3d_pass.h b/src/common/r3d_pass.h
+index d55ede4..c006898 100644
+--- a/src/common/r3d_pass.h
++++ b/src/common/r3d_pass.h
+@@ -17,6 +17,7 @@
+ // ========================================
+ 
+ void r3d_pass_prepare_irradiance(int layerMap, GLuint srcCubemap);
+-void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize);
++// dstSize: the face size of the layer's chain (local patch 64: the array may have larger faces)
++void r3d_pass_prepare_prefilter(int layerMap, GLuint srcCubemap, int srcSize, int dstSize);
+ 
+ #endif // R3D_COMMON_PASS_H
+diff --git a/src/modules/r3d_env.c b/src/modules/r3d_env.c
+index e6a8538..b85b92b 100644
+--- a/src/modules/r3d_env.c
++++ b/src/modules/r3d_env.c
+@@ -16,6 +16,7 @@
+ 
+ #include "../common/r3d_helper.h"
+ #include "../r3d_core_state.h"
++#include "./r3d_shader.h"
+ 
+ // ========================================
+ // CONSTANTS
+@@ -135,6 +136,7 @@ static bool cubemap_array_expand(r3d_env_cubemap_array_t* arr, uint32_t growth)
+     if (arr->texture != 0)
+     {
+         glDeleteTextures(1, &arr->texture);
++        r3d_shader_forget_texture(arr->texture);    // (local patch 64)
+     }
+     arr->texture = newTexture;
+ 
+@@ -153,6 +155,44 @@ static bool cubemap_array_expand(r3d_env_cubemap_array_t* arr, uint32_t growth)
+     return true;
+ }
+ 
++// Local patch 64: other face sizes (powers of two apart), keeping every level both sizes have
++static void cubemap_array_resize(r3d_env_cubemap_array_t* arr, int size)
++{
++    if (size == arr->size) return;
++
++    int levels = r3d_get_mip_levels_1d(size);
++    GLuint texture = 0;
++    if (arr->texture != 0)
++    {
++        glGenTextures(1, &texture);
++        cubemap_array_allocate_texture(texture, size, levels, arr->layerCount);
++
++        glActiveTexture(GL_TEXTURE0);
++        glBindFramebuffer(GL_FRAMEBUFFER, arr->framebuffer);
++        glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, texture);
++        for (int level = 0; level < levels; level++)
++        {
++            int from = level + arr->mipLevels - levels;
++            if (from < 0) continue;
++            int mipSize = R3D_MAX(size >> level, 1);
++            for (int layerFace = 0; layerFace < (int)arr->layerCount * 6; layerFace++)
++            {
++                glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr->texture, from, layerFace);
++                glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, level, 0, 0, layerFace, 0, 0, mipSize, mipSize);
++            }
++        }
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, 0);
++
++        glDeleteTextures(1, &arr->texture);
++        r3d_shader_forget_texture(arr->texture);
++    }
++
++    arr->texture = texture;
++    arr->size = size;
++    arr->mipLevels = levels;
++}
++
+ static int cubemap_array_acquire_layer(r3d_env_cubemap_array_t* arr)
+ {
+     if (R3D_LIST_EMPTY(arr->freeList))
+@@ -359,6 +399,7 @@ void r3d_env_quit(void)
+ {
+     cubemap_destroy(&R3D_MOD_ENV.irradianceCapture);
+     cubemap_destroy(&R3D_MOD_ENV.prefilterCapture);
++    cubemap_destroy(&R3D_MOD_ENV.boxCapture);
+ 
+     cubemap_array_destroy(&R3D_MOD_ENV.irradiance);
+     cubemap_array_destroy(&R3D_MOD_ENV.prefilter);
+@@ -412,6 +453,7 @@ void r3d_env_probe_clear(void)
+     R3D_LIST_CLEAR(R3D_MOD_ENV.listProbeIllumination);
+     R3D_LIST_CLEAR(R3D_MOD_ENV.listProbeReflection);
+     R3D_LIST_CLEAR(R3D_MOD_ENV.listProbeJobs);
++    R3D_MOD_ENV.boxCount = 0;
+ }
+ 
+ bool r3d_env_probe_layer_is_valid(R3D_ProbeType type, int layer)
+@@ -585,6 +627,61 @@ bool r3d_env_prefilter_layer_is_valid(int layer)
+     return state->acquired;
+ }
+ 
++int r3d_env_prefilter_level(int size)
++{
++    return R3D_MOD_ENV.prefilter.mipLevels - r3d_get_mip_levels_1d(size);
++}
++
++bool r3d_env_box_load(uint32_t* handles, int count, int size)
++{
++    if (count <= 0) return true;
++
++    r3d_env_cubemap_array_t* arr = &R3D_MOD_ENV.prefilter;
++    if (R3D_MOD_ENV.boxSize == 0)
++    {
++        R3D_MOD_ENV.boxSize = size;
++        R3D_MOD_ENV.boxCapture = cubemap_create(size, true);
++        if (size > arr->size) cubemap_array_resize(arr, size);
++    }
++
++    // As many layers as are missing, not a step of the array's growth: one is megabytes
++    int free = (int)R3D_LIST_LENGTH(arr->freeList);
++    if (free < count) cubemap_array_expand(arr, (uint32_t)(count - free));
++
++    for (int i = 0; i < count; i++)
++    {
++        handles[i] = (uint32_t)(1 + cubemap_array_acquire_layer(arr));
++    }
++    R3D_MOD_ENV.boxLoaded += count;
++    return true;
++}
++
++void r3d_env_box_unload(const uint32_t* handles, int count)
++{
++    for (int i = 0; i < count; i++)
++    {
++        if (!r3d_env_prefilter_layer_is_valid((int)handles[i] - 1)) continue;
++        r3d_env_prefilter_release_layer((int)handles[i] - 1);
++        R3D_MOD_ENV.boxLoaded--;
++    }
++    if (R3D_MOD_ENV.boxLoaded == 0 && R3D_MOD_ENV.boxSize != 0)
++    {
++        cubemap_destroy(&R3D_MOD_ENV.boxCapture);
++        R3D_MOD_ENV.boxSize = 0;
++        cubemap_array_resize(&R3D_MOD_ENV.prefilter, R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
++    }
++}
++
++void r3d_env_box_bind_fbo(int face)
++{
++    cubemap_bind_fbo(&R3D_MOD_ENV.boxCapture, face);
++}
++
++void r3d_env_box_gen_mipmaps(void)
++{
++    cubemap_gen_mipmaps(&R3D_MOD_ENV.boxCapture);
++}
++
+ GLuint r3d_env_prefilter_get(void)
+ {
+     return R3D_MOD_ENV.prefilter.texture;
+diff --git a/src/modules/r3d_env.h b/src/modules/r3d_env.h
+index 8fa69f2..fc4f517 100644
+--- a/src/modules/r3d_env.h
++++ b/src/modules/r3d_env.h
+@@ -11,6 +11,7 @@
+ 
+ #include <r3d/r3d_frustum.h>
+ #include <r3d/r3d_probe.h>
++#include <r3d_config.h>
+ #include <raylib.h>
+ #include <stdint.h>
+ #include <glad.h>
+@@ -82,6 +83,14 @@ extern struct r3d_env {
+     r3d_list_t* listProbeIllumination;
+     r3d_list_t* listProbeReflection;
+     r3d_list_t* listProbeJobs;
++
++    // Local patch 64: reflection probes with a box. Their pictures are layers of `prefilter`, whose faces grow
++    // to theirs while there are any (the ambient maps' chains then start at a higher level)
++    r3d_env_cubemap_t boxCapture;       // the picture being taken, boxSize a face
++    int boxSize;                        // 0: none loaded
++    int boxLoaded;                      // how many are
++    R3D_ProbeBox boxes[R3D_SHADER_PROBE_REFLECTION_UBO_CAP];    // this frame's
++    int boxCount;
+ } R3D_MOD_ENV;
+ 
+ // ========================================
+@@ -148,6 +157,17 @@ void r3d_env_prefilter_bind_fbo(int layer, int face, int mipLevel);
+ /**/
+ bool r3d_env_prefilter_layer_is_valid(int layer);
+ 
++/* Local patch 64: the level of the prefilter array that faces of `size` texels are at */
++int r3d_env_prefilter_level(int size);
++
++/* Local patch 64: layers for `count` box probes with faces of `size` texels; the caller releases them */
++bool r3d_env_box_load(uint32_t* handles, int count, int size);
++void r3d_env_box_unload(const uint32_t* handles, int count);
++
++/* Local patch 64: the framebuffer of one face of the picture being taken; then its filtering into a layer */
++void r3d_env_box_bind_fbo(int face);
++void r3d_env_box_gen_mipmaps(void);
++
+ /* Get prefiltered cubemap array texture ID */
+ GLuint r3d_env_prefilter_get(void);
+ 
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 4ecdd07..b345469 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -53,6 +53,7 @@
+ #include <shaders/cubemap_from_equirectangular.frag.h>
+ #include <shaders/cubemap_irradiance.frag.h>
+ #include <shaders/cubemap_prefilter.frag.h>
++#include <shaders/probe_face.frag.h>
+ #include <shaders/cubemap_procedural_sky.frag.h>
+ #include <shaders/cubemap_custom_sky.frag.h>
+ #include <shaders/scene.vert.h>
+@@ -607,15 +608,30 @@ bool r3d_shader_load_prepare_ssgi(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
+-bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t* custom)
++// boxes: 1 the program that knows the box probes (local patch 64)
++static bool load_prepare_ssr(int boxes)
+ {
+-    R3D_UNUSED(custom);
++    char defNumIlluminationProbes[32] = {0};
++    char defNumReflectionProbes[32]   = {0};
++
++    r3d_string_format(defNumIlluminationProbes, sizeof(defNumIlluminationProbes), "MAX_ILLUMINATION_PROBES %i", R3D_SHADER_PROBE_ILLUMINATION_UBO_CAP);
++    r3d_string_format(defNumReflectionProbes, sizeof(defNumReflectionProbes), "MAX_REFLECTION_PROBES %i", R3D_SHADER_PROBE_REFLECTION_UBO_CAP);
++
++    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes, "PROBE_BOXES"};
+ 
+-    DECL_SHADER(r3d_shader_prepare_ssr_t, prepare, ssr);
+-    LOAD_SHADER(ssr, SCREEN_VERT, SSR_FRAG);
++    shader_source_desc_t desc = {
++        .vsTemplate    = SCREEN_VERT,
++        .fsTemplate    = SSR_FRAG,
++        .fsDefines     = FS_DEFINES,
++        .fsDefineCount = boxes ? R3D_ARRAY_SIZE(FS_DEFINES) : 0,
++    };
++
++    DECL_SHADER_INDEXED(r3d_shader_prepare_ssr_t, prepare, ssr, boxes);
++    LOAD_SHADER_EX(ssr, desc);
+ 
+     SET_UNIFORM_BUFFER(ssr, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
+     SET_UNIFORM_BUFFER(ssr, FxBlock, R3D_SHADER_BLOCK_SLOT_FX);
++    if (boxes) SET_UNIFORM_BUFFER(ssr, EnvBlock, R3D_SHADER_BLOCK_SLOT_ENV);
+ 
+     USE_SHADER(ssr);
+ 
+@@ -627,6 +643,18 @@ bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
++bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++    return load_prepare_ssr(0);
++}
++
++bool r3d_shader_load_prepare_ssr_boxes(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++    return load_prepare_ssr(1);
++}
++
+ bool r3d_shader_load_prepare_dof_coc(r3d_shader_custom_t* custom)
+ {
+     R3D_UNUSED(custom);
+@@ -876,6 +904,22 @@ bool r3d_shader_load_prepare_cubemap_irradiance(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
++// Local patch 64: a rendered frame becomes a face of a box probe
++bool r3d_shader_load_prepare_probe_face(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++
++    DECL_SHADER(r3d_shader_prepare_probe_face_t, prepare, probeFace);
++    LOAD_SHADER(probeFace, SCREEN_VERT, PROBE_FACE_FRAG);
++
++    GET_LOCATION(probeFace, uTexel);
++
++    USE_SHADER(probeFace);
++    SET_SAMPLER(probeFace, uSceneTex, R3D_SHADER_SAMPLER_BUFFER_SCENE);
++
++    return true;
++}
++
+ bool r3d_shader_load_prepare_cubemap_prefilter(r3d_shader_custom_t* custom)
+ {
+     R3D_UNUSED(custom);
+@@ -1598,26 +1642,25 @@ bool r3d_shader_load_scene_decal(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
+-bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
++// boxes: 1 the program that knows the box probes (local patch 64)
++static bool load_deferred_ambient(int boxes)
+ {
+-    R3D_UNUSED(custom);
+-
+     char defNumIlluminationProbes[32] = {0};
+     char defNumReflectionProbes[32]   = {0};
+ 
+     r3d_string_format(defNumIlluminationProbes, sizeof(defNumIlluminationProbes), "MAX_ILLUMINATION_PROBES %i", R3D_SHADER_PROBE_ILLUMINATION_UBO_CAP);
+     r3d_string_format(defNumReflectionProbes, sizeof(defNumReflectionProbes), "MAX_REFLECTION_PROBES %i", R3D_SHADER_PROBE_REFLECTION_UBO_CAP);
+ 
+-    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes};
++    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes, "NO_PROBE_BOXES"};
+ 
+     shader_source_desc_t desc = {
+         .vsTemplate    = SCREEN_VERT,
+         .fsTemplate    = AMBIENT_FRAG,
+         .fsDefines     = FS_DEFINES,
+-        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES),
++        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES) - boxes,
+     };
+ 
+-    DECL_SHADER(r3d_shader_deferred_ambient_t, deferred, ambient);
++    DECL_SHADER_INDEXED(r3d_shader_deferred_ambient_t, deferred, ambient, boxes);
+     LOAD_SHADER_EX(ambient, desc);
+ 
+     SET_UNIFORM_BUFFER(ambient, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
+@@ -1673,6 +1716,18 @@ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
++bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++    return load_deferred_ambient(0);
++}
++
++bool r3d_shader_load_deferred_ambient_boxes(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++    return load_deferred_ambient(1);
++}
++
+ // The blocks and samplers of a loaded lights pass program (local patch 31: two variants)
+ static void lighting_setup(r3d_shader_deferred_lighting_t* lighting)
+ {
+@@ -1743,7 +1798,10 @@ bool r3d_shader_load_deferred_compose(r3d_shader_custom_t* custom)
+     DECL_SHADER(r3d_shader_deferred_compose_t, deferred, compose);
+     LOAD_SHADER(compose, SCREEN_VERT, COMPOSE_FRAG);
+ 
++    SET_UNIFORM_BUFFER(compose, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);     // (local patch 64)
++
+     GET_LOCATION(compose, uSsrNumLevels);
++    GET_LOCATION(compose, uProbeBoxes);
+ 
+     USE_SHADER(compose);
+ 
+@@ -1752,6 +1810,9 @@ bool r3d_shader_load_deferred_compose(r3d_shader_custom_t* custom)
+     SET_SAMPLER(compose, uSpecularTex, R3D_SHADER_SAMPLER_BUFFER_SPECULAR);
+     SET_SAMPLER(compose, uOrmTex, R3D_SHADER_SAMPLER_BUFFER_ORM);
+     SET_SAMPLER(compose, uSsrTex, R3D_SHADER_SAMPLER_BUFFER_SSR);
++    SET_SAMPLER(compose, uNormalTex, R3D_SHADER_SAMPLER_BUFFER_NORMAL);
++    SET_SAMPLER(compose, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
++    SET_SAMPLER(compose, uBrdfLutTex, R3D_SHADER_SAMPLER_IBL_BRDF_LUT);
+ 
+     return true;
+ }
+@@ -2279,7 +2340,7 @@ void r3d_shader_quit(void)
+     UNLOAD_SHADER(prepare.ssaoBlur);
+     UNLOAD_SHADER(prepare.ssil);
+     UNLOAD_SHADER(prepare.ssgi);
+-    UNLOAD_SHADER(prepare.ssr);
++    UNLOAD_SHADERS(prepare.ssr);
+     UNLOAD_SHADER(prepare.dofCoc);
+     UNLOAD_SHADER(prepare.dofDown);
+     UNLOAD_SHADER(prepare.dofBlur);
+@@ -2290,6 +2351,7 @@ void r3d_shader_quit(void)
+     UNLOAD_SHADER(prepare.cubemapFromEquirectangular);
+     UNLOAD_SHADER(prepare.cubemapIrradiance);
+     UNLOAD_SHADER(prepare.cubemapPrefilter);
++    UNLOAD_SHADER(prepare.probeFace);
+     UNLOAD_SHADER(prepare.cubemapProceduralSky);
+ 
+     UNLOAD_SHADER(scene.geometry);
+@@ -2307,7 +2369,7 @@ void r3d_shader_quit(void)
+     UNLOAD_SHADER(scene.probeUnlit);
+     UNLOAD_SHADER(scene.decal);
+ 
+-    UNLOAD_SHADER(deferred.ambient);
++    UNLOAD_SHADERS(deferred.ambient);
+     UNLOAD_SHADER(deferred.lighting);
+     UNLOAD_SHADER(deferred.lightingDiscard);
+     UNLOAD_SHADER(deferred.lightVolume);
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index 68c3b31..b5b4661 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -559,6 +559,17 @@ typedef struct {
+   alignas(4) int32_t layer;
+ } r3d_shader_block_env_probe_t;
+ 
++// Local patch 64: a reflection probe with a box (R3D_ProbeBox)
++typedef struct {
++  alignas(16) Vector4 eye;      // w: layer
++  alignas(16) Vector4 center;   // w: 1 / fade
++  alignas(16) Vector4 half;     // w: strength
++  alignas(16) Vector4 axisX;    // the box's own axes in the world (z = x cross y)
++  alignas(16) Vector4 axisY;
++  alignas(16) Vector4 wallMin;  // from the center, along those axes
++  alignas(16) Vector4 wallMax;
++} r3d_shader_block_env_probe_box_t;
++
+ typedef struct {
+   alignas(16) Vector4 rotation;
+   alignas(16) Vector4 color;
+@@ -576,6 +587,11 @@ typedef struct {
+   alignas(4) int32_t uNumIlluminationProbes;
+   alignas(4) int32_t uNumReflectionProbes;
+   alignas(4) int32_t uNumPrefilterLevels;
++  alignas(4) int32_t uPrefilterBase;      // (local patch 64, from here on)
++  alignas(16) r3d_shader_block_env_probe_box_t
++      uProbeBoxes[R3D_SHADER_PROBE_REFLECTION_UBO_CAP];
++  alignas(4) int32_t uNumProbeBoxes;
++  alignas(4) int32_t uNumProbeBoxLevels;
+ } r3d_shader_block_env_t;
+ 
+ typedef struct {
+@@ -939,6 +955,12 @@ typedef struct {
+   r3d_shader_uniform_float_t uRoughness;
+ } r3d_shader_prepare_cubemap_prefilter_t;
+ 
++typedef struct {
++  GLuint id;
++  r3d_shader_uniform_sampler_t uSceneTex;
++  r3d_shader_uniform_vec2_t uTexel;
++} r3d_shader_prepare_probe_face_t;
++
+ typedef struct {
+   GLuint id;
+   r3d_shader_uniform_mat4_t uMatProj;
+@@ -1253,6 +1275,10 @@ typedef struct {
+   r3d_shader_uniform_sampler_t uOrmTex;
+   r3d_shader_uniform_sampler_t uSsrTex;
+   r3d_shader_uniform_float_t uSsrNumLevels;
++  r3d_shader_uniform_sampler_t uNormalTex;    // (local patch 64, from here on)
++  r3d_shader_uniform_sampler_t uDepthTex;
++  r3d_shader_uniform_sampler_t uBrdfLutTex;
++  r3d_shader_uniform_int_t uProbeBoxes;
+ } r3d_shader_deferred_compose_t;
+ 
+ typedef struct {
+@@ -1509,7 +1535,7 @@ extern struct r3d_mod_shader {
+     r3d_shader_prepare_ssao_blur_t ssaoBlur;
+     r3d_shader_prepare_ssil_t ssil;
+     r3d_shader_prepare_ssgi_t ssgi;
+-    r3d_shader_prepare_ssr_t ssr;
++    r3d_shader_prepare_ssr_t ssr[2];     // [1]: with box probes (local patch 64)
+     r3d_shader_prepare_dof_coc_t dofCoc;
+     r3d_shader_prepare_dof_down_t dofDown;
+     r3d_shader_prepare_dof_blur_t dofBlur;
+@@ -1525,6 +1551,7 @@ extern struct r3d_mod_shader {
+         cubemapFromEquirectangular;
+     r3d_shader_prepare_cubemap_irradiance_t cubemapIrradiance;
+     r3d_shader_prepare_cubemap_prefilter_t cubemapPrefilter;
++    r3d_shader_prepare_probe_face_t probeFace;
+     r3d_shader_prepare_cubemap_procedural_sky_t cubemapProceduralSky;
+   } prepare;
+ 
+@@ -1548,7 +1575,7 @@ extern struct r3d_mod_shader {
+ 
+   // Deferred shaders
+   struct {
+-    r3d_shader_deferred_ambient_t ambient;
++    r3d_shader_deferred_ambient_t ambient[2];   // [1]: with box probes (local patch 64)
+     r3d_shader_deferred_lighting_t lighting;
+     r3d_shader_deferred_lighting_t
+         lightingDiscard; //< local patch 31: LIGHT_DISCARD variant
+@@ -1606,6 +1633,7 @@ bool r3d_shader_load_prepare_ssao_blur(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_ssil(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_ssgi(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t *custom);
++bool r3d_shader_load_prepare_ssr_boxes(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_dof_coc(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_dof_down(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_dof_blur(r3d_shader_custom_t *custom);
+@@ -1633,6 +1661,7 @@ bool r3d_shader_load_prepare_cubemap_from_equirectangular(
+     r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_cubemap_irradiance(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_cubemap_prefilter(r3d_shader_custom_t *custom);
++bool r3d_shader_load_prepare_probe_face(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_cubemap_procedural_sky(
+     r3d_shader_custom_t *custom);
+ bool r3d_shader_load_prepare_cubemap_custom_sky(r3d_shader_custom_t *custom);
+@@ -1649,6 +1678,7 @@ bool r3d_shader_load_scene_probe_forward(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_probe_unlit(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_scene_decal(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t *custom);
++bool r3d_shader_load_deferred_ambient_boxes(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_lighting(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_lighting_discard(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_light_volume(r3d_shader_custom_t *custom);
+@@ -1700,7 +1730,7 @@ static const struct r3d_shader_loader {
+     r3d_shader_loader_func ssaoBlur;
+     r3d_shader_loader_func ssil;
+     r3d_shader_loader_func ssgi;
+-    r3d_shader_loader_func ssr;
++    r3d_shader_loader_func ssr[2];
+     r3d_shader_loader_func dofCoc;
+     r3d_shader_loader_func dofDown;
+     r3d_shader_loader_func dofBlur;
+@@ -1713,6 +1743,7 @@ static const struct r3d_shader_loader {
+     r3d_shader_loader_func cubemapFromEquirectangular;
+     r3d_shader_loader_func cubemapIrradiance;
+     r3d_shader_loader_func cubemapPrefilter;
++    r3d_shader_loader_func probeFace;
+     r3d_shader_loader_func cubemapProceduralSky;
+     r3d_shader_loader_func cubemapCustomSky;
+   } prepare;
+@@ -1737,7 +1768,7 @@ static const struct r3d_shader_loader {
+ 
+   // Deferred shaders
+   struct {
+-    r3d_shader_loader_func ambient;
++    r3d_shader_loader_func ambient[2];
+     r3d_shader_loader_func lighting;
+     r3d_shader_loader_func lightingDiscard;
+     r3d_shader_loader_func lightVolume;
+@@ -1790,7 +1821,8 @@ static const struct r3d_shader_loader {
+             .ssaoBlur = r3d_shader_load_prepare_ssao_blur,
+             .ssil = r3d_shader_load_prepare_ssil,
+             .ssgi = r3d_shader_load_prepare_ssgi,
+-            .ssr = r3d_shader_load_prepare_ssr,
++            .ssr[0] = r3d_shader_load_prepare_ssr,
++            .ssr[1] = r3d_shader_load_prepare_ssr_boxes,
+             .dofCoc = r3d_shader_load_prepare_dof_coc,
+             .dofDown = r3d_shader_load_prepare_dof_down,
+             .dofBlur = r3d_shader_load_prepare_dof_blur,
+@@ -1818,6 +1850,7 @@ static const struct r3d_shader_loader {
+                 r3d_shader_load_prepare_cubemap_from_equirectangular,
+             .cubemapIrradiance = r3d_shader_load_prepare_cubemap_irradiance,
+             .cubemapPrefilter = r3d_shader_load_prepare_cubemap_prefilter,
++            .probeFace = r3d_shader_load_prepare_probe_face,
+             .cubemapProceduralSky =
+                 r3d_shader_load_prepare_cubemap_procedural_sky,
+             .cubemapCustomSky = r3d_shader_load_prepare_cubemap_custom_sky,
+@@ -1843,7 +1876,8 @@ static const struct r3d_shader_loader {
+ 
+     .deferred =
+         {
+-            .ambient = r3d_shader_load_deferred_ambient,
++            .ambient[0] = r3d_shader_load_deferred_ambient,
++            .ambient[1] = r3d_shader_load_deferred_ambient_boxes,
+             .lighting = r3d_shader_load_deferred_lighting,
+             .lightingDiscard = r3d_shader_load_deferred_lighting_discard,
+             .lightVolume = r3d_shader_load_deferred_light_volume,
+diff --git a/src/r3d_ambient_map.c b/src/r3d_ambient_map.c
+index 3e641c5..d7b7196 100644
+--- a/src/r3d_ambient_map.c
++++ b/src/r3d_ambient_map.c
+@@ -19,6 +19,7 @@
+ #include "./modules/r3d_driver.h"
+ #include "./modules/r3d_render.h"
+ #include "./modules/r3d_env.h"
++#include "./r3d_core_state.h"
+ 
+ // ========================================
+ // PUBLIC API
+@@ -90,7 +91,7 @@ R3D_AmbientMap R3D_GenAmbientMap(R3D_Cubemap cubemap, R3D_AmbientFlags flags)
+             r3d_env_irradiance_release_layer(irradiance);
+             return ambientMap;
+         }
+-        r3d_pass_prepare_prefilter(prefilter, cubemap.texture, cubemap.size);
++        r3d_pass_prepare_prefilter(prefilter, cubemap.texture, cubemap.size, R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+     }
+ 
+     glBindVertexArray(0);
+@@ -129,7 +130,7 @@ void R3D_UpdateAmbientMap(R3D_AmbientMap ambientMap, R3D_Cubemap cubemap)
+ 
+     if (R3D_BIT_ANY(ambientMap.flags, R3D_AMBIENT_REFLECTION) && ambientMap.prefilter > 0)
+     {
+-        r3d_pass_prepare_prefilter((int)ambientMap.prefilter - 1, cubemap.texture, cubemap.size);
++        r3d_pass_prepare_prefilter((int)ambientMap.prefilter - 1, cubemap.texture, cubemap.size, R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+     }
+ 
+     glBindVertexArray(0);
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index 43def40..8494d6a 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -305,6 +305,48 @@ void R3D_BeginPro(R3D_View view)
+     r3d_fogbank_clear();
+ }
+ 
++// Local patch 64: the face of a box probe that the frame between R3D_BeginProbeFace() and R3D_End() becomes
++static struct {
++    bool active;
++    int layer, face;
++} probeFace;
++
++void R3D_BeginProbeFace(uint32_t handle, int face, R3D_Camera camera)
++{
++    // (square whatever the aspect mode: the frame's pixels are wider than high then, the face averages them)
++    R3D_AspectMode mode = R3D.aspectMode;
++    R3D.aspectMode = R3D_ASPECT_EXPAND;
++    R3D_BeginPro((R3D_View) { .camera = camera, .viewport = { 0.0f, 0.0f, 1.0f, 1.0f } });
++    R3D.aspectMode = mode;
++
++    probeFace.active = true;
++    probeFace.layer = (int)handle - 1;
++    probeFace.face = face;
++}
++
++// The rendered scene into its face; after the last one the filtered picture into the probe's layer
++static void pass_probe_face(r3d_target_t sceneTarget)
++{
++    r3d_driver_disable(GL_STENCIL_TEST);
++    r3d_driver_disable(GL_DEPTH_TEST);
++    r3d_driver_disable(GL_CULL_FACE);
++    r3d_driver_disable(GL_BLEND);
++
++    r3d_env_box_bind_fbo(probeFace.face);
++    R3D_SHADER_USE(prepare.probeFace);
++    R3D_SHADER_BIND_SAMPLER(prepare.probeFace, uSceneTex, r3d_target_get(sceneTarget));
++    float texel = 1.0f / (float)R3D_MOD_ENV.boxSize;
++    R3D_SHADER_SET_VEC2(prepare.probeFace, uTexel, (Vector2) { texel, texel });
++    R3D_RENDER_SCREEN();
++
++    if (probeFace.face == 5 && r3d_env_prefilter_layer_is_valid(probeFace.layer))
++    {
++        r3d_env_box_gen_mipmaps();
++        r3d_pass_prepare_prefilter(probeFace.layer, R3D_MOD_ENV.boxCapture.texture, R3D_MOD_ENV.boxSize, R3D_MOD_ENV.boxSize);
++    }
++    r3d_target_invalidate_cache();
++}
++
+ void R3D_End(void)
+ {
+     PROF_FRAME_BEGIN();
+@@ -351,7 +393,7 @@ void R3D_End(void)
+ 
+     /* --- Update all visible environment probes and render their cubemaps --- */
+ 
+-    if (r3d_env_has_any_probes() || R3D.environment.ambient.map.flags != 0)
++    if (r3d_env_has_any_probes() || R3D_MOD_ENV.boxCount > 0 || R3D.environment.ambient.map.flags != 0)
+     {
+         r3d_shader_bind_sampler(R3D_SHADER_SAMPLER_IBL_IRRADIANCE, r3d_env_irradiance_get());
+         r3d_shader_bind_sampler(R3D_SHADER_SAMPLER_IBL_PREFILTER, r3d_env_prefilter_get());
+@@ -480,6 +522,17 @@ void R3D_End(void)
+ 
+     PROF_PASS(R3D_PROFILER_FORWARD, pass_scene_forward(sceneTarget, bankGroups > 0));
+ 
++    // Local patch 64: a probe's face is the scene itself
++    if (probeFace.active)
++    {
++        PROF_PASS(R3D_PROFILER_PROBES, pass_probe_face(sceneTarget));
++        probeFace.active = false;
++        r3d_stack_reset(R3D.stack);
++        cleanup_after_render();
++        PROF_FRAME_END();
++        return;
++    }
++
+     /* --- Applying effects over the scene and final blit --- */
+ 
+     sceneTarget = pass_post_setup(sceneTarget);
+@@ -1357,6 +1410,31 @@ void upload_env_block(void)
+         env->uNumReflectionProbes   = iReflectionProbe;
+         env->uNumPrefilterLevels    = r3d_get_mip_levels_1d(R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+ 
++        // Local patch 64: the box probes
++        env->uPrefilterBase = 0;
++        env->uNumProbeBoxes = R3D_MOD_ENV.boxCount;
++        env->uNumProbeBoxLevels = 1;
++        if (R3D_MOD_ENV.boxSize > 0)
++        {
++            env->uPrefilterBase = r3d_env_prefilter_level(R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
++            env->uNumProbeBoxLevels = r3d_get_mip_levels_1d(R3D_MOD_ENV.boxSize);
++        }
++        for (int i = 0; i < R3D_MOD_ENV.boxCount; i++)
++        {
++            const R3D_ProbeBox* b = &R3D_MOD_ENV.boxes[i];
++            Vector3 x = Vector3RotateByQuaternion((Vector3) { 1.0f, 0.0f, 0.0f }, b->rotation);
++            Vector3 y = Vector3RotateByQuaternion((Vector3) { 0.0f, 1.0f, 0.0f }, b->rotation);
++            env->uProbeBoxes[i] = (r3d_shader_block_env_probe_box_t) {
++                .eye    = { b->eye.x, b->eye.y, b->eye.z, (float)(b->handle - 1) },
++                .center = { b->center.x, b->center.y, b->center.z, 1.0f / R3D_MAX(b->fade, 1e-3f) },
++                .half   = { 0.5f * b->size.x, 0.5f * b->size.y, 0.5f * b->size.z, b->strength },
++                .axisX  = { x.x, x.y, x.z, 0.0f },
++                .axisY  = { y.x, y.y, y.z, 0.0f },
++                .wallMin = { b->walls.min.x, b->walls.min.y, b->walls.min.z, 0.0f },
++                .wallMax = { b->walls.max.x, b->walls.max.y, b->walls.max.z, 0.0f },
++            };
++        }
++
+         r3d_shader_set_uniform_block(R3D_SHADER_BLOCK_ENV, env, false);
+     }
+ }
+@@ -2537,7 +2615,7 @@ void pass_scene_probes(void)
+                 r3d_env_probe_capture_gen_mipmaps(job->probeType);
+                 GLuint captureTex = r3d_env_probe_capture_get(job->probeType);
+                 int captureSize   = r3d_env_probe_capture_size(job->probeType);
+-                r3d_pass_prepare_prefilter(job->layer, captureTex, captureSize);
++                r3d_pass_prepare_prefilter(job->layer, captureTex, captureSize, captureSize);
+             }
+             break;
+ 
+@@ -2895,12 +2973,13 @@ r3d_target_t pass_prepare_ssr(void)
+     /* --- Calculate SSR --- */
+ 
+     R3D_TARGET_BIND_CLEAR(minLevel, true, R3D_TARGET_SSR);
+-    R3D_SHADER_USE(prepare.ssr);
++    int boxes = R3D_MOD_ENV.boxCount > 0;   // (local patch 64)
++    R3D_SHADER_USE(prepare.ssr[boxes]);
+ 
+-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 1));
+-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 1));
+-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 1));
+-    R3D_SHADER_BIND_SAMPLER(prepare.ssr, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, minLevel, maxLevel));
++    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 1));
++    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 1));
++    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 1));
++    R3D_SHADER_BIND_SAMPLER(prepare.ssr[boxes], uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, minLevel, maxLevel));
+ 
+     R3D_RENDER_SCREEN();
+ 
+@@ -3155,64 +3235,66 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
+         r3d_driver_set_blend_func(GL_FUNC_ADD, GL_ONE, GL_ONE);
+         R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_RADIANCE, R3D_TARGET_SPECULAR);
+     }
+-    R3D_SHADER_USE(deferred.ambient);
++    // Local patch 64: [1] knows the box probes and where the ambient map lies beside their pictures
++    int boxes = R3D_MOD_ENV.boxSize > 0;
++    R3D_SHADER_USE(deferred.ambient[boxes]);
+ 
+-    R3D_SHADER_SET_INT(deferred.ambient, uCompose, compose ? 1 : 0);
++    R3D_SHADER_SET_INT(deferred.ambient[boxes], uCompose, compose ? 1 : 0);
+     if (compose)
+     {
+-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 0));
+-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 0));
++        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uRadianceTex, r3d_target_get_level(R3D_TARGET_RADIANCE, 0));
++        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSpecularTex, r3d_target_get_level(R3D_TARGET_SPECULAR, 0));
+     }
+ 
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uAlbedoTex, r3d_target_get_level(R3D_TARGET_ALBEDO, 0));
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSsaoTex, r3d_target_get_or_null(ssaoSource));
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSsilTex, r3d_target_get_or_null(ssilSource));
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSsgiTex, r3d_target_get_or_null(ssgiSource));
+-    R3D_SHADER_BIND_SAMPLER(deferred.ambient, uOrmTex, r3d_target_get_level(R3D_TARGET_ORM, 0));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uAlbedoTex, r3d_target_get_level(R3D_TARGET_ALBEDO, 0));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSsaoTex, r3d_target_get_or_null(ssaoSource));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSsilTex, r3d_target_get_or_null(ssilSource));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSsgiTex, r3d_target_get_or_null(ssgiSource));
++    R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uOrmTex, r3d_target_get_level(R3D_TARGET_ORM, 0));
+ 
+     // Local patch 11: baked world occlusion
+-    R3D_SHADER_SET_INT(deferred.ambient, uWorldAoEnabled, worldAo.texture != 0 ? 1 : 0);
++    R3D_SHADER_SET_INT(deferred.ambient[boxes], uWorldAoEnabled, worldAo.texture != 0 ? 1 : 0);
+     if (worldAo.texture != 0)
+     {
+-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uWorldAoTex, worldAo.texture);
+-        R3D_SHADER_SET_VEC3(deferred.ambient, uWorldAoMin, worldAo.min);
+-        R3D_SHADER_SET_VEC3(deferred.ambient, uWorldAoInvExtent, worldAo.invExtent);
+-        R3D_SHADER_SET_VEC2(deferred.ambient, uWorldAoDecode, worldAo.decode);
+-        R3D_SHADER_SET_FLOAT(deferred.ambient, uWorldAoIntensity, worldAo.intensity);
++        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uWorldAoTex, worldAo.texture);
++        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uWorldAoMin, worldAo.min);
++        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uWorldAoInvExtent, worldAo.invExtent);
++        R3D_SHADER_SET_VEC2(deferred.ambient[boxes], uWorldAoDecode, worldAo.decode);
++        R3D_SHADER_SET_FLOAT(deferred.ambient[boxes], uWorldAoIntensity, worldAo.intensity);
+     }
+ 
+     // Local patch 52: baked sky visibility
+-    R3D_SHADER_SET_INT(deferred.ambient, uSkyVisEnabled, skyVis.texture != 0 ? 1 : 0);
++    R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyVisEnabled, skyVis.texture != 0 ? 1 : 0);
+     if (skyVis.texture != 0)
+     {
+-        R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyVisTex, skyVis.texture);
+-        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisMin, skyVis.min);
+-        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisInvExtent, skyVis.invExtent);
+-        R3D_SHADER_SET_VEC3(deferred.ambient, uSkyVisParams, skyVis.params);
++        R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSkyVisTex, skyVis.texture);
++        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisMin, skyVis.min);
++        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisInvExtent, skyVis.invExtent);
++        R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisParams, skyVis.params);
+         // Local patch 53: the read that doesn't cross walls
+-        R3D_SHADER_SET_INT(deferred.ambient, uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
+-        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uSkyEdgeTex, skyVis.edges);
++        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
++        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSkyEdgeTex, skyVis.edges);
+     }
+ 
+     // Local patch 25: the sun, see deferred_sun()
+     const r3d_light_data_t* sun = deferred_sun();
+-    R3D_SHADER_SET_INT(deferred.ambient, uSunEnabled, sun != NULL ? 1 : 0);
++    R3D_SHADER_SET_INT(deferred.ambient[boxes], uSunEnabled, sun != NULL ? 1 : 0);
+     if (sun != NULL)
+     {
+         GLuint minMax = r3d_light_shadow_minmax_map();
+         upload_light_block(sun);
+-        R3D_SHADER_SET_INT(deferred.ambient, uSunMinMax, minMax != 0 ? 1 : 0);
+-        if (minMax != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient, uShadowDirMinMaxTex, minMax);
++        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSunMinMax, minMax != 0 ? 1 : 0);
++        if (minMax != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uShadowDirMinMaxTex, minMax);
+         // Local patch 50: the sun's far map (layer < 0: none, the shader skips it)
+         bool far = sun->shadowLayer >= 0 && sun->farLayer >= 0;
+-        R3D_SHADER_SET_VEC4(deferred.ambient, uSunFar, far
++        R3D_SHADER_SET_VEC4(deferred.ambient[boxes], uSunFar, far
+             ? (Vector4){ sun->farDepthBias, sun->farSlopeBias, sun->farSoftness, (float)sun->farLayer }
+             : (Vector4){ 0.0f, 0.0f, 0.0f, -1.0f });
+-        if (far) R3D_SHADER_SET_MAT4(deferred.ambient, uSunFarViewProj, sun->farViewProj);
+-        if (far) R3D_SHADER_SET_FLOAT(deferred.ambient, uSunFarFogDist, sun_far_fog_dist());
+-        R3D_SHADER_SET_FLOAT(deferred.ambient, uSunNormalOffset, sunNormalOffset);     // local patch 54
++        if (far) R3D_SHADER_SET_MAT4(deferred.ambient[boxes], uSunFarViewProj, sun->farViewProj);
++        if (far) R3D_SHADER_SET_FLOAT(deferred.ambient[boxes], uSunFarFogDist, sun_far_fog_dist());
++        R3D_SHADER_SET_FLOAT(deferred.ambient[boxes], uSunNormalOffset, sunNormalOffset);     // local patch 54
+     }
+ 
+     R3D_RENDER_SCREEN();
+@@ -3241,6 +3323,12 @@ void pass_deferred_compose(r3d_target_t sceneTarget, r3d_target_t ssrSource)
+ 
+     R3D_SHADER_SET_FLOAT(deferred.compose, uSsrNumLevels, (float)r3d_target_get_num_levels(R3D_TARGET_SSR));
+ 
++    // Local patch 64
++    R3D_SHADER_BIND_SAMPLER(deferred.compose, uNormalTex, r3d_target_get_level(R3D_TARGET_NORMAL, 0));
++    R3D_SHADER_BIND_SAMPLER(deferred.compose, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 0));
++    if (R3D_MOD_ENV.boxCount > 0) R3D_SHADER_BIND_SAMPLER(deferred.compose, uBrdfLutTex, r3d_texture_get(R3D_TEXTURE_BRDF_LUT));
++    R3D_SHADER_SET_INT(deferred.compose, uProbeBoxes, R3D_MOD_ENV.boxCount > 0);
++
+     R3D_RENDER_SCREEN();
+ }
+ 
+diff --git a/src/r3d_probe.c b/src/r3d_probe.c
+index 9f34fe7..a4ae713 100644
+--- a/src/r3d_probe.c
++++ b/src/r3d_probe.c
+@@ -13,6 +13,7 @@
+ #include <stdint.h>
+ 
+ #include "./modules/r3d_env.h"
++#include "./r3d_core_state.h"
+ 
+ // ========================================
+ // PUBLIC API
+@@ -71,3 +72,40 @@ bool R3D_IsProbeValid(R3D_Probe probe)
+ {
+     return r3d_env_probe_layer_is_valid(probe.type, (int)probe.handle - 1);
+ }
++
++// Local patch 64: probes with a box (R3D_BeginProbeFace is in r3d_draw.c)
++
++bool R3D_LoadProbeBoxes(uint32_t* handles, int count, int faceSize)
++{
++    int size = R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE);
++    while (size < faceSize) size *= 2;
++    return r3d_env_box_load(handles, count, size);
++}
++
++void R3D_UnloadProbeBoxes(const uint32_t* handles, int count)
++{
++    r3d_env_box_unload(handles, count);
++}
++
++Camera3D R3D_GetProbeFaceCamera(Vector3 eye, int face)
++{
++    static const Vector3 DIRS[6] = { { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 } };
++    static const Vector3 UPS[6] = { { 0, -1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 }, { 0, -1, 0 }, { 0, -1, 0 } };
++    return (Camera3D) {
++        .position = eye,
++        .target = Vector3Add(eye, DIRS[face]),
++        .up = UPS[face],
++        .fovy = 90.0f,
++        .projection = CAMERA_PERSPECTIVE,
++    };
++}
++
++void R3D_PushProbeBoxes(const R3D_ProbeBox* probes, int count)
++{
++    R3D_MOD_ENV.boxCount = 0;
++    for (int i = 0; i < count && R3D_MOD_ENV.boxCount < R3D_SHADER_PROBE_REFLECTION_UBO_CAP; i++)
++    {
++        if (!r3d_env_prefilter_layer_is_valid((int)probes[i].handle - 1)) continue;
++        R3D_MOD_ENV.boxes[R3D_MOD_ENV.boxCount++] = probes[i];
++    }
++}
+diff --git a/shaders/prepare/probe_face.frag b/shaders/prepare/probe_face.frag
+new file mode 100644
+index 0000000..bcb1eac
+--- /dev/null
++++ b/shaders/prepare/probe_face.frag
+@@ -0,0 +1,35 @@
++/* probe_face.frag -- One face of a box probe's cubemap from a rendered frame (local patch 64)
++ *
++ * Local monolith patch 64 (see patches.md).
++ */
++
++#version 330 core
++
++noperspective in vec2 vTexCoord;
++
++out vec4 FragColor;
++
++uniform sampler2D uSceneTex;
++uniform vec2 uTexel;        //< size of a face's texel in texture coordinates
++
++const int TAPS = 4;
++
++void main()
++{
++    // The frame has more pixels than the face: the mean over the texel. A pixel far brighter than the rest
++    // of its texel (a lamp seen edge-on) counts by its tonemapped weight, or it would sparkle
++    vec3 sum = vec3(0.0);
++    float weights = 0.0;
++    for (int y = 0; y < TAPS; y++)
++    {
++        for (int x = 0; x < TAPS; x++)
++        {
++            vec2 offset = (vec2(float(x), float(y)) + 0.5) / float(TAPS) - 0.5;
++            vec3 color = max(textureLod(uSceneTex, vTexCoord + offset * uTexel, 0.0).rgb, vec3(0.0));
++            float weight = 1.0 / (1.0 + max(color.r, max(color.g, color.b)));
++            sum += color * weight;
++            weights += weight;
++        }
++    }
++    FragColor = vec4(min(sum / weights, vec3(1000.0)), 1.0);
++}
+diff --git a/shaders/include/lib/probe_box.glsl b/shaders/include/lib/probe_box.glsl
+new file mode 100644
+index 0000000..5f911d1
+--- /dev/null
++++ b/shaders/include/lib/probe_box.glsl
+@@ -0,0 +1,29 @@
++/* probe_box.glsl -- How much a box probe counts at a point (local patch 64, see patches.md).
++ *
++ * Needs ubo/env.glsl.
++ */
++
++// 1 inside its box, falling to 0 over `fade` outside it. local: P from the box's middle, along its axes
++float E_ProbeBoxWeight(E_ProbeBox probe, vec3 local)
++{
++    vec3 outside = max(abs(local) - probe.halfSize.xyz, vec3(0.0));
++    float weight = clamp(1.0 - length(outside) * probe.center.w, 0.0, 1.0);
++    return weight * weight * (3.0 - 2.0 * weight) * probe.halfSize.w;
++}
++
++vec3 E_ProbeBoxLocal(E_ProbeBox probe, vec3 P)
++{
++    vec3 rel = P - probe.center.xyz;
++    return vec3(dot(rel, probe.axisX.xyz), dot(rel, probe.axisY.xyz), dot(rel, cross(probe.axisX.xyz, probe.axisY.xyz)));
++}
++
++// How much of a point's reflection the box probes give together
++float E_ProbeBoxCover(vec3 P)
++{
++    float open = 1.0;
++    for (int i = 0; i < uNumProbeBoxes && open > 0.001; ++i)
++    {
++        open *= 1.0 - E_ProbeBoxWeight(uProbeBoxes[i], E_ProbeBoxLocal(uProbeBoxes[i], P));
++    }
++    return 1.0 - open;
++}
+```
+
+## Patch 65: lamps whose rectangle lies off the screen are skipped (2026-12-27)
+
+**Symptom.** `GL_INVALID_VALUE` ("Width and height must not be negative") from `glScissor`, now and then while walking through a map with many lamps. The lamp was then drawn with the scissor rectangle of the one before.
+
+**Cause.** `r3d_light_screen_rect` clamps the rectangle to the screen; of a lamp that passes the frustum test but lies beside the screen a negative size is left.
+
+**Fix.** The light pass and the volumetric fog's light pass skip a lamp without a rectangle.
+
+**Verification.** `--shot-walk` along the street of a map with 181 lights: no GL errors (it ended with one before).
+
+Files: `src/r3d_draw.c`.
+
+```diff
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index 43def40..8494d6a 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -3097,6 +3176,7 @@ void pass_deferred_lights(void)
+ 
+         // Set scissors rect
+         r3d_rect_t dst = r3d_light_screen_rect(light, R3D_TARGET_SIZE_W, R3D_TARGET_SIZE_H);
++        if (dst.w <= 0 || dst.h <= 0) continue;    // off the screen after all (local patch 65)
+         r3d_driver_set_scissor(dst.x, dst.y, dst.w, dst.h);
+ 
+         // Send light data to the GPU
+@@ -3304,6 +3392,7 @@ void pass_deferred_volumetric_fog(r3d_target_t sceneTarget)
+         if (light->fogEnergy == 0.0f) continue;
+ 
+         r3d_rect_t dst = r3d_light_screen_rect(light, R3D_TARGET_SIZE_W / 2, R3D_TARGET_SIZE_H / 2);
++        if (dst.w <= 0 || dst.h <= 0) continue;    // off the screen after all (local patch 65)
+         r3d_driver_set_scissor(dst.x, dst.y, dst.w, dst.h);
+ 
+         upload_light_block(light);   // (local patch 25: shared helper)
+```

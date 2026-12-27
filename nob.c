@@ -1249,7 +1249,7 @@ static bool PrepareLibrary(const UnitTest *t, const char *out, Nob_Cmd *run);
 // msg, paintunwrap, parse_error), each with its script's flags, sources and run.
 static const UnitTest UNIT_TESTS[] = {
     {
-        // corruption test of the compiled-map reader (tests/unit/compiled_test.c): eight packages, copied
+        // corruption test of the compiled-map reader (tests/unit/compiled_test.c): nine packages, copied
         // into build/unit/compiled/ and compiled there with monolith --compile (PrepareCompiled), each run
         // through the test; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "compiled",
@@ -1257,7 +1257,7 @@ static const UnitTest UNIT_TESTS[] = {
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
-        .each = (const char *[]){"models", "rotated", "longname", "imports", "barrier", "shapes", "variations", "skylight", NULL},
+        .each = (const char *[]){"models", "rotated", "longname", "imports", "barrier", "shapes", "variations", "skylight", "probes", NULL},
         .args = (const char *[]){"{out}/{each}", NULL},
         .prepare = PrepareCompiled,
     },
@@ -2797,6 +2797,7 @@ static bool CompilePackage(const char *out, const char *dir, const char *name)
 //   barrier, shapes  copies of tests/barrier (barriers, section 21) and tests/shapes (shapes, section 22)
 //   variations       a copy of tests/variations (the variations' sections 25-39)
 //   skylight         a copy of tests/skylight (the stored sky-visibility volume, sections 40 and 41)
+//   probes           a copy of tests/probes (reflection probes, sections 44 and 45)
 // All are compiled with monolith --compile (build/linux/monolith, which RunUnitTest has already
 // checked for).
 static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
@@ -2825,7 +2826,7 @@ static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
     if (!WriteLine(nob_temp_sprintf("%s/longname.map", longDir), mapText)) return false;
 
     // models, rotated, imports, barrier and shapes: refresh the copies (nothing is removed from them)
-    const char *copied[] = {"models", "rotated", "imports", "barrier", "shapes", "variations", "skylight"};
+    const char *copied[] = {"models", "rotated", "imports", "barrier", "shapes", "variations", "skylight", "probes"};
     for (size_t i = 0; i < NOB_ARRAY_LEN(copied); i++) {
         const char *dir = nob_temp_sprintf("%s/%s", out, copied[i]);
         if (!CopyInto(nob_temp_sprintf("%s/tests/%s", gRoot, copied[i]), dir)) return false;
@@ -2839,7 +2840,8 @@ static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
            CompilePackage(out, nob_temp_sprintf("%s/barrier", out), "barrier") &&
            CompilePackage(out, nob_temp_sprintf("%s/shapes", out), "shapes") &&
            CompilePackage(out, nob_temp_sprintf("%s/variations", out), "variations") &&
-           CompilePackage(out, nob_temp_sprintf("%s/skylight", out), "skylight");
+           CompilePackage(out, nob_temp_sprintf("%s/skylight", out), "skylight") &&
+           CompilePackage(out, nob_temp_sprintf("%s/probes", out), "probes");
 }
 
 // Appends the files `pattern` matches to `files`, in the order bash's glob gives them (sorted by the locale's

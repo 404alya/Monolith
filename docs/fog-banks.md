@@ -90,9 +90,9 @@ instead of raw gradient noise, which keeps so close to its mean that no patch wo
 
 ## 5. Settings
 
-| | low | medium | high | ultra |
-|---|---|---|---|---|
-| steps through a bank | 8 | 10 | 14 | 18 |
+| | potato | low | medium | high | ultra |
+|---|---|---|---|---|---|
+| steps through a bank | 6 | 8 | 10 | 14 | 18 |
 
 Banks are part of what the map shows, not an effect: a preset makes them coarser, never absent. Key `1`, `--off 1` and
 `volumetricFog` in the settings act on the volumetric fog only.

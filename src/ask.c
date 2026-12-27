@@ -116,13 +116,13 @@ void AskFree(AskList *list)
 // #region Objects as turned boxes
 
 // The object as a box along its own axes: a box, barrier or shape exactly (a shape: the box around it), a
-// fog bank its box, a model its bounds, a light a point
+// fog bank or probe its box, a model its bounds, a light a point
 static MS_TurnedBox SolidOf(MS_ObjRef o)
 {
     if (o.kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[o.index] >= 0) return scene->turnedBoxes[scene->boxTurned[o.index]];
     if (o.kind == MS_OBJ_BARRIER) return scene->barriers[o.index].shape;
     if (o.kind == MS_OBJ_SHAPE) return scene->shapes[o.index].shape;
-    if (o.kind == MS_OBJ_FOG_BANK) return DesignerFogBankBox(o.index);
+    if (o.kind == MS_OBJ_FOG_BANK || o.kind == MS_OBJ_PROBE) return DesignerFloorBox(o);
     BoundingBox b = MS_ObjectBounds(scene, o);
     return (MS_TurnedBox){ .center = Vector3Scale(Vector3Add(b.min, b.max), 0.5f), .size = Vector3Subtract(b.max, b.min),
                            .axis = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
@@ -133,7 +133,8 @@ static bool IsTurned(MS_ObjRef o)
     return (o.kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[o.index] >= 0) ||
            (o.kind == MS_OBJ_BARRIER && scene->barriers[o.index].turned) || (o.kind == MS_OBJ_SHAPE && scene->shapes[o.index].turned) ||
            (o.kind == MS_OBJ_FOG_BANK && (scene->fogBanks[o.index].rotationDeg.x != 0.0f || scene->fogBanks[o.index].rotationDeg.y != 0.0f ||
-                                          scene->fogBanks[o.index].rotationDeg.z != 0.0f));
+                                          scene->fogBanks[o.index].rotationDeg.z != 0.0f)) ||
+           (o.kind == MS_OBJ_PROBE && Vector3LengthSqr(scene->probes[o.index].rotationDeg) > 0.0f);
 }
 
 // Whether a vertical line meets the object's own surface as triangles (else: as its box)
@@ -208,7 +209,7 @@ static void PrintLabel(MS_ObjRef o)
 
 static void PrintKind(MS_ObjRef o)
 {
-    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape", "fog bank" };
+    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape", "fog bank", "probe" };
     printf("%s%s", IsTurned(o) ? "turned " : "", KIND[o.kind]);
     if (o.kind == MS_OBJ_MODEL) printf(" %s", scene->modelFiles[scene->models[o.index].file].path);
     if (o.kind == MS_OBJ_SHAPE) printf(" %s", MsgNameOr(MS_ShapeKindName(scene->shapes[o.index].kind)));
@@ -648,13 +649,14 @@ static unsigned char AnswerUnder(const AskQuestion *q)
     if (FindLine(q, &file, &text, &length) != 0) return 1;
     Hold *holds = NULL;
     int count = 0, cap = 0, all = 0;
-    bool ok = true, light = false, bank = false;
+    bool ok = true, light = false, bank = false, probe = false;
     for (int e = 0; ok && e < scene->entityCount; e++) {
         const MS_ObjRef o = scene->entityObjects[e];
         const MS_Ref *ref = MS_ObjectRef(scene, o);
         if (!ref || ref->line != q->mapLine || ref->file != file || !MS_EntityPresent(scene, e)) continue;
         light = light || o.kind == MS_OBJ_LIGHT;
         bank = bank || o.kind == MS_OBJ_FOG_BANK;
+        probe = probe || o.kind == MS_OBJ_PROBE;
         if (EditKindNoSurface(o.kind) || all++ >= UNDER_MOST) continue;
         Hold *h = MS_PUSH(holds, count, cap);
         ok = h != NULL;
@@ -662,7 +664,7 @@ static unsigned char AnswerUnder(const AskQuestion *q)
     }
     if (ok && count == 0) {
         Begin();
-        printf(light ? "a light: nothing holds it\n" : bank ? "a fog bank: nothing holds it\n" : "makes no object\n");
+        printf(light ? "a light: nothing holds it\n" : bank ? "a fog bank: nothing holds it\n" : probe ? "a probe: nothing holds it\n" : "makes no object\n");
     } else if (ok) {
         WorkersRun(count, HoldOf, holds);
         // Alike ones in one row, what floats first

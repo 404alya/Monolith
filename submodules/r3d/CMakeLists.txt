@@ -345,6 +345,7 @@ embed_shaders(${PROJECT_NAME}
     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_from_equirectangular.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_irradiance.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_prefilter.frag"
+    "${R3D_ROOT_PATH}/shaders/prepare/probe_face.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_procedural_sky.frag"
     "${R3D_ROOT_PATH}/shaders/prepare/cubemap_custom_sky.frag"
     # Scene

@@ -138,7 +138,7 @@ bool MS_BakeCoverMap(const MS_Scene *scene, const MS_CoverOptions *options, MS_C
 void MS_FreeCoverMap(MS_CoverMap *map);
 ```
 
-**Effect detail:** the player's quality setting for effects, 1 to 3 (preset low 1, medium 2, high and ultra 3). Map code reads `MS_GetRenderSettings(scene).effectDetail` and decides what a lower step leaves out.
+**Effect detail:** the player's quality setting for effects, 1 to 3 (presets potato and low 1, medium 2, high and ultra 3). Map code reads `MS_GetRenderSettings(scene).effectDetail` and decides what a lower step leaves out.
 
 ## 3. Who calls what
 

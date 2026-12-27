@@ -559,6 +559,17 @@ typedef struct {
   alignas(4) int32_t layer;
 } r3d_shader_block_env_probe_t;
 
+// Local patch 64: a reflection probe with a box (R3D_ProbeBox)
+typedef struct {
+  alignas(16) Vector4 eye;      // w: layer
+  alignas(16) Vector4 center;   // w: 1 / fade
+  alignas(16) Vector4 half;     // w: strength
+  alignas(16) Vector4 axisX;    // the box's own axes in the world (z = x cross y)
+  alignas(16) Vector4 axisY;
+  alignas(16) Vector4 wallMin;  // from the center, along those axes
+  alignas(16) Vector4 wallMax;
+} r3d_shader_block_env_probe_box_t;
+
 typedef struct {
   alignas(16) Vector4 rotation;
   alignas(16) Vector4 color;
@@ -576,6 +587,11 @@ typedef struct {
   alignas(4) int32_t uNumIlluminationProbes;
   alignas(4) int32_t uNumReflectionProbes;
   alignas(4) int32_t uNumPrefilterLevels;
+  alignas(4) int32_t uPrefilterBase;      // (local patch 64, from here on)
+  alignas(16) r3d_shader_block_env_probe_box_t
+      uProbeBoxes[R3D_SHADER_PROBE_REFLECTION_UBO_CAP];
+  alignas(4) int32_t uNumProbeBoxes;
+  alignas(4) int32_t uNumProbeBoxLevels;
 } r3d_shader_block_env_t;
 
 typedef struct {
@@ -941,6 +957,12 @@ typedef struct {
 
 typedef struct {
   GLuint id;
+  r3d_shader_uniform_sampler_t uSceneTex;
+  r3d_shader_uniform_vec2_t uTexel;
+} r3d_shader_prepare_probe_face_t;
+
+typedef struct {
+  GLuint id;
   r3d_shader_uniform_mat4_t uMatProj;
   r3d_shader_uniform_mat4_t uMatView;
   r3d_shader_uniform_col3_t uSkyTopColor;
@@ -1253,6 +1275,10 @@ typedef struct {
   r3d_shader_uniform_sampler_t uOrmTex;
   r3d_shader_uniform_sampler_t uSsrTex;
   r3d_shader_uniform_float_t uSsrNumLevels;
+  r3d_shader_uniform_sampler_t uNormalTex;    // (local patch 64, from here on)
+  r3d_shader_uniform_sampler_t uDepthTex;
+  r3d_shader_uniform_sampler_t uBrdfLutTex;
+  r3d_shader_uniform_int_t uProbeBoxes;
 } r3d_shader_deferred_compose_t;
 
 typedef struct {
@@ -1509,7 +1535,7 @@ extern struct r3d_mod_shader {
     r3d_shader_prepare_ssao_blur_t ssaoBlur;
     r3d_shader_prepare_ssil_t ssil;
     r3d_shader_prepare_ssgi_t ssgi;
-    r3d_shader_prepare_ssr_t ssr;
+    r3d_shader_prepare_ssr_t ssr[2];     // [1]: with box probes (local patch 64)
     r3d_shader_prepare_dof_coc_t dofCoc;
     r3d_shader_prepare_dof_down_t dofDown;
     r3d_shader_prepare_dof_blur_t dofBlur;
@@ -1525,6 +1551,7 @@ extern struct r3d_mod_shader {
         cubemapFromEquirectangular;
     r3d_shader_prepare_cubemap_irradiance_t cubemapIrradiance;
     r3d_shader_prepare_cubemap_prefilter_t cubemapPrefilter;
+    r3d_shader_prepare_probe_face_t probeFace;
     r3d_shader_prepare_cubemap_procedural_sky_t cubemapProceduralSky;
   } prepare;
 
@@ -1548,7 +1575,7 @@ extern struct r3d_mod_shader {
 
   // Deferred shaders
   struct {
-    r3d_shader_deferred_ambient_t ambient;
+    r3d_shader_deferred_ambient_t ambient[2];   // [1]: with box probes (local patch 64)
     r3d_shader_deferred_lighting_t lighting;
     r3d_shader_deferred_lighting_t
         lightingDiscard; //< local patch 31: LIGHT_DISCARD variant
@@ -1606,6 +1633,7 @@ bool r3d_shader_load_prepare_ssao_blur(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssil(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssgi(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_ssr(r3d_shader_custom_t *custom);
+bool r3d_shader_load_prepare_ssr_boxes(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_dof_coc(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_dof_down(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_dof_blur(r3d_shader_custom_t *custom);
@@ -1633,6 +1661,7 @@ bool r3d_shader_load_prepare_cubemap_from_equirectangular(
     r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_cubemap_irradiance(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_cubemap_prefilter(r3d_shader_custom_t *custom);
+bool r3d_shader_load_prepare_probe_face(r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_cubemap_procedural_sky(
     r3d_shader_custom_t *custom);
 bool r3d_shader_load_prepare_cubemap_custom_sky(r3d_shader_custom_t *custom);
@@ -1649,6 +1678,7 @@ bool r3d_shader_load_scene_probe_forward(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_probe_unlit(r3d_shader_custom_t *custom);
 bool r3d_shader_load_scene_decal(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_ambient(r3d_shader_custom_t *custom);
+bool r3d_shader_load_deferred_ambient_boxes(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_lighting(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_lighting_discard(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_light_volume(r3d_shader_custom_t *custom);
@@ -1700,7 +1730,7 @@ static const struct r3d_shader_loader {
     r3d_shader_loader_func ssaoBlur;
     r3d_shader_loader_func ssil;
     r3d_shader_loader_func ssgi;
-    r3d_shader_loader_func ssr;
+    r3d_shader_loader_func ssr[2];
     r3d_shader_loader_func dofCoc;
     r3d_shader_loader_func dofDown;
     r3d_shader_loader_func dofBlur;
@@ -1713,6 +1743,7 @@ static const struct r3d_shader_loader {
     r3d_shader_loader_func cubemapFromEquirectangular;
     r3d_shader_loader_func cubemapIrradiance;
     r3d_shader_loader_func cubemapPrefilter;
+    r3d_shader_loader_func probeFace;
     r3d_shader_loader_func cubemapProceduralSky;
     r3d_shader_loader_func cubemapCustomSky;
   } prepare;
@@ -1737,7 +1768,7 @@ static const struct r3d_shader_loader {
 
   // Deferred shaders
   struct {
-    r3d_shader_loader_func ambient;
+    r3d_shader_loader_func ambient[2];
     r3d_shader_loader_func lighting;
     r3d_shader_loader_func lightingDiscard;
     r3d_shader_loader_func lightVolume;
@@ -1790,7 +1821,8 @@ static const struct r3d_shader_loader {
             .ssaoBlur = r3d_shader_load_prepare_ssao_blur,
             .ssil = r3d_shader_load_prepare_ssil,
             .ssgi = r3d_shader_load_prepare_ssgi,
-            .ssr = r3d_shader_load_prepare_ssr,
+            .ssr[0] = r3d_shader_load_prepare_ssr,
+            .ssr[1] = r3d_shader_load_prepare_ssr_boxes,
             .dofCoc = r3d_shader_load_prepare_dof_coc,
             .dofDown = r3d_shader_load_prepare_dof_down,
             .dofBlur = r3d_shader_load_prepare_dof_blur,
@@ -1818,6 +1850,7 @@ static const struct r3d_shader_loader {
                 r3d_shader_load_prepare_cubemap_from_equirectangular,
             .cubemapIrradiance = r3d_shader_load_prepare_cubemap_irradiance,
             .cubemapPrefilter = r3d_shader_load_prepare_cubemap_prefilter,
+            .probeFace = r3d_shader_load_prepare_probe_face,
             .cubemapProceduralSky =
                 r3d_shader_load_prepare_cubemap_procedural_sky,
             .cubemapCustomSky = r3d_shader_load_prepare_cubemap_custom_sky,
@@ -1843,7 +1876,8 @@ static const struct r3d_shader_loader {
 
     .deferred =
         {
-            .ambient = r3d_shader_load_deferred_ambient,
+            .ambient[0] = r3d_shader_load_deferred_ambient,
+            .ambient[1] = r3d_shader_load_deferred_ambient_boxes,
             .lighting = r3d_shader_load_deferred_lighting,
             .lightingDiscard = r3d_shader_load_deferred_lighting_discard,
             .lightVolume = r3d_shader_load_deferred_light_volume,

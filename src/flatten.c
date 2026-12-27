@@ -347,8 +347,8 @@ static bool PutToks(Out *o, const Tok *t, int n)
 
 // --- Object lines
 
-enum { K_BOX, K_BLOCK, K_STAIRS, K_WAFFLE, K_BARRIER, K_SHAPE, K_MODEL, K_LIGHT, K_FOG_BANK, K_KINDS };
-static const char *const KINDS[K_KINDS] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light", "fogbank" };
+enum { K_BOX, K_BLOCK, K_STAIRS, K_WAFFLE, K_BARRIER, K_SHAPE, K_MODEL, K_LIGHT, K_FOG_BANK, K_PROBE, K_KINDS };
+static const char *const KINDS[K_KINDS] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light", "fogbank", "probe" };
 
 static int KindOf(Tok t)
 {
@@ -551,7 +551,7 @@ static bool ObjectLine(Flat *F, Out *o, const char *raw, int rawLen, Tok *t, int
     int vat = n;
     for (int k = kw + 1; k < n && vat == n; k++) if (Is(t[k], "variant")) vat = k;
     bool changed = pres != 0 || vat < n;
-    int h = kw + 1, need = kind == K_BOX || kind == K_BLOCK || kind == K_BARRIER || kind == K_SHAPE || kind == K_FOG_BANK ? 6 :
+    int h = kw + 1, need = kind == K_BOX || kind == K_BLOCK || kind == K_BARRIER || kind == K_SHAPE || kind == K_FOG_BANK || kind == K_PROBE ? 6 :
                            kind == K_STAIRS ? 7 : kind == K_WAFFLE ? 8 : 3;
     bool hasHead = kind == K_SHAPE || kind == K_MODEL || kind == K_LIGHT;
     Tok head = hasHead && h < vat ? t[h] : (Tok){ 0 };

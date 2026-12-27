@@ -7,7 +7,7 @@
 //     --view <n>         start at the map's viewpoint n (1-based; default 1)
 //     --variation <v>    start in the map's variation v: its number (0 is the map as written)
 //                        or its name. Only for a map with `variation` lines
-//     --quality <q>      low, medium, high or ultra (default: the map as written)
+//     --quality <q>      potato, low, medium, high or ultra (default: the map as written)
 //
 //   The window is single-sampled: a 4x multisampled window is presented black on some drivers
 //   (Intel HD Graphics Gen11 on Windows, 2026-11-21), and R3D anti-aliases its own image (FXAA),
@@ -317,7 +317,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--variation") == 0 && i + 1 < argc) variationArg = argv[++i];
         else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) qualityArg = argv[++i];
         else if (argv[i][0] == '-' || packageArg) {
-            fprintf(stderr, "usage: %s [package] [--view <n>] [--variation <n|name>] [--quality low|medium|high|ultra] "
+            fprintf(stderr, "usage: %s [package] [--view <n>] [--variation <n|name>] [--quality potato|low|medium|high|ultra] "
                     "[--msaa | --no-msaa] [--vsync] [--fps <n>] [--finish] [--gl-debug]\n", argv[0]);
             return 1;
         }
@@ -331,7 +331,7 @@ int main(int argc, char **argv)
     if (qualityArg) {
         MS_QualityLevel level;
         if (!MS_QualityFromName(qualityArg, &level) || level == MS_QUALITY_CUSTOM) {
-            fprintf(stderr, SWITCH("quality") "%s: the presets are low, medium, high and ultra\n", qualityArg);
+            fprintf(stderr, SWITCH("quality") "%s: the presets are potato, low, medium, high and ultra\n", qualityArg);
             return 1;
         }
         v->hasQuality = true;

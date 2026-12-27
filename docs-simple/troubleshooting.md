@@ -42,7 +42,7 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **The page says the browser can't draw the map.** It needs WebGL 2 with `EXT_color_buffer_float`. Update the browser and the graphics driver, and check that hardware acceleration is on in the browser's settings.
 
-**It runs slowly in the browser.** Add `?quality=medium` (or `low`) to the address. If it is very slow, the browser may draw without the GPU: look for "Software only" under `chrome://gpu`, or in Firefox under `about:support`.
+**It runs slowly in the browser.** Add `?quality=medium` (or `low`, `potato`) to the address. If it is very slow, the browser may draw without the GPU: look for "Software only" under `chrome://gpu`, or in Firefox under `about:support`.
 
 **A material is missing or black in the browser only.** Its shader doesn't compile for the web; the browser's console (F12) names it. Check it with `python3 -I .claude/skills/shaders/check_surface_shader.py --es <shader>`: usually a number needs a decimal point (`2.0 * x`).
 

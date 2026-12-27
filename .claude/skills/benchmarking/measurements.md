@@ -934,3 +934,42 @@ The *high* figure for the shadows is noise (more than *ultra* with fewer steps).
 - **Savings kept:** no noise lookup outside the shapes, and a lone bank read from its texture once a pixel. The picture stays the same (at most one level in 255).
 - **Tried and dropped:** the shadow maps read at every second step, checkerboarded or not. It saved nothing measurable in these runs and put stripes or dots into thick mist, although the picture differed by only 0.36 % RMSE: **look at the pictures, an average hides a pattern**.
 - **A map without banks costs nothing:** `pine_forest`, baseline against the change, 8 runs each in A-B-B-A order: 3.847 and 3.845 ms GPU at best, medians 4.150 and 4.072. A series that always ran the new binary first showed it 5 % slower in all six rounds: **alternate the order, not only the binaries**.
+
+## Model levels that keep their shading (2026-12-27, machine A)
+
+The levels' error counts normals, texture coordinates and lost area beside the shape. Base: commit 9e08d64. Full runs, 3 interleaved pairs, ultra, driver 615.71.09, base -> new:
+
+| | neon_district | brick_works |
+|---|---|---|
+| frame, ms | 8.51 -> 8.37, 7.95 -> 8.02, 8.32 -> 8.49 | 5.86 -> 5.98, 5.88 -> 5.94, 6.06 -> 5.81 |
+| *geometry* pass, ms | 0.81 -> 0.88, 0.82 -> 0.89, 0.82 -> 0.89 | 1.26 -> 1.31, 1.25 -> 1.30, 1.27 -> 1.28 |
+| triangles, at most | +61 % | +17 % |
+| load | +0.3 s (+7 %) | +1.6 s (+8 %) |
+
+Frames don't differ beyond the noise; the geometry pass costs 0.01 to 0.07 ms more. Pixels that differ from full geometry: brick_works' worst view 63 386 -> 3 030; along 40 m of neon_district's street 14 763 -> 9 491 on average, largest connected patch 7 032 -> 1 024.
+
+## Reflection probes (2026-12-27, machine A)
+
+neon_district and a copy with nine probes along the street (all in reach), `lod_pixels = off`, full runs, 3 interleaved pairs, driver 615.71.09. Paired differences:
+
+| | Frame, ms | Passes |
+|---|---|---|
+| ultra + probes, SSR on | +0.38, +0.40, +0.75 (about +4 %) | *ambient* 0.53 -> 0.71, *compose* 0.20 -> 0.29 |
+| ultra, probes in place of SSR | -0.57, -0.60, -0.59 (-6 %) | *ambient* 0.53 -> 0.73, no *SSR* (0.66) or *compose* |
+| low + probes | +0.26, +0.19, +0.29 (+5 %) | *ambient* 0.43 -> 0.63 |
+| no probes in the map, against the base commit | +0.19, -0.24, +0.01 | *ambient* 0.508 / 0.512 / 0.511 -> 0.511 / 0.512 / 0.514 |
+
+After the smaller box covers the larger and SSR shows only what is near the surface (same method, settings and machine; paired against the map without probes):
+
+| | Frame, ms | Passes |
+|---|---|---|
+| nine street probes | +0.36, +0.34, +0.31 (about +3 %) | *ambient* 0.51 -> 0.65, *SSR* 0.85 -> 0.88, *compose* 0.19 -> 0.28 |
+| the same + two rows of 12 small ones on the pavements (16 count at a time) | +0.61, +0.54, +0.51 (about +5 %) | *ambient* 0.51 -> 0.76, *SSR* 0.85 -> 0.89, *compose* 0.19 -> 0.28 |
+
+- Memory: 4.2 MB a probe (`docs/reflection-probes.md`); `VRAM used` counts the whole GPU and swings by 150 MB between runs, too much to show it.
+- Taking a probe: about 6 ms each in a warm run of neon_district, 55 ms each in the first frame after a load of the bench (nine: 0.49 to 0.51 s).
+- **One ambient program for both cases cost maps without probes 0.02 ms** (0.505 -> 0.529, 0.513 -> 0.533, 0.512 -> 0.533), although the lookup is behind a uniform `if`: a branch not taken isn't free. Two programs (`NO_PROBE_BOXES`) brought it back.
+
+## The potato preset (2026-12-27, machine A)
+
+Screened on top of low, neon_district, per pass (the frame times jumped between two clock states): volumetric fog off saves 1.1 ms (*vfog radiance* 0.95, *compose* 0.14), a march step of x3 0.2 ms, `lod_pixels` 4 instead of 2 0.05 ms, no FXAA 0.1 ms (kept: every edge flickers without it), one 1024 px sun map about 50 MB and no time. Full runs, 3 interleaved pairs, neon_district with nine probes, low -> potato: 4.74 -> 3.30, 5.17 -> 3.31, 4.84 -> 3.23 ms (-31 to -36 %).

@@ -134,6 +134,7 @@ const char *DesignerMaterialLabel(MS_ObjRef o)
     int m = r ? r->material : -1;
     if (o.kind == MS_OBJ_BARRIER) return "(none: a barrier is invisible)";
     if (o.kind == MS_OBJ_FOG_BANK) return "(none: a fog bank)";
+    if (o.kind == MS_OBJ_PROBE) return "(none: a probe)";
     if (m >= 0 && m < scene->materialCount) return scene->materials[m].name;
     if (o.kind != MS_OBJ_MODEL) return "default";
     const MS_ModelInstance *mi = &scene->models[o.index];
@@ -791,14 +792,14 @@ void DesignerMessagef(Designer *d, bool error, const char *fmt, ...)
     MessageShown(d, error);
 }
 
-// The kinds the designer selects: boxes, models, barriers, shapes and fog banks (no click hits a bank: by its line,
-// its id or its group); lights only through the edit script
+// The kinds the designer selects: boxes, models, barriers, shapes, fog banks and probes (no click hits the last two: by their line,
+// id or group); lights only through the edit script
 static bool Selectable(MS_ObjKind k)
 {
-    return k == MS_OBJ_BOX || k == MS_OBJ_MODEL || k == MS_OBJ_BARRIER || k == MS_OBJ_SHAPE || k == MS_OBJ_FOG_BANK;
+    return k == MS_OBJ_BOX || k == MS_OBJ_MODEL || k == MS_OBJ_BARRIER || k == MS_OBJ_SHAPE || k == MS_OBJ_FOG_BANK || k == MS_OBJ_PROBE;
 }
-#define SELECTABLE_COUNT 5
-static const MS_ObjKind SELECTABLE[SELECTABLE_COUNT] = { MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK };
+#define SELECTABLE_COUNT 6
+static const MS_ObjKind SELECTABLE[SELECTABLE_COUNT] = { MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK, MS_OBJ_PROBE };
 
 // selected[] position + 1 of an object, 0 = not selected (d->selPos, grown on demand)
 static int SelectionIndexOf(const Designer *d, MS_ObjRef o)
@@ -820,12 +821,14 @@ static bool SetSelPos(Designer *d, MS_ObjRef o, int pos)
 static int KindCount(MS_ObjKind k)
 {
     return k == MS_OBJ_MODEL ? scene->modelCount : k == MS_OBJ_BARRIER ? scene->barrierCount
-         : k == MS_OBJ_SHAPE ? scene->shapeCount : k == MS_OBJ_FOG_BANK ? scene->fogBankCount : scene->boxCount;
+         : k == MS_OBJ_SHAPE ? scene->shapeCount : k == MS_OBJ_FOG_BANK ? scene->fogBankCount
+         : k == MS_OBJ_PROBE ? scene->probeCount : scene->boxCount;
 }
 static const MS_Ref *KindRef(MS_ObjKind k, int i)
 {
     return k == MS_OBJ_MODEL ? &scene->models[i].ref : k == MS_OBJ_BARRIER ? &scene->barriers[i].ref
-         : k == MS_OBJ_SHAPE ? &scene->shapes[i].ref : k == MS_OBJ_FOG_BANK ? &scene->fogBanks[i].ref : &scene->boxRefs[i];
+         : k == MS_OBJ_SHAPE ? &scene->shapes[i].ref : k == MS_OBJ_FOG_BANK ? &scene->fogBanks[i].ref
+         : k == MS_OBJ_PROBE ? &scene->probes[i].ref : &scene->boxRefs[i];
 }
 
 int DesignerObjNth(MS_ObjRef o)
@@ -908,7 +911,7 @@ void DesignerSelectLine(Designer *d, int file, int line)
     }
 }
 
-// The object's whole group, boxes, models, barriers, shapes and fog banks (an object without a group stands alone)
+// The object's whole group, boxes, models, barriers, shapes, fog banks and probes (an object without a group stands alone)
 static void SelectGroupOf(Designer *d, MS_ObjRef o)
 {
     int g = KindRef(o.kind, o.index)->group;
@@ -1001,8 +1004,8 @@ void DesignerSync(Designer *d)
     d->keyCap = 0;
     d->selectedCount = 0;
 
-    GeoIndex geo[MS_OBJ_FOG_BANK + 1] = { 0 };
-    bool geoOk[MS_OBJ_FOG_BANK + 1] = { false };
+    GeoIndex geo[MS_OBJ_PROBE + 1] = { 0 };
+    bool geoOk[MS_OBJ_PROBE + 1] = { false };
     for (int s = 0; s < oldCount; s++) {
         const DesignerSelKey *k = &old[s];
         MS_ObjKind kind = k->kind;
@@ -1028,7 +1031,7 @@ void DesignerSync(Designer *d)
         }
         if (found >= 0) SelectionAdd(d, (MS_ObjRef){ kind, found });
     }
-    for (int i = 0; i <= MS_OBJ_FOG_BANK; i++) { free(geo[i].head); free(geo[i].next); }
+    for (int i = 0; i <= MS_OBJ_PROBE; i++) { free(geo[i].head); free(geo[i].next); }
     for (int s = 0; s < oldCount; s++) free(old[s].groupName);
     free(old);
 
@@ -2114,7 +2117,7 @@ static DesignerAction SnipInput(Designer *d)
 // it is in front of the visible hit (barriers are invisible: only the overlay makes them pickable)
 // With the variation overlay on (showAbsent) also the objects the variation on screen leaves out, which no
 // runtime query hits: the nearest whose bounds (MS_ObjectBounds: where it would be) the ray enters in front
-// of the hit (lights and fog banks aside: they can't be selected; barriers only while they are shown)
+// of the hit (lights, fog banks and probes aside: they can't be selected; barriers only while they are shown)
 static DesignerHit PickShown(const Designer *d, Vector3 origin, Vector3 dir)
 {
     DesignerHit hit = DesignerPick(origin, dir);
@@ -2467,17 +2470,17 @@ static void TurnedCorners(const MS_TurnedBox *t, BoundingBox aabb, Vector3 eye, 
     }
 }
 
-MS_TurnedBox DesignerFogBankBox(int i)
+MS_TurnedBox DesignerFloorBox(MS_ObjRef o)
 {
-    const MS_FogBank *b = &scene->fogBanks[i];
+    const MS_Transform *b = &scene->entityTransforms[MS_ObjectEntity(scene, o)];
     Quaternion q = QuaternionMultiply(QuaternionMultiply(QuaternionFromAxisAngle((Vector3){ 0, 1, 0 }, b->rotationDeg.x * DEG2RAD),
                                                          QuaternionFromAxisAngle((Vector3){ 1, 0, 0 }, b->rotationDeg.y * DEG2RAD)),
                                       QuaternionFromAxisAngle((Vector3){ 0, 0, 1 }, b->rotationDeg.z * DEG2RAD));
-    MS_TurnedBox t = { .size = b->size, .rotationDeg = b->rotationDeg };
+    MS_TurnedBox t = { .size = b->scale, .rotationDeg = b->rotationDeg };
     t.axis[0] = Vector3RotateByQuaternion((Vector3){ 1, 0, 0 }, q);
     t.axis[1] = Vector3RotateByQuaternion((Vector3){ 0, 1, 0 }, q);
     t.axis[2] = Vector3RotateByQuaternion((Vector3){ 0, 0, 1 }, q);
-    t.center = Vector3Add(b->position, Vector3Scale(t.axis[1], 0.5f * b->size.y));
+    t.center = Vector3Add(b->position, Vector3Scale(t.axis[1], 0.5f * b->scale.y));
     return t;
 }
 
@@ -2494,8 +2497,8 @@ static bool ObjCorners(MS_ObjRef o, Vector3 eye, Vector3 *q)
         TurnedCorners(&scene->shapes[o.index].shape, scene->shapes[o.index].box, eye, q);
         return true;
     }
-    if (o.kind == MS_OBJ_FOG_BANK) {
-        MS_TurnedBox t = DesignerFogBankBox(o.index);
+    if (o.kind == MS_OBJ_FOG_BANK || o.kind == MS_OBJ_PROBE) {
+        MS_TurnedBox t = DesignerFloorBox(o);
         TurnedCorners(&t, MS_ObjectBounds(scene, o), eye, q);
         return true;
     }
@@ -2936,20 +2939,22 @@ int DesignerDrawHud(const Designer *d, int x, int y)
     } else {
         // Distinct group names, in selection order
         static char text[512];
-        int models = 0, barriers = 0, shapes = 0, banks = 0;
+        int models = 0, barriers = 0, shapes = 0, banks = 0, probes = 0;
         for (int i = 0; i < d->selectedCount; i++) {
             models += d->selected[i].kind == MS_OBJ_MODEL;
             barriers += d->selected[i].kind == MS_OBJ_BARRIER;
             shapes += d->selected[i].kind == MS_OBJ_SHAPE;
             banks += d->selected[i].kind == MS_OBJ_FOG_BANK;
+            probes += d->selected[i].kind == MS_OBJ_PROBE;
         }
-        int boxes = d->selectedCount - models - barriers - shapes - banks, n;
+        int boxes = d->selectedCount - models - barriers - shapes - banks - probes, n;
         if (models == 0) n = snprintf(text, sizeof(text), "selected: %d box%s", boxes, boxes == 1 ? "" : "es");
         else n = snprintf(text, sizeof(text), "selected: %d box%s, %d model%s", boxes, boxes == 1 ? "" : "es",
                           models, models == 1 ? "" : "s");
         if (shapes > 0) n += snprintf(text + n, sizeof(text) - n, ", %d shape%s", shapes, shapes == 1 ? "" : "s");
         if (barriers > 0) n += snprintf(text + n, sizeof(text) - n, ", %d barrier%s", barriers, barriers == 1 ? "" : "s");
         if (banks > 0) n += snprintf(text + n, sizeof(text) - n, ", %d fog bank%s", banks, banks == 1 ? "" : "s");
+        if (probes > 0) n += snprintf(text + n, sizeof(text) - n, ", %d probe%s", probes, probes == 1 ? "" : "s");
         n += snprintf(text + n, sizeof(text) - n, "  [");
         unsigned char *seen = MS_RESERVE(scratch.seen, scratch.seenCap, scene->groupCount + 1) ? scratch.seen : NULL;
         if (!seen) return 0;
@@ -3336,7 +3341,7 @@ void DesignerFree(Designer *d)
     DesignerClearSelection(d);
     free(d->selected);
     free(d->keys);
-    for (int k = 0; k <= MS_OBJ_FOG_BANK; k++) free(d->selPos[k]);
+    for (int k = 0; k <= MS_OBJ_PROBE; k++) free(d->selPos[k]);
     free(d->regions);
     free(d->volumes);
     DropSketches(d);
@@ -3351,7 +3356,7 @@ void DesignerFree(Designer *d)
     d->volumeCount = d->volumeCap = 0;
     d->prompt = NULL;
     d->selectedCap = d->keyCap = d->regionCount = d->regionCap = d->promptLen = d->promptCap = d->cursor = 0;
-    for (int k = 0; k <= MS_OBJ_FOG_BANK; k++) { d->selPos[k] = NULL; d->selPosCap[k] = 0; }
+    for (int k = 0; k <= MS_OBJ_PROBE; k++) { d->selPos[k] = NULL; d->selPosCap[k] = 0; }
     // The file-level scratch (one designer per process)
     free(scratch.seen);
     free(scratch.ys);

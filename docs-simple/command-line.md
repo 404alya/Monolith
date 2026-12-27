@@ -9,7 +9,7 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | Open | `--map <path>` | a package folder, a `.map` or a compiled `.mapb` (hot-reloaded) |
 | | `--view <n>` | start in spectator mode at viewpoint *n* (1-based) |
 | | `--pos x y z`, `--look yaw pitch` | start position (feet) and angles |
-| | `--quality low\|medium\|high\|ultra` | graphics preset for this run |
+| | `--quality potato\|low\|medium\|high\|ultra` | graphics preset for this run |
 | Create | `--new-map <name>` | make `maps/<name>/` (ground, default material, two viewpoints, `MAP.md`, own git repository) |
 | Check, no window | `--shot <file>` | render a picture in a hidden window (`--shot-size w h` sets the size). Two draw at a time, others wait; a picture that fails gives exit status 1 |
 | | `--shot <file> --shot-list <cameras.txt>` | many pictures from one load: a line `name eye-x eye-y eye-z yaw pitch` per camera, the pictures are `<file>-<name>.png` |

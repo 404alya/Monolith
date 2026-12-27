@@ -17,6 +17,10 @@
 #define BORDER_WEIGHT 10.0      // of the plane that holds an open border, times edge length^2
 #define SEAM_WEIGHT 1.0         // the same for a uv seam or hard edge
 #define FLIP_COS 0.25           // a triangle's normal may not turn further than this in one collapse
+#define NORMAL_WEIGHT 1.0       // of a turned normal (its chord), times the width of the triangle it shades
+#define UV_WEIGHT 1.0           // of a texture's shift along the surface
+#define BUDGET_ROUNDS 1024.0    // the error budget starts at the limit / this and doubles
+#define SHADE_SAMPLES 3         // per input triangle: points where shading and texture are measured
 #define CACHE_SIZE 16           // post-transform cache the output order is made for
 
 typedef struct { double x, y, z; } V3;
@@ -26,6 +30,8 @@ static V3 Add(V3 a, V3 b) { return (V3){ a.x + b.x, a.y + b.y, a.z + b.z }; }
 static V3 Mul(V3 a, double s) { return (V3){ a.x*s, a.y*s, a.z*s }; }
 static double Dot(V3 a, V3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
 static V3 Cross(V3 a, V3 b) { return (V3){ a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x }; }
+static double Min(double a, double b) { return a < b ? a : b; }   // (no NaN here: cheaper than fmin)
+static double Max(double a, double b) { return a > b ? a : b; }
 static double Len(V3 a) { return sqrt(Dot(a, a)); }
 
 // Symmetric 4x4 of a sum of weighted squared plane distances
@@ -55,7 +61,24 @@ static double QuadricAt(const Quadric *q, V3 p)
 
 // The collapse a vertex has in the queue: its cheapest one
 typedef struct { double cost, len; int v; } Candidate;
-typedef struct { double size; uint32_t tie; int firstTri, live; } Component;
+// A connected part. open: it has an open border (a leaf, a blade, a card); areas are doubled
+typedef struct { double size, area, inputArea; uint32_t tie; int firstTri, live; bool open; } Component;
+
+// A point inside an input triangle with what the input shows there: a level is compared with it
+typedef struct {
+    V3 pos;
+    float normal[3];            // 0 0 0: none
+    float uv[2];
+    float uvLength;             // model units per unit of uv, 0: no usable uv
+} Shade;
+
+// A triangle samples are measured against
+typedef struct {
+    int tri, corner[3];         // its id and wedges
+    V3 p[3];
+    V3 lo, hi;                  // its bounds
+    double width;               // squared: across its longest side
+} Target;
 
 typedef struct {
     const ML_Mesh *mesh;
@@ -70,7 +93,10 @@ typedef struct {
     int *mark;                  // per vertex: scratch set of the current pass
     int markId;
     int *uses;                  // per vertex: see Neighbours
-    int *sampleHead, *sampleNext;   // per triangle / per vertex: removed vertices, for the measured error
+    int *sampleHead, *sampleNext;   // per triangle / per sample, for the measured error: samples below posCount
+                                    // are removed vertices, the others shade[sample - posCount]
+    Shade *shade;               // SHADE_SAMPLES per triangle
+    float (*normal)[3];         // per input vertex, unit length (or 0 0 0); NULL: the mesh has none
     int *compOf, *compNext;     // per triangle
     Component *comp;
     int compCount, compLive, compCursor;
@@ -79,9 +105,15 @@ typedef struct {
     int *heap, *heapAt;         // vertices, cheapest first; per vertex: its place in the heap, -1 = none
     int heapCount;
     double error, errorLimit;
+    double areaChange;          // of the collapse Measure looked at last
+    double budget;              // no collapse or removal above it until nothing cheaper is left
+    int *deferred;              // vertices whose best collapse was above the budget
+    int deferredCount, deferredCap;
     // scratch
     int *fan, *around, *samples, *sampleTo;
-    int fanCap, aroundCap, samplesCap, sampleToCap;
+    Candidate *options;
+    Target *targets;
+    int fanCap, aroundCap, samplesCap, sampleToCap, optionsCap, targetsCap;
     bool failed;
 } Lod;
 
@@ -366,12 +398,37 @@ static bool Movable(const Lod *l, int neighbours, bool *border)
     return borderEdges <= 2;
 }
 
-static Candidate Cost(const Lod *l, int u, int v)
+// Twice the area of u's live triangles (in l->fan)
+static double FanArea(const Lod *l, int fanCount)
+{
+    double area = 0;
+    for (int i = 0; i < fanCount; i++) {
+        const int *t = &l->tri[l->fan[i]*3];
+        area += Len(FaceCross(l->pos[t[0]], l->pos[t[1]], l->pos[t[2]]));
+    }
+    return area;
+}
+
+// What moving u onto v costs: the quadrics' distance, and how far the normals of u's triangles (l->fan,
+// their area from FanArea) turn over that area. So a bevel folds into the flat face beside it, and not the
+// face's corners onto the bevel, which would shade the whole face round.
+static Candidate Cost(const Lod *l, int u, int v, int fanCount, double area)
 {
     Quadric q = l->quadric[u];
     QuadricAdd(&q, &l->quadric[v]);
     V3 d = Sub(l->pos[v], l->pos[u]);
-    return (Candidate){ QuadricAt(&q, l->pos[v]), Dot(d, d), v };
+    double cost = QuadricAt(&q, l->pos[v]);
+    if (l->normal) {
+        Edge e = EdgeOf(l, fanCount, u, v);
+        double turn = 0;
+        for (int i = 0; i < e.count && i < 2; i++) {
+            const float *a = l->normal[e.from[i]], *b = l->normal[e.to[i]];
+            double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+            turn = fmax(turn, x*x + y*y + z*z);
+        }
+        cost += NORMAL_WEIGHT*NORMAL_WEIGHT*turn*area*area*0.25;
+    }
+    return (Candidate){ cost, Dot(d, d), v };
 }
 
 static bool Cheaper(const Candidate *a, const Candidate *b)
@@ -391,11 +448,14 @@ static void Queue(Lod *l, int u, bool checked)
     int n = Neighbours(l, u, fanCount);
     bool border;
     if (!Movable(l, n, &border)) return;
+    double area = l->normal ? FanArea(l, fanCount) : 0;
+    int count = 0;
+    for (int i = 0; i < n; i++) PUSH(l, l->options, count, l->optionsCap, Cost(l, u, l->around[i], fanCount, area));
     Candidate tried = { -1, -1, -1 };
     for (;;) {                                  // cheapest first (at most n rounds)
         Candidate best = { DBL_MAX, DBL_MAX, -1 };
-        for (int i = 0; i < n; i++) {
-            Candidate c = Cost(l, u, l->around[i]);
+        for (int i = 0; i < count; i++) {
+            Candidate c = l->options[i];
             if (Cheaper(&tried, &c) && (best.v < 0 || Cheaper(&c, &best))) best = c;
         }
         if (best.v < 0) return;
@@ -407,67 +467,136 @@ static void Queue(Lod *l, int u, bool checked)
     }
 }
 
-// Squared distance from p to the triangle a b c
-static double DistanceSq(V3 p, V3 a, V3 b, V3 c)
+// Squared distance from p to the triangle a b c; w: the weights of its corners at the nearest point
+static double DistanceSq(V3 p, V3 a, V3 b, V3 c, double w[3])
 {
     V3 ab = Sub(b, a), ac = Sub(c, a), ap = Sub(p, a);
-    double d1 = Dot(ab, ap), d2 = Dot(ac, ap);
-    V3 q = a;
+    double d1 = Dot(ab, ap), d2 = Dot(ac, ap), s = 0, t = 0;      // the nearest point is a + s ab + t ac
     if (!(d1 <= 0 && d2 <= 0)) {
         V3 bp = Sub(p, b), cp = Sub(p, c);
         double d3 = Dot(ab, bp), d4 = Dot(ac, bp), d5 = Dot(ab, cp), d6 = Dot(ac, cp);
         double va = d3*d6 - d5*d4, vb = d5*d2 - d1*d6, vc = d1*d4 - d3*d2;
-        if (d3 >= 0 && d4 <= d3) q = b;
-        else if (d6 >= 0 && d5 <= d6) q = c;
-        else if (vc <= 0 && d1 >= 0 && d3 <= 0) q = Add(a, Mul(ab, d1/(d1 - d3)));
-        else if (vb <= 0 && d2 >= 0 && d6 <= 0) q = Add(a, Mul(ac, d2/(d2 - d6)));
-        else if (va <= 0 && d4 >= d3 && d5 >= d6) q = Add(b, Mul(Sub(c, b), (d4 - d3)/((d4 - d3) + (d5 - d6))));
+        if (d3 >= 0 && d4 <= d3) s = 1;
+        else if (d6 >= 0 && d5 <= d6) t = 1;
+        else if (vc <= 0 && d1 >= 0 && d3 <= 0) s = d1/(d1 - d3);
+        else if (vb <= 0 && d2 >= 0 && d6 <= 0) t = d2/(d2 - d6);
+        else if (va <= 0 && d4 >= d3 && d5 >= d6) { t = (d4 - d3)/((d4 - d3) + (d5 - d6)); s = 1 - t; }
         else {
             double den = va + vb + vc;
-            if (den > 0) q = Add(a, Add(Mul(ab, vb/den), Mul(ac, vc/den)));
+            if (den > 0) { s = vb/den; t = vc/den; }
         }
     }
-    V3 d = Sub(p, q);
+    w[0] = 1 - s - t;
+    w[1] = s;
+    w[2] = t;
+    V3 d = Sub(p, Add(a, Add(Mul(ab, s), Mul(ac, t))));
     return Dot(d, d);
 }
 
-// The error after u -> v: every removed vertex near u against the new triangles. Fills l->samples and
-// l->sampleTo (the triangle each one now belongs to). Returns a value above the limit as soon as it knows.
+// Triangle t as a target, with vertex u (if it has it) moved to v along the edge
+static Target MakeTarget(const Lod *l, int t, int u, int v, const Edge *edge)
+{
+    Target T = { .tri = t };
+    for (int k = 0; k < 3; k++) {
+        bool moved = l->tri[t*3 + k] == u;
+        T.p[k] = l->pos[moved ? v : l->tri[t*3 + k]];
+        T.corner[k] = moved ? Partner(edge, l->corner[t*3 + k]) : l->corner[t*3 + k];
+    }
+    T.lo = (V3){ Min(T.p[0].x, Min(T.p[1].x, T.p[2].x)), Min(T.p[0].y, Min(T.p[1].y, T.p[2].y)),
+                 Min(T.p[0].z, Min(T.p[1].z, T.p[2].z)) };
+    T.hi = (V3){ Max(T.p[0].x, Max(T.p[1].x, T.p[2].x)), Max(T.p[0].y, Max(T.p[1].y, T.p[2].y)),
+                 Max(T.p[0].z, Max(T.p[1].z, T.p[2].z)) };
+    V3 a = Sub(T.p[1], T.p[0]), b = Sub(T.p[2], T.p[1]), c = Sub(T.p[0], T.p[2]), cross = Cross(a, c);
+    double longest = Max(Dot(a, a), Max(Dot(b, b), Dot(c, c)));
+    T.width = longest > 0 ? Dot(cross, cross)/longest : 0;
+    return T;
+}
+
+// Squared error of sample s on target T: its distance, and for a shading sample also
+// - the normal's turn there times the triangle's width: a patch that wide is shaded wrong, and it stops
+//   showing where it gets narrower than the pixels an error may cover, like a displaced surface;
+// - how far the texture slid along the surface.
+// What isn't below <best> is only known to be that.
+static double SampleError(const Lod *l, int s, const Target *T, double best)
+{
+    const Shade *sh = s < l->posCount ? NULL : &l->shade[s - l->posCount];
+    V3 p = sh ? sh->pos : l->pos[s];
+    V3 out = { Max(0, Max(T->lo.x - p.x, p.x - T->hi.x)), Max(0, Max(T->lo.y - p.y, p.y - T->hi.y)),
+               Max(0, Max(T->lo.z - p.z, p.z - T->hi.z)) };
+    double w[3], error = Dot(out, out);
+    if (error >= best) return error;
+    error = DistanceSq(p, T->p[0], T->p[1], T->p[2], w);
+    if (!sh || error >= best) return error;
+    if (l->normal && (sh->normal[0] != 0 || sh->normal[1] != 0 || sh->normal[2] != 0)) {
+        const float *a = l->normal[T->corner[0]], *b = l->normal[T->corner[1]], *c = l->normal[T->corner[2]];
+        double n[3], len = 0, dot = 0;
+        for (int k = 0; k < 3; k++) {
+            n[k] = w[0]*a[k] + w[1]*b[k] + w[2]*c[k];
+            len += n[k]*n[k];
+            dot += n[k]*sh->normal[k];
+        }
+        double turn = len > 1e-12 ? Max(0, 2 - 2*dot/sqrt(len)) : 4;      // the chord, squared
+        error += NORMAL_WEIGHT*NORMAL_WEIGHT*turn*T->width;
+    }
+    if (sh->uvLength > 0 && error < best) {
+        const ML_Mesh *m = l->mesh;
+        double u = -sh->uv[0], v = -sh->uv[1];
+        for (int k = 0; k < 3; k++) {
+            const float *uv = At(m->uvs, m->uvStride, 2, T->corner[k]);
+            u += w[k]*uv[0];
+            v += w[k]*uv[1];
+        }
+        error += UV_WEIGHT*UV_WEIGHT*(u*u + v*v)*sh->uvLength*sh->uvLength;
+    }
+    return error;
+}
+
+// The error after u -> v: every sample near u (and u itself) against the new triangles. Fills l->samples and
+// l->sampleTo (the triangle each one now belongs to). Returns a value above the budget as soon as it knows.
 static double Measure(Lod *l, int u, int v, int fanCount, int *sampleCount)
 {
-    int count = 0, toCount = 0;
+    int count = 0, toCount = 0, targets = 0;
     PUSH(l, l->samples, count, l->samplesCap, u);
     for (int i = 0; i < fanCount; i++)
         for (int s = l->sampleHead[l->fan[i]]; s >= 0; s = l->sampleNext[s]) PUSH(l, l->samples, count, l->samplesCap, s);
-    double worst = l->error*l->error;
-    int last = -1;
-    for (int i = 0; i < count; i++) {
-        V3 p = l->pos[l->samples[i]];
-        double best = DBL_MAX;
-        int to = -1;
-        // neighbouring samples usually land on the same triangle: try the last hit first
-        for (int j = -1; j < fanCount && best > worst; j++) {
-            int t = j < 0 ? last : l->fan[j];
-            if (t < 0 || CornerIn(l, t, v) >= 0) continue;
-            V3 c[3];
-            for (int k = 0; k < 3; k++) c[k] = l->pos[l->tri[t*3 + k] == u ? v : l->tri[t*3 + k]];
-            double d = DistanceSq(p, c[0], c[1], c[2]);
-            if (d < best) { best = d; to = t; }
-        }
-        if (to < 0) {       // nothing of u's fan survives: the triangles v keeps
-            for (int c = l->head[v]; c >= 0; c = l->next[c]) {
-                int t = c/3;
-                if (l->dead[t] || CornerIn(l, t, u) >= 0) continue;
-                double d = DistanceSq(p, l->pos[l->tri[t*3]], l->pos[l->tri[t*3 + 1]], l->pos[l->tri[t*3 + 2]]);
-                if (d < best) { best = d; to = t; }
-            }
-            if (to < 0) { worst = DBL_MAX; break; }
-        } else last = to;
-        PUSH(l, l->sampleTo, toCount, l->sampleToCap, to);
-        if (best > worst) worst = best;
-        if (worst > l->errorLimit*l->errorLimit) break;
-    }
+    Edge edge = EdgeOf(l, fanCount, u, v);
+    for (int i = 0; i < fanCount; i++)
+        if (CornerIn(l, l->fan[i], v) < 0)
+            PUSH(l, l->targets, targets, l->targetsCap, MakeTarget(l, l->fan[i], u, v, &edge));
+    bool survives = targets > 0;
+    if (!survives)          // nothing of u's fan survives: the triangles v keeps
+        for (int c = l->head[v]; c >= 0; c = l->next[c])
+            if (!l->dead[c/3] && CornerIn(l, c/3, u) < 0)
+                PUSH(l, l->targets, targets, l->targetsCap, MakeTarget(l, c/3, u, v, &edge));
     *sampleCount = count;
+    if (!targets || l->failed) return DBL_MAX;
+    double worst = l->error*l->error;
+    int last = 0;
+    for (int i = 0; i < count; i++) {
+        // neighbouring samples usually land on the same triangle: try the last hit first
+        double best = SampleError(l, l->samples[i], &l->targets[last], DBL_MAX);
+        int to = last;
+        for (int j = 0; j < targets && best > worst; j++) {
+            if (j == last) continue;
+            double d = SampleError(l, l->samples[i], &l->targets[j], best);
+            if (d < best) { best = d; to = j; }
+        }
+        last = to;
+        PUSH(l, l->sampleTo, toCount, l->sampleToCap, l->targets[to].tri);
+        if (best > worst) worst = best;
+        if (worst > l->budget*l->budget) break;
+    }
+    // An open part covers more or less of what is behind it: by its size's share, as if that much of it had
+    // been removed. Blades narrower than a pixel show it, though none of their borders moves by a pixel
+    l->areaChange = 0;
+    for (int j = 0; survives && j < targets; j++)
+        l->areaChange += Len(FaceCross(l->targets[j].p[0], l->targets[j].p[1], l->targets[j].p[2]));
+    l->areaChange -= FanArea(l, fanCount);
+    const Component *c = &l->comp[l->compOf[l->fan[0]]];
+    if (c->open) {
+        double part = fabs(c->area + l->areaChange - c->inputArea)/c->inputArea*c->size;
+        if (part*part > worst) worst = part*part;
+    }
     return sqrt(worst);
 }
 
@@ -506,6 +635,7 @@ static void Collapse(Lod *l, int u, int v, int fanCount, int sampleCount, double
     HeapRemove(l, u);
     QuadricAdd(&l->quadric[v], &l->quadric[u]);
     l->error = error;
+    l->comp[l->compOf[l->fan[0]]].area += l->areaChange;
 
     // v and everything around it has a new neighbourhood
     int n = Fan(l, v);
@@ -518,7 +648,8 @@ static void Collapse(Lod *l, int u, int v, int fanCount, int sampleCount, double
         int w = again[i];
         // only its collapses onto u (gone) and v (a new quadric) changed
         if (l->heapAt[w] < 0 || l->best[w].v == u || l->best[w].v == v) { Queue(l, w, false); continue; }
-        Candidate c = Cost(l, w, v);
+        int fanOfW = Fan(l, w);
+        Candidate c = Cost(l, w, v, fanOfW, l->normal ? FanArea(l, fanOfW) : 0);
         if (Cheaper(&c, &l->best[w])) HeapSet(l, w, c);
     }
     free(again);
@@ -537,7 +668,20 @@ static void RemoveComponent(Lod *l, int c)
     if (l->comp[c].size > l->error) l->error = l->comp[c].size;
 }
 
-// Collapses (and drops small parts) until at most <target> triangles are left or nothing is allowed
+// Doubles the error budget and queues what waited for it; false: it is at the limit
+static bool RaiseBudget(Lod *l)
+{
+    if (l->budget >= l->errorLimit) return false;
+    l->budget = fmin(l->budget*2, l->errorLimit);
+    int n = l->deferredCount;
+    l->deferredCount = 0;
+    for (int i = 0; i < n; i++) if (l->heapAt[l->deferred[i]] < 0) Queue(l, l->deferred[i], false);
+    return true;
+}
+
+// Collapses (and drops small parts) until at most <target> triangles are left or nothing is allowed. The queue
+// goes by cost, which only estimates the error: one cheap collapse that measures badly would give the whole
+// level its error. So a collapse above the budget waits until everything below it is done.
 static void Simplify(Lod *l, int target)
 {
     while (l->liveTris > target && !l->failed) {
@@ -548,9 +692,8 @@ static void Simplify(Lod *l, int target)
         if (compSize <= l->error) { RemoveComponent(l, c); l->compCursor++; continue; }
 
         if (!l->heapCount) {
-            if (compSize > l->errorLimit) return;
-            RemoveComponent(l, c);
-            l->compCursor++;
+            if (compSize <= l->budget) { RemoveComponent(l, c); l->compCursor++; continue; }
+            if (!RaiseBudget(l)) return;
             continue;
         }
         int u = l->heap[0];
@@ -565,12 +708,16 @@ static void Simplify(Lod *l, int target)
         int sampleCount = 0;
         double error = Measure(l, u, top.v, fanCount, &sampleCount);
         if (l->failed) return;
-        if (compSize <= l->errorLimit && error > compSize) {    // losing the small part costs less
+        if (error > l->budget) {            // (its neighbourhood changing queues it again too)
+            HeapRemove(l, u);
+            PUSH(l, l->deferred, l->deferredCount, l->deferredCap, u);
+            continue;
+        }
+        if (compSize <= l->budget && error > compSize) {        // losing the small part costs less
             RemoveComponent(l, c);
             l->compCursor++;
             continue;
         }
-        if (error > l->errorLimit) { HeapRemove(l, u); continue; }  // stays until its neighbourhood changes
         Collapse(l, u, top.v, fanCount, sampleCount, error);
     }
 }
@@ -693,6 +840,33 @@ static bool Setup(Lod *l, const int *posOf, const int *wedgeOf)
         }
     }
 
+    // what the input shows inside each triangle: near its corners, where a turned corner normal is strongest
+    for (int i = 0; i < l->triCount*SHADE_SAMPLES; i++) {
+        int t = i/SHADE_SAMPLES;
+        const int *p = &l->tri[t*3], *corner = &l->corner[t*3];
+        Shade *sh = &l->shade[i];
+        double n[3] = { 0 }, uv[2] = { 0 };
+        for (int k = 0; k < 3; k++) {
+            double w = k == i%SHADE_SAMPLES ? 2/3.0 : 1/6.0;
+            sh->pos = Add(sh->pos, Mul(l->pos[p[k]], w));
+            for (int j = 0; j < 3 && l->normal; j++) n[j] += w*l->normal[corner[k]][j];
+            for (int j = 0; j < 2 && m->uvs; j++) uv[j] += w*At(m->uvs, m->uvStride, 2, corner[k])[j];
+        }
+        double len = sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+        for (int j = 0; j < 3 && len > 1e-6; j++) sh->normal[j] = (float)(n[j]/len);
+        if (m->uvs) {
+            const float *a = At(m->uvs, m->uvStride, 2, corner[0]), *b = At(m->uvs, m->uvStride, 2, corner[1]);
+            const float *c = At(m->uvs, m->uvStride, 2, corner[2]);
+            double inUv = fabs((double)(b[0] - a[0])*(c[1] - a[1]) - (double)(b[1] - a[1])*(c[0] - a[0]));
+            double area = Len(FaceCross(l->pos[p[0]], l->pos[p[1]], l->pos[p[2]]));
+            sh->uv[0] = (float)uv[0];
+            sh->uv[1] = (float)uv[1];
+            if (inUv > 1e-12) sh->uvLength = (float)sqrt(area/inUv);
+        }
+        l->sampleNext[l->posCount + i] = l->sampleHead[t];
+        l->sampleHead[t] = l->posCount + i;
+    }
+
     // connected parts and their sizes
     int *parent = malloc((size_t)verts*sizeof *parent);
     int *compAt = malloc((size_t)verts*sizeof *compAt);
@@ -727,6 +901,12 @@ static bool Setup(Lod *l, const int *posOf, const int *wedgeOf)
             l->compNext[t] = l->comp[c].firstTri;
             l->comp[c].firstTri = t;
             l->comp[c].live++;
+            l->comp[c].inputArea += Len(FaceCross(l->pos[l->tri[t*3]], l->pos[l->tri[t*3 + 1]], l->pos[l->tri[t*3 + 2]]));
+            for (int k = 0; k < 3 && !l->comp[c].open; k++) {       // (an edge no other triangle shares)
+                int a = l->tri[t*3 + k], b = l->tri[t*3 + (k + 1)%3], uses = 0;
+                for (int o = l->head[a]; o >= 0; o = l->next[o]) uses += CornerIn(l, o/3, b) >= 0;
+                l->comp[c].open = uses == 1;
+            }
             for (int k = 0; k < 3; k++) {
                 V3 p = l->pos[l->tri[t*3 + k]];
                 lo[c] = (V3){ fmin(lo[c].x, p.x), fmin(lo[c].y, p.y), fmin(lo[c].z, p.z) };
@@ -736,6 +916,7 @@ static bool Setup(Lod *l, const int *posOf, const int *wedgeOf)
         l->compLive = l->compCount;
         for (int c = 0; c < l->compCount; c++) {
             l->comp[c].size = Len(Sub(hi[c], lo[c]));
+            l->comp[c].area = l->comp[c].inputArea;
             // parts of one size leave in a scattered order, so foliage thins out evenly
             l->comp[c].tie = HashBytes(&c, sizeof c);
             order[c][0] = (float)l->comp[c].size;
@@ -754,7 +935,7 @@ static void Free(Lod *l)
     free(l->pos); free(l->quadric); free(l->corner); free(l->tri); free(l->next); free(l->head); free(l->dead);
     free(l->best); free(l->heapAt); free(l->mark); free(l->uses); free(l->sampleHead); free(l->sampleNext); free(l->compOf); free(l->compNext);
     free(l->comp); free(l->compOrder); free(l->heap); free(l->fan); free(l->around); free(l->samples);
-    free(l->sampleTo);
+    free(l->sampleTo); free(l->shade); free(l->normal); free(l->options); free(l->targets); free(l->deferred);
 }
 
 int ML_BuildLevels(const ML_Mesh *mesh, const ML_Options *opt, ML_Level *out, int maxLevels)
@@ -796,7 +977,8 @@ int ML_BuildLevels(const ML_Mesh *mesh, const ML_Options *opt, ML_Level *out, in
     l.heapAt = malloc(n*sizeof *l.heapAt);
     l.mark = calloc(n, sizeof *l.mark);
     l.uses = malloc(n*sizeof *l.uses);
-    l.sampleNext = malloc(n*sizeof *l.sampleNext);
+    l.sampleNext = malloc((n + tris*SHADE_SAMPLES)*sizeof *l.sampleNext);
+    l.shade = calloc(tris*SHADE_SAMPLES, sizeof *l.shade);
     l.corner = malloc(tris*3*sizeof *l.corner);
     l.tri = malloc(tris*3*sizeof *l.tri);
     l.next = malloc(tris*3*sizeof *l.next);
@@ -805,7 +987,16 @@ int ML_BuildLevels(const ML_Mesh *mesh, const ML_Options *opt, ML_Level *out, in
     l.compOf = malloc(tris*sizeof *l.compOf);
     l.compNext = malloc(tris*sizeof *l.compNext);
     if (!l.pos || !l.quadric || !l.head || !l.best || !l.heap || !l.heapAt || !l.mark || !l.uses || !l.sampleNext || !l.corner || !l.tri || !l.next
-        || !l.dead || !l.sampleHead || !l.compOf || !l.compNext) goto done;
+        || !l.dead || !l.sampleHead || !l.compOf || !l.compNext || !l.shade) goto done;
+    if (mesh->normals) {
+        l.normal = calloc(verts, sizeof *l.normal);
+        if (!l.normal) goto done;
+        for (int i = 0; i < mesh->vertexCount; i++) {
+            const float *v = At(mesh->normals, mesh->normalStride, 3, i);
+            double len = sqrt((double)v[0]*v[0] + (double)v[1]*v[1] + (double)v[2]*v[2]);
+            for (int k = 0; k < 3 && len > 1e-6 && isfinite(len); k++) l.normal[i][k] = (float)(v[k]/len);
+        }
+    }
 
     V3 centre = Mul(Add(lo, hi), 0.5);
     for (int i = 0; i < mesh->vertexCount; i++) {
@@ -814,6 +1005,7 @@ int ML_BuildLevels(const ML_Mesh *mesh, const ML_Options *opt, ML_Level *out, in
     }
     for (size_t i = 0; i < n; i++) l.head[i] = l.heapAt[i] = -1;
     l.errorLimit = o.maxError*Len(Sub(hi, lo));
+    l.budget = l.errorLimit/BUDGET_ROUNDS;
     if (!Setup(&l, posOf, wedgeOf)) goto done;
     for (int i = 0; i < l.posCount && !l.failed; i++) Queue(&l, i, false);
 

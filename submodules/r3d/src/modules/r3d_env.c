@@ -16,6 +16,7 @@
 
 #include "../common/r3d_helper.h"
 #include "../r3d_core_state.h"
+#include "./r3d_shader.h"
 
 // ========================================
 // CONSTANTS
@@ -135,6 +136,7 @@ static bool cubemap_array_expand(r3d_env_cubemap_array_t* arr, uint32_t growth)
     if (arr->texture != 0)
     {
         glDeleteTextures(1, &arr->texture);
+        r3d_shader_forget_texture(arr->texture);    // (local patch 64)
     }
     arr->texture = newTexture;
 
@@ -151,6 +153,44 @@ static bool cubemap_array_expand(r3d_env_cubemap_array_t* arr, uint32_t growth)
     arr->layerCount = newLayerCount;
 
     return true;
+}
+
+// Local patch 64: other face sizes (powers of two apart), keeping every level both sizes have
+static void cubemap_array_resize(r3d_env_cubemap_array_t* arr, int size)
+{
+    if (size == arr->size) return;
+
+    int levels = r3d_get_mip_levels_1d(size);
+    GLuint texture = 0;
+    if (arr->texture != 0)
+    {
+        glGenTextures(1, &texture);
+        cubemap_array_allocate_texture(texture, size, levels, arr->layerCount);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindFramebuffer(GL_FRAMEBUFFER, arr->framebuffer);
+        glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, texture);
+        for (int level = 0; level < levels; level++)
+        {
+            int from = level + arr->mipLevels - levels;
+            if (from < 0) continue;
+            int mipSize = R3D_MAX(size >> level, 1);
+            for (int layerFace = 0; layerFace < (int)arr->layerCount * 6; layerFace++)
+            {
+                glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr->texture, from, layerFace);
+                glCopyTexSubImage3D(GL_TEXTURE_CUBE_MAP_ARRAY, level, 0, 0, layerFace, 0, 0, mipSize, mipSize);
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_CUBE_MAP_ARRAY, 0);
+
+        glDeleteTextures(1, &arr->texture);
+        r3d_shader_forget_texture(arr->texture);
+    }
+
+    arr->texture = texture;
+    arr->size = size;
+    arr->mipLevels = levels;
 }
 
 static int cubemap_array_acquire_layer(r3d_env_cubemap_array_t* arr)
@@ -359,6 +399,7 @@ void r3d_env_quit(void)
 {
     cubemap_destroy(&R3D_MOD_ENV.irradianceCapture);
     cubemap_destroy(&R3D_MOD_ENV.prefilterCapture);
+    cubemap_destroy(&R3D_MOD_ENV.boxCapture);
 
     cubemap_array_destroy(&R3D_MOD_ENV.irradiance);
     cubemap_array_destroy(&R3D_MOD_ENV.prefilter);
@@ -412,6 +453,7 @@ void r3d_env_probe_clear(void)
     R3D_LIST_CLEAR(R3D_MOD_ENV.listProbeIllumination);
     R3D_LIST_CLEAR(R3D_MOD_ENV.listProbeReflection);
     R3D_LIST_CLEAR(R3D_MOD_ENV.listProbeJobs);
+    R3D_MOD_ENV.boxCount = 0;
 }
 
 bool r3d_env_probe_layer_is_valid(R3D_ProbeType type, int layer)
@@ -583,6 +625,61 @@ bool r3d_env_prefilter_layer_is_valid(int layer)
 
     r3d_env_cubemap_layer_state_t* state = &R3D_LIST_GET(arr->layerStates, r3d_env_cubemap_layer_state_t, layer);
     return state->acquired;
+}
+
+int r3d_env_prefilter_level(int size)
+{
+    return R3D_MOD_ENV.prefilter.mipLevels - r3d_get_mip_levels_1d(size);
+}
+
+bool r3d_env_box_load(uint32_t* handles, int count, int size)
+{
+    if (count <= 0) return true;
+
+    r3d_env_cubemap_array_t* arr = &R3D_MOD_ENV.prefilter;
+    if (R3D_MOD_ENV.boxSize == 0)
+    {
+        R3D_MOD_ENV.boxSize = size;
+        R3D_MOD_ENV.boxCapture = cubemap_create(size, true);
+        if (size > arr->size) cubemap_array_resize(arr, size);
+    }
+
+    // As many layers as are missing, not a step of the array's growth: one is megabytes
+    int free = (int)R3D_LIST_LENGTH(arr->freeList);
+    if (free < count) cubemap_array_expand(arr, (uint32_t)(count - free));
+
+    for (int i = 0; i < count; i++)
+    {
+        handles[i] = (uint32_t)(1 + cubemap_array_acquire_layer(arr));
+    }
+    R3D_MOD_ENV.boxLoaded += count;
+    return true;
+}
+
+void r3d_env_box_unload(const uint32_t* handles, int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        if (!r3d_env_prefilter_layer_is_valid((int)handles[i] - 1)) continue;
+        r3d_env_prefilter_release_layer((int)handles[i] - 1);
+        R3D_MOD_ENV.boxLoaded--;
+    }
+    if (R3D_MOD_ENV.boxLoaded == 0 && R3D_MOD_ENV.boxSize != 0)
+    {
+        cubemap_destroy(&R3D_MOD_ENV.boxCapture);
+        R3D_MOD_ENV.boxSize = 0;
+        cubemap_array_resize(&R3D_MOD_ENV.prefilter, R3D_HINT(R3D_HINT_IBL_PREFILTER_SIZE));
+    }
+}
+
+void r3d_env_box_bind_fbo(int face)
+{
+    cubemap_bind_fbo(&R3D_MOD_ENV.boxCapture, face);
+}
+
+void r3d_env_box_gen_mipmaps(void)
+{
+    cubemap_gen_mipmaps(&R3D_MOD_ENV.boxCapture);
 }
 
 GLuint r3d_env_prefilter_get(void)

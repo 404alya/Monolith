@@ -228,7 +228,7 @@ void main()
     if (uProbeInterior) E_ComputeAmbientColor(diff, kD, OCCLUSION);
     else E_ComputeAmbientOnly(diff, spec, kD, ORM.rgb, F0, vPosition, N, V, NoV);
 #else
-    E_ComputeAmbientAndProbes(diff, spec, kD, ORM.rgb, F0, vPosition, N, V, NoV);
+    E_ComputeAmbientAndProbes(diff, spec, kD, ORM.rgb, 1.0, F0, vPosition, N, V, NoV);
 #endif
 
     /* Compute the final fragment color */

@@ -35,8 +35,8 @@ static void GroupRef(FILE *f, const MS_Scene *s, bool diff, int g)
 // Per kind, an object's index among the present ones (-1: left out); the model files numbered by
 // their first use by a present model; the colliders and units renumbered over the present objects
 typedef struct {
-    int *box, *model, *light, *barrier, *shape, *fogBank, *entity, *file, *movable;
-    int boxes, models, lights, barriers, shapes, fogBanks, entities, files, movables, colliders;
+    int *box, *model, *light, *barrier, *shape, *fogBank, *probe, *entity, *file, *movable;
+    int boxes, models, lights, barriers, shapes, fogBanks, probes, entities, files, movables, colliders;
     int colliderShift;          // model colliders: their index minus this (the boxes left out before them)
     int shapeColliders;         // the present shapes' first collider
 } View;
@@ -49,6 +49,7 @@ static void ViewFree(View *v)
     free(v->barrier);
     free(v->shape);
     free(v->fogBank);
+    free(v->probe);
     free(v->entity);
     free(v->file);
     free(v->movable);
@@ -74,10 +75,11 @@ static bool ViewBuild(const MS_Scene *s, View *v)
     v->barrier = ViewKind(s->barrierCount, s->barrierEntities, pr, &v->barriers);
     v->shape = ViewKind(s->shapeCount, s->shapeEntities, pr, &v->shapes);
     v->fogBank = ViewKind(s->fogBankCount, s->fogBankEntities, pr, &v->fogBanks);
+    v->probe = ViewKind(s->probeCount, s->probeEntities, pr, &v->probes);
     v->entity = malloc(sizeof(int) * (size_t)(s->entityCount > 0 ? s->entityCount : 1));
     v->file = malloc(sizeof(int) * (size_t)(s->modelFileCount > 0 ? s->modelFileCount : 1));
     v->movable = malloc(sizeof(int) * (size_t)(s->movableCount > 0 ? s->movableCount : 1));
-    if (!v->box || !v->model || !v->light || !v->barrier || !v->shape || !v->fogBank || !v->entity || !v->file || !v->movable) {
+    if (!v->box || !v->model || !v->light || !v->barrier || !v->shape || !v->fogBank || !v->probe || !v->entity || !v->file || !v->movable) {
         ViewFree(v);
         return false;
     }
@@ -205,6 +207,7 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff, bool variation)
     if (v.barriers > 0) fprintf(f, " barriers %d", v.barriers);        // (only when it has barriers)
     if (v.shapes > 0) fprintf(f, " shapes %d", v.shapes);              // (only when it has shapes)
     if (v.fogBanks > 0) fprintf(f, " fogbanks %d", v.fogBanks);        // (only when it has fog banks)
+    if (v.probes > 0) fprintf(f, " probes %d", v.probes);              // (only when it has probes)
     if (pv) fprintf(f, " grouprecs %d movables %d", s->groupRecordCount, v.movables);   // (only with pivot data)
     if (s->variationCount > 1 && !variation) fprintf(f, " variations %d", s->variationCount);  // (only with variations)
     fprintf(f, "\n");
@@ -357,6 +360,26 @@ bool DumpScene(const MS_Scene *s, const char *path, bool diff, bool variation)
         if (pv) ObjectPivot(f, s, &v, diff, s->fogBankEntities[i]);
         fprintf(f, "\n");
     }
+    // The `probe` lines' copies
+    for (int i = 0; i < s->probeCount; i++) {
+        if (v.probe[i] < 0) continue;
+        const MS_Probe *b = &s->probes[i];
+        fprintf(f, "probe");
+        Index(f, diff, v.probe[i]);
+        fprintf(f, " position");
+        Hex3(f, b->position);
+        fprintf(f, " size");
+        Hex3(f, b->size);
+        fprintf(f, " rot");
+        Hex3(f, b->rotationDeg);
+        fprintf(f, " eye");
+        Hex3(f, b->eye);
+        fprintf(f, " fade %a", b->fade);
+        Line(f, s, diff, b->ref.file, b->ref.line);
+        GroupRef(f, s, diff, b->ref.group);
+        if (pv) ObjectPivot(f, s, &v, diff, s->probeEntities[i]);
+        fprintf(f, "\n");
+    }
     // The `barrier` lines' copies: world AABB (= its collider), source, and a turned one's shape
     // (a map without barriers dumps as before)
     for (int i = 0; i < s->barrierCount; i++) {
@@ -472,7 +495,7 @@ bool DumpEntities(const MS_Scene *s, const char *path, bool variation)
     if (!ViewBuild(s, &v)) return false;
     FILE *f = fopen(path, "w");
     if (!f) { ViewFree(&v); return false; }
-    static const char *const KIND[] = { "none", "box", "model", "light", "barrier", "shape", "fogbank" };
+    static const char *const KIND[] = { "none", "box", "model", "light", "barrier", "shape", "fogbank", "probe" };
     fprintf(f, "monolith-entity-dump 1\nmap \"%s\" entities %d\n", s->path, v.entities);
     bool pv = PivotData(s, &v);
     for (int e = 0; e < s->entityCount; e++) {
@@ -482,7 +505,8 @@ bool DumpEntities(const MS_Scene *s, const char *path, bool variation)
         const MS_Transform *t = &s->entityTransforms[e];
         MS_ObjRef o = s->entityObjects[e];
         const int *kindMap = o.kind == MS_OBJ_BOX ? v.box : o.kind == MS_OBJ_MODEL ? v.model : o.kind == MS_OBJ_LIGHT ? v.light :
-                             o.kind == MS_OBJ_BARRIER ? v.barrier : o.kind == MS_OBJ_FOG_BANK ? v.fogBank : v.shape;
+                             o.kind == MS_OBJ_BARRIER ? v.barrier : o.kind == MS_OBJ_FOG_BANK ? v.fogBank :
+                             o.kind == MS_OBJ_PROBE ? v.probe : v.shape;
         unsigned int varies = VariesAny(s, e);
         // (in a variation, the implicit key of a line the flattened text writes otherwise is marked
         // `~`: its key differs there, so a comparison masks it)

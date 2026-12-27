@@ -378,7 +378,7 @@ int main(int argc, char **argv)
                 "map format 5 is newer than this monolith (4): update monolith");
     ExpectExact("format-3-at", "monolith 4\nrepeat 2 0 0 1 at 0 0 5 box 0 0 0 1 1 1\n", 2,
                 "unknown keyword 'at' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                "fogbank, material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or repeat)");
+                "fogbank, probe, material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or repeat)");
     ExpectFile("comments-only", "# nothing\n\n   # but comments\n", "map is empty (no boxes, models or shapes)");
 
     // Imports (docs/map-format.md 2.10): each file once (a second import names where it was first
@@ -432,6 +432,23 @@ int main(int argc, char **argv)
     WritePart("parts/fogzone.map", "monolith 4\nfogzone 0 0 0 1 1 1 fade 5 fog.density 0.01\n");
     ExpectIn("import-fogzone", "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/fogzone.map\"\n", "parts/fogzone.map", 2,
              "fogzone lines belong in the main map file (import-fogzone.map)");
+    // probe (docs/reflection-probes.md): its numbers, its keys and their ranges
+    ExpectExact("probe-no-size", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3\n", 3,
+                "probe takes a place and a size: probe x y z sx sy sz");
+    ExpectExact("probe-size", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 0 4\n", 3,
+                "probe: the size must be above 0 and at most 10000");
+    ExpectExact("probe-eye", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3 4 eye 0 3.5 0\n", 3,
+                "probe: eye must lie inside the box");
+    ExpectExact("probe-eye-numbers", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3 4 eye 0 1\n", 3,
+                "probe key 'eye' takes 3 numbers, got 2");
+    ExpectExact("probe-fade", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3 4 fade -1\n", 3,
+                "probe: fade takes 0 to 100");
+    ExpectExact("probe-twice", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3 4 fade 1 fade 2\n", 3,
+                "probe: fade given twice");
+    ExpectExact("probe-key", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3 4 density 1\n", 3,
+                "unknown probe key 'density' (eye rot fade)");
+    ExpectExact("probe-pivot", "monolith 4\nbox 0 0 0 1 1 1\nprobe 0 0 0 4 3 4 pivot 0 0 0\n", 3,
+                "a probe takes no pivot or movable");
     // fogbank (docs/fog-banks.md): its numbers, its keys and their ranges
     ExpectExact("fogbank-no-size", "monolith 4\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1\n", 3,
                 "fogbank takes a place, a size and a density: fogbank x y z sx sy sz density 0.12");
@@ -627,9 +644,9 @@ int main(int argc, char **argv)
                 "a line takes one only or except (only and except on one line)");
     ExpectExact("var-only-group", V "only \"w\" group \"g\"\n", 7,
                 "only and except are for object lines and fogzone lines (box, block, stairs, waffle, barrier, shape, model, "
-                "light, fogbank, fogzone)");
+                "light, fogbank, probe, fogzone)");
     ExpectExact("var-variant-use", V "use \"a\" variant \"w\"\n", 7,
-                "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light, fogbank)");
+                "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light, fogbank, probe)");
     ExpectExact("var-variant-base", V B " variant \"base\" rot 1 0 0\n", 7,
                 "variant names a variation, not \"base\": variation 0 is the line as written");
     ExpectExact("var-variant-twice", V B " variant \"w\" rot 1 0 0 variant \"n\" \"w\" rot 2 0 0\n", 7,

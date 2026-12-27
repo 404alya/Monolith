@@ -24,15 +24,16 @@ vec3 IBL_SampleIrradiance(CubeArray irradiance, int index, vec3 N, vec4 rotation
     return CubeArrayTexture(irradiance, vec4(M_Rotate3D(N, rotation), float(index))).rgb;
 }
 
-vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, float roughness, int numLevels)
+vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, float roughness, int numLevels, int base)
 {
-    float mipLevel = roughness * float(numLevels - 1);
+    float mipLevel = float(base) + roughness * float(numLevels - 1);
     return CubeArrayTextureLod(prefilter, vec4(reflect(-V, N), float(index)), mipLevel).rgb;
 }
 
-vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, vec4 rotation, float roughness, int numLevels)
+// base: the level its chain starts at (local patch 64)
+vec3 IBL_SamplePrefilter(CubeArray prefilter, int index, vec3 V, vec3 N, vec4 rotation, float roughness, int numLevels, int base)
 {
-    float mipLevel = roughness * float(numLevels - 1);
+    float mipLevel = float(base) + roughness * float(numLevels - 1);
     return CubeArrayTextureLod(prefilter, vec4(M_Rotate3D(reflect(-V, N), rotation), float(index)), mipLevel).rgb;
 }
 

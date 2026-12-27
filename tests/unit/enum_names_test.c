@@ -18,13 +18,13 @@ static void Expect(const char *what, bool ok)
 int main(void)
 {
     // The quality levels: a name each, distinct, and the round trip name -> level
-    for (int i = MS_QUALITY_LOW; i <= MS_QUALITY_CUSTOM; i++) {
+    for (int i = MS_QUALITY_POTATO; i <= MS_QUALITY_CUSTOM; i++) {
         const char *name = MS_QualityName((MS_QualityLevel)i);
         char what[96];
         snprintf(what, sizeof(what), "quality level %d has a name (%s)", i, name ? name : "NULL");
         Expect(what, name && name[0]);
         if (!name) continue;
-        for (int j = MS_QUALITY_LOW; j < i; j++) {
+        for (int j = MS_QUALITY_POTATO; j < i; j++) {
             const char *other = MS_QualityName((MS_QualityLevel)j);
             snprintf(what, sizeof(what), "quality levels %d and %d have different names", j, i);
             Expect(what, other && strcmp(other, name) != 0);
@@ -35,7 +35,7 @@ int main(void)
     }
 
     // The words settings files, --quality and bench reports use stay the same
-    static const char *const WORDS[] = { "low", "medium", "high", "ultra", "custom" };
+    static const char *const WORDS[] = { "potato", "low", "medium", "high", "ultra", "custom" };
     for (int i = 0; i < (int)(sizeof(WORDS) / sizeof(WORDS[0])); i++) {
         const char *name = MS_QualityName((MS_QualityLevel)i);
         char what[96];
