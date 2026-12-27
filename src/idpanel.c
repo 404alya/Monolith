@@ -66,6 +66,9 @@ static void Rebuild(IdPanel *p)
             } else if (o.kind == MS_OBJ_BARRIER) {
                 snprintf(it->kind, sizeof(it->kind), "barrier");
                 it->what = "invisible wall";
+            } else if (o.kind == MS_OBJ_FOG_BANK) {
+                snprintf(it->kind, sizeof(it->kind), "fogbank");
+                it->what = "mist";
             } else if (o.kind == MS_OBJ_LIGHT) {
                 snprintf(it->kind, sizeof(it->kind), "light");
                 R3D_LightType t = scene->lights[o.index].light.type;

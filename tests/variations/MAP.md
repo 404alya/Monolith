@@ -16,6 +16,8 @@ Not a level to play: keep every line's purpose when editing it, and keep the var
 | 2 | `thaw` | `winter` | nested: winter plus its own changes; another sun direction, stone shadowed again, a turned wall straight (`no rot`), new stair numbers, the path's boxes wider, a light's `no depthBias`, snow swapped to slush (the ground stays snow: a swap applies once) |
 | 3 | `night` | | relights the yard: the sun's energy and shadow off, exposure, the lanterns' group `shadow on`, a light only at night (`id 30 only "night"`, with a clip box), glass lit (`in … material "glass" emission …`), a waffle in another material, a shape turned into a cone, a spot light moved (all six numbers), the camp's lamp post moved |
 
+The group `mist` holds the fog banks: one that each variation changes (place, size, density, colour, turn, noise, drift), one only in `winter` and a repeated pair that `night` leaves out. The camp has one more.
+
 ## Viewpoints
 
 1. **Yard**: the whole yard: ground, walls, trees, lanterns, camp.

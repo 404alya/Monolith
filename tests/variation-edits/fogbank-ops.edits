@@ -1,0 +1,13 @@
+# Fog banks (docs/fog-banks.md): a variant's keys set and removed, the line's own keys (fogbank-set leaves
+# the variants alone), a move (a variant with numbers of its own stays), presence, a new bank
+select line 127
+variant "winter" density 0.7
+variant "night" no drift
+fogbank-set density 0.35 noise 0.5 3 -color
+move 1 0 0
+select line 129 copy 1
+presence only "summer"
+select line 128
+fogbank-add 0 0 -20 4 1 4 density 0.2 soft 0.5
+undo
+redo

@@ -10,3 +10,4 @@ only "winter" box 8 2 0 11 2.3 3 material "snow"
 use "post"
 box 13 0 -1 13.2 3 -0.8 variant "night" 13 0 -2 13.2 3 -1.8 material "glass"
 light point 13.1 3.2 -0.9 energy 2 range 6 variant "night" 13.1 3.2 -1.9
+fogbank 9.5 0 4 4 1.5 2 density 0.3 variant "winter" density 0.6 variant "night" 10 0 4 4 2 3

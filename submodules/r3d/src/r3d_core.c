@@ -19,6 +19,7 @@
 #include "./modules/r3d_render.h"
 #include "./modules/r3d_light.h"
 #include "./modules/r3d_env.h"
+#include "./modules/r3d_fogbank.h"
 #include "./r3d_core_state.h"
 
 // ========================================
@@ -234,6 +235,7 @@ void R3D_Close(void)
 {
     R3D_ClearWorldOcclusion();  // local patch 11
     R3D_ClearSkyVisibility();   // local patch 52
+    r3d_fogbank_quit();         // local patch 62
     r3d_stack_destroy(R3D.stack);
     r3d_texture_quit();
     r3d_target_quit();

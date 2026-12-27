@@ -15,6 +15,7 @@ description: Work on monolith's lighting, sun shadows, volumetric and distance f
 - **Anything new that changes the image** (a uniform, a light, a setting) goes into `FrameKey` (`docs/architecture.md` §4, "Frame reuse"), or a still camera keeps showing the old image.
 - **R3D changes are patches:** work around R3D from the app side where reasonable; otherwise change it minimally and record it in `submodules/r3d/patches.md` (symptom, cause, files, diff, verification). If R3D's shadow fit, fades or zExtension change, update the matching constants in `runtime/monolith_scene.c` (pitfalls §3).
 - **Shaders:** check every changed shader with `glslangValidator`; avoid GLSL built-in names (`noise1`–`noise4`, `length`, `distance`, …): NVIDIA accepts what AMD / Intel reject (pitfalls §4).
+- **Three fogs, three jobs:** `env fog.*` / `fogzone` (the whole view by distance), `env volumetricFog.*` (thin haze with shafts), `fogbank` (mist with a place: `docs/fog-banks.md`, R3D patch 62). A bank runs after the other two and is dimmed by the haze in front of it; blended and unlit surfaces fog themselves by the banks (`FOG_BANKS` shader variants). `--off 1` turns only the volumetric fog off.
 
 ## Debugging
 

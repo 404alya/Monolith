@@ -174,7 +174,7 @@ static EditModeResult ApplyTo(EditMode *m, Designer *d, int key, const MS_ObjRef
     // (the group ops by name need no selection: it only rides along)
     bool byName = op->kind == EDIT_GROUP_RENAME || op->kind == EDIT_GROUP_DELETE || op->kind == EDIT_GROUP_DUPLICATE ||
                   op->kind == EDIT_GROUP_PIVOT || op->kind == EDIT_GROUP_ID;
-    if (op->kind != EDIT_ADD && op->kind != EDIT_BARRIER_ADD && op->kind != EDIT_SHAPE_ADD && !byName && selCount == 0) {
+    if (op->kind != EDIT_ADD && op->kind != EDIT_BARRIER_ADD && op->kind != EDIT_SHAPE_ADD && op->kind != EDIT_FOG_BANK_ADD && !byName && selCount == 0) {
         SayStatic(m, true, "nothing selected (LMB selects, SHIFT+LMB adds, CTRL+LMB a group)");
         return EDITMODE_NONE;
     }
@@ -242,7 +242,7 @@ static bool WholeGroups(const Designer *d, bool **groups, bool *byName)
     }
     for (int e = 0; whole && e < scene->entityCount; e++) {
         MS_ObjRef o = scene->entityObjects[e];
-        const MS_Ref *r = o.kind != MS_OBJ_LIGHT ? MS_ObjectRef(scene, o) : NULL;
+        const MS_Ref *r = !EditKindNoSurface(o.kind) ? MS_ObjectRef(scene, o) : NULL;
         if (r && r->group >= 0 && r->group < n) total[r->group]++;
     }
     for (int g = 0; whole && g < n; g++) whole = selCount[g] == 0 || selCount[g] == total[g];
@@ -326,7 +326,7 @@ EditModeResult EditModeDuplicateGroups(EditMode *m, Designer *d, int key, const 
     float lo = INFINITY, hi = -INFINITY;
     for (int e = 0; e < scene->entityCount; e++) {
         MS_ObjRef o = scene->entityObjects[e];
-        const MS_Ref *r = o.kind != MS_OBJ_LIGHT ? MS_ObjectRef(scene, o) : NULL;
+        const MS_Ref *r = !EditKindNoSurface(o.kind) ? MS_ObjectRef(scene, o) : NULL;
         bool in = false;
         for (int k = 0; r && r->group >= 0 && r->group < scene->groupCount && k < count && !in; k++)
             in = strcmp(scene->groups[r->group], names[k]) == 0;
@@ -1352,7 +1352,8 @@ int EditModeDrawHud(const EditMode *m, const Designer *d, int x, int y)
             MapEditDescribe(d->selected[0], where, sizeof(where));
             snprintf(sel, sizeof(sel), "%d selected, first: %s %s", d->selectedCount,
                      d->selected[0].kind == MS_OBJ_MODEL ? "model" : d->selected[0].kind == MS_OBJ_LIGHT ? "light"
-                     : d->selected[0].kind == MS_OBJ_BARRIER ? "barrier" : d->selected[0].kind == MS_OBJ_SHAPE ? "shape" : "box", where);
+                     : d->selected[0].kind == MS_OBJ_BARRIER ? "barrier" : d->selected[0].kind == MS_OBJ_SHAPE ? "shape"
+                     : d->selected[0].kind == MS_OBJ_FOG_BANK ? "fog bank" : "box", where);
         }
         HudText(TextFormat("%s  |  undo %d, redo %d  |  %s", sel,
                            m->ed.undoCount, m->ed.redoCount, m->ed.autoSave ? "auto save" : "manual save"), x, y, dim);

@@ -71,6 +71,8 @@
 #include <shaders/vfog_transmittance.frag.h>
 #include <shaders/vfog_radiance.frag.h>
 #include <shaders/vfog_compose.frag.h>
+#include <shaders/fogbank.frag.h>
+#include <shaders/fogbank_compose.frag.h>
 #include <shaders/dof.frag.h>
 #include <shaders/bloom.frag.h>
 #include <shaders/auto_exposure.frag.h>
@@ -1042,10 +1044,9 @@ bool r3d_shader_load_scene_geometry_fade(r3d_shader_custom_t* custom)
 // Local patch 38: forward.frag reads up to 13 textures besides the material's own samplers, and
 // WebGL 2 guarantees 16 per fragment shader. Where a material's four don't fit, its variant
 // computes the BRDF table's two values instead (env.glsl). NULL: nothing to define.
-static const char* forward_brdf_define(const r3d_shader_custom_t* custom)
+static const char* forward_brdf_define(const r3d_shader_custom_t* custom, int samplers)
 {
 #ifdef R3D_WEB
-    int samplers = 13;
     for (int i = 0; custom && i < R3D_MAX_SHADER_SAMPLERS && custom->data.samplers[i].name[0] != '\0'; i++)
     {
         samplers++;
@@ -1055,12 +1056,35 @@ static const char* forward_brdf_define(const r3d_shader_custom_t* custom)
     if (samplers > units) return "R3D_NO_BRDF_LUT";
 #else
     R3D_UNUSED(custom);
+    R3D_UNUSED(samplers);
 #endif
     return NULL;
 }
 
-bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+// Local patch 62: whether a material's own samplers leave room for the fog banks' two (WebGL: the 13
+// above without the BRDF table, plus two). One that has too many stays without the banks' fog.
+static bool forward_banks_fit(const r3d_shader_custom_t* custom)
 {
+#ifdef R3D_WEB
+    int samplers = 14;
+    for (int i = 0; custom && i < R3D_MAX_SHADER_SAMPLERS && custom->data.samplers[i].name[0] != '\0'; i++)
+    {
+        samplers++;
+    }
+    GLint units = 16;
+    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
+    return samplers <= units;
+#else
+    R3D_UNUSED(custom);
+    return true;
+#endif
+}
+
+// Local patch 62: `banks` builds the variant that takes on the fog banks in front of the surface
+static bool load_scene_forward(r3d_shader_custom_t* custom, bool banks)
+{
+    bool fog = banks && forward_banks_fit(custom);
+
     char defNumIlluminationProbes[32] = {0};
     char defNumReflectionProbes[32]   = {0};
     char defNumLights[32]             = {0};
@@ -1070,7 +1094,7 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
     r3d_string_format(defNumLights, sizeof(defNumLights), "MAX_LIGHTS_FORWARD %i", R3D_SHADER_LIGHT_FORWARD_UBO_CAP);
 
     const char* VS_DEFINES[] = {"STAGE_VERT", "FORWARD", defNumLights};
-    const char* FS_DEFINES[] = {"STAGE_FRAG", "FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom)};
+    const char* FS_DEFINES[] = {"STAGE_FRAG", "FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom, fog ? 15 : 13), fog ? "FOG_BANKS" : NULL};
 
     const char* userCode = custom ? custom->program->userCode : NULL;
 
@@ -1084,7 +1108,9 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
         .userCode      = userCode,
     };
 
-    DECL_SHADER_SELECT(r3d_shader_scene_forward_t, scene, forward, custom);
+    r3d_shader_scene_forward_t* forward = (custom == NULL)
+        ? (banks ? &R3D_MOD_SHADER.scene.forwardBanks : &R3D_MOD_SHADER.scene.forward)
+        : (banks ? &custom->program->scene.forwardBanks : &custom->program->scene.forward);
     LOAD_SHADER_EX(forward, desc);
 
     SET_UNIFORM_BUFFER(forward, LightArrayBlock, R3D_SHADER_BLOCK_SLOT_LIGHT_ARRAY);
@@ -1117,6 +1143,7 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
     GET_LOCATION(forward, uSpecular);
     GET_LOCATION(forward, uViewPosition);
     GET_LOCATION(forward, uFade);
+    if (banks) GET_LOCATION(forward, uBankBlend);
 
     USE_SHADER(forward);
 
@@ -1134,6 +1161,11 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
     SET_SAMPLER(forward, uIrradianceTex, R3D_SHADER_SAMPLER_IBL_IRRADIANCE);
     SET_SAMPLER(forward, uPrefilterTex, R3D_SHADER_SAMPLER_IBL_PREFILTER);
     SET_SAMPLER(forward, uBrdfLutTex, R3D_SHADER_SAMPLER_IBL_BRDF_LUT);
+    if (banks)
+    {
+        SET_SAMPLER(forward, uBankLightTex, R3D_SHADER_SAMPLER_FOG_BANK_LIGHT);
+        SET_SAMPLER(forward, uBankRangeTex, R3D_SHADER_SAMPLER_FOG_BANK_RANGE);
+    }
 
     if (custom != NULL)
     {
@@ -1143,10 +1175,20 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
     return true;
 }
 
-bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
+bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+{
+    return load_scene_forward(custom, false);
+}
+
+bool r3d_shader_load_scene_forward_banks(r3d_shader_custom_t* custom)
+{
+    return load_scene_forward(custom, true);
+}
+
+static bool load_scene_unlit(r3d_shader_custom_t *custom, bool banks)   // (banks: local patch 62)
 {
     const char* VS_DEFINES[] = {"STAGE_VERT", "UNLIT"};
-    const char* FS_DEFINES[] = {"STAGE_FRAG", "UNLIT"};
+    const char* FS_DEFINES[] = {"STAGE_FRAG", "UNLIT", "FOG_BANKS"};
 
     const char* userCode = custom ? custom->program->userCode : NULL;
 
@@ -1156,11 +1198,13 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
         .vsDefineCount = R3D_ARRAY_SIZE(VS_DEFINES),
         .fsTemplate    = UNLIT_FRAG,
         .fsDefines     = FS_DEFINES,
-        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES),
+        .fsDefineCount = banks ? 3 : 2,
         .userCode      = userCode,
     };
 
-    DECL_SHADER_SELECT(r3d_shader_scene_unlit_t, scene, unlit, custom);
+    r3d_shader_scene_unlit_t* unlit = (custom == NULL)
+        ? (banks ? &R3D_MOD_SHADER.scene.unlitBanks : &R3D_MOD_SHADER.scene.unlit)
+        : (banks ? &custom->program->scene.unlitBanks : &custom->program->scene.unlit);
     LOAD_SHADER_EX(unlit, desc);
 
     SET_UNIFORM_BUFFER(unlit, FrameBlock, R3D_SHADER_BLOCK_SLOT_FRAME);
@@ -1184,11 +1228,17 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
     GET_LOCATION(unlit, uCutoffSign);
     GET_LOCATION(unlit, uFade);
     GET_LOCATION(unlit, uViewPosition);
+    if (banks) GET_LOCATION(unlit, uBankBlend);
 
     USE_SHADER(unlit);
 
     SET_SAMPLER(unlit, uBoneMatricesTex, R3D_SHADER_SAMPLER_BONE_MATRICES);
     SET_SAMPLER(unlit, uAlbedoMap, R3D_SHADER_SAMPLER_MAP_ALBEDO);
+    if (banks)
+    {
+        SET_SAMPLER(unlit, uBankLightTex, R3D_SHADER_SAMPLER_FOG_BANK_LIGHT);
+        SET_SAMPLER(unlit, uBankRangeTex, R3D_SHADER_SAMPLER_FOG_BANK_RANGE);
+    }
 
     if (custom != NULL)
     {
@@ -1196,6 +1246,16 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
     }
 
     return true;
+}
+
+bool r3d_shader_load_scene_unlit(r3d_shader_custom_t* custom)
+{
+    return load_scene_unlit(custom, false);
+}
+
+bool r3d_shader_load_scene_unlit_banks(r3d_shader_custom_t* custom)
+{
+    return load_scene_unlit(custom, true);
 }
 
 bool r3d_shader_load_scene_background(r3d_shader_custom_t* custom)
@@ -1344,7 +1404,7 @@ bool r3d_shader_load_scene_probe_forward(r3d_shader_custom_t* custom)
     r3d_string_format(defNumLights, sizeof(defNumLights), "MAX_LIGHTS_FORWARD %i", R3D_SHADER_LIGHT_FORWARD_UBO_CAP);
 
     const char* VS_DEFINES[] = {"STAGE_VERT", "PROBE", "PROBE_FORWARD", defNumLights};
-    const char* FS_DEFINES[] = {"STAGE_FRAG", "PROBE", "PROBE_FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom)};
+    const char* FS_DEFINES[] = {"STAGE_FRAG", "PROBE", "PROBE_FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom, 13)};
 
     const char* userCode = custom ? custom->program->userCode : NULL;
 
@@ -1775,6 +1835,74 @@ bool r3d_shader_load_deferred_vfog_compose(r3d_shader_custom_t* custom)
     return true;
 }
 
+// Local patch 62
+bool r3d_shader_load_deferred_fogbank(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+
+    char defNumIlluminationProbes[32] = {0};
+    char defNumReflectionProbes[32]   = {0};
+
+    r3d_string_format(defNumIlluminationProbes, sizeof(defNumIlluminationProbes), "MAX_ILLUMINATION_PROBES %i", R3D_SHADER_PROBE_ILLUMINATION_UBO_CAP);
+    r3d_string_format(defNumReflectionProbes, sizeof(defNumReflectionProbes), "MAX_REFLECTION_PROBES %i", R3D_SHADER_PROBE_REFLECTION_UBO_CAP);
+
+    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes};
+
+    shader_source_desc_t desc = {
+        .vsTemplate    = SCREEN_VERT,
+        .fsTemplate    = FOGBANK_FRAG,
+        .fsDefines     = FS_DEFINES,
+        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES),
+    };
+
+    DECL_SHADER(r3d_shader_deferred_fogbank_t, deferred, fogbank);
+    LOAD_SHADER_EX(fogbank, desc);
+
+    SET_UNIFORM_BUFFER(fogbank, LightBlock, R3D_SHADER_BLOCK_SLOT_LIGHT);
+    SET_UNIFORM_BUFFER(fogbank, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
+    SET_UNIFORM_BUFFER(fogbank, EnvBlock, R3D_SHADER_BLOCK_SLOT_ENV);
+    SET_UNIFORM_BUFFER(fogbank, FxBlock, R3D_SHADER_BLOCK_SLOT_FX);
+
+    USE_SHADER(fogbank);
+
+    SET_SAMPLER(fogbank, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
+    SET_SAMPLER(fogbank, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_VFOG_RAD);
+    SET_SAMPLER(fogbank, uBankTex, R3D_SHADER_SAMPLER_FOG_BANK_DATA);
+    SET_SAMPLER(fogbank, uNoiseTex, R3D_SHADER_SAMPLER_FOG_BANK_NOISE);
+    SET_SAMPLER(fogbank, uIrradianceTex, R3D_SHADER_SAMPLER_IBL_IRRADIANCE);
+    SET_SAMPLER(fogbank, uShadowDirTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
+    SET_SAMPLER(fogbank, uShadowSpotTex, R3D_SHADER_SAMPLER_SHADOW_SPOT);
+    SET_SAMPLER(fogbank, uShadowOmniTex, R3D_SHADER_SAMPLER_SHADOW_OMNI);
+    SET_SAMPLER(fogbank, uShadowDirMinMaxTex, R3D_SHADER_SAMPLER_SHADOW_DIR_MINMAX);
+    SET_SAMPLER(fogbank, uFogSunVolTex, R3D_SHADER_SAMPLER_FOG_SUNVOL);
+
+    GET_LOCATION(fogbank, uFogSunVolEnabled);
+    GET_LOCATION(fogbank, uFogSunVolMin);
+    GET_LOCATION(fogbank, uFogSunVolInvExtent);
+    GET_LOCATION(fogbank, uFogSunVolHalfTexel);
+    GET_LOCATION(fogbank, uFirst);
+    GET_LOCATION(fogbank, uCount);
+    GET_LOCATION(fogbank, uSteps);
+    GET_LOCATION(fogbank, uSunEnabled);
+    GET_LOCATION(fogbank, uVFogLight);
+
+    return true;
+}
+
+bool r3d_shader_load_deferred_fogbank_compose(r3d_shader_custom_t* custom)
+{
+    R3D_UNUSED(custom);
+
+    DECL_SHADER(r3d_shader_deferred_fogbank_compose_t, deferred, fogbankCompose);
+    LOAD_SHADER(fogbankCompose, SCREEN_VERT, FOGBANK_COMPOSE_FRAG);
+
+    USE_SHADER(fogbankCompose);
+    SET_SAMPLER(fogbankCompose, uBankLightTex, R3D_SHADER_SAMPLER_FOG_BANK_LIGHT);
+    SET_SAMPLER(fogbankCompose, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
+
+    return true;
+}
+
 bool r3d_shader_load_post_dof(r3d_shader_custom_t* custom)
 {
     R3D_UNUSED(custom);
@@ -2169,6 +2297,8 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(scene.geometryFade);
     UNLOAD_SHADER(scene.forward);
     UNLOAD_SHADER(scene.unlit);
+    UNLOAD_SHADER(scene.forwardBanks);
+    UNLOAD_SHADER(scene.unlitBanks);
     UNLOAD_SHADER(scene.background);
     UNLOAD_SHADER(scene.skybox);
     UNLOAD_SHADER(scene.depth);
@@ -2186,6 +2316,8 @@ void r3d_shader_quit(void)
     UNLOAD_SHADER(deferred.vfogTransmittance);
     UNLOAD_SHADER(deferred.vfogRadiance);
     UNLOAD_SHADER(deferred.vfogCompose);
+    UNLOAD_SHADER(deferred.fogbank);
+    UNLOAD_SHADER(deferred.fogbankCompose);
 
     UNLOAD_SHADER(post.dof);
     UNLOAD_SHADER(post.bloom);
@@ -2240,6 +2372,13 @@ static const uint8_t WEB_SAMPLER_UNITS[R3D_SHADER_SAMPLER_COUNT] = {
     [R3D_SHADER_SAMPLER_BUFFER_SSGI] = 30,
     [R3D_SHADER_SAMPLER_SOURCE_2D_0] = 31,
     [R3D_SHADER_SAMPLER_SOURCE_1D_0] = 31,
+
+    // Fog banks (local patch 62): the march reads no material map, the forward pass no AO buffer. Not
+    // unit 5: the BRDF table is bound there once a frame, and the forward pass after the march reads it
+    [R3D_SHADER_SAMPLER_FOG_BANK_DATA] = 3,
+    [R3D_SHADER_SAMPLER_FOG_BANK_NOISE] = 2,
+    [R3D_SHADER_SAMPLER_FOG_BANK_LIGHT] = 28,
+    [R3D_SHADER_SAMPLER_FOG_BANK_RANGE] = 29,
 
     // Passes after the lighting, which read no shadow or ambient arrays
     [R3D_SHADER_SAMPLER_BUFFER_SCENE] = 11,
@@ -2420,6 +2559,8 @@ void r3d_shader_custom_free(r3d_shader_custom_t* custom)
             DELETE_PROGRAM(custom->program->scene.geometryPrepass.id);
             DELETE_PROGRAM(custom->program->scene.forward.id);
             DELETE_PROGRAM(custom->program->scene.unlit.id);
+            DELETE_PROGRAM(custom->program->scene.forwardBanks.id);
+            DELETE_PROGRAM(custom->program->scene.unlitBanks.id);
             DELETE_PROGRAM(custom->program->scene.depth.id);
             DELETE_PROGRAM(custom->program->scene.depthCube.id);
             DELETE_PROGRAM(custom->program->scene.probeForward.id);

@@ -3230,7 +3230,7 @@ static int Run(int argc, char **argv)
         // Frame reuse (see its region): same key as the last frame -> composite the cache
         bool reused = false;
         bool unchanged = false;
-        if (reuse.enabled && MS_RainActive(scene)) reuse.keyValid = reuse.cacheValid = false;  // (rain moves)
+        if (reuse.enabled && (MS_RainActive(scene) || MS_FogBanksMoving(scene))) reuse.keyValid = reuse.cacheValid = false;  // (rain and mist move)
         else if (reuse.enabled) {
             FrameKey key;
             MakeFrameKey(&key, camera, &gfx, &inspector, &varView);

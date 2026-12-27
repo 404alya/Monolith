@@ -8,6 +8,7 @@
 #include "shotfind.h"
 #include "words.h"
 #include "workers.h"
+#include "mapedit.h"
 #include <float.h>
 #include <math.h>
 
@@ -115,12 +116,13 @@ void AskFree(AskList *list)
 // #region Objects as turned boxes
 
 // The object as a box along its own axes: a box, barrier or shape exactly (a shape: the box around it), a
-// model its bounds, a light a point
+// fog bank its box, a model its bounds, a light a point
 static MS_TurnedBox SolidOf(MS_ObjRef o)
 {
     if (o.kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[o.index] >= 0) return scene->turnedBoxes[scene->boxTurned[o.index]];
     if (o.kind == MS_OBJ_BARRIER) return scene->barriers[o.index].shape;
     if (o.kind == MS_OBJ_SHAPE) return scene->shapes[o.index].shape;
+    if (o.kind == MS_OBJ_FOG_BANK) return DesignerFogBankBox(o.index);
     BoundingBox b = MS_ObjectBounds(scene, o);
     return (MS_TurnedBox){ .center = Vector3Scale(Vector3Add(b.min, b.max), 0.5f), .size = Vector3Subtract(b.max, b.min),
                            .axis = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } };
@@ -129,7 +131,9 @@ static MS_TurnedBox SolidOf(MS_ObjRef o)
 static bool IsTurned(MS_ObjRef o)
 {
     return (o.kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[o.index] >= 0) ||
-           (o.kind == MS_OBJ_BARRIER && scene->barriers[o.index].turned) || (o.kind == MS_OBJ_SHAPE && scene->shapes[o.index].turned);
+           (o.kind == MS_OBJ_BARRIER && scene->barriers[o.index].turned) || (o.kind == MS_OBJ_SHAPE && scene->shapes[o.index].turned) ||
+           (o.kind == MS_OBJ_FOG_BANK && (scene->fogBanks[o.index].rotationDeg.x != 0.0f || scene->fogBanks[o.index].rotationDeg.y != 0.0f ||
+                                          scene->fogBanks[o.index].rotationDeg.z != 0.0f));
 }
 
 // Whether a vertical line meets the object's own surface as triangles (else: as its box)
@@ -204,7 +208,7 @@ static void PrintLabel(MS_ObjRef o)
 
 static void PrintKind(MS_ObjRef o)
 {
-    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape" };
+    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape", "fog bank" };
     printf("%s%s", IsTurned(o) ? "turned " : "", KIND[o.kind]);
     if (o.kind == MS_OBJ_MODEL) printf(" %s", scene->modelFiles[scene->models[o.index].file].path);
     if (o.kind == MS_OBJ_SHAPE) printf(" %s", MsgNameOr(MS_ShapeKindName(scene->shapes[o.index].kind)));
@@ -283,7 +287,7 @@ static void PrintRows(const Rows *r, bool distance)
         if (x->first.kind == MS_OBJ_LIGHT) PrintPoint(MS_ObjectBounds(scene, x->first).min);
         else PrintBounds(MS_ObjectBounds(scene, x->first));
         printf("  group \"%s\"", ref->group >= 0 ? scene->groups[ref->group] : "");
-        if (x->first.kind != MS_OBJ_LIGHT && x->first.kind != MS_OBJ_BARRIER) printf("  material \"%s\"", DesignerMaterialLabel(x->first));
+        if (!EditKindNoSurface(x->first.kind) && x->first.kind != MS_OBJ_BARRIER) printf("  material \"%s\"", DesignerMaterialLabel(x->first));
         printf("\n");
     }
     int left = 0;
@@ -568,7 +572,7 @@ static void HoldOf(void *ctx, int i)
 
     for (int e = 0; e < scene->entityCount; e++) {
         const MS_ObjRef o = scene->entityObjects[e];
-        if (o.kind == MS_OBJ_LIGHT || o.kind == MS_OBJ_BARRIER || SameObject(o, self) || !MS_EntityPresent(scene, e)) continue;
+        if (EditKindNoSurface(o.kind) || o.kind == MS_OBJ_BARRIER || SameObject(o, self) || !MS_EntityPresent(scene, e)) continue;
         const BoundingBox s = MS_ObjectBounds(scene, o);
         if (s.min.x >= b.max.x || s.max.x <= b.min.x || s.min.z >= b.max.z || s.max.z <= b.min.z || s.min.y >= b.max.y) continue;
         if (plain && !IsMesh(o) && !IsTurned(o)) {      // two straight boxes: exact
@@ -590,7 +594,7 @@ static void HoldOf(void *ctx, int i)
     int best = 0;
     for (int e = 0; e < scene->entityCount; e++) {
         const MS_ObjRef o = scene->entityObjects[e];
-        if (o.kind == MS_OBJ_LIGHT || o.kind == MS_OBJ_BARRIER || SameObject(o, self) || !MS_EntityPresent(scene, e)) continue;
+        if (EditKindNoSurface(o.kind) || o.kind == MS_OBJ_BARRIER || SameObject(o, self) || !MS_EntityPresent(scene, e)) continue;
         const BoundingBox s = MS_ObjectBounds(scene, o);
         if (s.min.x > b.max.x + CONTACT || s.max.x < b.min.x - CONTACT || s.min.z > b.max.z + CONTACT || s.max.z < b.min.z - CONTACT ||
             s.min.y > b.max.y + CONTACT || s.max.y < b.min.y - CONTACT) continue;
@@ -644,20 +648,21 @@ static unsigned char AnswerUnder(const AskQuestion *q)
     if (FindLine(q, &file, &text, &length) != 0) return 1;
     Hold *holds = NULL;
     int count = 0, cap = 0, all = 0;
-    bool ok = true, light = false;
+    bool ok = true, light = false, bank = false;
     for (int e = 0; ok && e < scene->entityCount; e++) {
         const MS_ObjRef o = scene->entityObjects[e];
         const MS_Ref *ref = MS_ObjectRef(scene, o);
         if (!ref || ref->line != q->mapLine || ref->file != file || !MS_EntityPresent(scene, e)) continue;
         light = light || o.kind == MS_OBJ_LIGHT;
-        if (o.kind == MS_OBJ_LIGHT || all++ >= UNDER_MOST) continue;
+        bank = bank || o.kind == MS_OBJ_FOG_BANK;
+        if (EditKindNoSurface(o.kind) || all++ >= UNDER_MOST) continue;
         Hold *h = MS_PUSH(holds, count, cap);
         ok = h != NULL;
         if (h) *h = (Hold){ .self = o, .count = 1 };
     }
     if (ok && count == 0) {
         Begin();
-        printf(light ? "a light: nothing holds it\n" : "makes no object\n");
+        printf(light ? "a light: nothing holds it\n" : bank ? "a fog bank: nothing holds it\n" : "makes no object\n");
     } else if (ok) {
         WorkersRun(count, HoldOf, holds);
         // Alike ones in one row, what floats first

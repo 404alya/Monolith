@@ -14,6 +14,9 @@
 
 #include <ubo/frame.glsl>
 #include <wrap/fog.glsl>
+#if defined(FOG_BANKS)
+#include <wrap/fogbank.glsl>
+#endif
 
 // ================================
 // In - Varyings
@@ -66,4 +69,7 @@ void main()
 
     FragColor = vec4(ALBEDO, ALPHA);
     FragColor = FogColorMix(FragColor, vLinearDepth);
+#if defined(FOG_BANKS)
+    FragColor = FogBankMix(FragColor, gl_FragCoord.xy * uFrame.texelSize, distance(vPosition, uViewPosition));   // (local patch 62)
+#endif
 }

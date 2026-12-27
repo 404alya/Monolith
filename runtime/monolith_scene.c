@@ -461,7 +461,7 @@ typedef struct {
 // (ResolveVariation). A map without `variation` lines has none of it (VarData.count 0).
 
 // The kinds of a variant's records (VarStmt.first / count)
-enum { VR_BOX, VR_MODEL, VR_LIGHT, VR_SHAPE, VR_BARRIER, VR_PIVOT, VR_COUNT };
+enum { VR_BOX, VR_MODEL, VR_LIGHT, VR_SHAPE, VR_BARRIER, VR_FOG_BANK, VR_PIVOT, VR_COUNT };
 
 // What the variants of a line set along a variation's chain (VarStmt.keys): which keys, so a group key
 // can tell whether a variant already set it, and MS_EntityVaries what changes
@@ -545,7 +545,7 @@ typedef struct {
     int materialCount, materialCap;
     // The variants' records (VarStmt ranges): boxes (a turned one: its record in turned[turn[i]],
     // written[] the box as written), models (their `collide box` boxes and slots are in the map's
-    // localColliders / modelSlots), lights, shapes, barriers, the pivots of their copies
+    // localColliders / modelSlots), lights, shapes, barriers, fog banks, the pivots of their copies
     BoundingBox *boxes;
     MS_Ref *boxRefs;
     int *boxTurn;
@@ -564,6 +564,8 @@ typedef struct {
     MS_Barrier *barriers;
     BoundingBox *barrierWritten;
     int barrierCount, barrierCap, barrierWrittenCap;
+    MS_FogBank *fogBanks;
+    int fogBankCount, fogBankCap;
     PivotDef *pivots;
     int pivotCount, pivotCap;
 } VarData;
@@ -642,6 +644,8 @@ typedef struct SceneData {
     int viewpointCount, viewpointCap;
     MS_FogZone *fogZones;               // `fogzone` lines (main file only, like env)
     int fogZoneCount, fogZoneCap;
+    MS_FogBank *fogBanks;               // `fogbank` lines
+    int fogBankCount, fogBankCap;
     MS_Barrier *barriers;               // `barrier` lines (invisible walls; MS_Barrier)
     int barrierCount, barrierCap;
     BoundingBox *barrierWritten;        // parallel to barriers[]: each as written (corners ordered), for
@@ -721,7 +725,7 @@ typedef struct SceneData {
     MS_Source *entitySources;
     int *entityModels;
     int entityCount;
-    int *objEntities;                   // boxes, then models, then lights, then barriers, then shapes
+    int *objEntities;                   // boxes, models, lights, barriers, shapes, then fog banks
     int *entityHash;
     int entityHashCap;
     // Pivots, groups and movable units (BuildPivots, after BuildEntities): per entity its pivot and its
@@ -744,7 +748,7 @@ typedef struct SceneData {
     // it out there (NULL: every object of the kind is present); per entity the same (NULL: all present)
     VarData var;
     int variation;
-    unsigned char *boxGone, *modelGone, *lightGone, *shapeGone, *barrierGone;
+    unsigned char *boxGone, *modelGone, *lightGone, *shapeGone, *barrierGone, *fogBankGone;
     bool *entityPresent;
     unsigned char *stmtVaries;          // per statement and variation (stmt * var.count + v): MS_VARIES_* bits
                                         // against variation 0, plus VARIES_LINE in [stmt * var.count + 0]
@@ -981,6 +985,7 @@ struct EditPreview {
     int *colliderAt;
     MS_LightDef *lightOrig;             // lights
     MS_Barrier *barrierOrig;            // barriers
+    MS_FogBank *fogBankOrig;            // fog banks
     MS_Shape *shapeOrig;                // shapes
     BoundingBox *shapeRangeOrig;        // shape range bounds at Begin (grown while shapes move)
     MS_Transform *entityOrig;
@@ -1127,6 +1132,10 @@ struct MS_Private {
     bool rainWater;                             // water shaders were given a strength above 0
     double rainTime;                            // MS_SetRainTime, when rainTimeSet
     bool rainTimeSet;
+#ifdef MS_PATCHED_R3D
+    R3D_FogBank *bankPush;                      // this frame's fog banks for R3D (PushFogBanks)
+    int bankPushCap;
+#endif
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
     unsigned int frameVersion;                  // scene version MS_PushLights last saw
@@ -2377,10 +2386,40 @@ static void TurnedBoxMake(BoundingBox written, Vector3 rotationDeg, MS_TurnedBox
     }
 }
 
-// The objects a map has made so far (what MS_MAX_OBJECTS caps): boxes, models, lights, barriers, shapes
+// What is wrong with a fog bank's values (NULL: nothing), as the statement allows them (the comparisons
+// are false for a NaN)
+static const char *FogBankInRange(const MS_FogBank *b)
+{
+    const float size[3] = { b->size.x, b->size.y, b->size.z }, drift[3] = { b->drift.x, b->drift.y, b->drift.z };
+    for (int a = 0; a < 3; a++) if (!(size[a] > 0.0f && size[a] <= MS_COORD_LIMIT)) return "each size must be above 0 metres and at most 1e6";
+    if (!(b->density >= 0.0f && b->density <= 10.0f))
+        return "density must be 0 to 10 (per metre; 0.05 is thin, 0.3 hides what is behind)";
+    if (!(b->softness >= 0.0f && b->softness <= 1.0f)) return "soft must be 0 to 1";
+    if (!(b->noise >= 0.0f && b->noise <= 1.0f)) return "the noise amount must be 0 to 1";
+    if (!(b->noiseSize >= 0.1f && b->noiseSize <= 1000.0f)) return "the noise size must be 0.1 to 1000 metres";
+    for (int a = 0; a < 3; a++) if (!(fabsf(drift[a]) <= 100.0f)) return "drift must be at most 100 m/s along each axis";
+    return NULL;
+}
+
+// A fog bank's world AABB: its box stands on `position` and turns about it
+static BoundingBox FogBankBounds(const MS_FogBank *b)
+{
+    Quaternion q = RotationYpr(b->rotationDeg);
+    BoundingBox r = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
+    for (int c = 0; c < 8; c++) {
+        Vector3 v = { (c & 1 ? 0.5f : -0.5f) * b->size.x, c & 2 ? b->size.y : 0.0f, (c & 4 ? 0.5f : -0.5f) * b->size.z };
+        v = Vector3Add(b->position, Vector3RotateByQuaternion(v, q));
+        r.min = Vector3Min(r.min, v);
+        r.max = Vector3Max(r.max, v);
+    }
+    return r;
+}
+
+// The objects a map has made so far (what MS_MAX_OBJECTS caps): boxes, models, lights, barriers, shapes,
+// fog banks
 static inline int ObjectCount(const SceneData *d)
 {
-    return d->boxCount + d->modelCount + d->lightCount + d->barrierCount + d->shapeCount;
+    return d->boxCount + d->modelCount + d->lightCount + d->barrierCount + d->shapeCount + d->fogBankCount;
 }
 
 // A barrier from its box as written (corners ordered) and its rotation, with the box's float math: a
@@ -3823,23 +3862,27 @@ static bool ShapeRaycast(const MS_Shape *s, Vector3 origin, Vector3 dir, float l
 // kind's array (SceneData.boxGone ...), NULL when none of the kind is
 static inline bool Gone(const unsigned char *gone, int i) { return gone && gone[i]; }
 
-// The statement of object i of a kind (its prim), by the VR_* kind
-static int VarPrimOf(const SceneData *d, int kind, int i)
+// The source reference of object i of a kind, by the VR_* kind
+static const MS_Ref *VarRefOf(const SceneData *d, int kind, int i)
 {
     switch (kind) {
-        case VR_BOX: return d->boxRefs[i].prim;
-        case VR_MODEL: return d->models[i].ref.prim;
-        case VR_LIGHT: return d->lights[i].ref.prim;
-        case VR_SHAPE: return d->shapes[i].ref.prim;
-        default: return d->barriers[i].ref.prim;
+        case VR_BOX: return &d->boxRefs[i];
+        case VR_MODEL: return &d->models[i].ref;
+        case VR_LIGHT: return &d->lights[i].ref;
+        case VR_SHAPE: return &d->shapes[i].ref;
+        case VR_FOG_BANK: return &d->fogBanks[i].ref;
+        default: return &d->barriers[i].ref;
     }
 }
+
+// The statement of object i of a kind (its prim)
+static int VarPrimOf(const SceneData *d, int kind, int i) { return VarRefOf(d, kind, i)->prim; }
 
 // How many objects of a VR_* kind the records hold
 static int VarKindCount(const SceneData *d, int kind)
 {
     return kind == VR_BOX ? d->boxCount : kind == VR_MODEL ? d->modelCount : kind == VR_LIGHT ? d->lightCount :
-           kind == VR_SHAPE ? d->shapeCount : d->barrierCount;
+           kind == VR_SHAPE ? d->shapeCount : kind == VR_FOG_BANK ? d->fogBankCount : d->barrierCount;
 }
 
 #ifdef MONOLITH_EDITOR
@@ -4076,6 +4119,7 @@ static void VarFree(VarData *V)
     free(V->shapeHull);
     free(V->barriers);
     free(V->barrierWritten);
+    free(V->fogBanks);
     free(V->pivots);
     *V = (VarData){ 0 };
 }
@@ -4819,6 +4863,83 @@ static bool ParseLight(Parser *P, Token *args, int n, const Placement *pl)
         MS_LightDef *slot = MS_PUSH(d->lights, d->lightCount, d->lightCap);
         if (!slot) return Fail(P, "out of memory", NULL);
         *slot = (MS_LightDef){ c, shadow, P->cur, clip, cbox, bias[0], bias[1] };
+    }
+    return true;
+}
+
+// fogbank x y z sx sy sz density <d> [rot ...] [color ...] [soft ...] [noise <amount> <size>] [drift ...]
+// (docs/fog-banks.md; args = the tokens after "fogbank")
+static bool ParseFogBank(Parser *P, Token *args, int n, const Placement *pl)
+{
+    static const char *USAGE = "fogbank takes a place, a size and a density: fogbank x y z sx sy sz density 0.12";
+    if (n < 6) return Fail(P, "%s", USAGE);
+    float v[6];
+    for (int i = 0; i < 6; i++) {
+        if (!IsNumber(args[i])) return Fail(P, "%s", USAGE);
+        if (!(i < 3 ? NumPos(P, args[i], &v[i]) : NumF(P, args[i], &v[i]))) return false;
+    }
+    MS_FogBank b = { .position = { v[0], v[1], v[2] }, .size = { v[3], v[4], v[5] }, .color = { 236, 240, 244, 255 },
+                     .softness = 0.6f, .noise = 0.7f, .noiseSize = Clamp(fminf(v[3], v[5]) * 0.35f, 2.0f, 40.0f) };
+
+    static const struct { const char *key; int values; } KEYS[] = {
+        { "density", 1 }, { "rot", 3 }, { "color", 3 }, { "soft", 1 }, { "noise", 2 }, { "drift", 3 },
+    };
+    unsigned int seen = 0;
+    for (int t = 6; t < n; ) {
+        int k = 0;
+        while (k < COUNT(KEYS) && strcmp(args[t].s, KEYS[k].key) != 0) k++;
+        if (k == COUNT(KEYS)) return Fail(P, "unknown fogbank key '%s' (density rot color soft noise drift)", args[t].s);
+        if (seen >> k & 1) return Fail(P, "fogbank: %s given twice", args[t].s);
+        seen |= 1u << k;
+        int nv = 0;
+        while (t + 1 + nv < n && IsNumber(args[t + 1 + nv])) nv++;
+        if (nv != KEYS[k].values) return FailF(P, "fogbank key '%s' takes %d number%s, got %d", KEYS[k].key, KEYS[k].values, KEYS[k].values == 1 ? "" : "s", nv);
+        Token *val = &args[t + 1];
+        float f[3] = { 0 };
+        if (k == 2) { if (!ColorArgs(P, val, nv, &b.color)) return false; }
+        else for (int i = 0; i < nv; i++) if (!NumF(P, val[i], &f[i])) return false;
+        switch (k) {
+        case 0:
+            b.density = f[0];
+            break;
+        case 1: b.rotationDeg = (Vector3){ f[0], f[1], f[2] }; break;
+        case 3:
+            b.softness = f[0];
+            break;
+        case 4:
+            b.noise = f[0];
+            b.noiseSize = f[1];
+            break;
+        case 5:
+            b.drift = (Vector3){ f[0], f[1], f[2] };
+            break;
+        default: break;
+        }
+        t += 1 + nv;
+    }
+    if (!(seen & 1)) return Fail(P, "%s", USAGE);
+    const char *wrong = FogBankInRange(&b);
+    if (wrong) return Fail(P, "fogbank: %s", wrong);
+
+    int cnt[MS_REPEATS_MAX] = { 1, 1, 1 };
+    for (int r = 0; r < pl->reps; r++) cnt[r] = pl->repN[r];
+    for (int i0 = 0; i0 < cnt[0]; i0++)
+    for (int i1 = 0; i1 < cnt[1]; i1++)
+    for (int i2 = 0; i2 < cnt[2]; i2++) {
+        SceneData *d = P->d;
+        if (ObjectCount(d) >= MS_MAX_OBJECTS)
+            return Fail(P, "too many objects (a map makes at most 1000000 boxes, models and lights)", NULL);
+        int idx[MS_REPEATS_MAX] = { i0, i1, i2 };
+        float off[3];
+        CopyOffset(pl, idx, off);
+        BeginCopy(P, cnt, i0, i1, i2);
+        MS_FogBank *slot = MS_PUSH(d->fogBanks, d->fogBankCount, d->fogBankCap);
+        if (!slot) return Fail(P, "out of memory", NULL);
+        *slot = b;
+        slot->position = (Vector3){ off[0] + v[0], off[1] + v[1], off[2] + v[2] };
+        slot->ref = P->cur;
+        if (!(isfinite(slot->position.x) && isfinite(slot->position.y) && isfinite(slot->position.z)))
+            return Fail(P, "fogbank: a copy's position is out of range", NULL);
     }
     return true;
 }
@@ -6329,14 +6450,15 @@ static bool ParseNote(Parser *P, const Placement *pl, Token *tok, int n)
 
 // The object lines' keywords, and per kind the keys a variant may set (for its checks and messages) and
 // how many positional numbers the line has (a light's: by its type)
-enum { OBJ_BOX, OBJ_BLOCK, OBJ_STAIRS, OBJ_WAFFLE, OBJ_BARRIER, OBJ_SHAPE, OBJ_MODEL, OBJ_LIGHT, OBJ_KINDS };
-static const char *const OBJ_NAMES[] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light" };
+enum { OBJ_BOX, OBJ_BLOCK, OBJ_STAIRS, OBJ_WAFFLE, OBJ_BARRIER, OBJ_SHAPE, OBJ_MODEL, OBJ_LIGHT, OBJ_FOG_BANK, OBJ_KINDS };
+static const char *const OBJ_NAMES[] = { "box", "block", "stairs", "waffle", "barrier", "shape", "model", "light", "fogbank" };
 static const char *const OBJ_VARY_KEYS[] = {
     "rot material pivot", "rot material pivot", "material pivot", "material pivot", "rot pivot",
     "shape rot material pivot", "model rot scale origin material material.N collide shadow pivot",
     "color energy range falloff specular fogEnergy inner outer shadow depthBias slopeBias clip",
+    "density rot color soft noise drift",
 };
-static const int OBJ_NUMBERS[] = { 6, 6, 7, 8, 6, 6, 3, 3 };
+static const int OBJ_NUMBERS[] = { 6, 6, 7, 8, 6, 6, 3, 3, 6 };
 _Static_assert(COUNT(OBJ_NAMES) == OBJ_KINDS && COUNT(OBJ_VARY_KEYS) == OBJ_KINDS && COUNT(OBJ_NUMBERS) == OBJ_KINDS,
                "a list per object kind");
 
@@ -6414,7 +6536,7 @@ static unsigned VarKeyBit(int kind, const char *key)
     if (strcmp(key, "material") == 0 || strncmp(key, "material.", 9) == 0) return VK_MATERIAL;
     if (strcmp(key, "shadow") == 0) return VK_SHADOW;
     if (strcmp(key, "depthBias") == 0 || strcmp(key, "slopeBias") == 0) return VK_BIAS;
-    return kind == OBJ_LIGHT ? VK_LOOK : 0;
+    return kind == OBJ_LIGHT || kind == OBJ_FOG_BANK ? VK_LOOK : 0;
 }
 
 // "unknown variation" for a name no `variation` line declares (before this line)
@@ -6730,6 +6852,11 @@ static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl
         if (!NoStrings(P, tok, t + 1, n)) return false;
         return ParseLight(P, &tok[t + 1], n - t - 1, pl);
     }
+    if (strcmp(prim, "fogbank") == 0) {
+        if (pv.form || movable) return Fail(P, "a fogbank takes no pivot or movable", NULL);
+        if (!NoStrings(P, tok, t + 1, n)) return false;
+        return ParseFogBank(P, &tok[t + 1], n - t - 1, pl);
+    }
     bool ok;
     if (strcmp(prim, "model") == 0) ok = ParseModel(P, &tok[t + 1], n - t - 1, pl);
     else {
@@ -6744,7 +6871,7 @@ static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl
             if (i == COUNT(PRIMS)) {
                 P->cur.material = use;
                 return Fail(P, "unknown keyword '%s' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                               "material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or "
+                               "fogbank, material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or "
                                "repeat)", prim);
             }
             ok = ParsePrimitive(P, &PRIMS[i], &tok[t + 1], n - t - 1, pl);
@@ -6759,12 +6886,12 @@ static bool ParseObject(Parser *P, Token *tok, int n, int t, const Placement *pl
 }
 
 // The object records' counts (what a line made: the counts after it minus before)
-typedef struct { int box, turned, model, light, shape, barrier, pivot, colliders; } ObjCounts;
+typedef struct { int box, turned, model, light, shape, barrier, fogBank, pivot, colliders; } ObjCounts;
 
 static ObjCounts CountsOf(const SceneData *d)
 {
     return (ObjCounts){ d->boxCount, d->turnedCount, d->modelCount, d->lightCount, d->shapeCount, d->barrierCount,
-                        d->pivotDefCount, d->modelColliderCount };
+                        d->fogBankCount, d->pivotDefCount, d->modelColliderCount };
 }
 
 // Moves the records a variant's parse appended (after *c) from the map's arrays into the variations'
@@ -6774,6 +6901,7 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
     VarData *V = &d->var;
     int nb = d->boxCount - c->box, nm = d->modelCount - c->model, nl = d->lightCount - c->light;
     int ns = d->shapeCount - c->shape, na = d->barrierCount - c->barrier, np = d->pivotDefCount - c->pivot;
+    int nf = d->fogBankCount - c->fogBank;
     if (!MS_RESERVE(V->boxes, V->boxCap, V->boxCount + nb) || !MS_RESERVE(V->boxRefs, V->boxRefCap, V->boxCount + nb) ||
         !MS_RESERVE(V->boxTurn, V->boxTurnCap, V->boxCount + nb) ||
         !MS_RESERVE(V->turned, V->turnedCap, V->turnedCount + nb) ||
@@ -6784,6 +6912,7 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
         !MS_RESERVE(V->shapeHull, V->shapeHullCap, V->shapeCount + ns) ||
         !MS_RESERVE(V->barriers, V->barrierCap, V->barrierCount + na) ||
         !MS_RESERVE(V->barrierWritten, V->barrierWrittenCap, V->barrierCount + na) ||
+        !MS_RESERVE(V->fogBanks, V->fogBankCap, V->fogBankCount + nf) ||
         !MS_RESERVE(V->pivots, V->pivotCap, V->pivotCount + np))
         return false;
     s->first[VR_BOX] = V->boxCount;
@@ -6812,9 +6941,11 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
         V->barriers[V->barrierCount] = d->barriers[i];
         V->barrierWritten[V->barrierCount++] = d->barrierWritten[i];
     }
+    s->first[VR_FOG_BANK] = V->fogBankCount;
+    for (int i = c->fogBank; i < d->fogBankCount; i++) V->fogBanks[V->fogBankCount++] = d->fogBanks[i];
     s->first[VR_PIVOT] = V->pivotCount;
     for (int i = c->pivot; i < d->pivotDefCount; i++) V->pivots[V->pivotCount++] = d->pivotDefs[i];
-    int count[VR_COUNT] = { nb, nm, nl, ns, na, np };
+    int count[VR_COUNT] = { nb, nm, nl, ns, na, nf, np };
     memcpy(s->count, count, sizeof(count));
     d->boxCount = c->box;
     d->turnedCount = c->turned;
@@ -6823,6 +6954,7 @@ static bool VarTakeRecords(SceneData *d, const ObjCounts *c, VarStmt *s)
     d->lightCount = c->light;
     d->shapeCount = c->shape;
     d->barrierCount = c->barrier;
+    d->fogBankCount = c->fogBank;
     d->pivotDefCount = c->pivot;
     return true;
 }
@@ -7003,7 +7135,8 @@ static bool ParseVariants(Parser *P, int kind, int bn, int t, int vn, const Plac
     VarData *V = &d->var;
     ObjCounts base = CountsOf(d);
     int lineMade[VR_COUNT - 1] = { base.box - made->box, base.model - made->model, base.light - made->light,
-                                   base.shape - made->shape, base.barrier - made->barrier };
+                                   base.shape - made->shape, base.barrier - made->barrier,
+                                   base.fogBank - made->fogBank };
     int need = OBJ_NUMBERS[kind];
     if (kind == OBJ_LIGHT && bn > t + 1 && strcmp(P->btok[t + 1].s, "spot") == 0) need = 6;
     VarSpec *specs;
@@ -7030,8 +7163,9 @@ static bool ParseVariants(Parser *P, int kind, int bn, int t, int vn, const Plac
         if (!ok) break;
         ObjCounts after = CountsOf(d);
         int got[VR_COUNT - 1] = { after.box - before.box, after.model - before.model, after.light - before.light,
-                                  after.shape - before.shape, after.barrier - before.barrier };
-        static const char *const WHAT[] = { "boxes", "models", "lights", "shapes", "barriers" };
+                                  after.shape - before.shape, after.barrier - before.barrier,
+                                  after.fogBank - before.fogBank };
+        static const char *const WHAT[] = { "boxes", "models", "lights", "shapes", "barriers", "fog banks" };
         for (int k = 0; ok && k < VR_COUNT - 1; k++)
             if (got[k] != lineMade[k])
                 ok = FailF(P, "variant \"%s\" makes %d %s, the line %d (a variant keeps the line's objects: a stairs its "
@@ -7266,9 +7400,9 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
         for (int i = 0; i < n; i++) variant = variant || (!tok[i].quoted && strcmp(tok[i].s, "variant") == 0);
         if (pres && !object && strcmp(kw, "fogzone") != 0)
             return Fail(P, "only and except are for object lines and fogzone lines (box, block, stairs, waffle, barrier, "
-                           "shape, model, light, fogzone)", NULL);
+                           "shape, model, light, fogbank, fogzone)", NULL);
         if (variant && !object)
-            return Fail(P, "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light)", NULL);
+            return Fail(P, "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light, fogbank)", NULL);
     }
 
     if (strcmp(kw, "monolith") == 0) {
@@ -7435,7 +7569,7 @@ static bool ParseText(Parser *P, const char *text, int size)
 // (CmRead*) in ReadCompiled's list after the sections its records point into, and the matching
 // section writer (CmPut*). The layout goes into docs/compiled-map.md.
 
-#define CM_VERSION          20         // MS_COMPILED_VERSION: bump on any change to a record or section
+#define CM_VERSION          21         // MS_COMPILED_VERSION: bump on any change to a record or section
 #define CM_BYTE_ORDER       0x01020304u
 #define CM_NONE             0xFFFFFFFFu // a string field without a string
 #define SKY_STORED_MAX      16384       // voxels per axis of a stored sky light volume (usual 3D texture limit)
@@ -7580,6 +7714,15 @@ typedef struct {
     CmRef ref;
 } CmBarrier;
 
+// A `fogbank` line's copy (section "fog banks", map order), its position after repeat; color is sRGB RGBA
+typedef struct {
+    float position[3], size[3], rotationDeg[3];
+    uint8_t color[4];
+    float density, softness, noise, noiseSize;
+    float drift[3];
+    CmRef ref;
+} CmFogBank;
+
 // A `shape` line's copy (section "shapes", map order): its kind (MS_ShapeKind), the box as written (the
 // block's box, after repeat), its rotation as written (0 0 0: not turned) and its source reference
 // (material: the `use` it is drawn with). The reader rebuilds the record (ShapeMake), so the bits
@@ -7715,8 +7858,8 @@ typedef struct {
     uint32_t what, index, kind, listFirst, listCount;
 } CmVarPresence;
 
-// A statement's records in a variation: per kind (box, model, light, shape, barrier, pivot) its range in
-// sections 33-38, consecutive in their order; keys: the VK_* bits its variants set; line: the line's
+// A statement's records in a variation: per kind (VR_*: box, model, light, shape, barrier, fog bank, pivot) its
+// range in the sections of the variants' records, consecutive in their order; keys: the VK_* bits its variants set; line: the line's
 typedef struct {
     uint32_t variation, stmt;
     uint32_t first[VR_COUNT], count[VR_COUNT];
@@ -7740,8 +7883,8 @@ enum {
     CM_BOX_TURNS, CM_PAINT, CM_SOURCES, CM_FOG_ZONES, CM_BARRIERS, CM_SHAPES, CM_GROUP_INFO, CM_PIVOTS,
     CM_VARIATIONS, CM_VAR_LISTS, CM_VAR_ENV, CM_VAR_MATERIALS, CM_VAR_SWAPS, CM_VAR_GROUP_KEYS, CM_VAR_PRESENCE,
     CM_VAR_STMTS, CM_VAR_BOXES, CM_VAR_MODELS, CM_VAR_LIGHTS, CM_VAR_SHAPES, CM_VAR_BARRIERS, CM_VAR_PIVOTS,
-    CM_VAR_BOX_TURNS, CM_SKY, CM_SKY_BYTES,
-    CM_SECTIONS = CM_SKY_BYTES
+    CM_VAR_BOX_TURNS, CM_SKY, CM_SKY_BYTES, CM_FOG_BANKS, CM_VAR_FOG_BANKS,
+    CM_SECTIONS = CM_VAR_FOG_BANKS
 };
 
 // What the code knows about one section: its name (for messages), its record size and the most
@@ -7795,6 +7938,8 @@ static const CmSectionInfo CM_SECTION[CM_SECTIONS + 1] = {
     [CM_VAR_BOX_TURNS] = { "variant box turns", sizeof(CmBoxTurn), MS_MAX_OBJECTS },
     [CM_SKY]         = { "sky light", sizeof(CmSky), 1 },
     [CM_SKY_BYTES]   = { "sky light bytes", 1, MS_MAX_COMPILED_BYTES },
+    [CM_FOG_BANKS]   = { "fog banks", sizeof(CmFogBank), MS_MAX_OBJECTS },
+    [CM_VAR_FOG_BANKS] = { "variant fog banks", sizeof(CmFogBank), MS_MAX_OBJECTS },
 };
 
 // --- Reader
@@ -8763,6 +8908,33 @@ static bool CmReadBarriers(CmReader *R, int id)
     return true;
 }
 
+// The fog banks as ParseFogBank leaves them: finite numbers in the statement's ranges, a source reference,
+// in map order; and within MS_MAX_OBJECTS with the other objects
+static bool CmReadFogBanks(CmReader *R, int id)
+{
+    SceneData *d = R->d;
+    uint32_t n = R->sec[id].count;
+    if (n == 0) return true;
+    if ((int64_t)ObjectCount(d) + n > MS_MAX_OBJECTS)
+        return CmFail(R, "compiled map: too many objects (at most %d)", MS_MAX_OBJECTS);
+    if (!MS_RESERVE(d->fogBanks, d->fogBankCap, (int)n)) return CmFail(R, "out of memory");
+    for (uint32_t i = 0; i < n; i++) {
+        CmFogBank c;
+        CmRecord(R, id, i, &c);
+        MS_FogBank b = {
+            .position = V3(c.position), .size = V3(c.size), .rotationDeg = V3(c.rotationDeg),
+            .color = { c.color[0], c.color[1], c.color[2], c.color[3] }, .density = c.density,
+            .softness = c.softness, .noise = c.noise, .noiseSize = c.noiseSize, .drift = V3(c.drift),
+        };
+        bool ok = Finite3(c.position) && Finite3(c.rotationDeg) && FogBankInRange(&b) == NULL;
+        if (!ok) return CmFail(R, "fog bank %u: value out of range", i);
+        if (!CmReadRef(R, &c.ref, false, "fog bank", i, &b.ref)) return false;
+        if (i > 0 && b.ref.prim < d->fogBanks[i - 1].ref.prim) return CmFail(R, "fog bank %u: out of map order", i);
+        d->fogBanks[d->fogBankCount++] = b;
+    }
+    return true;
+}
+
 // The shapes as ParseShape leaves them: a known kind, the box as written with ordered corners, sx and sz
 // > 0, sy > 0 (a plane: 0), finite numbers (ShapeMake's checks on the rebuilt record), a source
 // reference with a material, in map order; and within MS_MAX_OBJECTS with the boxes and models (read
@@ -8921,7 +9093,7 @@ static bool CmReadDeps(CmReader *R)
 }
 
 // The copies of lines that write `pivot` or `movable` (after every object: a statement's objects must
-// be known), with the parser's checks: a statement in range that makes no light, (statement, copy)
+// be known), with the parser's checks: a statement in range that makes no light or fog bank, (statement, copy)
 // strictly increasing, a valid pivot, movable 0 or 1, at least one of them
 static bool CmReadPivots(CmReader *R, int id)
 {
@@ -8932,6 +9104,8 @@ static bool CmReadPivots(CmReader *R, int id)
     if (n > 0 && !light) return CmFail(R, "out of memory");
     for (int i = 0; light && i < d->lightCount; i++)
         if (d->lights[i].ref.prim >= 0 && d->lights[i].ref.prim < d->stmtCount) light[d->lights[i].ref.prim] = 1;
+    for (int i = 0; light && i < d->fogBankCount; i++)
+        if (d->fogBanks[i].ref.prim >= 0 && d->fogBanks[i].ref.prim < d->stmtCount) light[d->fogBanks[i].ref.prim] = 1;
     bool ok = true;
     for (uint32_t i = 0; ok && i < n; i++) {
         CmPivot c;
@@ -9034,14 +9208,15 @@ static void VarSwapRecords(SceneData *d)
     VAR_SWAP(d->shapeHullCap, V->shapeHullCap);
     VAR_SWAP(d->barriers, V->barriers); VAR_SWAP(d->barrierWritten, V->barrierWritten); VAR_SWAP(d->barrierCount, V->barrierCount);
     VAR_SWAP(d->barrierCap, V->barrierCap); VAR_SWAP(d->barrierWrittenCap, V->barrierWrittenCap);
+    VAR_SWAP(d->fogBanks, V->fogBanks); VAR_SWAP(d->fogBankCount, V->fogBankCount); VAR_SWAP(d->fogBankCap, V->fogBankCap);
     VAR_SWAP(d->pivotDefs, V->pivots); VAR_SWAP(d->pivotDefCount, V->pivotCount); VAR_SWAP(d->pivotDefCap, V->pivotCap);
 }
 #undef VAR_SWAP
 
-// The variants' records (sections 33-39) with the checks of the map's (the readers of those sections),
+// The variants' records (the CM_VAR_* sections of objects) with the checks of the map's (the readers of those sections),
 // then the variant statements over them (section 32): a variation and a statement in range, sorted by
 // statement then variation, each kind's range right after the previous one's, as many boxes, models,
-// lights, shapes and barriers as the line makes (its records the line's), a variant only where the line
+// lights, shapes, barriers and fog banks as the line makes (its records the line's), a variant only where the line
 // is there; every record in a range
 static bool CmReadVariants(CmReader *R)
 {
@@ -9053,7 +9228,7 @@ static bool CmReadVariants(CmReader *R)
     VarSwapRecords(d);
     bool ok = CmReadBoxes(R, CM_VAR_BOXES) && CmReadBoxTurns(R, CM_VAR_BOX_TURNS) && CmReadModels(R, CM_VAR_MODELS) &&
               CmReadShapes(R, CM_VAR_SHAPES) && CmReadLights(R, CM_VAR_LIGHTS) && CmReadBarriers(R, CM_VAR_BARRIERS) &&
-              CmReadPivots(R, CM_VAR_PIVOTS);
+              CmReadFogBanks(R, CM_VAR_FOG_BANKS) && CmReadPivots(R, CM_VAR_PIVOTS);
     VarSwapRecords(d);
     d->modelColliderCount = colliders;
     d->pivotData = pivotData;
@@ -9075,7 +9250,8 @@ static bool CmReadVariants(CmReader *R)
 
     uint32_t ns = R->sec[CM_VAR_STMTS].count;
     int used[VR_COUNT] = { 0 };
-    int have[VR_COUNT] = { V->boxCount, V->modelCount, V->lightCount, V->shapeCount, V->barrierCount, V->pivotCount };
+    int have[VR_COUNT] = { V->boxCount, V->modelCount, V->lightCount, V->shapeCount, V->barrierCount, V->fogBankCount,
+                           V->pivotCount };
     ok = MS_RESERVE(V->stmts, V->stmtCap, (int)ns);
     if (!ok) CmFail(R, "out of memory");
     for (uint32_t i = 0; ok && i < ns; i++) {
@@ -9095,7 +9271,8 @@ static bool CmReadVariants(CmReader *R)
             if (ok) used[k] += (int)c.count[k];
             for (int q = x.first[k]; ok && q < x.first[k] + x.count[k]; q++) {
                 int prim = k == VR_BOX ? V->boxRefs[q].prim : k == VR_MODEL ? V->models[q].ref.prim : k == VR_LIGHT ? V->lights[q].ref.prim :
-                           k == VR_SHAPE ? V->shapes[q].ref.prim : k == VR_BARRIER ? V->barriers[q].ref.prim : V->pivots[q].prim;
+                           k == VR_SHAPE ? V->shapes[q].ref.prim : k == VR_BARRIER ? V->barriers[q].ref.prim :
+                           k == VR_FOG_BANK ? V->fogBanks[q].ref.prim : V->pivots[q].prim;
                 ok = prim == x.stmt;
             }
         }
@@ -9309,7 +9486,8 @@ static bool ReadCompiled(SceneData *d, const char *bytes, int size)
            CmReadViewpoints(&R) &&
            CmReadFogZones(&R) &&
            CmReadBarriers(&R, CM_BARRIERS) &&       // (after boxes, models and lights: the object cap)
-           CmReadPivots(&R, CM_PIVOTS) &&           // (after every object: a light's line takes no pivot)
+           CmReadFogBanks(&R, CM_FOG_BANKS) &&
+           CmReadPivots(&R, CM_PIVOTS) &&           // (after every object: a light's or bank's line takes none)
            CmReadSpawn(&R) &&
            CmReadEnv(&R) &&
            CmReadDeps(&R) &&
@@ -9783,6 +9961,29 @@ static void CmPutBarriers(CmWriter *W, const SceneData *d)
     }
 }
 
+// A fog bank's record
+static CmFogBank CmFogBankOf(const MS_FogBank *b)
+{
+    return (CmFogBank){
+        .position = CM_XYZ(b->position), .size = CM_XYZ(b->size), .rotationDeg = CM_XYZ(b->rotationDeg),
+        .color = { b->color.r, b->color.g, b->color.b, b->color.a }, .density = b->density,
+        .softness = b->softness, .noise = b->noise, .noiseSize = b->noiseSize, .drift = CM_XYZ(b->drift),
+        .ref = CmRefOf(b->ref),
+    };
+}
+
+static void CmPutFogBanks(CmWriter *W, const SceneData *d)
+{
+    for (int i = 0; i < d->fogBankCount; i++) {
+        CmFogBank c = CmFogBankOf(&d->fogBanks[i]);
+        CmPut(W, CM_FOG_BANKS, &c);
+    }
+    for (int i = 0; i < d->var.fogBankCount; i++) {
+        CmFogBank c = CmFogBankOf(&d->var.fogBanks[i]);
+        CmPut(W, CM_VAR_FOG_BANKS, &c);
+    }
+}
+
 // The shapes in map order, each with its kind, its box as written (ParseShape's) and its rotation
 static void CmPutShapes(CmWriter *W, const SceneData *d)
 {
@@ -9995,6 +10196,7 @@ static unsigned char *WriteCompiled(const SceneData *d, int *outSize)
     CmPutFogZones(&W, d);
     CmPutBarriers(&W, d);
     CmPutShapes(&W, d);
+    CmPutFogBanks(&W, d);
     CmPutSpawn(&W, d);
     CmPutEnvironment(&W, &d->env);
     CmPutDeps(&W, d);
@@ -11697,8 +11899,8 @@ static unsigned int EntityHash(MS_EntityId id, int cap)
     return (h ^ (h >> 15)) & (unsigned int)(cap - 1);
 }
 
-// The entities (after ResolveModels): every box, model, light, barrier and shape in map order (the
-// five arrays merged by statement), each with its components and its id: the statement's key and
+// The entities (after ResolveModels): every box, model, light, barrier, shape and fog bank in map order (the
+// six arrays merged by statement), each with its components and its id: the statement's key and
 // the object's index within the statement
 static bool BuildEntities(SceneData *d)
 {
@@ -11716,17 +11918,25 @@ static bool BuildEntities(SceneData *d)
     if (!d->entityIds || !d->entityObjects || !d->entityTransforms || !d->entitySources || !d->entityModels ||
         !d->objEntities || !d->entityHash)
         return false;
-    int ib = 0, im = 0, il = 0, ia = 0, is = 0, lastPrim = -1, index = 0;
+    int ib = 0, im = 0, il = 0, ia = 0, is = 0, ik = 0, lastPrim = -1, index = 0;
     for (int e = 0; e < n; e++) {
         int pb = ib < d->boxCount ? d->boxRefs[ib].prim : INT_MAX;
         int pm = im < d->modelCount ? d->models[im].ref.prim : INT_MAX;
         int pli = il < d->lightCount ? d->lights[il].ref.prim : INT_MAX;
         int pa = ia < d->barrierCount ? d->barriers[ia].ref.prim : INT_MAX;
         int ps = is < d->shapeCount ? d->shapes[is].ref.prim : INT_MAX;
+        int pk = ik < d->fogBankCount ? d->fogBanks[ik].ref.prim : INT_MAX;
         const MS_Ref *r;
         MS_Transform tr = { .scale = { 1, 1, 1 } };
         int model = -1;
-        if (ps < pb && ps < pm && ps < pli && ps < pa) {
+        if (pk < pb && pk < pm && pk < pli && pk < pa && pk < ps) {
+            // a fog bank: the middle of its floor, its rotation, its size
+            const MS_FogBank *b = &d->fogBanks[ik];
+            r = &b->ref;
+            tr = (MS_Transform){ b->position, b->rotationDeg, b->size };
+            d->entityObjects[e] = (MS_ObjRef){ MS_OBJ_FOG_BANK, ik };
+            d->objEntities[n - d->fogBankCount + ik++] = e;
+        } else if (ps < pb && ps < pm && ps < pli && ps < pa) {
             // a shape: its box's centre, its rotation as written, its size (a plane: height 0)
             const MS_TurnedBox *t = &d->shapes[is].shape;
             r = &d->shapes[is].ref;
@@ -11790,6 +12000,7 @@ static const MS_Ref *EntityRef(const SceneData *d, int e)
         case MS_OBJ_MODEL: return &d->models[o.index].ref;
         case MS_OBJ_LIGHT: return &d->lights[o.index].ref;
         case MS_OBJ_BARRIER: return &d->barriers[o.index].ref;
+        case MS_OBJ_FOG_BANK: return &d->fogBanks[o.index].ref;
         default: return &d->shapes[o.index].ref;
     }
 }
@@ -11803,14 +12014,19 @@ static BoundingBox EntityBounds(const SceneData *d, int e)
         case MS_OBJ_MODEL: return d->models[o.index].bounds;
         case MS_OBJ_LIGHT: return (BoundingBox){ d->lights[o.index].light.position, d->lights[o.index].light.position };
         case MS_OBJ_BARRIER: return d->barriers[o.index].box;
+        case MS_OBJ_FOG_BANK: return FogBankBounds(&d->fogBanks[o.index]);
         default: return d->shapes[o.index].box;
     }
 }
 
+// Whether an object counts in the bounds of its group or unit only when that holds nothing else: a light
+// and a fog bank, which are no solid part of it
+static bool BoundsOnlyAlone(MS_ObjKind kind) { return kind == MS_OBJ_LIGHT || kind == MS_OBJ_FOG_BANK; }
+
 // Entity e's own box as an oriented box (centre, axes, size), for a relative pivot: a box as written
 // turned by its rot, a barrier's and a shape's box, a model's file bounds as placed (a file that isn't
 // loaded: a point at its position); and its default pivot (*def: a box's, barrier's, shape's centre, a
-// model's position as written, a light's position)
+// model's position as written, a light's position, a fog bank's: the middle of its floor)
 static void EntityOwnBox(const SceneData *d, int e, Vector3 *center, Vector3 axis[3], Vector3 *size, Vector3 *def)
 {
     MS_ObjRef o = d->entityObjects[e];
@@ -11844,7 +12060,8 @@ static void EntityOwnBox(const SceneData *d, int e, Vector3 *center, Vector3 axi
         }
         *def = M->position;
         return;
-    } else *center = d->lights[o.index].light.position;
+    } else if (o.kind == MS_OBJ_FOG_BANK) *center = d->fogBanks[o.index].position;
+    else *center = d->lights[o.index].light.position;
     if (t) {
         *center = t->center;
         for (int a = 0; a < 3; a++) axis[a] = t->axis[a];
@@ -11900,7 +12117,7 @@ static int AddMovable(SceneData *d, int group, const int *list, int first, int c
         d->movableEntityList[d->movableEntityCount + k] = e;
         if (d->entityPresent && !d->entityPresent[e]) continue;     // (left out: in no bounds)
         BoundingBox eb = EntityBounds(d, e);
-        BoundingBox *t = d->entityObjects[e].kind == MS_OBJ_LIGHT ? &lb : &b;
+        BoundingBox *t = BoundsOnlyAlone(d->entityObjects[e].kind) ? &lb : &b;
         *t = (BoundingBox){ Vector3Min(t->min, eb.min), Vector3Max(t->max, eb.max) };
     }
     if (b.min.x > b.max.x) b = lb.min.x <= lb.max.x ? lb : (BoundingBox){ pivot, pivot };
@@ -12023,7 +12240,7 @@ static bool BuildPivots(SceneData *d)
             int e = d->groupEntityList[G->entityFirst + k];
             if (d->entityPresent && !d->entityPresent[e]) continue;     // (left out: in no bounds)
             BoundingBox eb = EntityBounds(d, e);
-            BoundingBox *t = d->entityObjects[e].kind == MS_OBJ_LIGHT ? &lb : &b;
+            BoundingBox *t = BoundsOnlyAlone(d->entityObjects[e].kind) ? &lb : &b;
             *t = (BoundingBox){ Vector3Min(t->min, eb.min), Vector3Max(t->max, eb.max) };
         }
         if (b.min.x > b.max.x) b = lb.min.x <= lb.max.x ? lb : (BoundingBox){ 0 };
@@ -16662,6 +16879,7 @@ static void FreeData(SceneData *d)
     for (int i = 0; i < d->viewpointCount; i++) free((char *)d->viewpoints[i].name);
     free(d->viewpoints);
     free(d->fogZones);
+    free(d->fogBanks);
     free(d->barriers);
     free(d->barrierWritten);
     free(d->shapes);
@@ -16691,6 +16909,7 @@ static void FreeData(SceneData *d)
     free(d->lightGone);
     free(d->shapeGone);
     free(d->barrierGone);
+    free(d->fogBankGone);
     free(d->entityPresent);
     free(d->stmtVaries);
     free(d->path);
@@ -16777,6 +16996,8 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->viewpointCount = d->viewpointCount;
     s->fogZones = d->fogZones;
     s->fogZoneCount = d->fogZoneCount;
+    s->fogBanks = d->fogBanks;
+    s->fogBankCount = d->fogBankCount;
     s->bounds = d->bounds;
     s->entityCount = d->entityCount;
     s->entityIds = d->entityIds;
@@ -16789,6 +17010,7 @@ static void Publish(MS_Scene *s, SceneData *d)
     s->lightEntities = d->objEntities + d->boxCount + d->modelCount;
     s->barrierEntities = d->objEntities + d->boxCount + d->modelCount + d->lightCount;
     s->shapeEntities = d->objEntities + d->boxCount + d->modelCount + d->lightCount + d->barrierCount;
+    s->fogBankEntities = s->shapeEntities + d->shapeCount;
     s->entityPivots = d->entityPivots;
     s->entityMovables = d->entityMovables;
     s->movables = d->movables;
@@ -16964,8 +17186,7 @@ static bool VarComputeVaries(SceneData *d)
             int s = VarPrimOf(d, kind, i), end = i + 1;
             while (end < n && VarPrimOf(d, kind, end) == s) end++;
             if (s < 0 || s >= d->stmtCount) { i = end; continue; }
-            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
-                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            const MS_Ref *r = VarRefOf(d, kind, i);
             const char *g = VarGroupName(d, r);
             const VarPresence *p = VarPresenceOf(V, 0, s);
             unsigned char *row = &d->stmtVaries[(size_t)s * (size_t)count];
@@ -17032,8 +17253,7 @@ static bool VarObjectChoices(const SceneData *d, const VarAssign *a, int *ov[VR_
         if (!(ov[kind] = malloc(sizeof(int) * (size_t)(n > 0 ? n : 1)))) return false;
         for (int i = 0; i < n; ) {
             int end = VarRunEnd(d, kind, i), s = VarPrimOf(d, kind, i);
-            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
-                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            const MS_Ref *r = VarRefOf(d, kind, i);
             const char *g = VarGroupName(d, r);
             int gv = a->map;
             for (int q = 0; g && q < a->groupCount; q++) if (strcmp(a->groups[q].name, g) == 0) gv = a->groups[q].v;
@@ -17057,8 +17277,7 @@ static int VarCopyChoice(const SceneData *d, int *const ov[VR_PIVOT], int s, int
         if (!ov[kind]) return v;
         for (int i = 0; i < VarKindCount(d, kind); i++) {
             if (VarPrimOf(d, kind, i) != s) continue;
-            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
-                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            const MS_Ref *r = VarRefOf(d, kind, i);
             if (r->copy == copy) return ov[kind][i];
         }
     }
@@ -17202,7 +17421,8 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
                     d->shapes[k] = V->shapes[j];
                     d->shapeWritten[k] = V->shapeWritten[j];
                     d->shapeHull[k] = V->shapeHull[j];
-                } else {
+                } else if (kind == VR_FOG_BANK) d->fogBanks[k] = V->fogBanks[j];
+                else {
                     d->barriers[k] = V->barriers[j];
                     d->barrierWritten[k] = V->barrierWritten[j];
                 }
@@ -17211,7 +17431,7 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
         }
 
     // What only / except leave out, per object (an array only for a kind that has such an object)
-    unsigned char **gone[VR_PIVOT] = { &d->boxGone, &d->modelGone, &d->lightGone, &d->shapeGone, &d->barrierGone };
+    unsigned char **gone[VR_PIVOT] = { &d->boxGone, &d->modelGone, &d->lightGone, &d->shapeGone, &d->barrierGone, &d->fogBankGone };
     for (int kind = VR_BOX; ok && kind < VR_PIVOT; kind++) {
         int n = VarKindCount(d, kind);
         free(*gone[kind]);
@@ -17235,8 +17455,7 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
                 int w = OV(kind, k);
                 const VarStmt *vs = VarStmtOf(V, s, w);
                 unsigned keys = vs ? vs->keys : 0;
-                const MS_Ref *r0 = kind == VR_BOX ? &d->boxRefs[k] : kind == VR_MODEL ? &d->models[k].ref :
-                                   kind == VR_LIGHT ? &d->lights[k].ref : kind == VR_SHAPE ? &d->shapes[k].ref : &d->barriers[k].ref;
+                const MS_Ref *r0 = VarRefOf(d, kind, k);
                 const char *g = VarGroupName(d, r0);
                 bool hasShadow, shadow = false;
                 int gm;
@@ -17389,6 +17608,7 @@ static bool ResolveVariation(SceneData *d, const VarAssign *a)
         for (int i = 0; ok && i < d->modelSlotCount; i++) REMAP(d->modelSlots[i].material);
         for (int i = 0; ok && i < d->lightCount; i++) REMAP(d->lights[i].ref.material);
         for (int i = 0; ok && i < d->barrierCount; i++) REMAP(d->barriers[i].ref.material);
+        for (int i = 0; ok && i < d->fogBankCount; i++) REMAP(d->fogBanks[i].ref.material);
         for (int i = 0; ok && i < d->paintCount; i++) REMAP(d->paints[i].material);
         #undef REMAP
         free(order); free(to); free(mm); free(md);
@@ -17407,13 +17627,14 @@ static bool VarEntityPresence(SceneData *d)
 {
     free(d->entityPresent);
     d->entityPresent = NULL;
-    if (!d->boxGone && !d->modelGone && !d->lightGone && !d->shapeGone && !d->barrierGone) return true;
+    if (!d->boxGone && !d->modelGone && !d->lightGone && !d->shapeGone && !d->barrierGone && !d->fogBankGone) return true;
     d->entityPresent = malloc(sizeof(bool) * (size_t)(d->entityCount > 0 ? d->entityCount : 1));
     if (!d->entityPresent) return false;
     for (int e = 0; e < d->entityCount; e++) {
         MS_ObjRef o = d->entityObjects[e];
         const unsigned char *g = o.kind == MS_OBJ_BOX ? d->boxGone : o.kind == MS_OBJ_MODEL ? d->modelGone :
-                                 o.kind == MS_OBJ_LIGHT ? d->lightGone : o.kind == MS_OBJ_SHAPE ? d->shapeGone : d->barrierGone;
+                                 o.kind == MS_OBJ_LIGHT ? d->lightGone : o.kind == MS_OBJ_SHAPE ? d->shapeGone :
+                                 o.kind == MS_OBJ_FOG_BANK ? d->fogBankGone : d->barrierGone;
         d->entityPresent[e] = !(g && g[o.index]);
     }
     return true;
@@ -17788,11 +18009,11 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .rainDetail = 3 };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .rainDetail = 3, .fogBankSteps = 18 };
 #else
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .rainDetail = 3 };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .rainDetail = 3, .fogBankSteps = 18 };
 #endif
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
@@ -17898,6 +18119,9 @@ void MS_Unload(MS_Scene *s)
         for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
         free(p->madeGroups);
         free(p->cmBytes);
+#ifdef MS_PATCHED_R3D
+        free(p->bankPush);
+#endif
 #ifdef MS_PATCHED_R3D
         SkyAheadDrop(p);
         // The fog bake is R3D-global: without this, the next scene drawn in this R3D context
@@ -18900,6 +19124,7 @@ typedef struct {
     int localFirst;                     //   the first of their `collide box` boxes in localColliders
     MS_LightDef light;                  // lights
     MS_Barrier barrier;                 // barriers
+    MS_FogBank fogBank;                 // fog banks
     MS_Shape shape;                     // shapes
     MS_TurnedBox hull;                  //   and their collider's shape
 } UnitRest;
@@ -19040,6 +19265,7 @@ static bool UnitsRecords(SceneData *d, int first)
                 break;
             case MS_OBJ_LIGHT: R->light = d->lights[o.index]; break;
             case MS_OBJ_BARRIER: R->barrier = d->barriers[o.index]; break;
+            case MS_OBJ_FOG_BANK: R->fogBank = d->fogBanks[o.index]; break;
             case MS_OBJ_SHAPE:
                 R->shape = d->shapes[o.index];
                 R->hull = d->shapeHull[o.index];
@@ -19522,6 +19748,17 @@ static void UnitPose(SceneData *d, int m, Quaternion q, Vector3 t)
                 if (u->lightMoved) u->lightMoved[i] = 1;
             }
             lights = BoundsUnion(lights, (BoundingBox){ L->light.position, L->light.position });
+            continue;
+        }
+        case MS_OBJ_FOG_BANK: {
+            MS_FogBank *B = &d->fogBanks[i];
+            *B = R->fogBank;
+            if (posed) {
+                B->position = PosePoint(R->fogBank.position, pv, q, t);
+                if (turn) B->rotationDeg = YprOf(QuaternionNormalize(QuaternionMultiply(q, RotationYpr(R->fogBank.rotationDeg))));
+                *xf = (MS_Transform){ B->position, B->rotationDeg, B->size };
+            }
+            lights = BoundsUnion(lights, FogBankBounds(B));
             continue;
         }
         case MS_OBJ_BARRIER: {
@@ -21174,7 +21411,7 @@ static void PreviewFree(struct EditPreview *v)
     BoxDrawFree(&v->draw);
     DrawOutFree(&v->out);
     free(v->objs); free(v->boxOrig); free(v->turnOrig); free(v->modelOrig); free(v->localFirst); free(v->colliderOrig); free(v->colliderAt);
-    free(v->lightOrig); free(v->barrierOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel);
+    free(v->lightOrig); free(v->barrierOrig); free(v->fogBankOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel);
     free(v->modelRangeOrig);
     free(v);
 }
@@ -21241,7 +21478,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     for (int i = 0; i < count; i++) {
         int n = objs[i].kind == MS_OBJ_BOX ? d->boxCount : objs[i].kind == MS_OBJ_MODEL ? d->modelCount
               : objs[i].kind == MS_OBJ_LIGHT ? d->lightCount : objs[i].kind == MS_OBJ_BARRIER ? d->barrierCount
-              : objs[i].kind == MS_OBJ_SHAPE ? d->shapeCount : 0;
+              : objs[i].kind == MS_OBJ_SHAPE ? d->shapeCount : objs[i].kind == MS_OBJ_FOG_BANK ? d->fogBankCount : 0;
         if (objs[i].index < 0 || objs[i].index >= n) return false;
         if (objs[i].kind == MS_OBJ_SHAPE && (!d->shapeRangeOf || !d->shapeSlotOf)) return false;
         if (objs[i].kind == MS_OBJ_BOX && (!d->boxOrder || !d->boxRangeOf)) return false;
@@ -21259,6 +21496,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     v->colliderAt = calloc(nc, sizeof(int));
     v->lightOrig = calloc(nc, sizeof(MS_LightDef));
     v->barrierOrig = calloc(nc, sizeof(MS_Barrier));
+    v->fogBankOrig = calloc(nc, sizeof(MS_FogBank));
     v->shapeOrig = calloc(nc, sizeof(MS_Shape));
     v->shapeRangeOrig = malloc(sizeof(BoundingBox) * (d->shapeRangeCount > 0 ? (size_t)d->shapeRangeCount : 1));
     v->entityOrig = calloc(nc, sizeof(MS_Transform));
@@ -21269,7 +21507,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     v->out.trisDrawn = d->boxTrisDrawn;     // (what DrawOutUndo restores, also when DrawOutTake never ran)
     v->out.meshCount = d->boxMeshCount;
     bool ok = v->objs && v->boxOrig && v->turnOrig && v->modelOrig && v->localFirst && v->colliderAt && v->lightOrig && v->barrierOrig &&
-              v->shapeOrig && v->shapeRangeOrig && v->entityOrig && v->reach && v->boxSel && v->modelRangeOrig && boxes;
+              v->fogBankOrig && v->shapeOrig && v->shapeRangeOrig && v->entityOrig && v->reach && v->boxSel && v->modelRangeOrig && boxes;
     // What everything was at Begin
     int colliders = 0;
     for (int i = 0; ok && i < count; i++) {
@@ -21278,7 +21516,8 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
         int e = d->objEntities[o.kind == MS_OBJ_BOX ? o.index : o.kind == MS_OBJ_MODEL ? d->boxCount + o.index
                                : o.kind == MS_OBJ_LIGHT ? d->boxCount + d->modelCount + o.index
                                : o.kind == MS_OBJ_BARRIER ? d->boxCount + d->modelCount + d->lightCount + o.index
-                               : d->boxCount + d->modelCount + d->lightCount + d->barrierCount + o.index];
+                               : d->boxCount + d->modelCount + d->lightCount + d->barrierCount + o.index
+                                 + (o.kind == MS_OBJ_FOG_BANK ? d->shapeCount : 0)];
         v->entityOrig[i] = d->entityTransforms[e];
         if (o.kind == MS_OBJ_BOX) {
             v->boxOrig[i] = v->reach[i] = d->boxes[o.index];
@@ -21295,6 +21534,8 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
         } else if (o.kind == MS_OBJ_BARRIER) {
             v->barrierOrig[i] = d->barriers[o.index];
             v->reach[i] = d->barriers[o.index].box;
+        } else if (o.kind == MS_OBJ_FOG_BANK) {
+            v->fogBankOrig[i] = d->fogBanks[o.index];
         } else if (o.kind == MS_OBJ_SHAPE) {
             v->shapeOrig[i] = d->shapes[o.index];
             v->reach[i] = d->shapes[o.index].box;
@@ -21413,6 +21654,13 @@ bool MS_EditPreviewSet(MS_Scene *s, const MS_Transform *tr)
             d->colliders[ShapeColliderFirst(d) + o.index] = S->box;
             d->entityTransforms[e] = (MS_Transform){ S->shape.center, S->shape.rotationDeg, S->shape.size };
             colliders = true;
+        } else if (o.kind == MS_OBJ_FOG_BANK) {
+            MS_FogBank *B = &d->fogBanks[o.index];
+            B->position = tr[i].position;
+            B->rotationDeg = tr[i].rotationDeg;
+            B->size = tr[i].scale;
+            d->entityTransforms[s->fogBankEntities[o.index]] = tr[i];
+            continue;       // (in no static cache)
         } else {
             MS_LightDef *L = &d->lights[o.index];
             e = d->objEntities[d->boxCount + d->modelCount + o.index];
@@ -21482,6 +21730,10 @@ void MS_EditPreviewEnd(MS_Scene *s)
             d->entityTransforms[d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + o.index]] =
                 v->entityOrig[i];
             colliders = true;
+        } else if (o.kind == MS_OBJ_FOG_BANK) {
+            d->fogBanks[o.index] = v->fogBankOrig[i];
+            d->entityTransforms[s->fogBankEntities[o.index]] = v->entityOrig[i];
+            continue;
         } else if (o.kind == MS_OBJ_LIGHT) {
             d->lights[o.index] = v->lightOrig[i];
             if (d->lightShadowDrawn) d->lightShadowDrawn[o.index] = false;
@@ -22429,6 +22681,12 @@ void MS_SetRainTime(MS_Scene *s, double seconds)
     s->priv->rainTimeSet = seconds >= 0.0 && isfinite(seconds);
 }
 
+// Seconds of the clock that moves the rain and the fog banks: MS_SetRainTime's, else the wall clock
+static double EffectTime(const MS_Private *p)
+{
+    return p->rainTimeSet ? p->rainTime : GetTime();
+}
+
 void MS_RainEnd(MS_Scene *s)
 {
     if (!s->priv->rainArmed) return;
@@ -22629,7 +22887,7 @@ static void RainApply(MS_Scene *s)
 
     const EnvDef *e = &d->env;
     // (periodic: the shader's floats stay fine after days of play)
-    float time = (float)fmod(p->rainTimeSet ? p->rainTime : GetTime(), 3600.0);
+    float time = (float)fmod(EffectTime(p), 3600.0);
     Vector2 shear = RainShear(e);
     Vector3 fog = RainLinear(e->env.fog.color);
     Vector4 a = { time, e->rainStrength, e->rainWetness, (float)p->rs.rainDetail };
@@ -22708,6 +22966,7 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
     rs.lodPixels = rs.lodPixels > 0.0f ? Clamp(rs.lodPixels, 0.1f, 100.0f) : 0.0f;   // (NaN: off)
     if (rs.streamBudgetMB < 0) rs.streamBudgetMB = 0;
     if (rs.rainDetail < 1 || rs.rainDetail > 3) rs.rainDetail = 3;
+    rs.fogBankSteps = rs.fogBankSteps > 0 ? (int)Clamp((float)rs.fogBankSteps, 4.0f, 128.0f) : 18;
     if ((int)rs.upscale < (int)R3D_UPSCALE_NEAREST || (int)rs.upscale > (int)R3D_UPSCALE_LANCZOS) rs.upscale = R3D_UPSCALE_BICUBIC;
     MS_RenderSettings old = p->rs;
     p->rs = rs;
@@ -22768,6 +23027,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         .lodPixels = 1.0f,          // (ultra too: under a pixel nothing visible is lost)
         .streaming = true,
         .rainDetail = 3,
+        .fogBankSteps = 18,
     };
     switch (level) {
     case MS_QUALITY_LOW:
@@ -22782,6 +23042,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
         q.rainDetail = 1;
+        q.fogBankSteps = 8;
         break;
     case MS_QUALITY_MEDIUM:
         q.lodPixels = 1.5f;
@@ -22794,6 +23055,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
         q.rainDetail = 2;
+        q.fogBankSteps = 10;
         break;
     case MS_QUALITY_HIGH:
         q.ao = MS_AO_BAKED;
@@ -22802,6 +23064,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.shadowCascades = 3;
         q.shadowTaps = 16;
         q.fogCacheVoxel = 0.5f;
+        q.fogBankSteps = 14;
         break;
     default: break;     // ultra, custom
     }
@@ -22839,7 +23102,7 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
            EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(lodPixels) &&
-           EQ(streaming) && EQ(streamBudgetMB) && EQ(rainDetail);
+           EQ(streaming) && EQ(streamBudgetMB) && EQ(rainDetail) && EQ(fogBankSteps);
 #undef EQ
 }
 
@@ -22914,6 +23177,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.streaming = q->streaming;
     rs.streamBudgetMB = q->streamBudgetMB;
     rs.rainDetail = q->rainDetail;
+    rs.fogBankSteps = q->fogBankSteps;
     if (q->ao == MS_AO_BAKED) {
         // 0.6 matched the mean brightness of full SSAO + SSIL in views 1-3 within 1.3/255
         rs.aoVolumeVoxel = q->aoVolumeVoxel > 0.0f ? q->aoVolumeVoxel : 0.5f;
@@ -23341,12 +23605,52 @@ void MS_FitClipPlanes(MS_Scene *s, Camera3D camera)
     fitFar = fit;
 }
 
+// Fog banks (docs/fog-banks.md): R3D culls, sorts and draws them; the drift is worked out here, in
+// doubles and modulo the noise's period, so that it stays fine after days
+bool MS_FogBanksMoving(const MS_Scene *s)
+{
+#ifdef MS_PATCHED_R3D
+    const SceneData *d = s->priv->gpu ? s->priv->d : NULL;
+    for (int i = 0; d && i < d->fogBankCount; i++) {
+        const MS_FogBank *b = &d->fogBanks[i];
+        if (!Gone(d->fogBankGone, i) && b->density > 0.0f && b->noise > 0.0f && Vector3LengthSqr(b->drift) > 0.0f) return true;
+    }
+#else
+    (void)s;
+#endif
+    return false;
+}
+
+static void PushFogBanks(MS_Private *p, const SceneData *d)
+{
+#ifdef MS_PATCHED_R3D
+    if (d->fogBankCount == 0 || !MS_RESERVE(p->bankPush, p->bankPushCap, d->fogBankCount)) return;
+    double time = EffectTime(p);
+    int n = 0;
+    for (int i = 0; i < d->fogBankCount; i++) {
+        if (Gone(d->fogBankGone, i)) continue;
+        const MS_FogBank *b = &d->fogBanks[i];
+        double period = R3D_FogBankNoisePeriod(b->noiseSize);
+        p->bankPush[n++] = (R3D_FogBank){
+            .position = b->position, .rotation = RotationYpr(b->rotationDeg), .size = b->size, .color = b->color,
+            .density = b->density, .softness = b->softness, .noise = b->noise, .noiseSize = b->noiseSize,
+            .noiseOffset = { (float)fmod(b->drift.x * time, period), (float)fmod(b->drift.y * time, period),
+                             (float)fmod(b->drift.z * time, period) },
+        };
+    }
+    if (n > 0) R3D_PushFogBanks(p->bankPush, n, p->rs.fogBankSteps);
+#else
+    (void)p; (void)d;
+#endif
+}
+
 bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 {
     MS_Private *p = s->priv;
     SceneData *d = p->d;
     bool update = false;
     ApplyFogZones(p, camera.position);
+    PushFogBanks(p, d);
     // The first frames after a load compile the shader variants they draw with (some only in the
     // second frame): the first two are logged, each from this call to the next one (the whole
     // frame, its present included)
@@ -24473,7 +24777,7 @@ static bool SetFaceCubes(SceneData *d, const SceneData *b)
     return true;
 }
 
-// Whether object `obj` of x (its index in objEntities: boxes, models, lights, barriers, shapes) is in one of
+// Whether object `obj` of x (its index in objEntities: boxes, models, lights, barriers, shapes, fog banks) is in one of
 // x's movable units (its draws there; its static draw has a zero scale or left its mesh)
 static bool InUnit(const SceneData *x, int obj)
 {
@@ -25995,7 +26299,7 @@ bool MS_EntityVariantText(const MS_Scene *s, int e, int v, char **b, int *len, i
     int prim = s->entitySources[e].prim, start = *len;
     MS_ObjKind ok = s->entityObjects[e].kind;
     int kind = ok == MS_OBJ_BOX ? VR_BOX : ok == MS_OBJ_MODEL ? VR_MODEL : ok == MS_OBJ_LIGHT ? VR_LIGHT
-             : ok == MS_OBJ_SHAPE ? VR_SHAPE : VR_BARRIER;
+             : ok == MS_OBJ_SHAPE ? VR_SHAPE : ok == MS_OBJ_FOG_BANK ? VR_FOG_BANK : VR_BARRIER;
     const VarStmt *vs = VarStmtOf(V, prim, v);
     unsigned keys = vs ? vs->keys : 0;
     int at = vs && vs->count[kind] > 0 ? vs->first[kind] + (s->entityIds[e].index < vs->count[kind] ? s->entityIds[e].index : 0) : -1;
@@ -26475,6 +26779,7 @@ const MS_Ref *MS_ObjectRef(const MS_Scene *s, MS_ObjRef obj)
     if (obj.kind == MS_OBJ_LIGHT && obj.index >= 0 && obj.index < s->lightCount) return &s->lights[obj.index].ref;
     if (obj.kind == MS_OBJ_BARRIER && obj.index >= 0 && obj.index < s->barrierCount) return &s->barriers[obj.index].ref;
     if (obj.kind == MS_OBJ_SHAPE && obj.index >= 0 && obj.index < s->shapeCount) return &s->shapes[obj.index].ref;
+    if (obj.kind == MS_OBJ_FOG_BANK && obj.index >= 0 && obj.index < s->fogBankCount) return &s->fogBanks[obj.index].ref;
     return NULL;
 }
 
@@ -26486,6 +26791,7 @@ BoundingBox MS_ObjectBounds(const MS_Scene *s, MS_ObjRef obj)
         return (BoundingBox){ s->lights[obj.index].light.position, s->lights[obj.index].light.position };
     if (obj.kind == MS_OBJ_BARRIER && obj.index >= 0 && obj.index < s->barrierCount) return s->barriers[obj.index].box;
     if (obj.kind == MS_OBJ_SHAPE && obj.index >= 0 && obj.index < s->shapeCount) return s->shapes[obj.index].box;
+    if (obj.kind == MS_OBJ_FOG_BANK && obj.index >= 0 && obj.index < s->fogBankCount) return FogBankBounds(&s->fogBanks[obj.index]);
     return (BoundingBox){ 0 };
 }
 
@@ -26496,6 +26802,7 @@ int MS_ObjectEntity(const MS_Scene *s, MS_ObjRef obj)
     if (obj.kind == MS_OBJ_LIGHT && obj.index >= 0 && obj.index < s->lightCount) return s->lightEntities[obj.index];
     if (obj.kind == MS_OBJ_BARRIER && obj.index >= 0 && obj.index < s->barrierCount) return s->barrierEntities[obj.index];
     if (obj.kind == MS_OBJ_SHAPE && obj.index >= 0 && obj.index < s->shapeCount) return s->shapeEntities[obj.index];
+    if (obj.kind == MS_OBJ_FOG_BANK && obj.index >= 0 && obj.index < s->fogBankCount) return s->fogBankEntities[obj.index];
     return -1;
 }
 
@@ -28460,8 +28767,7 @@ static bool DumpVarStmtLine(const SceneData *d, int s, int *file, int *line)
     for (int kind = VR_BOX; kind < VR_PIVOT; kind++)
         for (int i = 0; i < VarKindCount(d, kind); i++) {
             if (VarPrimOf(d, kind, i) != s) continue;
-            const MS_Ref *r = kind == VR_BOX ? &d->boxRefs[i] : kind == VR_MODEL ? &d->models[i].ref :
-                              kind == VR_LIGHT ? &d->lights[i].ref : kind == VR_SHAPE ? &d->shapes[i].ref : &d->barriers[i].ref;
+            const MS_Ref *r = VarRefOf(d, kind, i);
             *file = r->file;
             *line = r->line;
             return true;

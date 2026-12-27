@@ -366,6 +366,14 @@ Cache rules: `skyVersion` is the scene version it was baked for (`skyLoaded`: R3
 
 **Fog zones.** `fogzone x0 y0 z0 x1 y1 z1 fade <m> <key> <value...> ...` (main file only, like `env`): while the camera is inside the box the distance fog takes the line's values for `fog.density`, `fog.color`, `fog.start`, `fog.end`, `fog.skyAffect`, and the sun its values for `sun.color`, `sun.energy` (each at most once, checked like the `env` key; a key's values run up to the next word starting with `fog.` or `sun.`); over `fade` m outside it they blend back (smoothstep of the camera's distance to the box). Stored in `SceneData.fogZones` (`MS_Scene.fogZones`, `MS_FogZone`), compiled as section 20. `ApplyFogZones`, called at the top of `MS_PushLights`, blends from the fog values R3D's environment held when something else last set them (it keeps the values it wrote, `MS_Private.fogWritten*`; when the environment holds others, `MS_ApplyEnvironment`, a quality setting or the program changed it, and those become the base), zones in map order, and writes the result for `R3D_End` to upload. The sun keys are applied by `ApplySunZones` to the copy of `sunLight` that `MS_PushLights` pushes that frame (colour blended in sRGB bytes, like `fog.color`; energy linearly), so the shadow tiles, the fog's sun-visibility bake and `MS_Scene.sun` are untouched; both share `FogZoneWeight`. A map without zones returns at once, so its image is unchanged. The line goes into the look hash, so a live edit of it is a full upload. User-facing description: `docs/map-format.md` §2.5.
 
+**Fog banks.** `fogbank x y z sx sy sz density <d> ...` (any file; [fog-banks.md](../fog-banks.md) has the keys, the shape and the renderer's passes):
+
+- **Record.** `MS_FogBank` (`scene->fogBanks`, `fogBankCount`): position (the middle of its floor), size, rotation, colour, density, softness, noise and its size, drift. `ParseFogBank` and `CmReadFogBanks` check the same ranges (`FogBankInRange`).
+- **Object kind** `MS_OBJ_FOG_BANK` (appended); `objEntities` holds the banks last, so a map without them keeps every index. `MS_ObjectBounds` is the world AABB of its turned box. No collider, not in any cache, not in `scene->bounds`; it counts for a group's bounds only when the group holds nothing else (as a light).
+- **Units.** A posed group turns its banks along (`UnitRest.fogBank`); a bank's line takes no `pivot` or `movable`.
+- **Drawing.** `PushFogBanks` hands the present banks to `R3D_PushFogBanks` each frame, with `MS_Quality.fogBankSteps`; `drift` follows the effect clock. `MS_FogBanksMoving(scene)` says whether a present bank drifts: a program that keeps a still image must draw again then. Needs `MS_PATCHED_R3D`.
+- **Compiled map.** Sections 42 and 43 (`CmFogBank`), `CM_VERSION` 21.
+
 ### Player and cameras
 
 | Statement | Meaning |
@@ -396,7 +404,7 @@ Parsed into `MS_Scene.notes` / `noteCount` (`MS_Note`: text, point, `size` and `
 
 **Source lines.** Every box remembers the map line of the statement that made it and that line's map-text file (`boxRefs[]`: `line`, `file`).
 
-**Entities.** Every box, model, light, barrier and shape is an entity (the `MS_Scene` `entity*` arrays) with a stable id: the line's `id` (or a key derived from the statement's text) and its index within the line.
+**Entities.** Every box, model, light, barrier, shape and fog bank is an entity (the `MS_Scene` `entity*` arrays) with a stable id: the line's `id` (or a key derived from the statement's text) and its index within the line.
 
 **Errors** are reported as `file:line: message`. Besides syntax errors (unknown keyword, wrong argument count, bad number) these include a missing file, a path outside the package, an undefined material, too many objects, a spot light whose `inner` angle exceeds `outer` (`spot light: inner must be <= outer`), and a map with no boxes, models or shapes (`map is empty (no boxes, models or shapes)`; the compiled-map reader refuses it too). A line in an imported file is reported with that file's path (`maps/x/parts/lake.map:41: …`); the imports' own messages are in the next section.
 

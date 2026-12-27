@@ -51,8 +51,9 @@ VARIANTS = {
                            ['STAGE_VERT', 'PROBE', 'PROBE_UNLIT']],
     'scene/geometry.frag': [['STAGE_FRAG', 'GEOMETRY'], ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_PREPASS', 'R3D_NO_ALPHA_TEST'],
                             ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_FADE']],
-    'scene/forward.frag': [['STAGE_FRAG', 'FORWARD', 'LIGHTS'], ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'R3D_NO_BRDF_LUT'], ['STAGE_FRAG', 'PROBE', 'PROBE_FORWARD', 'LIGHTS']],
-    'scene/unlit.frag': [['STAGE_FRAG', 'UNLIT'], ['STAGE_FRAG', 'PROBE', 'PROBE_UNLIT']],
+    'scene/forward.frag': [['STAGE_FRAG', 'FORWARD', 'LIGHTS'], ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'R3D_NO_BRDF_LUT'], ['STAGE_FRAG', 'PROBE', 'PROBE_FORWARD', 'LIGHTS'],
+                           ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'FOG_BANKS']],   # FOG_BANKS: local patch 62
+    'scene/unlit.frag': [['STAGE_FRAG', 'UNLIT'], ['STAGE_FRAG', 'UNLIT', 'FOG_BANKS'], ['STAGE_FRAG', 'PROBE', 'PROBE_UNLIT']],
     'scene/depth.frag': [['STAGE_FRAG', 'DEPTH']],
     'scene/depth_cube.frag': [['STAGE_FRAG', 'DEPTH_CUBE']],
     'scene/decal.frag': [['STAGE_FRAG', 'DECAL']],

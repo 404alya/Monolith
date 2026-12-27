@@ -133,14 +133,16 @@ static Vector3 TurnPivot(const MS_ObjRef *objs, const unsigned char *cls, int n)
     return SelectionPivot(objs, cls, n);
 }
 
+static bool CanTurn(int c) { return EditClassBoxLike(c) || c == EDIT_CLASS_MODEL || c == EDIT_CLASS_FOG_BANK; }
+
 // The active object's axes (R = Ry Rx Rz of its rotationDeg, as the runtime turns it): the first
-// box, block or model of objs[]; false (and the world axes) when there is none
+// box, block, model or fog bank of objs[]; false (and the world axes) when there is none
 static bool ActiveAxes(const MS_ObjRef *objs, const unsigned char *cls, int n, Vector3 axes[3])
 {
     for (int a = 0; a < 3; a++) axes[a] = Unit(a);
     for (int i = 0; i < n; i++) {
         int c = cls[i], e = MS_ObjectEntity(scene, objs[i]);
-        if ((!EditClassBoxLike(c) && c != EDIT_CLASS_MODEL) || e < 0) continue;
+        if (!CanTurn(c) || e < 0) continue;
         Vector3 r = scene->entityTransforms[e].rotationDeg;
         Quaternion q = QuaternionMultiply(QuaternionMultiply(QuaternionFromAxisAngle((Vector3){ 0, 1, 0 }, r.x * DEG2RAD),
                                                              QuaternionFromAxisAngle((Vector3){ 1, 0, 0 }, r.y * DEG2RAD)),
@@ -150,8 +152,6 @@ static bool ActiveAxes(const MS_ObjRef *objs, const unsigned char *cls, int n, V
     }
     return false;
 }
-
-static bool CanTurn(int c) { return EditClassBoxLike(c) || c == EDIT_CLASS_MODEL; }
 
 // The designer's selection classified (cached until the selection or the scene changes): true
 // when it has a box, block or model (the gizmo shows)

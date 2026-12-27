@@ -269,6 +269,7 @@ add_library(${PROJECT_NAME}
     "${R3D_ROOT_PATH}/src/modules/r3d_light.c"
     "${R3D_ROOT_PATH}/src/modules/r3d_render.c"
     "${R3D_ROOT_PATH}/src/modules/r3d_env.c"
+    "${R3D_ROOT_PATH}/src/modules/r3d_fogbank.c"
     # Core
     "${R3D_ROOT_PATH}/src/r3d_animation_player.c"
     "${R3D_ROOT_PATH}/src/r3d_animation_tree.c"
@@ -364,6 +365,8 @@ embed_shaders(${PROJECT_NAME}
     "${R3D_ROOT_PATH}/shaders/deferred/vfog_transmittance.frag"
     "${R3D_ROOT_PATH}/shaders/deferred/vfog_radiance.frag"
     "${R3D_ROOT_PATH}/shaders/deferred/vfog_compose.frag"
+    "${R3D_ROOT_PATH}/shaders/deferred/fogbank.frag"
+    "${R3D_ROOT_PATH}/shaders/deferred/fogbank_compose.frag"
     # Post
     "${R3D_ROOT_PATH}/shaders/post/dof.frag"
     "${R3D_ROOT_PATH}/shaders/post/bloom.frag"

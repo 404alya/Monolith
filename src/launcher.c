@@ -223,7 +223,7 @@ static bool ObjValid(MS_ObjRef o) { return MS_ObjectRef(scene, o) != NULL; }
 static const char *ObjKindName(MS_ObjRef o)
 {
     return o.kind == MS_OBJ_BOX ? "box" : o.kind == MS_OBJ_MODEL ? "model" : o.kind == MS_OBJ_BARRIER ? "barrier"
-         : o.kind == MS_OBJ_SHAPE ? "shape" : "none";
+         : o.kind == MS_OBJ_SHAPE ? "shape" : o.kind == MS_OBJ_FOG_BANK ? "fogbank" : "none";
 }
 // A shape's kind word ("cylinder"; docs/editor-tools.md 2.2), "" for any other object
 static const char *ObjShapeKind(MS_ObjRef o)
@@ -275,10 +275,10 @@ static int ObjGroup(MS_ObjRef o) { return MS_ObjectRef(scene, o)->group; }
 // The group of `group` statement g as one unit: every statement of a name, in any file, is one group
 // (a group over the line limit goes on over several files), so tables per group count it once
 static int GroupRecord(int g) { return scene->groupRecordOf ? scene->groupRecordOf[g] : g; }
-// Material name (models: their override material; NULL = the model's own materials, or a barrier: none)
+// Material name (models: their override material; NULL = the model's own materials, or a barrier or fog bank: none)
 static const char *ObjMaterial(MS_ObjRef o)
 {
-    if (o.kind == MS_OBJ_BARRIER) return NULL;
+    if (o.kind == MS_OBJ_BARRIER || o.kind == MS_OBJ_FOG_BANK) return NULL;
     int m = MS_ObjectRef(scene, o)->material;
     return m >= 0 && m < scene->materialCount ? scene->materials[m].name : NULL;
 }
@@ -315,7 +315,7 @@ static CopyInfo ObjCopy(MS_ObjRef o)
     CopyInfo c = { .nth = ObjNth(o), .perCopy = 1 };
     long long key = ObjKey(o);
     int count = o.kind == MS_OBJ_MODEL ? scene->modelCount : o.kind == MS_OBJ_BARRIER ? scene->barrierCount
-              : o.kind == MS_OBJ_SHAPE ? scene->shapeCount : scene->boxCount;
+              : o.kind == MS_OBJ_SHAPE ? scene->shapeCount : o.kind == MS_OBJ_FOG_BANK ? scene->fogBankCount : scene->boxCount;
     c.total = c.nth + 1;
     for (int i = o.index + 1; i < count && ObjKey((MS_ObjRef){ o.kind, i }) == key; i++) c.total++;
     // The line's placement prefixes: repeat n dx dy dz (up to 3)
@@ -2022,9 +2022,9 @@ static void WriteMapFilesMd(FILE *f, const Bundle *B)
     // Which files each of those groups has objects in (one pass over every object)
     bool *in = ok && used ? calloc((size_t)used * count, sizeof(*in)) : NULL;
     if (in) {
-        const MS_ObjKind kinds[] = { MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE };
-        const int kindCounts[] = { scene->boxCount, scene->modelCount, scene->barrierCount, scene->shapeCount };
-        for (int k = 0; k < 4; k++) {
+        const MS_ObjKind kinds[] = { MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK };
+        const int kindCounts[] = { scene->boxCount, scene->modelCount, scene->barrierCount, scene->shapeCount, scene->fogBankCount };
+        for (int k = 0; k < 5; k++) {
             for (int i = 0; i < kindCounts[k]; i++) {
                 const MS_Ref *ref = MS_ObjectRef(scene, (MS_ObjRef){ kinds[k], i });
                 if (!ref || ref->group < 0 || ref->group >= groupCount || ref->file < 0 || ref->file >= count) continue;
@@ -2177,18 +2177,20 @@ static void WriteRequestMdBody(FILE *f, const Bundle *B)
         fprintf(f, "Nothing: the crosshair points at the sky (no object hit).\n\n");
     }
 
-    int selModels = 0, selBarriers = 0, selShapes = 0;
+    int selModels = 0, selBarriers = 0, selShapes = 0, selBanks = 0;
     for (int i = 0; i < B->selCount; i++) {
+        selBanks += B->sel[i].kind == MS_OBJ_FOG_BANK;
         selModels += B->sel[i].kind == MS_OBJ_MODEL;
         selBarriers += B->sel[i].kind == MS_OBJ_BARRIER;
         selShapes += B->sel[i].kind == MS_OBJ_SHAPE;
     }
-    int selBoxes = B->selCount - selModels - selBarriers - selShapes;
+    int selBoxes = B->selCount - selModels - selBarriers - selShapes - selBanks;
     fprintf(f, "## Selection (%d box%s, %d model%s", selBoxes, selBoxes == 1 ? "" : "es", selModels, selModels == 1 ? "" : "s");
     // (shapes: untextured primitives, docs/map-format.md; named only when there are any)
     if (selShapes > 0) fprintf(f, ", %d shape%s", selShapes, selShapes == 1 ? "" : "s");
     // (barriers: invisible walls, docs/map-format.md 2.1; named only when there are any)
     if (selBarriers > 0) fprintf(f, ", %d barrier%s", selBarriers, selBarriers == 1 ? "" : "s");
+    if (selBanks > 0) fprintf(f, ", %d fog bank%s", selBanks, selBanks == 1 ? "" : "s");
     fprintf(f, ")\n\n");
     if (B->selCount == 0) fprintf(f, "Nothing is selected.\n\n");
     for (int k = 0; k < B->selLineCount; k++) {

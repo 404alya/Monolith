@@ -32,9 +32,11 @@ Terms used across these pages, in alphabetical order.
 
 **Edit mode, manual edit:** key M in spectator mode: move, turn, remove, duplicate or add the selected objects yourself. Each edit is a minimal text edit to the map file (with undo / redo); no request is made ([user-guide.md](user-guide.md)).
 
-**Entity, entity id:** every box, model instance, light and barrier of a loaded map, with its data (transform, source line, model file) attached as components. Its id stays the same across reloads: the line's `id n` (or a key from the line's text) plus the object's index within the line ([map-format.md](map-format.md) §2.9).
+**Entity, entity id:** every box, model instance, light, barrier, shape and fog bank of a loaded map, with its data (transform, source line, model file) attached as components. Its id stays the same across reloads: the line's `id n` (or a key from the line's text) plus the object's index within the line ([map-format.md](map-format.md) §2.9).
 
 **Face groups** (`uv_faces`): which of a box's six faces share texture space. Faces with the same number share one cell of the material's texture; without the key every face shows the whole texture ([map-format.md](map-format.md)). In draw mode the faces of one `paint` entry share one rectangle of the paint atlas (the draw panel's Faces section; [painting.md](painting.md)).
+
+**Fog bank:** one soft patch of mist with a place and a shape, a `fogbank x y z sx sy sz density d` line, lit by the sun and the sky, with clear air around it ([fog-banks.md](fog-banks.md)). Distance fog and volumetric fog fill the whole view instead.
 
 **Fog cache** (`--fog-cache`): the volumetric fog's sun visibility baked once per load into a 3D texture, so the fog doesn't sample the shadow map every frame. A quality trade-off used by the high, medium and low presets.
 

@@ -56,14 +56,14 @@ A statement that changes something the map has, in one variation. `<v>` is a var
 
 ### 1.3 Object lines: `variant "<v>" …`
 
-A trailing key on any object line (`box`, `block`, `stairs`, `waffle`, `barrier`, `shape`, `model`, `light`), in any file: **what differs** in that variation. Everything from the first `variant` to the end of the line belongs to the variants, so the line's own keys come first.
+A trailing key on any object line (`box`, `block`, `stairs`, `waffle`, `barrier`, `shape`, `model`, `light`, `fogbank`), in any file: **what differs** in that variation. Everything from the first `variant` to the end of the line belongs to the variants, so the line's own keys come first.
 
 ```
 variant "<v>" ["<v2>" …] [<numbers…>] [<key value…>…] [no <key>…]
 ```
 
 - **Names:** one or more variations, as consecutive quoted strings (`variant "winter" "night" shadow off`); never variation 0. A line has at most one variant per variation.
-- **Numbers:** when the first token after the names is a number, a run of **all** the line's positional numbers follows (`box` 6, `block` 6, `stairs` 7, `waffle` 8, `barrier` 6, `shape` 6, `model` 3, `light point` 3, `light spot` 6, `light dir` 3), replacing them. `repeat` shifts them like the line's own (each copy's variant moves with the copy). All of them, not some: one form, nothing to guess.
+- **Numbers:** when the first token after the names is a number, a run of **all** the line's positional numbers follows (`box` 6, `block` 6, `stairs` 7, `waffle` 8, `barrier` 6, `shape` 6, `fogbank` 6, `model` 3, `light point` 3, `light spot` 6, `light dir` 3), replacing them. `repeat` shifts them like the line's own (each copy's variant moves with the copy). All of them, not some: one form, nothing to guess.
 - **Keys:** the keys of the line's kind, replacing the same key on the line or adding it; `no <key>` removes one (`no clip`, `no material.1`, `no pivot`):
 
 | Line | Keys a variant takes |
@@ -74,6 +74,7 @@ variant "<v>" ["<v2>" …] [<numbers…>] [<key value…>…] [no <key>…]
 | `shape` | `shape <kind>` (another kind), `rot`, `material`, `pivot` |
 | `model` | `model "<file>"` (another file), `rot`, `scale`, `origin`, `material`, `material.N`, `collide …`, `shadow on\|off`, `pivot` |
 | `light` | every light key: `color`, `energy`, `range`, `falloff`, `specular`, `fogEnergy`, `inner`, `outer`, `shadow`, `depthBias`, `slopeBias`, `clip` (not its type) |
+| `fogbank` | `density` (not `no density`), `rot`, `color`, `soft`, `noise`, `drift` |
 
 - **Can't vary** (an error that says so): `id`, `repeat`, `group`, the keyword (a box can't become a model: write two lines with `only` / `except`), the number of objects a line makes, and `movable` (a unit is a handle game code keeps: it exists in every variation; a `movable` line may still have variants and `only` / `except`).
 - `variant` on a `note`, `paint`, `group` or `use` line is an error.

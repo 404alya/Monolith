@@ -45,6 +45,7 @@ typedef enum R3D_ProfilerPass {
     R3D_PROFILER_VFOG_TRANSMITTANCE,  ///< Volumetric fog: transmittance (full res)
     R3D_PROFILER_VFOG_RADIANCE,       ///< Volumetric fog: radiance march per light (half res)
     R3D_PROFILER_VFOG_COMPOSE,        ///< Volumetric fog: bilateral upsample + compose
+    R3D_PROFILER_FOG_BANKS,           ///< Fog banks: march (half res) + compose (local patch 62)
     R3D_PROFILER_FORWARD,             ///< Forward (unlit / blended) objects
     R3D_PROFILER_DOF,                 ///< Depth of field
     R3D_PROFILER_BLOOM,               ///< Bloom

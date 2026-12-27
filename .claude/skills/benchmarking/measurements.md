@@ -903,3 +903,23 @@ Two past requests done again by fresh subagents, one run each (a sample: how a s
 | Map loads (a loop counted once) | 17 | 9 | 20 | 17 |
 
 25 requests of that day before the change, 837 min together: model 17 %, waiting 30 %, own scripts 18 %, pictures 15 %, z-fighting 7 %, dumps 5 %, reach check 4 %.
+
+## Fog banks (2026-12-27, machine A)
+
+`tests/fogbanks` (four banks) with two extra viewpoints, `--bench --headless --bench-still --bench-frames 150` at 1920 × 1006, 6 interleaved rounds, the fastest round per viewpoint. Other programs used the GPU during the runs, so single rounds were up to 30 % slower. The *fog banks* pass (march and compose), ms:
+
+| View | ultra (18 steps) | high (14) | medium (10) | low (8) |
+|---|---:|---:|---:|---:|
+| inside a bank, filling the view | 0.83 | 0.72 | 0.68 | 0.44 |
+| tree shadows through a bank | 0.55 | 0.59 | 0.37 | 0.35 |
+| toward the sun | 0.36 | 0.29 | 0.26 | 0.24 |
+| lake | 0.19 | 0.15 | 0.13 | 0.12 |
+| from above | 0.16 | 0.12 | 0.11 | 0.10 |
+| about 240 m away | 0.04 | 0.04 | 0.03 | 0.03 |
+| out of view | 0 | 0 | 0 | 0 |
+
+The *high* figure for the shadows is noise (more than *ultra* with fewer steps). The whole frame's GPU time inside a bank: 2.99 ms with the banks, 2.30 ms without (ultra).
+
+- **Savings kept:** no noise lookup outside the shapes, and a lone bank read from its texture once a pixel. The picture stays the same (at most one level in 255).
+- **Tried and dropped:** the shadow maps read at every second step, checkerboarded or not. It saved nothing measurable in these runs and put stripes or dots into thick mist, although the picture differed by only 0.36 % RMSE: **look at the pictures, an average hides a pattern**.
+- **A map without banks costs nothing:** `pine_forest`, baseline against the change, 8 runs each in A-B-B-A order: 3.847 and 3.845 ms GPU at best, medians 4.150 and 4.072. A series that always ran the new binary first showed it 5 % slower in all six rounds: **alternate the order, not only the binaries**.

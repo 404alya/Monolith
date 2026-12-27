@@ -8,6 +8,7 @@
 // group ops: a group is its name, every `group` statement with it in any file).
 // Reference: docs/code/mapedit.md
 #include "mapedit.h"
+#include <stddef.h>
 #include <assert.h>
 #include <ctype.h>
 #include <errno.h>
@@ -116,7 +117,7 @@ static void FormatNum(double v, int decimals, char *out, int outSize)
 
 typedef struct { int s, e; bool quoted; } LTok;    // [s, e) of the line; quoted: with the quotes
 
-enum { ST_BOX, ST_LIGHT, ST_MODEL, ST_NOTE };     // ST_NOTE: a `note` line (no object: its point is posTok[0..2])
+enum { ST_BOX, ST_LIGHT, ST_MODEL, ST_FOG_BANK, ST_NOTE };     // ST_NOTE: a `note` line (no object: its point is posTok[0..2])
 #define POS_MAX 16          // positional numbers of a statement: waffle 5, light 3 + clip 6
 
 typedef struct {
@@ -508,7 +509,7 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
             if (!TokNum(st, st->posTok[k], NULL, NULL)) { *why = "unexpected note line layout"; return false; }
         return true;
     }
-    if (!TokIs(st, t, "light") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
+    if (!TokIs(st, t, "light") && !TokIs(st, t, "fogbank") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
     if (TokIs(st, t, "light")) {
         st->kind = ST_LIGHT;
         int nPos = TokIs(st, t + 1, "dir") ? 0 : 3, nDir = TokIs(st, t + 1, "point") ? 0 : 3;
@@ -519,6 +520,18 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
         for (int k = t + 2 + nPos + nDir; k < st->n; k++)
             if (TokIs(st, k, "clip"))
                 for (int a = 0; a < 6; a++) { st->posTok[st->posCount] = k + 1 + a; st->posAxis[st->posCount++] = a % 3; }
+    } else if (TokIs(st, t, "fogbank")) {      // x y z sx sy sz, then keys
+        st->kind = ST_FOG_BANK;
+        for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = t + 1 + a; st->posAxis[st->posCount++] = a; }
+        st->numFirst = t + 1;
+        st->numCount = 6;
+        for (int a = 0; a < 6; a++) {
+            st->numAxis[a] = (signed char)(a < 3 ? a : -1);
+            if (!TokNum(st, t + 1 + a, NULL, NULL)) { *why = "unexpected fogbank line layout"; return false; }
+        }
+        for (int k = t + 7; k < st->n; k++) if (TokIs(st, k, "rot")) st->rotTok = k;
+        for (int a = 0; st->rotTok >= 0 && a < 3; a++)
+            if (!TokNum(st, st->rotTok + 1 + a, NULL, NULL)) { *why = "bad rot"; return false; }
     } else if (TokIs(st, t, "model")) {
         st->kind = ST_MODEL;
         for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = t + 2 + a; st->posAxis[st->posCount++] = a; }
@@ -1365,6 +1378,7 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
     const EditOp *op = C->op;
     Rewrite *w = &C->rw;
     bool box = st->kind == ST_BOX && CornerPrim(st->prim), block = st->kind == ST_BOX && BlockPrim(st->prim);
+    bool bank = st->kind == ST_FOG_BANK;
     bool turn = op->kind == EDIT_ROTATE || op->kind == EDIT_SET_ROTATION;
     const char *what = turn ? "turn" : op->kind == EDIT_SCALE ? "scale" : "resize";
     if (st->kind == ST_LIGHT) { Refuse(C, "lights can't %s (only their position moves)", what); return false; }
@@ -1377,8 +1391,8 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
         return false;
     }
     if (op->kind == EDIT_SIZE && st->kind == ST_MODEL) { Refuse(C, "size is for boxes (models: scale)"); return false; }
-    int sz = st->kw + 4;    // block: the first size token (sx sy sz)
-    // The object's own centre (box, block) or origin (model): the pivot when the op has none
+    int sz = st->kw + 4;    // block, fogbank: the first size token (sx sy sz)
+    // The object's own centre (box, block), origin (model) or floor's middle (fogbank): the pivot when the op has none
     double own[3];
     if (box) for (int a = 0; a < 3; a++) own[a] = (vals[a] + vals[a + 3]) * 0.5;
     else if (block) { own[0] = vals[0]; own[1] = vals[1] + TokValue(st, sz + 1) * 0.5; own[2] = vals[2]; }
@@ -1396,7 +1410,7 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
             RwBoxTurn(C, st, vals, P, steps);
             return true;
         }
-        // a model: its position orbits the pivot (global), its `rot` composes with the turn
+        // a model or fog bank: its position orbits the pivot (global), its `rot` composes with the turn
         Mat3 R = op->kind == EDIT_ROTATE ? OpRotation(op) : MatYpr(0, 0, 0);
         bool orbit = op->kind == EDIT_ROTATE && !op->local;   // local: each model about its own origin
         if (orbit) {
@@ -1450,14 +1464,16 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
                 Refuse(C, "the box would be thinner than 0.000001 m along %c", "xyz"[a]);
                 return false;
             }
-        if (block)
+        double f[3] = { F[0], F[1], F[2] };
+        if (bank) ModelAxisFactors(ypr, op, f);     // (its own axes, as a turned box's)
+        if (block || bank)
             for (int a = 0; a < 3; a++) {
-                double v = TokValue(st, sz + a) * F[a];
+                double v = TokValue(st, sz + a) * f[a];
                 if (TokValue(st, sz + a) != 0.0 && fabs(Written(v)) < 1e-6) {
-                    Refuse(C, "the block would be thinner than 0.000001 m along %c", "xyz"[a]);
+                    Refuse(C, bank ? "the fog bank would be thinner than 0.000001 m along %c" : "the block would be thinner than 0.000001 m along %c", "xyz"[a]);
                     return false;
                 }
-                if (F[a] != 1.0) RwNumber(w, st, sz + a, v, NumDecimals(st, sz + a));
+                if (f[a] != 1.0) RwNumber(w, st, sz + a, v, NumDecimals(st, sz + a));
             }
         if (steps && about) {
             Mat3 D = { { { F[0], 0, 0 }, { 0, F[1], 0 }, { 0, 0, F[2] } } };
@@ -1482,7 +1498,7 @@ static bool RwTransformObj(Ctx *C, const Stmt *st, double *vals, bool whole)
             vals[a] = flip ? hi : lo;
             vals[a + 3] = flip ? lo : hi;
         } else {
-            if (a == 1) vals[1] = own[1] - S[1] * 0.5;
+            if (a == 1 && !bank) vals[1] = own[1] - S[1] * 0.5;     // (a fog bank stays on its floor)
             if (S[a] != TokValue(st, sz + a)) RwNumber(w, st, sz + a, S[a], NumDecimals(st, sz + a));
         }
     }
@@ -1562,7 +1578,7 @@ static bool RwTransform(Ctx *C, const Stmt *st, double *vals, bool whole)
 bool MapEditPreviewTransform(const EditOp *op, int cls, const MS_Transform *in, MS_Transform *out)
 {
     *out = *in;
-    bool box = EditClassBoxLike(cls), model = cls == EDIT_CLASS_MODEL;
+    bool box = EditClassBoxLike(cls), model = cls == EDIT_CLASS_MODEL || cls == EDIT_CLASS_FOG_BANK;
     double p[3] = { in->position.x, in->position.y, in->position.z }, P[3];
     memcpy(P, op->hasPivot ? op->pivot : p, sizeof(P));
     if (op->kind == EDIT_MOVE) {
@@ -1850,7 +1866,7 @@ static unsigned char ViewOf(Ctx *C, const Stmt *st, Stmt *view, const char *wher
         for (int i = 0; i < x->numCount; i++) view->tok[st->numFirst + i] = st->tok[x->numFirst + i];
         C->sharedVariant |= x->nameCount > 1;
     }
-    // `rot` (a box's, block's, shape's, barrier's, model's)
+    // `rot` (a box's, block's, shape's, barrier's, model's, fog bank's)
     k = ChainSeg(st, chain, depth, 0, VW_ROT, &rm);
     if (k >= 0 && rm && turn) { Refuse(C, "%s: \"%s\"'s variant removes its rot (no rot): change that variant (variant \"%s\" rot ...)", where, vname, vname); goto done; }
     if (k >= 0 && rm) view->rotTok = -1;
@@ -2354,6 +2370,8 @@ static bool PivotLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         const char *bad;
         if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) return Refuse(C, "line %s%s%d: %s", LINE_AT(S->file, S->line), bad);
         if (CopyCount(st) != S->copies) return Refuse(C, "line %s%s%d: the copies don't match the loaded map", LINE_AT(S->file, S->line));
+        if (st->kind == ST_FOG_BANK)
+            return Refuse(C, "line %s%s%d: a fogbank takes no pivot or movable (it moves with its group)", LINE_AT(S->file, S->line));
         if (st->kind == ST_LIGHT)
             return Refuse(C, "line %s%s%d: a light turns with its group: it takes no pivot or movable", LINE_AT(S->file, S->line));
         Rewrite *w = &C->rw;
@@ -3235,7 +3253,8 @@ static bool GroupSelection(const MS_ObjRef *sel, int selCount, StmtSel **out, in
         const MS_Source *src = &scene->entitySources[e];
         *turnedBoxes += (sel[i].kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[sel[i].index] >= 0) ||
                         (sel[i].kind == MS_OBJ_BARRIER && scene->barriers[sel[i].index].turned) ||
-                        (sel[i].kind == MS_OBJ_SHAPE && scene->shapes[sel[i].index].turned);
+                        (sel[i].kind == MS_OBJ_SHAPE && scene->shapes[sel[i].index].turned) ||
+                        sel[i].kind == MS_OBJ_FOG_BANK;     // (its patches: half a turn is not the same bank)
         *models += sel[i].kind == MS_OBJ_MODEL;
         *lights += sel[i].kind == MS_OBJ_LIGHT;
         StmtSel *S = NULL;
@@ -3802,23 +3821,63 @@ done:
 // Fills the files' outs (one per changed line) and P->sel for op on sel[]. False with the refusal in MS_LastError().
 // --- barrier-add (EDIT_BARRIER_ADD) -------------------------------------------------------------
 
-// The line `# barriers` of F (0-based), -1 when it has none
-static int BarrierBlockLine(const PFile *F)
+// The line of comment `block` ("# barriers") of F (0-based), -1 when it has none
+static int CommentBlockLine(const PFile *F, const char *block)
 {
+    int n = (int)strlen(block);
     for (int l = 0; l < F->lineCount; l++) {
         const LineSpan *ls = &F->lines[l];
         const char *s = F->text + ls->start, *e = F->text + ls->contentEnd;
         while (s < e && (*s == ' ' || *s == '\t')) s++;
         while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
-        if (e - s == 10 && memcmp(s, "# barriers", 10) == 0) return l;
+        if (e - s == n && memcmp(s, block, (size_t)n) == 0) return l;
     }
     return -1;
 }
 
-// A new `id N barrier ...` line: after the anchor's line (its file, its group), else at the end of the
-// main file's `# barriers` block (the lines after that comment up to the first empty one), else at the
-// end of the main file under a new `# barriers` comment with `group "barriers"`. Barriers have no
-// material, so no `use` wrap is needed.
+// Adds the new object line `text` (its id: `id`, selected): after the anchor's line (its file, its group),
+// else at the end of the main file's block under comment `block` (the lines after it up to the first
+// empty one), else at the end of the main file under a new `block` comment with `group "<group>"`. For
+// kinds without a material: no `use` wrap. `what`: the words for the note.
+static bool BlockLineAdd(Ctx *C, Patch *P, const char *text, int id, const char *block, const char *group, const char *what)
+{
+    const EditOp *op = C->op;
+    const MS_Ref *r = op->anchor.kind != MS_OBJ_NONE ? MS_ObjectRef(scene, op->anchor) : NULL;
+    if (op->anchor.kind != MS_OBJ_NONE && !r) return Refuse(C, "the object to put it after is gone");
+    int file = r ? r->file : 0;
+    PFile *F = PatchFile(P, file);
+    if (!F || F->lineCount < 1) return Refuse(C, "the map file is empty");
+    int after;          // 1-based line the new one follows
+    bool newBlock = false;
+    if (r) {
+        if (r->line < 1 || r->line > F->lineCount) return Refuse(C, "line %s%s%d is not in the file", LINE_AT(r->file, r->line));
+        after = r->line;
+    } else {
+        int b = CommentBlockLine(F, block);
+        if (b >= 0) {
+            after = b + 1;
+            while (after < F->lineCount && F->lines[after].contentEnd > F->lines[after].start) after++;
+        } else {
+            after = F->lineCount;
+            while (after > 1 && F->lines[after - 1].contentEnd == F->lines[after - 1].start) after--;   // (trailing empty lines)
+            newBlock = true;
+        }
+    }
+    const LineSpan *ls = &F->lines[after - 1];
+    LineOut *o = OutFor(F, after);
+    if (!o) return Refuse(C, "out of memory");
+    SbAdd(&o->text, F->text + ls->start, ls->contentEnd - ls->start);
+    if (newBlock) SbFmt(&o->text, "\n\n%s\ngroup \"%s\"", block, group);
+    SbStr(&o->text, "\n");
+    SbStr(&o->text, text);
+    if (o->text.oom) return Refuse(C, "out of memory");
+    SelAdd(P, (unsigned int)id, 0);
+    if (r) PatchWhat(P, "added %s after line %s%s%d", what, LINE_AT(file, after));
+    else PatchWhat(P, "added %s (main file, %s)", what, block);
+    return true;
+}
+
+// A new `id N barrier ...` line (BlockLineAdd)
 static bool BarrierAdd(Ctx *C, Patch *P)
 {
     const EditOp *op = C->op;
@@ -3836,39 +3895,98 @@ static bool BarrierAdd(Ctx *C, Patch *P)
     bool rot = op->hasRot && (op->ypr[0] != 0.0 || op->ypr[1] != 0.0 || op->ypr[2] != 0.0);
     int id = C->nextId++;
 
-    const MS_Ref *r = op->anchor.kind != MS_OBJ_NONE ? MS_ObjectRef(scene, op->anchor) : NULL;
-    if (op->anchor.kind != MS_OBJ_NONE && !r) return Refuse(C, "the object to put it after is gone");
-    int file = r ? r->file : 0;
-    PFile *F = PatchFile(P, file);
-    if (!F || F->lineCount < 1) return Refuse(C, "the map file is empty");
-    int after;          // 1-based line the new one follows
-    bool block = false; // a new `# barriers` block first
-    if (r) {
-        if (r->line < 1 || r->line > F->lineCount) return Refuse(C, "line %s%s%d is not in the file", LINE_AT(r->file, r->line));
-        after = r->line;
-    } else {
-        int b = BarrierBlockLine(F);
-        if (b >= 0) {
-            after = b + 1;
-            while (after < F->lineCount && F->lines[after].contentEnd > F->lines[after].start) after++;
-        } else {
-            after = F->lineCount;
-            while (after > 1 && F->lines[after - 1].contentEnd == F->lines[after - 1].start) after--;   // (trailing empty lines)
-            block = true;
-        }
+    char text[10 * NUMBER_MAX + 32], what[6 * NUMBER_MAX + 32];
+    int n = snprintf(text, sizeof(text), "id %d barrier %s %s %s %s %s %s", id, v[0], v[1], v[2], v[3], v[4], v[5]);
+    if (rot) snprintf(text + n, sizeof(text) - (size_t)n, " rot %s %s %s", v[6], v[7], v[8]);
+    snprintf(what, sizeof(what), "a barrier %s %s %s .. %s %s %s", v[0], v[1], v[2], v[3], v[4], v[5]);
+    return BlockLineAdd(C, P, text, id, "# barriers", "barriers", what);
+}
+
+// --- fogbank-add, fogbank-set (EDIT_FOG_BANK_ADD, EDIT_FOG_BANK_SET; docs/fog-banks.md) ------------
+
+// A new `id N fogbank x y z sx sy sz <keys>` line (BlockLineAdd). The keys are the parser's to check: the
+// edited text is loaded before it counts
+static bool FogBankAdd(Ctx *C, Patch *P)
+{
+    const EditOp *op = C->op;
+    char v[6][NUMBER_MAX];
+    for (int i = 0; i < 6; i++) {
+        double x = i < 3 ? op->pos[i] : op->size[i - 3];
+        if (!isfinite(x) || fabs(x) > 1e6) return Refuse(C, "fogbank place or size out of range");
+        FormatNum(x, 4, v[i], sizeof(v[i]));
     }
-    const LineSpan *ls = &F->lines[after - 1];
-    LineOut *o = OutFor(F, after);
-    if (!o) return Refuse(C, "out of memory");
-    SbAdd(&o->text, F->text + ls->start, ls->contentEnd - ls->start);
-    if (block) SbStr(&o->text, "\n\n# barriers\ngroup \"barriers\"");
-    SbFmt(&o->text, "\nid %d barrier %s %s %s %s %s %s", id, v[0], v[1], v[2], v[3], v[4], v[5]);
-    if (rot) SbFmt(&o->text, " rot %s %s %s", v[6], v[7], v[8]);
-    if (o->text.oom) return Refuse(C, "out of memory");
-    SelAdd(P, (unsigned int)id, 0);
-    if (r) PatchWhat(P, "added a barrier after line %s%s%d", LINE_AT(file, after));
-    else PatchWhat(P, "added a barrier %s %s %s .. %s %s %s (main file, # barriers)", v[0], v[1], v[2], v[3], v[4], v[5]);
-    return true;
+    int id = C->nextId++;
+    StrBuf b = { 0 };
+    SbFmt(&b, "id %d fogbank %s %s %s %s %s %s %s", id, v[0], v[1], v[2], v[3], v[4], v[5], op->matKeys ? op->matKeys : "");
+    char what[6 * NUMBER_MAX + 32];
+    snprintf(what, sizeof(what), "a fog bank %s %s %s, %s x %s x %s m", v[0], v[1], v[2], v[3], v[4], v[5]);
+    bool ok = !b.oom ? BlockLineAdd(C, P, b.s, id, "# fog banks", "fog banks", what) : Refuse(C, "out of memory");
+    free(b.s);
+    return ok;
+}
+
+// The selected fogbank lines' own keys (not their variants'): each key of op->matKeys replaces the line's,
+// or is written after its last key; "-key" removes it
+static bool FogBankSet(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
+{
+    const EditOp *op = C->op;
+    Stmt ks = { .text = op->matKeys ? op->matKeys : "", .len = op->matKeys ? (int)strlen(op->matKeys) : 0 };
+    bool ok = false;
+    int changed = 0;
+    if (!Tokenize(&ks) || ks.n == 0) { Refuse(C, "fogbank-set needs keys: density 0.12 soft 0.6 (\"-key\" removes one)"); goto done; }
+    for (int a = 0; a < ks.n; a += 1 + VarKeyValues(&ks, a, ks.n))
+        for (int b = a + 1 + VarKeyValues(&ks, a, ks.n); b < ks.n; b += 1 + VarKeyValues(&ks, b, ks.n)) {
+            // ("soft 0.1 -soft": which one counts?)
+            int ma = ks.text[ks.tok[a].s] == '-', mb = ks.text[ks.tok[b].s] == '-';
+            int la = ks.tok[a].e - ks.tok[a].s - ma, lb = ks.tok[b].e - ks.tok[b].s - mb;
+            if (la != lb || memcmp(ks.text + ks.tok[a].s + ma, ks.text + ks.tok[b].s + mb, (size_t)la) != 0) continue;
+            Refuse(C, "fogbank-set: %.*s given twice", la, ks.text + ks.tok[a].s + ma);
+            goto done;
+        }
+    for (int k = 0; k < ssCount; k++) {
+        const StmtSel *S = &ss[k];
+        PFile *F = PatchFile(P, S->file);
+        if (!F || S->line < 1 || S->line > F->lineCount) { Refuse(C, "line %s%s%d is not in the file", LINE_AT(S->file, S->line)); goto done; }
+        const LineSpan *ls = &F->lines[S->line - 1];
+        const char *bad;
+        if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) { Refuse(C, "line %s%s%d: %s", LINE_AT(S->file, S->line), bad); goto done; }
+        if (st->kind != ST_FOG_BANK) { Refuse(C, "line %s%s%d is no fogbank line", LINE_AT(S->file, S->line)); goto done; }
+        Rewrite *w = &C->rw;
+        RwReset(w);
+        for (int kk = 0; kk < ks.n; kk += 1 + VarKeyValues(&ks, kk, ks.n)) {
+            bool remove = ks.text[ks.tok[kk].s] == '-';
+            int at = st->kw + 7, ke = kk + 1 + VarKeyValues(&ks, kk, ks.n);
+            while (at < st->n && !KeyNameIs(st, at, &ks, kk)) at++;
+            int len = ks.tok[ke - 1].e - ks.tok[kk].s;
+            if (at < st->n) {
+                int e = at + 1 + VarKeyValues(st, at, st->n);
+                if (remove) RwDropTokensBefore(w, st, at, e);
+                else RwSet(w, st->tok[at].s, st->tok[e - 1].e, ks.text + ks.tok[kk].s, len);
+            } else if (!remove) {
+                StrBuf b = { 0 };
+                SbStr(&b, " ");
+                SbAdd(&b, ks.text + ks.tok[kk].s, len);
+                if (b.oom) { free(b.s); Refuse(C, "out of memory"); goto done; }
+                RwSet(w, st->lastEnd, st->lastEnd, b.s, b.len);
+                free(b.s);
+            }
+        }
+        if (w->n == 0) { KeepSelection(P, S); continue; }
+        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        if (st->idTok < 0) RwId(w, st, id);
+        for (int i = 0; i < S->entityCount; i++)
+            if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
+        LineOut *o = OutFor(F, S->line);
+        if (o) RwBuild(w, st, &o->text);
+        if (!o || w->oom || o->text.oom) { Refuse(C, "out of memory"); goto done; }
+        changed++;
+    }
+    if (changed == 0) { Refuse(C, "fogbank-set: no selected line has such a key"); goto done; }
+    PatchWhat(P, "%d fogbank line%s: %.150s", changed, changed == 1 ? "" : "s", ks.text);
+    ok = true;
+done:
+    StmtFree(&ks);
+    return ok;
 }
 
 // --- shape-add (EDIT_SHAPE_ADD) ---------------------------------------------------------------
@@ -4314,7 +4432,7 @@ static bool *WholeGroupRecords(const MS_ObjRef *sel, int selCount)
         int others = 0, othersIn = 0, all = 0, allIn = 0;
         for (int k = 0; k < G->entityCount; k++) {
             int e = scene->groupEntityList[G->entityFirst + k];
-            bool light = scene->entityObjects[e].kind == MS_OBJ_LIGHT;
+            bool light = EditKindNoSurface(scene->entityObjects[e].kind);
             all++;
             allIn += in[e];
             others += !light;
@@ -4333,7 +4451,7 @@ int MapEditWholeGroup(const MS_ObjRef *sel, int selCount)
 {
     if (selCount <= 0 || !scene->groupRecordOf) return -1;
     // (every selected object in one group, and as many of its objects selected as it has: a selection
-    // holds each object once; lights count only when the group has nothing else. Nothing allocated: the
+    // holds each object once; lights and fog banks count only when the group has nothing else. Nothing allocated: the
     // edit mode asks every frame)
     int g = -1, selected = 0, selLights = 0;
     for (int i = 0; i < selCount; i++) {
@@ -4341,12 +4459,12 @@ int MapEditWholeGroup(const MS_ObjRef *sel, int selCount)
         int rec = r && r->group >= 0 && r->group < scene->groupCount ? scene->groupRecordOf[r->group] : -1;
         if (rec < 0 || (g >= 0 && rec != g)) return -1;
         g = rec;
-        if (sel[i].kind == MS_OBJ_LIGHT) selLights++;
+        if (EditKindNoSurface(sel[i].kind)) selLights++;
         else selected++;
     }
     const MS_Group *G = &scene->groupRecords[g];
     int others = 0;
-    for (int k = 0; k < G->entityCount; k++) others += scene->entityObjects[scene->groupEntityList[G->entityFirst + k]].kind != MS_OBJ_LIGHT;
+    for (int k = 0; k < G->entityCount; k++) others += !EditKindNoSurface(scene->entityObjects[scene->groupEntityList[G->entityFirst + k]].kind);
     bool whole = others > 0 ? selected == others : selLights == G->entityCount;
     return whole ? g : -1;
 }
@@ -5714,6 +5832,10 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         ok = BarrierAdd(C, P);
         goto done;
     }
+    if (op->kind == EDIT_FOG_BANK_ADD) {
+        ok = FogBankAdd(C, P);
+        goto done;
+    }
     if (op->kind >= EDIT_NOTE_ADD && op->kind <= EDIT_NOTE_ID) {
         ok = NoteOp(C, P, &st);
         goto done;
@@ -5826,6 +5948,10 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
     }
     if (op->kind == EDIT_PIVOT || op->kind == EDIT_MOVABLE) {
         ok = PivotLines(C, P, ss, ssCount, &st);
+        goto doneSel;
+    }
+    if (op->kind == EDIT_FOG_BANK_SET) {
+        ok = FogBankSet(C, P, ss, ssCount, &st);
         goto doneSel;
     }
     if (op->kind == EDIT_VARIANT || op->kind == EDIT_PRESENCE) {
@@ -6398,7 +6524,7 @@ static bool TakeSnapshot(Snapshot *S, const char *dropGroup)
             g = HashBytes(g, &sh->box, sizeof(BoundingBox));
             g = HashBytes(g, &sh->turned, sizeof(sh->turned));
             g = HashBytes(g, &sh->shape, sizeof(MS_TurnedBox));
-        }
+        } else if (o.kind == MS_OBJ_FOG_BANK) g = HashBytes(g, &scene->fogBanks[o.index], offsetof(MS_FogBank, ref));
         l = HashName(l, r ? MaterialName(r->material) : NULL);
         const char *group = r && r->group >= 0 && r->group < scene->groupCount ? scene->groups[r->group] : NULL;
         // (the pivot field by field: the struct's padding is not compared)
@@ -6461,25 +6587,25 @@ static const char *IdText(MS_EntityId id)
 // TextFormat string)
 static const char *SnapshotDiff(const Snapshot *a, const Snapshot *b)
 {
-    static const char *const KIND[] = { "object", "box", "model", "light", "barrier", "shape" };
+    static const char *const KIND[] = { "object", "box", "model", "light", "barrier", "shape", "fogbank" };
     for (int i = 0, j = 0; i < a->n || j < b->n; ) {
         if (i < a->n && a->v[i].dropped) {
             // (expected gone: an entity of the same id after it is no match)
             if (j < b->n && CompareSnap(&a->v[i], &b->v[j]) == 0)
-                return TextFormat("entity %s (%s) would still be there", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
+                return TextFormat("entity %s (%s) would still be there", IdText(a->v[i].id), KIND[a->v[i].kind % 7]);
             i++;
             continue;
         }
         int c = i >= a->n ? 1 : j >= b->n ? -1 : CompareSnap(&a->v[i], &b->v[j]);
         if (c > 0 && a->allowNew && b->v[j].group == a->newGroup) { j++; continue; }     // (a copy, as expected)
-        if (c < 0) return TextFormat("entity %s (%s) would be gone", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
-        if (c > 0) return TextFormat("entity %s (%s) would be new", IdText(b->v[j].id), KIND[b->v[j].kind % 6]);
+        if (c < 0) return TextFormat("entity %s (%s) would be gone", IdText(a->v[i].id), KIND[a->v[i].kind % 7]);
+        if (c > 0) return TextFormat("entity %s (%s) would be new", IdText(b->v[j].id), KIND[b->v[j].kind % 7]);
         if (a->v[i].kind != b->v[j].kind) return TextFormat("entity %s would be another kind of object", IdText(a->v[i].id));
-        if (a->v[i].geom != b->v[j].geom) return TextFormat("entity %s (%s) would change its shape or place", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
+        if (a->v[i].geom != b->v[j].geom) return TextFormat("entity %s (%s) would change its shape or place", IdText(a->v[i].id), KIND[a->v[i].kind % 7]);
         if (a->v[i].look != b->v[j].look || a->v[i].group != b->v[j].group)
-            return TextFormat("entity %s (%s) would get another material or group", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
+            return TextFormat("entity %s (%s) would get another material or group", IdText(a->v[i].id), KIND[a->v[i].kind % 7]);
         if (a->v[i].pivot != b->v[j].pivot)
-            return TextFormat("entity %s (%s) would get another pivot or movable", IdText(a->v[i].id), KIND[a->v[i].kind % 6]);
+            return TextFormat("entity %s (%s) would get another pivot or movable", IdText(a->v[i].id), KIND[a->v[i].kind % 7]);
         i++;
         j++;
     }
@@ -6870,7 +6996,11 @@ static bool KeepOp(EditStep *step, const EditOp *op)
         int e = MS_ObjectEntity(scene, op->anchor);
         if (e >= 0) step->anchorId = scene->entityIds[e];
     }
-    if (op->kind == EDIT_BARRIER_ADD || op->kind == EDIT_SHAPE_ADD) {
+    if (op->kind == EDIT_FOG_BANK_ADD || op->kind == EDIT_FOG_BANK_SET) {
+        if (!(step->matKeys = MS_StrDup(op->matKeys ? op->matKeys : ""))) return false;
+        step->op.matKeys = step->matKeys;
+    }
+    if (op->kind == EDIT_BARRIER_ADD || op->kind == EDIT_SHAPE_ADD || op->kind == EDIT_FOG_BANK_ADD) {
         int e = op->anchor.kind != MS_OBJ_NONE ? MS_ObjectEntity(scene, op->anchor) : -1;
         if (e >= 0) step->anchorId = scene->entityIds[e];
         else step->op.anchor = (MS_ObjRef){ MS_OBJ_NONE, -1 };
@@ -7569,8 +7699,8 @@ unsigned char MapEditRebase(MapEditor *E, MS_EntityId **outSel, int *outSelCount
                 why = MonoStrf("what it stood on (entity %08x:%d) is gone", st->anchorId.stmt, st->anchorId.index);
             } else op.anchor = scene->entityObjects[e];
         }
-        if (!bad && (op.kind == EDIT_BARRIER_ADD || op.kind == EDIT_SHAPE_ADD || op.kind == EDIT_NOTE_ADD) && st->anchorId.stmt) {
-            // (after the object it was put after; without one: the main file's `# barriers` block, or
+        if (!bad && (op.kind == EDIT_BARRIER_ADD || op.kind == EDIT_SHAPE_ADD || op.kind == EDIT_FOG_BANK_ADD || op.kind == EDIT_NOTE_ADD) && st->anchorId.stmt) {
+            // (after the object it was put after; without one: the main file's `# barriers` / `# fog banks` block, or
             // for a shape the main file's end)
             MS_EntityId id = MapId(map, mapCount, st->anchorId);
             int e = id.stmt ? MS_FindEntity(scene, id) : -1;
@@ -7686,6 +7816,7 @@ void MapEditAnchor(MS_ObjRef o, double out[3])
     else if (o.kind == MS_OBJ_LIGHT && o.index >= 0 && o.index < scene->lightCount) p = scene->lights[o.index].light.position;
     else if (o.kind == MS_OBJ_BARRIER && o.index >= 0 && o.index < scene->barrierCount) p = scene->barriers[o.index].box.min;
     else if (o.kind == MS_OBJ_SHAPE && o.index >= 0 && o.index < scene->shapeCount) p = scene->shapes[o.index].box.min;
+    else if (o.kind == MS_OBJ_FOG_BANK && o.index >= 0 && o.index < scene->fogBankCount) p = scene->fogBanks[o.index].position;
     out[0] = Round4(p.x);
     out[1] = Round4(p.y);
     out[2] = Round4(p.z);
@@ -7744,6 +7875,7 @@ void MapEditClassify(const MS_ObjRef *objs, int count, unsigned char *classes)
         int e = MS_ObjectEntity(scene, objs[i]);
         unsigned char c = EDIT_CLASS_NONE;
         if (objs[i].kind == MS_OBJ_MODEL) c = EDIT_CLASS_MODEL;
+        else if (objs[i].kind == MS_OBJ_FOG_BANK) c = EDIT_CLASS_FOG_BANK;
         else if (objs[i].kind == MS_OBJ_LIGHT)
             c = scene->lights[objs[i].index].light.type == R3D_LIGHT_DIR ? EDIT_CLASS_DIR_LIGHT : EDIT_CLASS_LIGHT;
         else if (e >= 0 && scene->entitySources[e].prim == lastPrim) c = lastClass;
@@ -7796,12 +7928,12 @@ static void SelectIds(ObjList *l, const MS_EntityId *ids, int n)
 }
 
 // One name per MS_ObjKind, in enum order; a kind outside the enum is a bug: the assert, NULL under NDEBUG
-static const char *const OBJ_KIND_NAMES[] = { "none", "box", "model", "light", "barrier", "shape" };
-_Static_assert(sizeof(OBJ_KIND_NAMES) / sizeof(OBJ_KIND_NAMES[0]) == MS_OBJ_SHAPE + 1, "every MS_ObjKind needs its name");
+static const char *const OBJ_KIND_NAMES[] = { "none", "box", "model", "light", "barrier", "shape", "fogbank" };
+_Static_assert(sizeof(OBJ_KIND_NAMES) / sizeof(OBJ_KIND_NAMES[0]) == MS_OBJ_FOG_BANK + 1, "every MS_ObjKind needs its name");
 static const char *KindName(MS_ObjKind k)
 {
-    assert((int)k >= 0 && k <= MS_OBJ_SHAPE);
-    return (int)k >= 0 && k <= MS_OBJ_SHAPE ? OBJ_KIND_NAMES[k] : NULL;
+    assert((int)k >= 0 && k <= MS_OBJ_FOG_BANK);
+    return (int)k >= 0 && k <= MS_OBJ_FOG_BANK ? OBJ_KIND_NAMES[k] : NULL;
 }
 
 // Script words: whitespace-separated, "..." one word, '#' ends the line (in place)
@@ -8154,6 +8286,20 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             for (int i = 0; isEdit && i < 3; i++) isEdit = ScriptNum(w[2 + i], &op.pos[i]) && ScriptNum(w[5 + i], &op.size[i]);
             op.anchor = sel.n > 0 ? sel.v[0] : (MS_ObjRef){ MS_OBJ_NONE, -1 };
             if (!isEdit) MsgSetStatic(&msg, "shape-add cube|sphere|cylinder|cone|capsule|plane <cx> <y0> <cz> <sx> <sy> <sz>");
+        } else if (strcmp(w[0], "fogbank-add") == 0) {
+            // fogbank-add <x> <y> <z> <sx> <sy> <sz> density <d> [<keys...>]: after the first selected object's
+            // line, else at the end of the main file's `# fog banks` block
+            op.kind = EDIT_FOG_BANK_ADD;
+            isEdit = n >= 9;
+            for (int i = 0; isEdit && i < 3; i++) isEdit = ScriptNum(w[1 + i], &op.pos[i]) && ScriptNum(w[4 + i], &op.size[i]);
+            op.anchor = sel.n > 0 ? sel.v[0] : (MS_ObjRef){ MS_OBJ_NONE, -1 };
+            if (isEdit) op.matKeys = RawRest(raw, 7);
+            else MsgSetStatic(&msg, "fogbank-add <x> <y> <z> <sx> <sy> <sz> density <d> [rot ..] [color ..] [soft ..] [noise ..] [drift ..]");
+        } else if (strcmp(w[0], "fogbank-set") == 0) {
+            op.kind = EDIT_FOG_BANK_SET;
+            op.matKeys = RawRest(raw, 1);
+            isEdit = n >= 2;
+            if (!isEdit) MsgSetStatic(&msg, "fogbank-set <keys...> (on the selected fogbank lines; \"-key\" removes one)");
         } else if (strcmp(w[0], "material-set") == 0) {
             // material-set "<name>" <keys...> (docs/painting.md 10.3)
             op.kind = EDIT_MATERIAL_SET;
@@ -8441,7 +8587,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                  ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom);
             MsgSetf(&msg, ok ? "preview: %d object%s shifted" : "preview move <dx> <dy> <dz> (needs a selection; refused?)",
                     sel.n, sel.n == 1 ? "" : "s");
-        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id variation variant presence variation-add variation-rename variation-remove in-env in-swap in-material undo redo print%s)", w[0],
+        } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add fogbank-add fogbank-set note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id variation variant presence variation-add variation-rename variation-remove in-env in-swap in-material undo redo print%s)", w[0],
                        live ? " save disk preview" : "");
 
         if (isEdit && previewOp) {

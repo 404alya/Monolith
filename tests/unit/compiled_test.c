@@ -24,7 +24,7 @@ enum { H_VERSION = 8, H_SIZE = 12, H_ORDER = 16, H_FORMAT = 20, H_COUNT = 24, H_
 enum { S_STRINGS = 1, S_BOXES = 2, S_MATERIALS = 4, S_LIGHTS = 7, S_MODEL_FILES = 9, S_STATEMENTS = 13, S_ENV = 14,
        S_BOX_TURNS = 17, S_PAINT = 18, S_SOURCES = 19, S_FOG_ZONES = 20, S_BARRIERS = 21, S_SHAPES = 22,
        S_VARIATIONS = 25, S_VAR_LISTS = 26, S_VAR_ENV = 27, S_VAR_MATERIALS = 28, S_VAR_SWAPS = 29, S_VAR_GROUP_KEYS = 30,
-       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SKY = 40, S_SKY_BYTES = 41, S_SECTIONS = 41 };
+       S_VAR_PRESENCE = 31, S_VAR_STMTS = 32, S_SKY = 40, S_SKY_BYTES = 41, S_FOG_BANKS = 42, S_SECTIONS = 43 };
 // A material record and its line files, face layout, filter and padding bytes, its paint atlas path,
 // paint filter and padding, noPrepass, drawDistance, paintGrid, the paint key's line and file, noShadow,
 // paintRuntime and its padding
@@ -47,6 +47,10 @@ enum { BAR_SIZE = 64, BAR_MIN = 0, BAR_MAX = 12, BAR_ROT = 24, BAR_FILE = 40, BA
 // line, file
 enum { SHAPE_SIZE = 68, SHAPE_KIND = 0, SHAPE_MIN = 4, SHAPE_MAX = 16, SHAPE_ROT = 28, SHAPE_FILE = 44, SHAPE_STATEMENT = 48,
        SHAPE_GROUP = 52, SHAPE_MATERIAL = 56 };
+// A fog bank record: position, size, rotation, colour, density, softness, noise and its size, drift, then the
+// source reference (line, file, statement, group, material, copy, part)
+enum { BANK_SIZE = 96, BANK_POSITION = 0, BANK_EXTENT = 12, BANK_ROT = 24, BANK_DENSITY = 40, BANK_SOFT = 44, BANK_NOISE = 48,
+       BANK_NOISE_SIZE = 52, BANK_DRIFT = 56, BANK_FILE = 72, BANK_STATEMENT = 76, BANK_GROUP = 80 };
 enum { PAINT_SIZE = 44, PAINT_KIND = 4, PAINT_OBJECT = 8, PAINT_FACES = 12 };
 // A source record: path, the import line's file and line, padding, size, hash
 enum { SRC_PATH = 0, SRC_IMPORT_FILE = 4, SRC_IMPORT_LINE = 8, SRC_PAD = 12, SRC_SIZE = 16, SRC_HASH = 24 };
@@ -519,6 +523,28 @@ int main(int argc, char **argv)
             else printf("ok   compiled barriers block (collider %d), MS_Raycast passes, MS_RaycastBarriers hits\n", hit);
             MS_Unload(bs);
         }
+    }
+    uint32_t bankE, banks = Section(orig, S_FOG_BANKS, &bankE), bankCount = Rd32(orig, bankE + 8);
+    if (bankCount >= 2) {
+        // Fog banks: every number in the range the parser takes, a valid reference, map order
+        uint32_t stmtE, last = banks + BANK_SIZE * (bankCount - 1);
+        Section(orig, S_STATEMENTS, &stmtE);
+        CASE("fog bank position NaN", Wr32(c, banks + BANK_POSITION + 4, 0x7FC00000u));
+        CASE("fog bank size 0", Wr32(c, banks + BANK_EXTENT, 0));
+        CASE("fog bank size infinite", Wr32(c, last + BANK_EXTENT + 8, 0x7F800000u));
+        CASE("fog bank rotation NaN", Wr32(c, banks + BANK_ROT, 0x7FC00000u));
+        CASE("fog bank density -1", Wr32(c, banks + BANK_DENSITY, 0xBF800000u));
+        CASE("fog bank density 100", Wr32(c, banks + BANK_DENSITY, 0x42C80000u));
+        CASE("fog bank soft 2", Wr32(c, banks + BANK_SOFT, 0x40000000u));
+        CASE("fog bank noise NaN", Wr32(c, banks + BANK_NOISE, 0x7FC00000u));
+        CASE("fog bank noise size 0", Wr32(c, banks + BANK_NOISE_SIZE, 0));
+        CASE("fog bank drift infinite", Wr32(c, last + BANK_DRIFT + 8, 0xFF800000u));
+        CASE("fog bank file = the source count", Wr32(c, banks + BANK_FILE, srcCount));
+        CASE("fog bank statement = the statement count", Wr32(c, banks + BANK_STATEMENT, Rd32(orig, stmtE + 8)));
+        CASE("fog bank group -2", Wr32(c, banks + BANK_GROUP, 0xFFFFFFFEu));
+        CASE("fog banks out of map order", Wr32(c, banks + BANK_SIZE + BANK_STATEMENT, Rd32(orig, banks + BANK_STATEMENT) - 1));
+        CASE("more fog banks than MS_MAX_OBJECTS", Wr32(c, bankE + 8, 1000001u));
+        printf("ok   %u fog banks in the file\n", bankCount);
     }
     uint32_t shapeE, shapes = Section(orig, S_SHAPES, &shapeE), shapeCount = Rd32(orig, shapeE + 8);
     if (shapeCount >= 2) {

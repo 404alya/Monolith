@@ -821,6 +821,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "walls, `barrier` lines, come last, from `scene->barrierColliderFirst`: they block but are never drawn), "
         "`scene->barriers` (those walls: world bounds, a turned one's exact shape in `shape`), `scene->shapes` (the "
         "drawn primitives: kind, world bounds, the box they fill in `shape`; `MS_ShapeKindName`), "
+        "`scene->fogBanks` (the `fogbank` lines: patches of mist, no colliders), "
         "`scene->turnedBoxes` / `scene->boxTurned` (boxes written with `rot`: centre, size along their own axes, "
         "rotation and axes; `boxTurned[i]` is box i's index in `turnedBoxes`, -1 for an axis-aligned box, and the "
         "array is NULL when no box is turned), `scene->bounds`. **Queries**: `MS_Collides(scene, box)` (strict "

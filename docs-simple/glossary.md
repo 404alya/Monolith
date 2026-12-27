@@ -22,6 +22,8 @@ The one Claude Code session the editor opens in its own terminal. It takes reque
 The id of every box, model, light, barrier and shape in a loaded map: the line's `id n` (or a key from the line's text) plus the object's index on the line. It survives reloads. See [map format](map-format.md).
 ### Export
 `monolith --export` writes a folder with your map (compiled), the scene runtime, a small viewer and build files, to build as plain C for Linux or Windows. See [export](export.md).
+### Fog bank
+A soft patch of mist with a place and a shape, written as a `fogbank` line; the air around it stays clear. See [map format](map-format.md).
 ### Group
 A named set of objects in a map, started by a `group "name"` line. Requests, the HUD and the groups panel (**F6**) refer to things by group. See [map format](map-format.md).
 ### Group id

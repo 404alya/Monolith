@@ -384,6 +384,36 @@ R3DAPI void R3D_DrawMeshRuns(R3D_Mesh mesh, R3D_Material material, R3D_InstanceB
                              const R3D_IndexRun* runs, int runCount);
 
 /**
+ * @brief A bank of fog: a soft patch of mist with a place and a size (local patch 62).
+ *
+ * Its footprint is an ellipse in size.x x size.z around `position`, the middle of its floor; it rises to
+ * size.y, densest at the floor, and fades to nothing before its border.
+ */
+typedef struct R3D_FogBank {
+    Vector3 position;           ///< Middle of the floor
+    Quaternion rotation;        ///< Turn about `position`
+    Vector3 size;               ///< Full size along its own axes (m)
+    Color color;                ///< What the mist scatters (sRGB); alpha is unused
+    float density;              ///< Extinction in its thickest part (1/m)
+    float softness;             ///< Share of the radius its edge fades over, 0 to 1
+    float noise;                ///< How far patches are eaten out of it, 0 to 1
+    float noiseSize;            ///< Size of those patches (m)
+    Vector3 noiseOffset;        ///< How far the patches have drifted (m); repeats every R3D_FogBankNoisePeriod()
+} R3D_FogBank;
+
+/**
+ * @brief Queues fog banks for this frame (local patch 62).
+ *
+ * Call it between R3D_Begin() and R3D_End(); `banks` is copied. Any number, in any order: those out of view
+ * cost nothing on the GPU. They are lit by the frame's first directional light, with its shadow, and by the
+ * ambient light. `steps` is how many samples a view ray takes through them (the last call's counts).
+ */
+R3DAPI void R3D_PushFogBanks(const R3D_FogBank* banks, int count, int steps);
+
+/** @brief The distance (m) after which a bank's noise repeats along each axis: wrap a drift by it. */
+R3DAPI float R3D_FogBankNoisePeriod(float noiseSize);
+
+/**
  * @brief Leaves draws the camera can't see for later (local patch 59).
  *
  * `draw(user)` is called at the start of R3D_End, and only when this frame renders something the camera's

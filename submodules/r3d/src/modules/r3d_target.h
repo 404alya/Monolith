@@ -35,6 +35,8 @@ typedef enum {
     R3D_TARGET_RADIANCE,        //< Full - Mip 2 + R3D_TARGET_AO_MIPS - RGB16F
     R3D_TARGET_SPECULAR,        //< Full - Mip 2 - RGB16F
     R3D_TARGET_VFOG_RAD,        //< Half - Mip 1 - R11G11B10F
+    R3D_TARGET_FOG_BANK,        //< Half - Mip 1 - RGBA16F (local patch 62)
+    R3D_TARGET_FOG_BANK_RANGE,  //< Half - Mip 1 - RGBA16F
     R3D_TARGET_SSAO_0,          //< Half - Mip 1 - R8
     R3D_TARGET_SSAO_1,          //< Half - Mip 1 - R8
     R3D_TARGET_SSIL_0,          //< Half - Mip 1 - RGBA16F

@@ -45,6 +45,12 @@ typedef enum {
     EDIT_SHAPE_ADD,         // a new line `id N shape <shapeKind> pos[0] pos[1] pos[2] size[0..2]` after
                             // anchor's line (its group; the `use "default"` wrap as EDIT_ADD), or with
                             // anchor kind MS_OBJ_NONE at the end of the main map file; the new shape is selected
+    // Fog banks (docs/fog-banks.md)
+    EDIT_FOG_BANK_ADD,      // a new line `id N fogbank pos[0..2] size[0..2] <matKeys>` (`density` among the keys):
+                            // after anchor's line (its file and group), or with anchor kind MS_OBJ_NONE at the
+                            // end of the main map file's `# fog banks` block (made as `# barriers` is); selected
+    EDIT_FOG_BANK_SET,      // the selected `fogbank` lines' own keys (whole lines, every copy): each key of matKeys
+                            // replaces the same key or is added, "-key" removes one
     EDIT_GROUP_RENAME,      // every `group "<groupName>"` line in every file becomes `group "<groupNew>"`
     EDIT_GROUP_DELETE,      // every object line of group groupName, its `group` lines, the comments right
                             // above deleted lines in its blocks, `use` lines left without objects, the
@@ -152,7 +158,7 @@ typedef struct {
     int noteColor[3];       // EDIT_NOTE_ADD: `color R G B` when noteHasColor
     bool noteHasColor;
     const char *matName;    // EDIT_MATERIAL_SET: the material (EDIT_IN_SWAP: the material swapped; EDIT_IN_MATERIAL)
-    const char *matKeys;    // its keys as written, e.g. "paint_filter nearest" ("-key" removes one)
+    const char *matKeys;    // its keys (EDIT_FOG_BANK_*: the bank's) as written, e.g. "paint_filter nearest" ("-key" removes one)
     // The variation on screen (docs/variations.md 8.3): an edit of a value this variation (or a parent of it)
     // writes in a `variant` goes into that variant; a value it doesn't override is edited on the base line
     // (the step's note says so). 0: the map as written (every op as before). The editor sets it from
@@ -423,7 +429,11 @@ typedef enum {
     EDIT_CLASS_NONE,                                            // not from a line of the map text
     EDIT_CLASS_BARRIER,                                         // `barrier` (edited like a `box` line)
     EDIT_CLASS_SHAPE,                                           // `shape <kind>` (edited like a `block` line)
+    EDIT_CLASS_FOG_BANK,                                        // `fogbank` (turns about its floor's middle)
 } EditObjClass;
+// Lights and fog banks: the pointer meets no surface of theirs, so they can't be selected in the view, hold
+// nothing, and count for "the whole group" only when it has nothing else
+static inline bool EditKindNoSurface(MS_ObjKind k) { return k == MS_OBJ_LIGHT || k == MS_OBJ_FOG_BANK; }
 // A class whose line is two corners or a block (`box`, `block`, `barrier`, `shape`): moves, turns, scales
 // and resizes
 static inline bool EditClassBoxLike(int c)

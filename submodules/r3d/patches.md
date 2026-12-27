@@ -8224,3 +8224,1071 @@ index 14901ff..3c4feb7 100644
 ```
 
 `shaders/prepare/texture_bc7.frag` is a new file (354 lines): see the file itself.
+
+## Patch 62: fog banks (2026-12-27)
+
+**Symptom.** Mist with a place and a shape (a bank over a lake, clear air around it) couldn't be drawn: the distance and the volumetric fog fill the whole view.
+
+**Fix.** `R3D_PushFogBanks(banks, count, steps)` between `R3D_Begin` and `R3D_End` (design: `docs/fog-banks.md`). `src/modules/r3d_fogbank.c` culls the banks, writes those in view into an RGBA32F texture (six texels a bank, no limit on their number), gathers touching ones into groups and orders the groups. `fogbank.frag` marches each group at half resolution inside its screen rectangle, lit by the sun with its shadow maps and by the ambient light, dimmed by the haze in front; `fogbank_compose.frag` lays the result over the scene with a depth-aware upsample. Both run after the fogs and before the forward pass. Blended and unlit surfaces then use a `FOG_BANKS` variant of their shader, which fogs them by the part of the bank before them (`shaders/include/wrap/fogbank.glsl`). Targets, noise volume, programs and variants are made when the first bank is in view; without one nothing is made, bound or drawn. On the web the bank texture shares unit 3 with a material's normal map, not unit 5: the BRDF table is bound there once a frame, and the forward pass after the march reads it.
+
+**Verification.** `check_r3d_shaders.py` (desktop and `--es`) ok for the four shaders; `./build.sh` without warnings; two runs of `tests/fogbanks` give the same pixels in nine views. In them, or in earlier shots of the same scene: yaw sweep, inside a bank, from above, with the volumetric fog, blended panes before, in and behind a bank. The Windows build under wine draws the same pixels; the web export differs by 0.03 % RMSE, as it does without banks.
+
+Files: `shaders/deferred/fogbank.frag` (new), `shaders/deferred/fogbank_compose.frag` (new), `shaders/include/wrap/fogbank.glsl` (new), `src/modules/r3d_fogbank.c` (new), `src/modules/r3d_fogbank.h` (new), `CMakeLists.txt`, `include/r3d/r3d_draw.h`, `include/r3d/r3d_profiler.h`, `shaders/scene/forward.frag`, `shaders/scene/unlit.frag`, `src/modules/r3d_shader.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_target.c`, `src/modules/r3d_target.h`, `src/r3d_core.c`, `src/r3d_draw.c`.
+
+```diff
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 18b3c81..62a3aaa 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -269,6 +269,7 @@ add_library(${PROJECT_NAME}
+     "${R3D_ROOT_PATH}/src/modules/r3d_light.c"
+     "${R3D_ROOT_PATH}/src/modules/r3d_render.c"
+     "${R3D_ROOT_PATH}/src/modules/r3d_env.c"
++    "${R3D_ROOT_PATH}/src/modules/r3d_fogbank.c"
+     # Core
+     "${R3D_ROOT_PATH}/src/r3d_animation_player.c"
+     "${R3D_ROOT_PATH}/src/r3d_animation_tree.c"
+@@ -364,6 +365,8 @@ embed_shaders(${PROJECT_NAME}
+     "${R3D_ROOT_PATH}/shaders/deferred/vfog_transmittance.frag"
+     "${R3D_ROOT_PATH}/shaders/deferred/vfog_radiance.frag"
+     "${R3D_ROOT_PATH}/shaders/deferred/vfog_compose.frag"
++    "${R3D_ROOT_PATH}/shaders/deferred/fogbank.frag"
++    "${R3D_ROOT_PATH}/shaders/deferred/fogbank_compose.frag"
+     # Post
+     "${R3D_ROOT_PATH}/shaders/post/dof.frag"
+     "${R3D_ROOT_PATH}/shaders/post/bloom.frag"
+diff --git a/include/r3d/r3d_draw.h b/include/r3d/r3d_draw.h
+index 78bb1ba..a14d5dd 100644
+--- a/include/r3d/r3d_draw.h
++++ b/include/r3d/r3d_draw.h
+@@ -383,6 +383,36 @@ R3DAPI void R3D_DrawMeshInstancedEx(R3D_Mesh mesh, R3D_Material material, R3D_In
+ R3DAPI void R3D_DrawMeshRuns(R3D_Mesh mesh, R3D_Material material, R3D_InstanceBuffer instances, int offset, int count,
+                              const R3D_IndexRun* runs, int runCount);
+ 
++/**
++ * @brief A bank of fog: a soft patch of mist with a place and a size (local patch 62).
++ *
++ * Its footprint is an ellipse in size.x x size.z around `position`, the middle of its floor; it rises to
++ * size.y, densest at the floor, and fades to nothing before its border.
++ */
++typedef struct R3D_FogBank {
++    Vector3 position;           ///< Middle of the floor
++    Quaternion rotation;        ///< Turn about `position`
++    Vector3 size;               ///< Full size along its own axes (m)
++    Color color;                ///< What the mist scatters (sRGB); alpha is unused
++    float density;              ///< Extinction in its thickest part (1/m)
++    float softness;             ///< Share of the radius its edge fades over, 0 to 1
++    float noise;                ///< How far patches are eaten out of it, 0 to 1
++    float noiseSize;            ///< Size of those patches (m)
++    Vector3 noiseOffset;        ///< How far the patches have drifted (m); repeats every R3D_FogBankNoisePeriod()
++} R3D_FogBank;
++
++/**
++ * @brief Queues fog banks for this frame (local patch 62).
++ *
++ * Call it between R3D_Begin() and R3D_End(); `banks` is copied. Any number, in any order: those out of view
++ * cost nothing on the GPU. They are lit by the frame's first directional light, with its shadow, and by the
++ * ambient light. `steps` is how many samples a view ray takes through them (the last call's counts).
++ */
++R3DAPI void R3D_PushFogBanks(const R3D_FogBank* banks, int count, int steps);
++
++/** @brief The distance (m) after which a bank's noise repeats along each axis: wrap a drift by it. */
++R3DAPI float R3D_FogBankNoisePeriod(float noiseSize);
++
+ /**
+  * @brief Leaves draws the camera can't see for later (local patch 59).
+  *
+diff --git a/include/r3d/r3d_profiler.h b/include/r3d/r3d_profiler.h
+index 41313be..19ce817 100644
+--- a/include/r3d/r3d_profiler.h
++++ b/include/r3d/r3d_profiler.h
+@@ -45,6 +45,7 @@ typedef enum R3D_ProfilerPass {
+     R3D_PROFILER_VFOG_TRANSMITTANCE,  ///< Volumetric fog: transmittance (full res)
+     R3D_PROFILER_VFOG_RADIANCE,       ///< Volumetric fog: radiance march per light (half res)
+     R3D_PROFILER_VFOG_COMPOSE,        ///< Volumetric fog: bilateral upsample + compose
++    R3D_PROFILER_FOG_BANKS,           ///< Fog banks: march (half res) + compose (local patch 62)
+     R3D_PROFILER_FORWARD,             ///< Forward (unlit / blended) objects
+     R3D_PROFILER_DOF,                 ///< Depth of field
+     R3D_PROFILER_BLOOM,               ///< Bloom
+diff --git a/shaders/scene/forward.frag b/shaders/scene/forward.frag
+index 3edb5df..049fd5c 100644
+--- a/shaders/scene/forward.frag
++++ b/shaders/scene/forward.frag
+@@ -87,6 +87,9 @@ uniform bool uProbeInterior;
+ #include <wrap/light.glsl>
+ #include <wrap/env.glsl>
+ #include <wrap/fog.glsl>
++#if defined(FOG_BANKS)
++#include <wrap/fogbank.glsl>
++#endif
+ 
+ // ================================
+ // User Override
+@@ -240,4 +243,7 @@ void main()
+ 
+     FragColor = vec4(ALBEDO * diff + spec + EMISSION, ALPHA);
+     FragColor = FogColorMix(FragColor, vLinearDepth);
++#if defined(FOG_BANKS)
++    FragColor = FogBankMix(FragColor, gl_FragCoord.xy * uFrame.texelSize, distance(vPosition, uViewPosition));   // (local patch 62)
++#endif
+ }
+diff --git a/shaders/scene/unlit.frag b/shaders/scene/unlit.frag
+index 435a2cf..99dfa1f 100644
+--- a/shaders/scene/unlit.frag
++++ b/shaders/scene/unlit.frag
+@@ -14,6 +14,9 @@
+ 
+ #include <ubo/frame.glsl>
+ #include <wrap/fog.glsl>
++#if defined(FOG_BANKS)
++#include <wrap/fogbank.glsl>
++#endif
+ 
+ // ================================
+ // In - Varyings
+@@ -66,4 +69,7 @@ void main()
+ 
+     FragColor = vec4(ALBEDO, ALPHA);
+     FragColor = FogColorMix(FragColor, vLinearDepth);
++#if defined(FOG_BANKS)
++    FragColor = FogBankMix(FragColor, gl_FragCoord.xy * uFrame.texelSize, distance(vPosition, uViewPosition));   // (local patch 62)
++#endif
+ }
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 503fccf..667525b 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -71,6 +71,8 @@
+ #include <shaders/vfog_transmittance.frag.h>
+ #include <shaders/vfog_radiance.frag.h>
+ #include <shaders/vfog_compose.frag.h>
++#include <shaders/fogbank.frag.h>
++#include <shaders/fogbank_compose.frag.h>
+ #include <shaders/dof.frag.h>
+ #include <shaders/bloom.frag.h>
+ #include <shaders/auto_exposure.frag.h>
+@@ -1042,10 +1044,9 @@ bool r3d_shader_load_scene_geometry_fade(r3d_shader_custom_t* custom)
+ // Local patch 38: forward.frag reads up to 13 textures besides the material's own samplers, and
+ // WebGL 2 guarantees 16 per fragment shader. Where a material's four don't fit, its variant
+ // computes the BRDF table's two values instead (env.glsl). NULL: nothing to define.
+-static const char* forward_brdf_define(const r3d_shader_custom_t* custom)
++static const char* forward_brdf_define(const r3d_shader_custom_t* custom, int samplers)
+ {
+ #ifdef R3D_WEB
+-    int samplers = 13;
+     for (int i = 0; custom && i < R3D_MAX_SHADER_SAMPLERS && custom->data.samplers[i].name[0] != '\0'; i++)
+     {
+         samplers++;
+@@ -1055,12 +1056,35 @@ static const char* forward_brdf_define(const r3d_shader_custom_t* custom)
+     if (samplers > units) return "R3D_NO_BRDF_LUT";
+ #else
+     R3D_UNUSED(custom);
++    R3D_UNUSED(samplers);
+ #endif
+     return NULL;
+ }
+ 
+-bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
++// Local patch 62: whether a material's own samplers leave room for the fog banks' two (WebGL: the 13
++// above without the BRDF table, plus two). One that has too many stays without the banks' fog.
++static bool forward_banks_fit(const r3d_shader_custom_t* custom)
+ {
++#ifdef R3D_WEB
++    int samplers = 14;
++    for (int i = 0; custom && i < R3D_MAX_SHADER_SAMPLERS && custom->data.samplers[i].name[0] != '\0'; i++)
++    {
++        samplers++;
++    }
++    GLint units = 16;
++    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
++    return samplers <= units;
++#else
++    R3D_UNUSED(custom);
++    return true;
++#endif
++}
++
++// Local patch 62: `banks` builds the variant that takes on the fog banks in front of the surface
++static bool load_scene_forward(r3d_shader_custom_t* custom, bool banks)
++{
++    bool fog = banks && forward_banks_fit(custom);
++
+     char defNumIlluminationProbes[32] = {0};
+     char defNumReflectionProbes[32]   = {0};
+     char defNumLights[32]             = {0};
+@@ -1070,7 +1094,7 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+     r3d_string_format(defNumLights, sizeof(defNumLights), "MAX_LIGHTS_FORWARD %i", R3D_SHADER_LIGHT_FORWARD_UBO_CAP);
+ 
+     const char* VS_DEFINES[] = {"STAGE_VERT", "FORWARD", defNumLights};
+-    const char* FS_DEFINES[] = {"STAGE_FRAG", "FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom)};
++    const char* FS_DEFINES[] = {"STAGE_FRAG", "FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom, fog ? 15 : 13), fog ? "FOG_BANKS" : NULL};
+ 
+     const char* userCode = custom ? custom->program->userCode : NULL;
+ 
+@@ -1084,7 +1108,9 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+         .userCode      = userCode,
+     };
+ 
+-    DECL_SHADER_SELECT(r3d_shader_scene_forward_t, scene, forward, custom);
++    r3d_shader_scene_forward_t* forward = (custom == NULL)
++        ? (banks ? &R3D_MOD_SHADER.scene.forwardBanks : &R3D_MOD_SHADER.scene.forward)
++        : (banks ? &custom->program->scene.forwardBanks : &custom->program->scene.forward);
+     LOAD_SHADER_EX(forward, desc);
+ 
+     SET_UNIFORM_BUFFER(forward, LightArrayBlock, R3D_SHADER_BLOCK_SLOT_LIGHT_ARRAY);
+@@ -1117,6 +1143,7 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+     GET_LOCATION(forward, uSpecular);
+     GET_LOCATION(forward, uViewPosition);
+     GET_LOCATION(forward, uFade);
++    if (banks) GET_LOCATION(forward, uBankBlend);
+ 
+     USE_SHADER(forward);
+ 
+@@ -1134,6 +1161,11 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+     SET_SAMPLER(forward, uIrradianceTex, R3D_SHADER_SAMPLER_IBL_IRRADIANCE);
+     SET_SAMPLER(forward, uPrefilterTex, R3D_SHADER_SAMPLER_IBL_PREFILTER);
+     SET_SAMPLER(forward, uBrdfLutTex, R3D_SHADER_SAMPLER_IBL_BRDF_LUT);
++    if (banks)
++    {
++        SET_SAMPLER(forward, uBankLightTex, R3D_SHADER_SAMPLER_FOG_BANK_LIGHT);
++        SET_SAMPLER(forward, uBankRangeTex, R3D_SHADER_SAMPLER_FOG_BANK_RANGE);
++    }
+ 
+     if (custom != NULL)
+     {
+@@ -1143,10 +1175,20 @@ bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
+-bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
++bool r3d_shader_load_scene_forward(r3d_shader_custom_t* custom)
++{
++    return load_scene_forward(custom, false);
++}
++
++bool r3d_shader_load_scene_forward_banks(r3d_shader_custom_t* custom)
++{
++    return load_scene_forward(custom, true);
++}
++
++static bool load_scene_unlit(r3d_shader_custom_t *custom, bool banks)   // (banks: local patch 62)
+ {
+     const char* VS_DEFINES[] = {"STAGE_VERT", "UNLIT"};
+-    const char* FS_DEFINES[] = {"STAGE_FRAG", "UNLIT"};
++    const char* FS_DEFINES[] = {"STAGE_FRAG", "UNLIT", "FOG_BANKS"};
+ 
+     const char* userCode = custom ? custom->program->userCode : NULL;
+ 
+@@ -1156,11 +1198,13 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
+         .vsDefineCount = R3D_ARRAY_SIZE(VS_DEFINES),
+         .fsTemplate    = UNLIT_FRAG,
+         .fsDefines     = FS_DEFINES,
+-        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES),
++        .fsDefineCount = banks ? 3 : 2,
+         .userCode      = userCode,
+     };
+ 
+-    DECL_SHADER_SELECT(r3d_shader_scene_unlit_t, scene, unlit, custom);
++    r3d_shader_scene_unlit_t* unlit = (custom == NULL)
++        ? (banks ? &R3D_MOD_SHADER.scene.unlitBanks : &R3D_MOD_SHADER.scene.unlit)
++        : (banks ? &custom->program->scene.unlitBanks : &custom->program->scene.unlit);
+     LOAD_SHADER_EX(unlit, desc);
+ 
+     SET_UNIFORM_BUFFER(unlit, FrameBlock, R3D_SHADER_BLOCK_SLOT_FRAME);
+@@ -1184,11 +1228,17 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
+     GET_LOCATION(unlit, uCutoffSign);
+     GET_LOCATION(unlit, uFade);
+     GET_LOCATION(unlit, uViewPosition);
++    if (banks) GET_LOCATION(unlit, uBankBlend);
+ 
+     USE_SHADER(unlit);
+ 
+     SET_SAMPLER(unlit, uBoneMatricesTex, R3D_SHADER_SAMPLER_BONE_MATRICES);
+     SET_SAMPLER(unlit, uAlbedoMap, R3D_SHADER_SAMPLER_MAP_ALBEDO);
++    if (banks)
++    {
++        SET_SAMPLER(unlit, uBankLightTex, R3D_SHADER_SAMPLER_FOG_BANK_LIGHT);
++        SET_SAMPLER(unlit, uBankRangeTex, R3D_SHADER_SAMPLER_FOG_BANK_RANGE);
++    }
+ 
+     if (custom != NULL)
+     {
+@@ -1198,6 +1248,16 @@ bool r3d_shader_load_scene_unlit(r3d_shader_custom_t *custom)
+     return true;
+ }
+ 
++bool r3d_shader_load_scene_unlit(r3d_shader_custom_t* custom)
++{
++    return load_scene_unlit(custom, false);
++}
++
++bool r3d_shader_load_scene_unlit_banks(r3d_shader_custom_t* custom)
++{
++    return load_scene_unlit(custom, true);
++}
++
+ bool r3d_shader_load_scene_background(r3d_shader_custom_t* custom)
+ {
+     R3D_UNUSED(custom);
+@@ -1344,7 +1404,7 @@ bool r3d_shader_load_scene_probe_forward(r3d_shader_custom_t* custom)
+     r3d_string_format(defNumLights, sizeof(defNumLights), "MAX_LIGHTS_FORWARD %i", R3D_SHADER_LIGHT_FORWARD_UBO_CAP);
+ 
+     const char* VS_DEFINES[] = {"STAGE_VERT", "PROBE", "PROBE_FORWARD", defNumLights};
+-    const char* FS_DEFINES[] = {"STAGE_FRAG", "PROBE", "PROBE_FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom)};
++    const char* FS_DEFINES[] = {"STAGE_FRAG", "PROBE", "PROBE_FORWARD", defNumLights, defNumIlluminationProbes, defNumReflectionProbes, forward_brdf_define(custom, 13)};
+ 
+     const char* userCode = custom ? custom->program->userCode : NULL;
+ 
+@@ -1775,6 +1835,74 @@ bool r3d_shader_load_deferred_vfog_compose(r3d_shader_custom_t* custom)
+     return true;
+ }
+ 
++// Local patch 62
++bool r3d_shader_load_deferred_fogbank(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++
++    char defNumIlluminationProbes[32] = {0};
++    char defNumReflectionProbes[32]   = {0};
++
++    r3d_string_format(defNumIlluminationProbes, sizeof(defNumIlluminationProbes), "MAX_ILLUMINATION_PROBES %i", R3D_SHADER_PROBE_ILLUMINATION_UBO_CAP);
++    r3d_string_format(defNumReflectionProbes, sizeof(defNumReflectionProbes), "MAX_REFLECTION_PROBES %i", R3D_SHADER_PROBE_REFLECTION_UBO_CAP);
++
++    const char* FS_DEFINES[] = {defNumIlluminationProbes, defNumReflectionProbes};
++
++    shader_source_desc_t desc = {
++        .vsTemplate    = SCREEN_VERT,
++        .fsTemplate    = FOGBANK_FRAG,
++        .fsDefines     = FS_DEFINES,
++        .fsDefineCount = R3D_ARRAY_SIZE(FS_DEFINES),
++    };
++
++    DECL_SHADER(r3d_shader_deferred_fogbank_t, deferred, fogbank);
++    LOAD_SHADER_EX(fogbank, desc);
++
++    SET_UNIFORM_BUFFER(fogbank, LightBlock, R3D_SHADER_BLOCK_SLOT_LIGHT);
++    SET_UNIFORM_BUFFER(fogbank, ViewBlock, R3D_SHADER_BLOCK_SLOT_VIEW);
++    SET_UNIFORM_BUFFER(fogbank, EnvBlock, R3D_SHADER_BLOCK_SLOT_ENV);
++    SET_UNIFORM_BUFFER(fogbank, FxBlock, R3D_SHADER_BLOCK_SLOT_FX);
++
++    USE_SHADER(fogbank);
++
++    SET_SAMPLER(fogbank, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
++    SET_SAMPLER(fogbank, uRadianceTex, R3D_SHADER_SAMPLER_BUFFER_VFOG_RAD);
++    SET_SAMPLER(fogbank, uBankTex, R3D_SHADER_SAMPLER_FOG_BANK_DATA);
++    SET_SAMPLER(fogbank, uNoiseTex, R3D_SHADER_SAMPLER_FOG_BANK_NOISE);
++    SET_SAMPLER(fogbank, uIrradianceTex, R3D_SHADER_SAMPLER_IBL_IRRADIANCE);
++    SET_SAMPLER(fogbank, uShadowDirTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
++    SET_SAMPLER(fogbank, uShadowSpotTex, R3D_SHADER_SAMPLER_SHADOW_SPOT);
++    SET_SAMPLER(fogbank, uShadowOmniTex, R3D_SHADER_SAMPLER_SHADOW_OMNI);
++    SET_SAMPLER(fogbank, uShadowDirMinMaxTex, R3D_SHADER_SAMPLER_SHADOW_DIR_MINMAX);
++    SET_SAMPLER(fogbank, uFogSunVolTex, R3D_SHADER_SAMPLER_FOG_SUNVOL);
++
++    GET_LOCATION(fogbank, uFogSunVolEnabled);
++    GET_LOCATION(fogbank, uFogSunVolMin);
++    GET_LOCATION(fogbank, uFogSunVolInvExtent);
++    GET_LOCATION(fogbank, uFogSunVolHalfTexel);
++    GET_LOCATION(fogbank, uFirst);
++    GET_LOCATION(fogbank, uCount);
++    GET_LOCATION(fogbank, uSteps);
++    GET_LOCATION(fogbank, uSunEnabled);
++    GET_LOCATION(fogbank, uVFogLight);
++
++    return true;
++}
++
++bool r3d_shader_load_deferred_fogbank_compose(r3d_shader_custom_t* custom)
++{
++    R3D_UNUSED(custom);
++
++    DECL_SHADER(r3d_shader_deferred_fogbank_compose_t, deferred, fogbankCompose);
++    LOAD_SHADER(fogbankCompose, SCREEN_VERT, FOGBANK_COMPOSE_FRAG);
++
++    USE_SHADER(fogbankCompose);
++    SET_SAMPLER(fogbankCompose, uBankLightTex, R3D_SHADER_SAMPLER_FOG_BANK_LIGHT);
++    SET_SAMPLER(fogbankCompose, uDepthTex, R3D_SHADER_SAMPLER_BUFFER_DEPTH);
++
++    return true;
++}
++
+ bool r3d_shader_load_post_dof(r3d_shader_custom_t* custom)
+ {
+     R3D_UNUSED(custom);
+@@ -2169,6 +2297,8 @@ void r3d_shader_quit(void)
+     UNLOAD_SHADER(scene.geometryFade);
+     UNLOAD_SHADER(scene.forward);
+     UNLOAD_SHADER(scene.unlit);
++    UNLOAD_SHADER(scene.forwardBanks);
++    UNLOAD_SHADER(scene.unlitBanks);
+     UNLOAD_SHADER(scene.background);
+     UNLOAD_SHADER(scene.skybox);
+     UNLOAD_SHADER(scene.depth);
+@@ -2186,6 +2316,8 @@ void r3d_shader_quit(void)
+     UNLOAD_SHADER(deferred.vfogTransmittance);
+     UNLOAD_SHADER(deferred.vfogRadiance);
+     UNLOAD_SHADER(deferred.vfogCompose);
++    UNLOAD_SHADER(deferred.fogbank);
++    UNLOAD_SHADER(deferred.fogbankCompose);
+ 
+     UNLOAD_SHADER(post.dof);
+     UNLOAD_SHADER(post.bloom);
+@@ -2241,6 +2373,13 @@ static const uint8_t WEB_SAMPLER_UNITS[R3D_SHADER_SAMPLER_COUNT] = {
+     [R3D_SHADER_SAMPLER_SOURCE_2D_0] = 31,
+     [R3D_SHADER_SAMPLER_SOURCE_1D_0] = 31,
+ 
++    // Fog banks (local patch 62): the march reads no material map, the forward pass no AO buffer. Not
++    // unit 5: the BRDF table is bound there once a frame, and the forward pass after the march reads it
++    [R3D_SHADER_SAMPLER_FOG_BANK_DATA] = 3,
++    [R3D_SHADER_SAMPLER_FOG_BANK_NOISE] = 2,
++    [R3D_SHADER_SAMPLER_FOG_BANK_LIGHT] = 28,
++    [R3D_SHADER_SAMPLER_FOG_BANK_RANGE] = 29,
++
+     // Passes after the lighting, which read no shadow or ambient arrays
+     [R3D_SHADER_SAMPLER_BUFFER_SCENE] = 11,
+     [R3D_SHADER_SAMPLER_BUFFER_SELECTOR] = 12,
+@@ -2420,6 +2559,8 @@ void r3d_shader_custom_free(r3d_shader_custom_t* custom)
+             DELETE_PROGRAM(custom->program->scene.geometryPrepass.id);
+             DELETE_PROGRAM(custom->program->scene.forward.id);
+             DELETE_PROGRAM(custom->program->scene.unlit.id);
++            DELETE_PROGRAM(custom->program->scene.forwardBanks.id);
++            DELETE_PROGRAM(custom->program->scene.unlitBanks.id);
+             DELETE_PROGRAM(custom->program->scene.depth.id);
+             DELETE_PROGRAM(custom->program->scene.depthCube.id);
+             DELETE_PROGRAM(custom->program->scene.probeForward.id);
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index c99c953..dcf3850 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -365,8 +365,14 @@ typedef enum {
+   R3D_SHADER_SAMPLER_SOURCE_2D_1 = 43,
+   R3D_SHADER_SAMPLER_SOURCE_CUBE_0 = 44,
+ 
++  // Fog banks (local patch 62)
++  R3D_SHADER_SAMPLER_FOG_BANK_DATA = 45,
++  R3D_SHADER_SAMPLER_FOG_BANK_NOISE = 46,
++  R3D_SHADER_SAMPLER_FOG_BANK_LIGHT = 47,
++  R3D_SHADER_SAMPLER_FOG_BANK_RANGE = 48,
++
+   // Custom samplers
+-  R3D_SHADER_SAMPLER_CUSTOM_1D = 45,
++  R3D_SHADER_SAMPLER_CUSTOM_1D = 49,
+   R3D_SHADER_SAMPLER_CUSTOM_2D =
+       R3D_SHADER_SAMPLER_CUSTOM_1D + R3D_MAX_SHADER_SAMPLERS,
+   R3D_SHADER_SAMPLER_CUSTOM_3D =
+@@ -435,6 +441,10 @@ static const GLenum R3D_MOD_SHADER_SAMPLER_TYPES[R3D_SHADER_SAMPLER_COUNT] = {
+     [R3D_SHADER_SAMPLER_SOURCE_2D_0] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_SOURCE_2D_1] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = GL_TEXTURE_CUBE_MAP,
++    [R3D_SHADER_SAMPLER_FOG_BANK_DATA] = GL_TEXTURE_2D,
++    [R3D_SHADER_SAMPLER_FOG_BANK_NOISE] = GL_TEXTURE_3D,
++    [R3D_SHADER_SAMPLER_FOG_BANK_LIGHT] = GL_TEXTURE_2D,
++    [R3D_SHADER_SAMPLER_FOG_BANK_RANGE] = GL_TEXTURE_2D,
+ 
+     // NOTE: Custom samplers are defined at initialization
+     //       time in `R3D_MOD_SHADER.samplerTargets`
+@@ -1016,6 +1026,9 @@ typedef struct {
+   r3d_shader_uniform_float_t uSpecular;
+   r3d_shader_uniform_vec3_t uViewPosition;
+   r3d_shader_uniform_vec2_t uFade;
++  r3d_shader_uniform_sampler_t uBankLightTex;   // the FOG_BANKS variant's (local patch 62)
++  r3d_shader_uniform_sampler_t uBankRangeTex;
++  r3d_shader_uniform_int_t uBankBlend;
+ } r3d_shader_scene_forward_t;
+ 
+ typedef struct {
+@@ -1034,6 +1047,9 @@ typedef struct {
+   r3d_shader_uniform_float_t uCutoffSign;
+   r3d_shader_uniform_vec2_t uFade;
+   r3d_shader_uniform_vec3_t uViewPosition;
++  r3d_shader_uniform_sampler_t uBankLightTex;   // the FOG_BANKS variant's (local patch 62)
++  r3d_shader_uniform_sampler_t uBankRangeTex;
++  r3d_shader_uniform_int_t uBankBlend;
+ } r3d_shader_scene_unlit_t;
+ 
+ typedef struct {
+@@ -1272,6 +1288,36 @@ typedef struct {
+ #endif
+ } r3d_shader_deferred_vfog_compose_t;
+ 
++// Local patch 62
++typedef struct {
++  GLuint id;
++  r3d_shader_uniform_sampler_t uDepthTex;
++  r3d_shader_uniform_sampler_t uRadianceTex;
++  r3d_shader_uniform_sampler_t uBankTex;
++  r3d_shader_uniform_sampler_t uNoiseTex;
++  r3d_shader_uniform_sampler_t uIrradianceTex;
++  r3d_shader_uniform_sampler_t uShadowDirTex;
++  r3d_shader_uniform_sampler_t uShadowSpotTex;
++  r3d_shader_uniform_sampler_t uShadowOmniTex;
++  r3d_shader_uniform_sampler_t uShadowDirMinMaxTex;
++  r3d_shader_uniform_sampler_t uFogSunVolTex;
++  r3d_shader_uniform_int_t uFogSunVolEnabled;
++  r3d_shader_uniform_vec3_t uFogSunVolMin;
++  r3d_shader_uniform_vec3_t uFogSunVolInvExtent;
++  r3d_shader_uniform_vec3_t uFogSunVolHalfTexel;
++  r3d_shader_uniform_int_t uFirst;
++  r3d_shader_uniform_int_t uCount;
++  r3d_shader_uniform_int_t uSteps;
++  r3d_shader_uniform_int_t uSunEnabled;
++  r3d_shader_uniform_int_t uVFogLight;
++} r3d_shader_deferred_fogbank_t;
++
++typedef struct {
++  GLuint id;
++  r3d_shader_uniform_sampler_t uBankLightTex;
++  r3d_shader_uniform_sampler_t uDepthTex;
++} r3d_shader_deferred_fogbank_compose_t;
++
+ typedef struct {
+   GLuint id;
+   r3d_shader_uniform_sampler_t uSceneTex;
+@@ -1387,6 +1433,8 @@ typedef struct {
+       r3d_shader_scene_geometry_t geometryFade;     //< Dissolving over a distance band (local patch 58)
+       r3d_shader_scene_forward_t forward;
+       r3d_shader_scene_unlit_t unlit;
++      r3d_shader_scene_forward_t forwardBanks;      //< Fogged by the fog banks in front (local patch 62)
++      r3d_shader_scene_unlit_t unlitBanks;
+       r3d_shader_scene_depth_t depth;
+       r3d_shader_scene_depth_cube_t depthCube;
+       r3d_shader_scene_probe_forward_t probeForward;
+@@ -1487,6 +1535,8 @@ extern struct r3d_mod_shader {
+     r3d_shader_scene_geometry_t geometryFade;       //< Dissolving over a distance band (local patch 58)
+     r3d_shader_scene_forward_t forward;
+     r3d_shader_scene_unlit_t unlit;
++    r3d_shader_scene_forward_t forwardBanks;        //< Fogged by the fog banks in front (local patch 62)
++    r3d_shader_scene_unlit_t unlitBanks;
+     r3d_shader_scene_background_t background;
+     r3d_shader_scene_skybox_t skybox;
+     r3d_shader_scene_depth_t depth;
+@@ -1508,6 +1558,8 @@ extern struct r3d_mod_shader {
+     r3d_shader_deferred_vfog_transmittance_t vfogTransmittance;
+     r3d_shader_deferred_vfog_radiance_t vfogRadiance;
+     r3d_shader_deferred_vfog_compose_t vfogCompose;
++    r3d_shader_deferred_fogbank_t fogbank;
++    r3d_shader_deferred_fogbank_compose_t fogbankCompose;
+   } deferred;
+ 
+   // Post shaders
+@@ -1605,6 +1657,10 @@ bool r3d_shader_load_deferred_fog(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_vfog_transmittance(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_vfog_radiance(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_deferred_vfog_compose(r3d_shader_custom_t *custom);
++bool r3d_shader_load_deferred_fogbank(r3d_shader_custom_t *custom);
++bool r3d_shader_load_deferred_fogbank_compose(r3d_shader_custom_t *custom);
++bool r3d_shader_load_scene_forward_banks(r3d_shader_custom_t *custom);
++bool r3d_shader_load_scene_unlit_banks(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_post_dof(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_post_bloom(r3d_shader_custom_t *custom);
+ bool r3d_shader_load_post_auto_exposure(r3d_shader_custom_t *custom);
+@@ -1666,6 +1722,8 @@ static const struct r3d_shader_loader {
+     r3d_shader_loader_func geometry;
+     r3d_shader_loader_func geometryPrepass;
+     r3d_shader_loader_func geometryFade;
++    r3d_shader_loader_func forwardBanks;
++    r3d_shader_loader_func unlitBanks;
+     r3d_shader_loader_func forward;
+     r3d_shader_loader_func unlit;
+     r3d_shader_loader_func background;
+@@ -1688,6 +1746,8 @@ static const struct r3d_shader_loader {
+     r3d_shader_loader_func vfogTransmittance;
+     r3d_shader_loader_func vfogRadiance;
+     r3d_shader_loader_func vfogCompose;
++    r3d_shader_loader_func fogbank;
++    r3d_shader_loader_func fogbankCompose;
+   } deferred;
+ 
+   // Post shaders
+@@ -1768,6 +1828,8 @@ static const struct r3d_shader_loader {
+             .geometry = r3d_shader_load_scene_geometry,
+             .geometryPrepass = r3d_shader_load_scene_geometry_prepass,
+             .geometryFade = r3d_shader_load_scene_geometry_fade,
++            .forwardBanks = r3d_shader_load_scene_forward_banks,
++            .unlitBanks = r3d_shader_load_scene_unlit_banks,
+             .forward = r3d_shader_load_scene_forward,
+             .unlit = r3d_shader_load_scene_unlit,
+             .background = r3d_shader_load_scene_background,
+@@ -1790,6 +1852,8 @@ static const struct r3d_shader_loader {
+             .vfogTransmittance = r3d_shader_load_deferred_vfog_transmittance,
+             .vfogRadiance = r3d_shader_load_deferred_vfog_radiance,
+             .vfogCompose = r3d_shader_load_deferred_vfog_compose,
++            .fogbank = r3d_shader_load_deferred_fogbank,
++            .fogbankCompose = r3d_shader_load_deferred_fogbank_compose,
+         },
+ 
+     .post =
+diff --git a/src/modules/r3d_target.c b/src/modules/r3d_target.c
+index 07553fa..ab26c6b 100644
+--- a/src/modules/r3d_target.c
++++ b/src/modules/r3d_target.c
+@@ -125,6 +125,8 @@ static const target_config_t TARGET_CONFIG[] = {
+     [R3D_TARGET_RADIANCE]    = { FORMAT_RGB16F,     1, GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, 2 + R3D_TARGET_AO_MIPS, {0} },
+     [R3D_TARGET_SPECULAR]    = { FORMAT_RGB16F,     1, GL_NEAREST,                GL_NEAREST, 2, {0} },
+     [R3D_TARGET_VFOG_RAD]    = { FORMAT_R11G11B10F, 2, GL_LINEAR,                 GL_LINEAR,  1, {0} },
++    [R3D_TARGET_FOG_BANK]       = { FORMAT_RGBA16F, 2, GL_LINEAR,                 GL_LINEAR,  1, {0} },   // (local patch 62)
++    [R3D_TARGET_FOG_BANK_RANGE] = { FORMAT_RGBA16F, 2, GL_LINEAR,                 GL_LINEAR,  1, {0} },
+     [R3D_TARGET_SSAO_0]      = { FORMAT_R8,         1, GL_LINEAR,                 GL_LINEAR,  1, {0} },
+     [R3D_TARGET_SSAO_1]      = { FORMAT_R8,         1, GL_LINEAR,                 GL_LINEAR,  1, {0} },
+     [R3D_TARGET_SSIL_0]      = { FORMAT_RGBA16F,    2, GL_LINEAR,                 GL_LINEAR,  1, {0} },
+diff --git a/src/modules/r3d_target.h b/src/modules/r3d_target.h
+index bdbf3d4..775723e 100644
+--- a/src/modules/r3d_target.h
++++ b/src/modules/r3d_target.h
+@@ -35,6 +35,8 @@ typedef enum {
+     R3D_TARGET_RADIANCE,        //< Full - Mip 2 + R3D_TARGET_AO_MIPS - RGB16F
+     R3D_TARGET_SPECULAR,        //< Full - Mip 2 - RGB16F
+     R3D_TARGET_VFOG_RAD,        //< Half - Mip 1 - R11G11B10F
++    R3D_TARGET_FOG_BANK,        //< Half - Mip 1 - RGBA16F (local patch 62)
++    R3D_TARGET_FOG_BANK_RANGE,  //< Half - Mip 1 - RGBA16F
+     R3D_TARGET_SSAO_0,          //< Half - Mip 1 - R8
+     R3D_TARGET_SSAO_1,          //< Half - Mip 1 - R8
+     R3D_TARGET_SSIL_0,          //< Half - Mip 1 - RGBA16F
+diff --git a/src/r3d_core.c b/src/r3d_core.c
+index 31928ce..a2525f5 100644
+--- a/src/r3d_core.c
++++ b/src/r3d_core.c
+@@ -19,6 +19,7 @@
+ #include "./modules/r3d_render.h"
+ #include "./modules/r3d_light.h"
+ #include "./modules/r3d_env.h"
++#include "./modules/r3d_fogbank.h"
+ #include "./r3d_core_state.h"
+ 
+ // ========================================
+@@ -234,6 +235,7 @@ void R3D_Close(void)
+ {
+     R3D_ClearWorldOcclusion();  // local patch 11
+     R3D_ClearSkyVisibility();   // local patch 52
++    r3d_fogbank_quit();         // local patch 62
+     r3d_stack_destroy(R3D.stack);
+     r3d_texture_quit();
+     r3d_target_quit();
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index 0adeac9..43def40 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -31,6 +31,7 @@
+ #include "./modules/r3d_render.h"
+ #include "./modules/r3d_light.h"
+ #include "./modules/r3d_env.h"
++#include "./modules/r3d_fogbank.h"  // (local patch 62)
+ 
+ // ========================================
+ // HELPER MACROS
+@@ -230,8 +231,8 @@ typedef enum {
+ static bool geometry_call_prepassable(const r3d_render_call_t* call);
+ static void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode);
+ static void raster_decal(const r3d_render_call_t* call);
+-static void raster_forward(const r3d_render_call_t* call);
+-static void raster_unlit(const r3d_render_call_t* call, bool opaque);
++static void raster_forward(const r3d_render_call_t* call, bool fogBanks);
++static void raster_unlit(const r3d_render_call_t* call, bool opaque, bool fogBanks);
+ 
+ static void pass_scene_shadows(void);
+ static void pass_scene_shadow_minmax(void);
+@@ -253,7 +254,8 @@ static void pass_deferred_compose(r3d_target_t sceneTarget, r3d_target_t ssrSour
+ static void pass_deferred_fog(r3d_target_t sceneTarget);
+ static void pass_deferred_volumetric_fog(r3d_target_t sceneTarget);
+ 
+-static void pass_scene_forward(r3d_target_t sceneTarget);
++static void pass_fog_banks(r3d_target_t sceneTarget, int groupCount);
++static void pass_scene_forward(r3d_target_t sceneTarget, bool fogBanks);
+ static void pass_scene_background(r3d_target_t sceneTarget);
+ 
+ static r3d_target_t pass_post_setup(r3d_target_t sceneTarget);
+@@ -300,6 +302,7 @@ void R3D_BeginPro(R3D_View view)
+     r3d_env_probe_clear();
+     r3d_render_clear();
+     r3d_light_clear();
++    r3d_fogbank_clear();
+ }
+ 
+ void R3D_End(void)
+@@ -376,6 +379,9 @@ void R3D_End(void)
+     r3d_render_sort_list(R3D_RENDER_LIST_BLEND_INST, R3D.viewState.camera.position, R3D_RENDER_SORT_MATERIAL_ONLY);
+     r3d_render_sort_list(R3D_RENDER_LIST_DECAL_INST, R3D.viewState.camera.position, R3D_RENDER_SORT_MATERIAL_ONLY);
+ 
++    // Local patch 62: the fog banks in view
++    int bankGroups = r3d_fogbank_prepare(&R3D.viewState.frustum, R3D.viewState.viewProj, R3D.viewState.camera.position);
++
+     /* --- Clear all G-Buffer before writing in it --- */
+ 
+     r3d_driver_set_depth_mask(GL_TRUE);
+@@ -405,7 +411,7 @@ void R3D_End(void)
+         bool vfog = R3D.environment.volumetricFog.enabled;
+         bool dof  = R3D.environment.dof.mode;
+ 
+-        if (ssil || ssgi || ssr || vfog || dof)
++        if (ssil || ssgi || ssr || vfog || dof || bankGroups > 0)
+         {
+             PROF_BEGIN(R3D_PROFILER_PYRAMID);
+             // Monolith patch 10: only SSR reads the whole depth pyramid (SSGI, the fog and DoF
+@@ -467,7 +473,12 @@ void R3D_End(void)
+         PROF_PASS(R3D_PROFILER_FOG, pass_deferred_fog(sceneTarget));
+     }
+ 
+-    PROF_PASS(R3D_PROFILER_FORWARD, pass_scene_forward(sceneTarget));
++    if (bankGroups > 0)
++    {
++        PROF_PASS(R3D_PROFILER_FOG_BANKS, pass_fog_banks(sceneTarget, bankGroups));
++    }
++
++    PROF_PASS(R3D_PROFILER_FORWARD, pass_scene_forward(sceneTarget, bankGroups > 0));
+ 
+     /* --- Applying effects over the scene and final blit --- */
+ 
+@@ -2049,7 +2060,7 @@ void raster_decal(const r3d_render_call_t* call)
+     }
+ }
+ 
+-void raster_forward(const r3d_render_call_t* call)
++void raster_forward(const r3d_render_call_t* call, bool fogBanks)
+ {
+     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
+ 
+@@ -2059,64 +2070,77 @@ void raster_forward(const r3d_render_call_t* call)
+     /* --- Use shader --- */
+ 
+     R3D_SurfaceShader* shader = call->mesh.material.shader;
+-    R3D_SHADER_USE_SELECT(scene.forward, shader);
++    r3d_shader_scene_forward_t* program = NULL;
++    if (fogBanks)   // (local patch 62: fogged by the banks in front)
++    {
++        R3D_SHADER_USE_SELECT(scene.forwardBanks, shader);
++        program = R3D_SHADER_SELECT(scene.forwardBanks, shader);
++        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankLightTex, r3d_target_get_level(R3D_TARGET_FOG_BANK, 1));
++        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankRangeTex, r3d_target_get_level(R3D_TARGET_FOG_BANK_RANGE, 1));
++        R3D_SHADER__SET_INT_IMPL(program, uBankBlend, (int)material->blendMode);
++    }
++    else
++    {
++        R3D_SHADER_USE_SELECT(scene.forward, shader);
++        program = R3D_SHADER_SELECT(scene.forward, shader);
++    }
+ 
+     /* --- Set view related data --- */
+ 
+     // NOTE: We don't use the UBO view position because this shader is reused by probes with their own view position
+-    R3D_SHADER_SET_VEC3_SELECT(scene.forward, shader, uViewPosition, R3D.viewState.camera.position);
+-    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uFade, material_fade(material));
++    R3D_SHADER__SET_VEC3_IMPL(program, uViewPosition, R3D.viewState.camera.position);
++    R3D_SHADER__SET_VEC2_IMPL(program, uFade, material_fade(material));
+ 
+     /* --- Send matrices --- */
+ 
+     Matrix matNormal = r3d_matrix_normal(&group->transform);
+ 
+-    R3D_SHADER_SET_MAT4_SELECT(scene.forward, shader, uMatModel, group->transform);
+-    R3D_SHADER_SET_MAT4_SELECT(scene.forward, shader, uMatNormal, matNormal);
++    R3D_SHADER__SET_MAT4_IMPL(program, uMatModel, group->transform);
++    R3D_SHADER__SET_MAT4_IMPL(program, uMatNormal, matNormal);
+ 
+     /* --- Send skinning related data --- */
+ 
+     if (group->skinTexture > 0)
+     {
+-        R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uBoneMatricesTex, group->skinTexture);
+-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uSkinning, true);
++        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBoneMatricesTex, group->skinTexture);
++        R3D_SHADER__SET_INT_IMPL(program, uSkinning, true);
+     }
+     else
+     {
+-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uSkinning, false);
++        R3D_SHADER__SET_INT_IMPL(program, uSkinning, false);
+     }
+ 
+     /* --- Send billboard related data --- */
+ 
+-    R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uBillboard, material->billboardMode);
++    R3D_SHADER__SET_INT_IMPL(program, uBillboard, material->billboardMode);
+ 
+     /* --- Set factor material maps --- */
+ 
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uEmissionEnergy, material->emission.energy);
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uAlphaCutoff, material->alphaCutoff);
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uCutoffSign, (material->transparencyMode == R3D_TRANSPARENCY_HYBRID) ? -1.0f : 0.0f);
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uNormalScale, material->normal.scale);
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uOcclusion, Clamp(material->orm.occlusion, 0.0f, 1.0f));
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uRoughness, Clamp(material->orm.roughness, 0.0f, 1.0f));
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uMetalness, Clamp(material->orm.metalness, 0.0f, 1.0f));
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uSpecular, Clamp(material->orm.specular, 0.0f, 1.0f));
++    R3D_SHADER__SET_FLOAT_IMPL(program, uEmissionEnergy, material->emission.energy);
++    R3D_SHADER__SET_FLOAT_IMPL(program, uAlphaCutoff, material->alphaCutoff);
++    R3D_SHADER__SET_FLOAT_IMPL(program, uCutoffSign, (material->transparencyMode == R3D_TRANSPARENCY_HYBRID) ? -1.0f : 0.0f);
++    R3D_SHADER__SET_FLOAT_IMPL(program, uNormalScale, material->normal.scale);
++    R3D_SHADER__SET_FLOAT_IMPL(program, uOcclusion, Clamp(material->orm.occlusion, 0.0f, 1.0f));
++    R3D_SHADER__SET_FLOAT_IMPL(program, uRoughness, Clamp(material->orm.roughness, 0.0f, 1.0f));
++    R3D_SHADER__SET_FLOAT_IMPL(program, uMetalness, Clamp(material->orm.metalness, 0.0f, 1.0f));
++    R3D_SHADER__SET_FLOAT_IMPL(program, uSpecular, Clamp(material->orm.specular, 0.0f, 1.0f));
+ 
+     /* --- Set texcoord offset/scale --- */
+ 
+-    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uTexCoordOffset, material->uvOffset);
+-    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uTexCoordScale, material->uvScale);
++    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordOffset, material->uvOffset);
++    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordScale, material->uvScale);
+ 
+     /* --- Set color material maps --- */
+ 
+-    R3D_SHADER_SET_COL4_SELECT(scene.forward, shader, uAlbedoColor, material->albedo.color);
+-    R3D_SHADER_SET_COL3_SELECT(scene.forward, shader, uEmissionColor, material->emission.color);
++    R3D_SHADER__SET_COL4_IMPL(program, uAlbedoColor, material->albedo.color);
++    R3D_SHADER__SET_COL3_IMPL(program, uEmissionColor, material->emission.color);
+ 
+     /* --- Bind active texture maps --- */
+ 
+-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
+-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uNormalMap, R3D_TEXTURE_SELECT(material->normal.texture.id, NORMAL));
+-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uEmissionMap, R3D_TEXTURE_SELECT(material->emission.texture.id, WHITE));
+-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uOrmMap, R3D_TEXTURE_SELECT(material->orm.texture.id, WHITE));
++    R3D_SHADER__BIND_SAMPLER_IMPL(program, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
++    R3D_SHADER__BIND_SAMPLER_IMPL(program, uNormalMap, R3D_TEXTURE_SELECT(material->normal.texture.id, NORMAL));
++    R3D_SHADER__BIND_SAMPLER_IMPL(program, uEmissionMap, R3D_TEXTURE_SELECT(material->emission.texture.id, WHITE));
++    R3D_SHADER__BIND_SAMPLER_IMPL(program, uOrmMap, R3D_TEXTURE_SELECT(material->orm.texture.id, WHITE));
+ 
+     /* --- Applying material parameters that are independent of shaders --- */
+ 
+@@ -2129,17 +2153,17 @@ void raster_forward(const r3d_render_call_t* call)
+ 
+     if (r3d_render_has_instances(group))
+     {
+-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uInstancing, true);
++        R3D_SHADER__SET_INT_IMPL(program, uInstancing, true);
+         r3d_render_draw_instanced(call);
+     }
+     else
+     {
+-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uInstancing, false);
++        R3D_SHADER__SET_INT_IMPL(program, uInstancing, false);
+         r3d_render_draw(call);
+     }
+ }
+ 
+-void raster_unlit(const r3d_render_call_t* call, bool opaque)
++void raster_unlit(const r3d_render_call_t* call, bool opaque, bool fogBanks)
+ {
+     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
+ 
+@@ -2149,50 +2173,63 @@ void raster_unlit(const r3d_render_call_t* call, bool opaque)
+     /* --- Use shader --- */
+ 
+     R3D_SurfaceShader* shader = call->mesh.material.shader;
+-    R3D_SHADER_USE_SELECT(scene.unlit, shader);
++    r3d_shader_scene_unlit_t* program = NULL;
++    if (fogBanks)   // (local patch 62: fogged by the banks in front)
++    {
++        R3D_SHADER_USE_SELECT(scene.unlitBanks, shader);
++        program = R3D_SHADER_SELECT(scene.unlitBanks, shader);
++        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankLightTex, r3d_target_get_level(R3D_TARGET_FOG_BANK, 1));
++        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankRangeTex, r3d_target_get_level(R3D_TARGET_FOG_BANK_RANGE, 1));
++        R3D_SHADER__SET_INT_IMPL(program, uBankBlend, opaque ? (int)R3D_BLEND_ALPHA : (int)material->blendMode);
++    }
++    else
++    {
++        R3D_SHADER_USE_SELECT(scene.unlit, shader);
++        program = R3D_SHADER_SELECT(scene.unlit, shader);
++    }
+ 
+     /* --- Send matrices --- */
+ 
+     Matrix matNormal = r3d_matrix_normal(&group->transform);
+ 
+-    R3D_SHADER_SET_MAT4_SELECT(scene.unlit, shader, uMatModel, group->transform);
+-    R3D_SHADER_SET_MAT4_SELECT(scene.unlit, shader, uMatNormal, matNormal);
++    R3D_SHADER__SET_MAT4_IMPL(program, uMatModel, group->transform);
++    R3D_SHADER__SET_MAT4_IMPL(program, uMatNormal, matNormal);
+ 
+     /* --- Send skinning related data --- */
+ 
+     if (group->skinTexture > 0)
+     {
+-        R3D_SHADER_BIND_SAMPLER_SELECT(scene.unlit, shader, uBoneMatricesTex, group->skinTexture);
+-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uSkinning, true);
++        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBoneMatricesTex, group->skinTexture);
++        R3D_SHADER__SET_INT_IMPL(program, uSkinning, true);
+     }
+     else
+     {
+-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uSkinning, false);
++        R3D_SHADER__SET_INT_IMPL(program, uSkinning, false);
+     }
+ 
+     /* --- Send billboard related data --- */
+ 
+-    R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uBillboard, material->billboardMode);
++    R3D_SHADER__SET_INT_IMPL(program, uBillboard, material->billboardMode);
+ 
+     /* --- Set texcoord offset/scale --- */
+ 
+-    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uTexCoordOffset, material->uvOffset);
+-    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uTexCoordScale, material->uvScale);
++    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordOffset, material->uvOffset);
++    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordScale, material->uvScale);
+ 
+     /* --- Set color material maps --- */
+ 
+     bool hybrid = (material->transparencyMode == R3D_TRANSPARENCY_HYBRID);
+     float cutoffSign = opaque ? 1.0f : (hybrid ? -1.0f : 0.0f);
+ 
+-    R3D_SHADER_SET_COL4_SELECT(scene.unlit, shader, uAlbedoColor, material->albedo.color);
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.unlit, shader, uAlphaCutoff, material->alphaCutoff);
+-    R3D_SHADER_SET_FLOAT_SELECT(scene.unlit, shader, uCutoffSign, cutoffSign);
+-    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uFade, material_fade(material));
+-    R3D_SHADER_SET_VEC3_SELECT(scene.unlit, shader, uViewPosition, R3D.viewState.camera.position);
++    R3D_SHADER__SET_COL4_IMPL(program, uAlbedoColor, material->albedo.color);
++    R3D_SHADER__SET_FLOAT_IMPL(program, uAlphaCutoff, material->alphaCutoff);
++    R3D_SHADER__SET_FLOAT_IMPL(program, uCutoffSign, cutoffSign);
++    R3D_SHADER__SET_VEC2_IMPL(program, uFade, material_fade(material));
++    R3D_SHADER__SET_VEC3_IMPL(program, uViewPosition, R3D.viewState.camera.position);
+ 
+     /* --- Bind active texture maps --- */
+ 
+-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.unlit, shader, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
++    R3D_SHADER__BIND_SAMPLER_IMPL(program, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
+ 
+     /* --- Applying material parameters that are independent of shaders --- */
+ 
+@@ -2205,12 +2242,12 @@ void raster_unlit(const r3d_render_call_t* call, bool opaque)
+ 
+     if (r3d_render_has_instances(group))
+     {
+-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uInstancing, true);
++        R3D_SHADER__SET_INT_IMPL(program, uInstancing, true);
+         r3d_render_draw_instanced(call);
+     }
+     else
+     {
+-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uInstancing, false);
++        R3D_SHADER__SET_INT_IMPL(program, uInstancing, false);
+         r3d_render_draw(call);
+     }
+ }
+@@ -3313,7 +3350,92 @@ void pass_deferred_volumetric_fog(r3d_target_t sceneTarget)
+     PROF_END();
+ }
+ 
+-void pass_scene_forward(r3d_target_t sceneTarget)
++// Local patch 62: the screen pixels of a rectangle in NDC, `margin` pixels wider, on a w x h target
++static r3d_rect_t ndc_rect(Vector2 min, Vector2 max, int w, int h, int margin)
++{
++    int x0 = (int)floorf((min.x * 0.5f + 0.5f) * w) - margin, x1 = (int)ceilf((max.x * 0.5f + 0.5f) * w) + margin;
++    int y0 = (int)floorf((min.y * 0.5f + 0.5f) * h) - margin, y1 = (int)ceilf((max.y * 0.5f + 0.5f) * h) + margin;
++    x0 = R3D_MAX(x0, 0); y0 = R3D_MAX(y0, 0);
++    x1 = R3D_MIN(x1, w); y1 = R3D_MIN(y1, h);
++    return (r3d_rect_t){ x0, y0, R3D_MAX(x1 - x0, 0), R3D_MAX(y1 - y0, 0) };
++}
++
++// Local patch 62: the fog banks, marched at half resolution and blended over the fogged scene
++void pass_fog_banks(r3d_target_t sceneTarget, int groupCount)
++{
++    r3d_driver_disable(GL_STENCIL_TEST);
++    r3d_driver_disable(GL_DEPTH_TEST);
++    r3d_driver_disable(GL_CULL_FACE);
++    r3d_driver_enable(GL_BLEND);
++
++    // Premultiplied, farthest group first
++    r3d_driver_set_blend_func(GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++
++    /* --- March --- */
++
++    R3D_TARGET_BIND_CLEAR(1, false, R3D_TARGET_FOG_BANK, R3D_TARGET_FOG_BANK_RANGE);
++    r3d_driver_enable(GL_SCISSOR_TEST);
++
++    R3D_SHADER_USE(deferred.fogbank);
++    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 1));
++    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uBankTex, r3d_fogbank_data_texture());
++    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uNoiseTex, r3d_fogbank_noise_texture());
++    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uShadowDirMinMaxTex, r3d_light_shadow_minmax_map());
++    R3D_SHADER_SET_INT(deferred.fogbank, uSteps, r3d_fogbank_steps());
++
++    bool vfog = R3D.environment.volumetricFog.enabled;
++    R3D_SHADER_SET_INT(deferred.fogbank, uVFogLight, vfog ? 1 : 0);
++    if (vfog) R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uRadianceTex, r3d_target_get_level(R3D_TARGET_VFOG_RAD, 1));
++
++    const r3d_light_fog_sunvol_t* sunVol = &R3D_MOD_LIGHT.fogSunVol;
++    R3D_SHADER_SET_INT(deferred.fogbank, uFogSunVolEnabled, sunVol->valid ? 1 : 0);
++    if (sunVol->valid)
++    {
++        R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uFogSunVolTex, sunVol->texture);
++        R3D_SHADER_SET_VEC3(deferred.fogbank, uFogSunVolMin, sunVol->min);
++        R3D_SHADER_SET_VEC3(deferred.fogbank, uFogSunVolInvExtent,
++            (Vector3){ 1.0f / sunVol->extent.x, 1.0f / sunVol->extent.y, 1.0f / sunVol->extent.z });
++        R3D_SHADER_SET_VEC3(deferred.fogbank, uFogSunVolHalfTexel,
++            (Vector3){ 0.5f / sunVol->dims[0], 0.5f / sunVol->dims[1], 0.5f / sunVol->dims[2] });
++    }
++
++    const r3d_light_data_t* sun = deferred_sun();
++    R3D_SHADER_SET_INT(deferred.fogbank, uSunEnabled, sun ? 1 : 0);
++    if (sun) upload_light_block(sun);
++
++    const r3d_fogbank_group_t* groups = r3d_fogbank_groups();
++    Vector2 min = { 1.0f, 1.0f }, max = { -1.0f, -1.0f };
++    for (int i = 0; i < groupCount; i++)
++    {
++        r3d_rect_t r = ndc_rect(groups[i].minNdc, groups[i].maxNdc, R3D_TARGET_SIZE_W / 2, R3D_TARGET_SIZE_H / 2, 1);
++        if (r.w == 0 || r.h == 0) continue;
++        r3d_driver_set_scissor(r.x, r.y, r.w, r.h);
++        R3D_SHADER_SET_INT(deferred.fogbank, uFirst, groups[i].first);
++        R3D_SHADER_SET_INT(deferred.fogbank, uCount, groups[i].count);
++        R3D_RENDER_SCREEN();
++        min = Vector2Min(min, groups[i].minNdc);
++        max = Vector2Max(max, groups[i].maxNdc);
++    }
++
++    /* --- Compose --- */
++
++    R3D_TARGET_BIND_LOAD(0, true, sceneTarget);   // with depth: see pass_deferred_fog (local patch 20)
++    R3D_SHADER_USE(deferred.fogbankCompose);
++    R3D_SHADER_BIND_SAMPLER(deferred.fogbankCompose, uBankLightTex, r3d_target_get_level(R3D_TARGET_FOG_BANK, 1));
++    R3D_SHADER_BIND_SAMPLER(deferred.fogbankCompose, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
++
++    r3d_rect_t r = ndc_rect(min, max, R3D_TARGET_SIZE_W, R3D_TARGET_SIZE_H, 4);
++    if (r.w > 0 && r.h > 0)
++    {
++        r3d_driver_set_scissor(r.x, r.y, r.w, r.h);
++        R3D_RENDER_SCREEN();
++    }
++
++    r3d_driver_set_scissor(0, 0, R3D_TARGET_SIZE_W, R3D_TARGET_SIZE_H);
++    r3d_driver_disable(GL_SCISSOR_TEST);
++}
++
++void pass_scene_forward(r3d_target_t sceneTarget, bool fogBanks)
+ {
+     R3D_TARGET_BIND_LOAD(0, true, sceneTarget);
+ 
+@@ -3328,7 +3450,7 @@ void pass_scene_forward(r3d_target_t sceneTarget)
+     #define COND (IS_MESH_VISIBLE_CAMERA(call->mesh.instance) && (call->mesh.material.unlit))
+     R3D_RENDER_FOR_EACH(call, COND, &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
+     {
+-        raster_unlit(call, true);
++        raster_unlit(call, true, fogBanks);
+     }
+     #undef COND
+ 
+@@ -3342,11 +3464,11 @@ void pass_scene_forward(r3d_target_t sceneTarget)
+         if (!call->mesh.material.unlit)
+         {
+             upload_light_array_block_for_mesh(call, true);
+-            raster_forward(call);
++            raster_forward(call, fogBanks);
+         }
+         else
+         {
+-            raster_unlit(call, false);
++            raster_unlit(call, false, fogBanks);
+         }
+     }
+ 
+@@ -4010,6 +4132,7 @@ static const char* PROF_PASS_NAMES[R3D_PROFILER_PASS_COUNT] = {
+     [R3D_PROFILER_VFOG_TRANSMITTANCE] = "vfog transmit",
+     [R3D_PROFILER_VFOG_RADIANCE]      = "vfog radiance",
+     [R3D_PROFILER_VFOG_COMPOSE]       = "fog + vfog compose",
++    [R3D_PROFILER_FOG_BANKS]          = "fog banks",
+     [R3D_PROFILER_FORWARD]            = "forward",
+     [R3D_PROFILER_DOF]                = "DoF",
+     [R3D_PROFILER_BLOOM]              = "bloom",
+```
+
+The new files are not repeated here: see the files themselves.

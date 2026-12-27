@@ -385,7 +385,7 @@ int main(int argc, char **argv)
                 "map format 4 is newer than this monolith (3): update monolith");
     ExpectExact("format-3-at", "monolith 3\nrepeat 2 0 0 1 at 0 0 5 box 0 0 0 1 1 1\n", 2,
                 "unknown keyword 'at' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
-                "material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or repeat)");
+                "fogbank, material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or repeat)");
     ExpectFile("comments-only", "# nothing\n\n   # but comments\n", "map is empty (no boxes, models or shapes)");
 
     // Imports (docs/map-format.md 2.10): each file once (a second import names where it was first
@@ -439,6 +439,31 @@ int main(int argc, char **argv)
     WritePart("parts/fogzone.map", "monolith 3\nfogzone 0 0 0 1 1 1 fade 5 fog.density 0.01\n");
     ExpectIn("import-fogzone", "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/fogzone.map\"\n", "parts/fogzone.map", 2,
              "fogzone lines belong in the main map file (import-fogzone.map)");
+    // fogbank (docs/fog-banks.md): its numbers, its keys and their ranges
+    ExpectExact("fogbank-no-size", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1\n", 3,
+                "fogbank takes a place, a size and a density: fogbank x y z sx sy sz density 0.12");
+    ExpectExact("fogbank-no-density", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 soft 0.5\n", 3,
+                "fogbank takes a place, a size and a density: fogbank x y z sx sy sz density 0.12");
+    ExpectExact("fogbank-size", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 0 1 density 0.1\n", 3,
+                "fogbank: each size must be above 0 metres and at most 1e6");
+    ExpectExact("fogbank-density", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 11\n", 3,
+                "fogbank: density must be 0 to 10 (per metre; 0.05 is thin, 0.3 hides what is behind)");
+    ExpectExact("fogbank-soft", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 soft 1.5\n", 3,
+                "fogbank: soft must be 0 to 1");
+    ExpectExact("fogbank-noise", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 noise 2 1\n", 3,
+                "fogbank: the noise amount must be 0 to 1");
+    ExpectExact("fogbank-noise-size", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 noise 1 0\n", 3,
+                "fogbank: the noise size must be 0.1 to 1000 metres");
+    ExpectExact("fogbank-drift", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 drift 0 0 101\n", 3,
+                "fogbank: drift must be at most 100 m/s along each axis");
+    ExpectExact("fogbank-key", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 fade 2\n", 3,
+                "unknown fogbank key 'fade' (density rot color soft noise drift)");
+    ExpectExact("fogbank-twice", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 density 0.2\n", 3,
+                "fogbank: density given twice");
+    ExpectExact("fogbank-values", "monolith 3\nbox 0 0 0 1 1 1\nfogbank 0 0 0 1 1 1 density 0.1 rot 1 2\n", 3,
+                "fogbank key 'rot' takes 3 numbers, got 2");
+    ExpectExact("fogbank-far", "monolith 3\nbox 0 0 0 1 1 1\nrepeat 3 3e38 0 0 fogbank 0 0 0 1 1 1 density 0.1\n", 3,
+                "fogbank: a copy's position is out of range");
     // fogzone (docs/map-format.md 2.6): the fade, the keys and their values
     ExpectExact("fogzone-no-fade", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fog.density 0.01\n", 3,
                 "fogzone takes a box, a fade and fog keys: fogzone x0 y0 z0 x1 y1 z1 fade 20 fog.density 0.015 "
@@ -609,9 +634,9 @@ int main(int argc, char **argv)
                 "a line takes one only or except (only and except on one line)");
     ExpectExact("var-only-group", V "only \"w\" group \"g\"\n", 7,
                 "only and except are for object lines and fogzone lines (box, block, stairs, waffle, barrier, shape, model, "
-                "light, fogzone)");
+                "light, fogbank, fogzone)");
     ExpectExact("var-variant-use", V "use \"a\" variant \"w\"\n", 7,
-                "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light)");
+                "variant is for object lines (box, block, stairs, waffle, barrier, shape, model, light, fogbank)");
     ExpectExact("var-variant-base", V B " variant \"base\" rot 1 0 0\n", 7,
                 "variant names a variation, not \"base\": variation 0 is the line as written");
     ExpectExact("var-variant-twice", V B " variant \"w\" rot 1 0 0 variant \"n\" \"w\" rot 2 0 0\n", 7,

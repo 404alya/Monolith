@@ -38,11 +38,13 @@
 // Scene contents (read-only for callers; valid until MS_Unload)
 // ======================================================================================
 
-typedef enum { MS_OBJ_NONE = 0, MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_LIGHT, MS_OBJ_BARRIER, MS_OBJ_SHAPE } MS_ObjKind;
+typedef enum {
+    MS_OBJ_NONE = 0, MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_LIGHT, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK
+} MS_ObjKind;
 
 // An object of the scene: a box (index into boxes[]), a model instance (into models[]), a light
-// (into lights[]), a barrier (into barriers[]) or a shape (into shapes[]). MS_Raycast never returns
-// lights or barriers.
+// (into lights[]), a barrier (into barriers[]), a shape (into shapes[]) or a fog bank (into fogBanks[]).
+// MS_Raycast never returns lights, barriers or fog banks.
 typedef struct { MS_ObjKind kind; int index; } MS_ObjRef;
 
 // Where an object came from in the map text
@@ -59,7 +61,7 @@ typedef struct {
 } MS_Ref;
 
 // ======================================================================================
-// Entities: every box, model instance, light and barrier, with its data attached as components
+// Entities: every box, model instance, light, barrier, shape and fog bank, with its data attached as components
 // ======================================================================================
 // Entities are numbered 0..entityCount-1 in map order (one load; a reload renumbers them).
 // What stays the same across loads is the MS_EntityId: the statement's key plus the object's
@@ -77,10 +79,11 @@ typedef struct {
 #define MS_ENTITY_EXPLICIT(eid) (((eid).stmt & 0x80000000u) == 0)
 
 typedef struct {
-    Vector3 position;       // boxes, barriers: the centre; models: the position as written; lights: the position
-    Vector3 rotationDeg;    // models, turned boxes and barriers: yaw, pitch, roll; other boxes and lights: 0
+    Vector3 position;       // boxes, barriers: the centre; models: the position as written; lights: the position;
+                            // fog banks: the middle of the floor
+    Vector3 rotationDeg;    // models, fog banks, turned boxes and barriers: yaw, pitch, roll; other boxes and lights: 0
     Vector3 scale;          // boxes, barriers: the size (turned: along their own axes); models: the scale;
-                            // lights: 1
+                            // fog banks: the size; lights: 1
 } MS_Transform;
 
 // A turned box (a `box` / `block` line with `rot`): the box before it turned, and its rotation
@@ -145,7 +148,7 @@ typedef struct {
 // statement may write one (`pivot x y z`, a world point, or `pivot edge -x -z` ..., a point of the
 // object's own box that follows it when it is resized, moved or turned); without one it has the
 // default: a box's, shape's or barrier's centre, a model's position as written, a light's
-// position, a stairs / waffle copy's bounds centre, a group's bounds centre.
+// position, the middle of a fog bank's floor, a stairs / waffle copy's bounds centre, a group's bounds centre.
 
 // How a pivot is given. MS_PIVOT_DEFAULT: not written (the default point). MS_PIVOT_POINT:
 // `pivot x y z`. The others name a point of the object's own box (a group's: of its bounds, on the
@@ -177,7 +180,7 @@ typedef struct {
     int id;                 // `id n group "<name>"`, 0 = none
     MS_Pivot pivot;         // written (sign: world axes of `bounds`) or the default (bounds centre)
     BoundingBox bounds;     // its objects at rest (boxes, shapes, models, barriers; its lights'
-                            // positions only when it has nothing else)
+                            // positions and fog banks only when it has nothing else)
     int entityFirst, entityCount;   // its entities: groupEntityList[entityFirst ..], map order
     int line, file;         // its first `group` statement
 } MS_Group;
@@ -298,6 +301,21 @@ typedef struct {
     float sunEnergy;            // as `env sun.energy`
 } MS_FogZone;
 
+// A `fogbank` line: a soft patch of mist with a place and a size (docs/fog-banks.md). Its footprint is an
+// ellipse of size.x x size.z around `position`, the middle of its floor; it is densest at the floor and
+// fades to nothing before its border. Drawn by MS_PushLights and R3D_End with the patched R3D only.
+typedef struct {
+    Vector3 position;
+    Vector3 size;               // m, each above 0
+    Vector3 rotationDeg;        // yaw, pitch, roll about `position`
+    Color color;                // sRGB: what the mist scatters
+    float density;              // extinction in its thickest part, 1/m
+    float softness;             // share of the radius its edge fades over, 0..1
+    float noise, noiseSize;     // how far patches are eaten out of it, 0..1; their size, m
+    Vector3 drift;              // m/s, how fast the patches move through it
+    MS_Ref ref;
+} MS_FogBank;
+
 // The sun: the one directional light with the static shadow tiles
 typedef struct {
     bool enabled, shadow;
@@ -395,21 +413,25 @@ typedef struct {
     int viewpointCount;
     const MS_FogZone *fogZones;     // `fogzone` lines, in map order
     int fogZoneCount;
+    const MS_FogBank *fogBanks;     // `fogbank` lines, in map order
+    int fogBankCount;
 
-    BoundingBox bounds;             // everything drawn or lit (boxes, models, lights; not barriers)
+    BoundingBox bounds;             // everything drawn or lit (boxes, models, lights; not barriers or fog banks)
 
     // Entities (see "Entities" above): components indexed by entity, in map order
-    int entityCount;                // = boxCount + modelCount + lightCount + barrierCount + shapeCount
+    int entityCount;                // = boxCount + modelCount + lightCount + barrierCount + shapeCount +
+                                    // fogBankCount
     const MS_EntityId *entityIds;   // stable id
-    const MS_ObjRef *entityObjects; // the box, model instance, light or barrier it is
+    const MS_ObjRef *entityObjects; // the box, model instance, light, barrier, shape or fog bank it is
     const MS_Transform *entityTransforms;
     const MS_Source *entitySources;
-    const int *entityModels;        // model file (index into modelFiles[]), -1 for boxes, lights and barriers
+    const int *entityModels;        // model file (index into modelFiles[]), -1 for the other kinds
     const int *boxEntities;         // object index -> entity, per kind
     const int *modelEntities;
     const int *lightEntities;
     const int *barrierEntities;
     const int *shapeEntities;
+    const int *fogBankEntities;
     const MS_Pivot *entityPivots;   // per entity: the pivot of its line's copy (written or the default)
     const int *entityMovables;      // per entity: the movable unit that moves it, -1 = none
 
@@ -424,7 +446,7 @@ typedef struct {
     // (variationCount 1 for a map without them). A switch publishes another variation's objects: the
     // object records, materials, colliders (their count and indices may differ), lights, fog zones,
     // bounds and entity transforms above are those of what is shown; entity, box, model, light,
-    // shape and barrier indices and modelFiles[] stay the same in every variation. Read the fields
+    // shape, barrier and fog bank indices and modelFiles[] stay the same in every variation. Read the fields
     // again after a switch.
     const MS_Variation *variations;
     int variationCount;
@@ -856,6 +878,8 @@ typedef struct {
     int streamBudgetMB;
     int rainDetail;         // rain (env rain.*): 1 two distance bands, wet surfaces; 2 three bands, rings and
                             // splashes; 3 (default) drips from roof edges too
+    int fogBankSteps;       // steps of a view ray through the fog banks (4..128, 0 = 18): fewer cost less and
+                            // are grainier (MS_PATCHED_R3D)
 } MS_RenderSettings;
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
@@ -932,6 +956,7 @@ typedef struct {
     bool streaming;                 // level 0 streamed (MS_RenderSettings)
     int streamBudgetMB;             //   and its cap, 0 = none
     int rainDetail;                 // 1..3 (MS_RenderSettings.rainDetail), 0 = 3
+    int fogBankSteps;               // steps of a view ray through the fog banks, 0 = 18 (MS_RenderSettings)
 } MS_Quality;
 
 // Low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
@@ -973,6 +998,10 @@ bool MS_RainActive(const MS_Scene *scene);      // the map rains: its image move
 // game). Below 0: the wall clock again (the default).
 void MS_SetRainTime(MS_Scene *scene, double seconds);
 void MS_RainEnd(MS_Scene *scene);
+
+// The map has a fog bank whose patches drift: its image moves while the camera is still. The banks run
+// on the rain's clock (MS_SetRainTime).
+bool MS_FogBanksMoving(const MS_Scene *scene);
 
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,

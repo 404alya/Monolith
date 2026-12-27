@@ -193,8 +193,8 @@ typedef struct {
     MS_ObjRef *selected;    // boxes, models, barriers and shapes, no duplicates (heap)
     DesignerSelKey *keys;   // parallel to selected[]
     int selectedCount, selectedCap, keyCap;
-    int *selPos[MS_OBJ_SHAPE + 1];      // per kind (MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE): object
-    int selPosCap[MS_OBJ_SHAPE + 1];    // index -> position in selected[] + 1, 0 = not selected (O(1) membership)
+    int *selPos[MS_OBJ_FOG_BANK + 1];      // per kind (MS_OBJ_BOX, MS_OBJ_MODEL, MS_OBJ_BARRIER, MS_OBJ_SHAPE, MS_OBJ_FOG_BANK): object
+    int selPosCap[MS_OBJ_FOG_BANK + 1];    // index -> position in selected[] + 1, 0 = not selected (O(1) membership)
     unsigned int version;   // scene->version the indices refer to
 
     // Snip mode (C): screen regions dragged out over a frozen camera. Regions are
@@ -399,6 +399,8 @@ void DesignerSnipViews(BoundingBox box, Camera3D viewCam, DesignSnipView *out);
 void DesignerVolumeModeEnd(Designer *d);
 // Volume mode on (V; the draw mode's V: docs/painting.md 13.1)
 void DesignerVolumeModeBegin(Designer *d);
+// Fog bank i as a box along its own axes (it stands on its position and turns about it)
+MS_TurnedBox DesignerFogBankBox(int i);
 // The barrier overlay on / off (the pick follows: it sees barriers only while they are shown)
 void DesignerShowBarriers(Designer *d, bool on);
 // The variation overlay on / off: the pick sees absent objects (by their bounds) only while it is on

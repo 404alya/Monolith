@@ -121,3 +121,9 @@ use "default"
 
 # The camp: an imported part with its own variants
 import "parts/camp.map"
+
+# Mist: a bank whose every key changes, one only in winter, two copies that one variation leaves out
+group "mist"
+fogbank -4 0 -9 6 2 4 density 0.3 variant "winter" -3 0 -9 8 1.5 5 density 0.5 color 200 215 255 variant "thaw" color 236 240 244 variant "night" rot 30 0 0 soft 0.9 noise 0.3 2 drift 0.1 0 0
+only "winter" fogbank 6 0 -9 5 1 5 density 0.4
+except "night" repeat 2 5 0 0 fogbank -6 0 2 3 1.5 3 density 0.25 noise 0 1

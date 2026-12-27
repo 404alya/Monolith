@@ -31,6 +31,7 @@
 #include "./modules/r3d_render.h"
 #include "./modules/r3d_light.h"
 #include "./modules/r3d_env.h"
+#include "./modules/r3d_fogbank.h"  // (local patch 62)
 
 // ========================================
 // HELPER MACROS
@@ -230,8 +231,8 @@ typedef enum {
 static bool geometry_call_prepassable(const r3d_render_call_t* call);
 static void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode);
 static void raster_decal(const r3d_render_call_t* call);
-static void raster_forward(const r3d_render_call_t* call);
-static void raster_unlit(const r3d_render_call_t* call, bool opaque);
+static void raster_forward(const r3d_render_call_t* call, bool fogBanks);
+static void raster_unlit(const r3d_render_call_t* call, bool opaque, bool fogBanks);
 
 static void pass_scene_shadows(void);
 static void pass_scene_shadow_minmax(void);
@@ -253,7 +254,8 @@ static void pass_deferred_compose(r3d_target_t sceneTarget, r3d_target_t ssrSour
 static void pass_deferred_fog(r3d_target_t sceneTarget);
 static void pass_deferred_volumetric_fog(r3d_target_t sceneTarget);
 
-static void pass_scene_forward(r3d_target_t sceneTarget);
+static void pass_fog_banks(r3d_target_t sceneTarget, int groupCount);
+static void pass_scene_forward(r3d_target_t sceneTarget, bool fogBanks);
 static void pass_scene_background(r3d_target_t sceneTarget);
 
 static r3d_target_t pass_post_setup(r3d_target_t sceneTarget);
@@ -300,6 +302,7 @@ void R3D_BeginPro(R3D_View view)
     r3d_env_probe_clear();
     r3d_render_clear();
     r3d_light_clear();
+    r3d_fogbank_clear();
 }
 
 void R3D_End(void)
@@ -376,6 +379,9 @@ void R3D_End(void)
     r3d_render_sort_list(R3D_RENDER_LIST_BLEND_INST, R3D.viewState.camera.position, R3D_RENDER_SORT_MATERIAL_ONLY);
     r3d_render_sort_list(R3D_RENDER_LIST_DECAL_INST, R3D.viewState.camera.position, R3D_RENDER_SORT_MATERIAL_ONLY);
 
+    // Local patch 62: the fog banks in view
+    int bankGroups = r3d_fogbank_prepare(&R3D.viewState.frustum, R3D.viewState.viewProj, R3D.viewState.camera.position);
+
     /* --- Clear all G-Buffer before writing in it --- */
 
     r3d_driver_set_depth_mask(GL_TRUE);
@@ -405,7 +411,7 @@ void R3D_End(void)
         bool vfog = R3D.environment.volumetricFog.enabled;
         bool dof  = R3D.environment.dof.mode;
 
-        if (ssil || ssgi || ssr || vfog || dof)
+        if (ssil || ssgi || ssr || vfog || dof || bankGroups > 0)
         {
             PROF_BEGIN(R3D_PROFILER_PYRAMID);
             // Monolith patch 10: only SSR reads the whole depth pyramid (SSGI, the fog and DoF
@@ -467,7 +473,12 @@ void R3D_End(void)
         PROF_PASS(R3D_PROFILER_FOG, pass_deferred_fog(sceneTarget));
     }
 
-    PROF_PASS(R3D_PROFILER_FORWARD, pass_scene_forward(sceneTarget));
+    if (bankGroups > 0)
+    {
+        PROF_PASS(R3D_PROFILER_FOG_BANKS, pass_fog_banks(sceneTarget, bankGroups));
+    }
+
+    PROF_PASS(R3D_PROFILER_FORWARD, pass_scene_forward(sceneTarget, bankGroups > 0));
 
     /* --- Applying effects over the scene and final blit --- */
 
@@ -2049,7 +2060,7 @@ void raster_decal(const r3d_render_call_t* call)
     }
 }
 
-void raster_forward(const r3d_render_call_t* call)
+void raster_forward(const r3d_render_call_t* call, bool fogBanks)
 {
     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
 
@@ -2059,64 +2070,77 @@ void raster_forward(const r3d_render_call_t* call)
     /* --- Use shader --- */
 
     R3D_SurfaceShader* shader = call->mesh.material.shader;
-    R3D_SHADER_USE_SELECT(scene.forward, shader);
+    r3d_shader_scene_forward_t* program = NULL;
+    if (fogBanks)   // (local patch 62: fogged by the banks in front)
+    {
+        R3D_SHADER_USE_SELECT(scene.forwardBanks, shader);
+        program = R3D_SHADER_SELECT(scene.forwardBanks, shader);
+        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankLightTex, r3d_target_get_level(R3D_TARGET_FOG_BANK, 1));
+        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankRangeTex, r3d_target_get_level(R3D_TARGET_FOG_BANK_RANGE, 1));
+        R3D_SHADER__SET_INT_IMPL(program, uBankBlend, (int)material->blendMode);
+    }
+    else
+    {
+        R3D_SHADER_USE_SELECT(scene.forward, shader);
+        program = R3D_SHADER_SELECT(scene.forward, shader);
+    }
 
     /* --- Set view related data --- */
 
     // NOTE: We don't use the UBO view position because this shader is reused by probes with their own view position
-    R3D_SHADER_SET_VEC3_SELECT(scene.forward, shader, uViewPosition, R3D.viewState.camera.position);
-    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uFade, material_fade(material));
+    R3D_SHADER__SET_VEC3_IMPL(program, uViewPosition, R3D.viewState.camera.position);
+    R3D_SHADER__SET_VEC2_IMPL(program, uFade, material_fade(material));
 
     /* --- Send matrices --- */
 
     Matrix matNormal = r3d_matrix_normal(&group->transform);
 
-    R3D_SHADER_SET_MAT4_SELECT(scene.forward, shader, uMatModel, group->transform);
-    R3D_SHADER_SET_MAT4_SELECT(scene.forward, shader, uMatNormal, matNormal);
+    R3D_SHADER__SET_MAT4_IMPL(program, uMatModel, group->transform);
+    R3D_SHADER__SET_MAT4_IMPL(program, uMatNormal, matNormal);
 
     /* --- Send skinning related data --- */
 
     if (group->skinTexture > 0)
     {
-        R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uBoneMatricesTex, group->skinTexture);
-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uSkinning, true);
+        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBoneMatricesTex, group->skinTexture);
+        R3D_SHADER__SET_INT_IMPL(program, uSkinning, true);
     }
     else
     {
-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uSkinning, false);
+        R3D_SHADER__SET_INT_IMPL(program, uSkinning, false);
     }
 
     /* --- Send billboard related data --- */
 
-    R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uBillboard, material->billboardMode);
+    R3D_SHADER__SET_INT_IMPL(program, uBillboard, material->billboardMode);
 
     /* --- Set factor material maps --- */
 
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uEmissionEnergy, material->emission.energy);
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uAlphaCutoff, material->alphaCutoff);
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uCutoffSign, (material->transparencyMode == R3D_TRANSPARENCY_HYBRID) ? -1.0f : 0.0f);
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uNormalScale, material->normal.scale);
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uOcclusion, Clamp(material->orm.occlusion, 0.0f, 1.0f));
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uRoughness, Clamp(material->orm.roughness, 0.0f, 1.0f));
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uMetalness, Clamp(material->orm.metalness, 0.0f, 1.0f));
-    R3D_SHADER_SET_FLOAT_SELECT(scene.forward, shader, uSpecular, Clamp(material->orm.specular, 0.0f, 1.0f));
+    R3D_SHADER__SET_FLOAT_IMPL(program, uEmissionEnergy, material->emission.energy);
+    R3D_SHADER__SET_FLOAT_IMPL(program, uAlphaCutoff, material->alphaCutoff);
+    R3D_SHADER__SET_FLOAT_IMPL(program, uCutoffSign, (material->transparencyMode == R3D_TRANSPARENCY_HYBRID) ? -1.0f : 0.0f);
+    R3D_SHADER__SET_FLOAT_IMPL(program, uNormalScale, material->normal.scale);
+    R3D_SHADER__SET_FLOAT_IMPL(program, uOcclusion, Clamp(material->orm.occlusion, 0.0f, 1.0f));
+    R3D_SHADER__SET_FLOAT_IMPL(program, uRoughness, Clamp(material->orm.roughness, 0.0f, 1.0f));
+    R3D_SHADER__SET_FLOAT_IMPL(program, uMetalness, Clamp(material->orm.metalness, 0.0f, 1.0f));
+    R3D_SHADER__SET_FLOAT_IMPL(program, uSpecular, Clamp(material->orm.specular, 0.0f, 1.0f));
 
     /* --- Set texcoord offset/scale --- */
 
-    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uTexCoordOffset, material->uvOffset);
-    R3D_SHADER_SET_VEC2_SELECT(scene.forward, shader, uTexCoordScale, material->uvScale);
+    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordOffset, material->uvOffset);
+    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordScale, material->uvScale);
 
     /* --- Set color material maps --- */
 
-    R3D_SHADER_SET_COL4_SELECT(scene.forward, shader, uAlbedoColor, material->albedo.color);
-    R3D_SHADER_SET_COL3_SELECT(scene.forward, shader, uEmissionColor, material->emission.color);
+    R3D_SHADER__SET_COL4_IMPL(program, uAlbedoColor, material->albedo.color);
+    R3D_SHADER__SET_COL3_IMPL(program, uEmissionColor, material->emission.color);
 
     /* --- Bind active texture maps --- */
 
-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uNormalMap, R3D_TEXTURE_SELECT(material->normal.texture.id, NORMAL));
-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uEmissionMap, R3D_TEXTURE_SELECT(material->emission.texture.id, WHITE));
-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.forward, shader, uOrmMap, R3D_TEXTURE_SELECT(material->orm.texture.id, WHITE));
+    R3D_SHADER__BIND_SAMPLER_IMPL(program, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
+    R3D_SHADER__BIND_SAMPLER_IMPL(program, uNormalMap, R3D_TEXTURE_SELECT(material->normal.texture.id, NORMAL));
+    R3D_SHADER__BIND_SAMPLER_IMPL(program, uEmissionMap, R3D_TEXTURE_SELECT(material->emission.texture.id, WHITE));
+    R3D_SHADER__BIND_SAMPLER_IMPL(program, uOrmMap, R3D_TEXTURE_SELECT(material->orm.texture.id, WHITE));
 
     /* --- Applying material parameters that are independent of shaders --- */
 
@@ -2129,17 +2153,17 @@ void raster_forward(const r3d_render_call_t* call)
 
     if (r3d_render_has_instances(group))
     {
-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uInstancing, true);
+        R3D_SHADER__SET_INT_IMPL(program, uInstancing, true);
         r3d_render_draw_instanced(call);
     }
     else
     {
-        R3D_SHADER_SET_INT_SELECT(scene.forward, shader, uInstancing, false);
+        R3D_SHADER__SET_INT_IMPL(program, uInstancing, false);
         r3d_render_draw(call);
     }
 }
 
-void raster_unlit(const r3d_render_call_t* call, bool opaque)
+void raster_unlit(const r3d_render_call_t* call, bool opaque, bool fogBanks)
 {
     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
 
@@ -2149,50 +2173,63 @@ void raster_unlit(const r3d_render_call_t* call, bool opaque)
     /* --- Use shader --- */
 
     R3D_SurfaceShader* shader = call->mesh.material.shader;
-    R3D_SHADER_USE_SELECT(scene.unlit, shader);
+    r3d_shader_scene_unlit_t* program = NULL;
+    if (fogBanks)   // (local patch 62: fogged by the banks in front)
+    {
+        R3D_SHADER_USE_SELECT(scene.unlitBanks, shader);
+        program = R3D_SHADER_SELECT(scene.unlitBanks, shader);
+        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankLightTex, r3d_target_get_level(R3D_TARGET_FOG_BANK, 1));
+        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBankRangeTex, r3d_target_get_level(R3D_TARGET_FOG_BANK_RANGE, 1));
+        R3D_SHADER__SET_INT_IMPL(program, uBankBlend, opaque ? (int)R3D_BLEND_ALPHA : (int)material->blendMode);
+    }
+    else
+    {
+        R3D_SHADER_USE_SELECT(scene.unlit, shader);
+        program = R3D_SHADER_SELECT(scene.unlit, shader);
+    }
 
     /* --- Send matrices --- */
 
     Matrix matNormal = r3d_matrix_normal(&group->transform);
 
-    R3D_SHADER_SET_MAT4_SELECT(scene.unlit, shader, uMatModel, group->transform);
-    R3D_SHADER_SET_MAT4_SELECT(scene.unlit, shader, uMatNormal, matNormal);
+    R3D_SHADER__SET_MAT4_IMPL(program, uMatModel, group->transform);
+    R3D_SHADER__SET_MAT4_IMPL(program, uMatNormal, matNormal);
 
     /* --- Send skinning related data --- */
 
     if (group->skinTexture > 0)
     {
-        R3D_SHADER_BIND_SAMPLER_SELECT(scene.unlit, shader, uBoneMatricesTex, group->skinTexture);
-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uSkinning, true);
+        R3D_SHADER__BIND_SAMPLER_IMPL(program, uBoneMatricesTex, group->skinTexture);
+        R3D_SHADER__SET_INT_IMPL(program, uSkinning, true);
     }
     else
     {
-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uSkinning, false);
+        R3D_SHADER__SET_INT_IMPL(program, uSkinning, false);
     }
 
     /* --- Send billboard related data --- */
 
-    R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uBillboard, material->billboardMode);
+    R3D_SHADER__SET_INT_IMPL(program, uBillboard, material->billboardMode);
 
     /* --- Set texcoord offset/scale --- */
 
-    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uTexCoordOffset, material->uvOffset);
-    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uTexCoordScale, material->uvScale);
+    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordOffset, material->uvOffset);
+    R3D_SHADER__SET_VEC2_IMPL(program, uTexCoordScale, material->uvScale);
 
     /* --- Set color material maps --- */
 
     bool hybrid = (material->transparencyMode == R3D_TRANSPARENCY_HYBRID);
     float cutoffSign = opaque ? 1.0f : (hybrid ? -1.0f : 0.0f);
 
-    R3D_SHADER_SET_COL4_SELECT(scene.unlit, shader, uAlbedoColor, material->albedo.color);
-    R3D_SHADER_SET_FLOAT_SELECT(scene.unlit, shader, uAlphaCutoff, material->alphaCutoff);
-    R3D_SHADER_SET_FLOAT_SELECT(scene.unlit, shader, uCutoffSign, cutoffSign);
-    R3D_SHADER_SET_VEC2_SELECT(scene.unlit, shader, uFade, material_fade(material));
-    R3D_SHADER_SET_VEC3_SELECT(scene.unlit, shader, uViewPosition, R3D.viewState.camera.position);
+    R3D_SHADER__SET_COL4_IMPL(program, uAlbedoColor, material->albedo.color);
+    R3D_SHADER__SET_FLOAT_IMPL(program, uAlphaCutoff, material->alphaCutoff);
+    R3D_SHADER__SET_FLOAT_IMPL(program, uCutoffSign, cutoffSign);
+    R3D_SHADER__SET_VEC2_IMPL(program, uFade, material_fade(material));
+    R3D_SHADER__SET_VEC3_IMPL(program, uViewPosition, R3D.viewState.camera.position);
 
     /* --- Bind active texture maps --- */
 
-    R3D_SHADER_BIND_SAMPLER_SELECT(scene.unlit, shader, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
+    R3D_SHADER__BIND_SAMPLER_IMPL(program, uAlbedoMap, R3D_TEXTURE_SELECT(material->albedo.texture.id, WHITE));
 
     /* --- Applying material parameters that are independent of shaders --- */
 
@@ -2205,12 +2242,12 @@ void raster_unlit(const r3d_render_call_t* call, bool opaque)
 
     if (r3d_render_has_instances(group))
     {
-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uInstancing, true);
+        R3D_SHADER__SET_INT_IMPL(program, uInstancing, true);
         r3d_render_draw_instanced(call);
     }
     else
     {
-        R3D_SHADER_SET_INT_SELECT(scene.unlit, shader, uInstancing, false);
+        R3D_SHADER__SET_INT_IMPL(program, uInstancing, false);
         r3d_render_draw(call);
     }
 }
@@ -3313,7 +3350,92 @@ void pass_deferred_volumetric_fog(r3d_target_t sceneTarget)
     PROF_END();
 }
 
-void pass_scene_forward(r3d_target_t sceneTarget)
+// Local patch 62: the screen pixels of a rectangle in NDC, `margin` pixels wider, on a w x h target
+static r3d_rect_t ndc_rect(Vector2 min, Vector2 max, int w, int h, int margin)
+{
+    int x0 = (int)floorf((min.x * 0.5f + 0.5f) * w) - margin, x1 = (int)ceilf((max.x * 0.5f + 0.5f) * w) + margin;
+    int y0 = (int)floorf((min.y * 0.5f + 0.5f) * h) - margin, y1 = (int)ceilf((max.y * 0.5f + 0.5f) * h) + margin;
+    x0 = R3D_MAX(x0, 0); y0 = R3D_MAX(y0, 0);
+    x1 = R3D_MIN(x1, w); y1 = R3D_MIN(y1, h);
+    return (r3d_rect_t){ x0, y0, R3D_MAX(x1 - x0, 0), R3D_MAX(y1 - y0, 0) };
+}
+
+// Local patch 62: the fog banks, marched at half resolution and blended over the fogged scene
+void pass_fog_banks(r3d_target_t sceneTarget, int groupCount)
+{
+    r3d_driver_disable(GL_STENCIL_TEST);
+    r3d_driver_disable(GL_DEPTH_TEST);
+    r3d_driver_disable(GL_CULL_FACE);
+    r3d_driver_enable(GL_BLEND);
+
+    // Premultiplied, farthest group first
+    r3d_driver_set_blend_func(GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    /* --- March --- */
+
+    R3D_TARGET_BIND_CLEAR(1, false, R3D_TARGET_FOG_BANK, R3D_TARGET_FOG_BANK_RANGE);
+    r3d_driver_enable(GL_SCISSOR_TEST);
+
+    R3D_SHADER_USE(deferred.fogbank);
+    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uDepthTex, r3d_target_get_level(R3D_TARGET_DEPTH, 1));
+    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uBankTex, r3d_fogbank_data_texture());
+    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uNoiseTex, r3d_fogbank_noise_texture());
+    R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uShadowDirMinMaxTex, r3d_light_shadow_minmax_map());
+    R3D_SHADER_SET_INT(deferred.fogbank, uSteps, r3d_fogbank_steps());
+
+    bool vfog = R3D.environment.volumetricFog.enabled;
+    R3D_SHADER_SET_INT(deferred.fogbank, uVFogLight, vfog ? 1 : 0);
+    if (vfog) R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uRadianceTex, r3d_target_get_level(R3D_TARGET_VFOG_RAD, 1));
+
+    const r3d_light_fog_sunvol_t* sunVol = &R3D_MOD_LIGHT.fogSunVol;
+    R3D_SHADER_SET_INT(deferred.fogbank, uFogSunVolEnabled, sunVol->valid ? 1 : 0);
+    if (sunVol->valid)
+    {
+        R3D_SHADER_BIND_SAMPLER(deferred.fogbank, uFogSunVolTex, sunVol->texture);
+        R3D_SHADER_SET_VEC3(deferred.fogbank, uFogSunVolMin, sunVol->min);
+        R3D_SHADER_SET_VEC3(deferred.fogbank, uFogSunVolInvExtent,
+            (Vector3){ 1.0f / sunVol->extent.x, 1.0f / sunVol->extent.y, 1.0f / sunVol->extent.z });
+        R3D_SHADER_SET_VEC3(deferred.fogbank, uFogSunVolHalfTexel,
+            (Vector3){ 0.5f / sunVol->dims[0], 0.5f / sunVol->dims[1], 0.5f / sunVol->dims[2] });
+    }
+
+    const r3d_light_data_t* sun = deferred_sun();
+    R3D_SHADER_SET_INT(deferred.fogbank, uSunEnabled, sun ? 1 : 0);
+    if (sun) upload_light_block(sun);
+
+    const r3d_fogbank_group_t* groups = r3d_fogbank_groups();
+    Vector2 min = { 1.0f, 1.0f }, max = { -1.0f, -1.0f };
+    for (int i = 0; i < groupCount; i++)
+    {
+        r3d_rect_t r = ndc_rect(groups[i].minNdc, groups[i].maxNdc, R3D_TARGET_SIZE_W / 2, R3D_TARGET_SIZE_H / 2, 1);
+        if (r.w == 0 || r.h == 0) continue;
+        r3d_driver_set_scissor(r.x, r.y, r.w, r.h);
+        R3D_SHADER_SET_INT(deferred.fogbank, uFirst, groups[i].first);
+        R3D_SHADER_SET_INT(deferred.fogbank, uCount, groups[i].count);
+        R3D_RENDER_SCREEN();
+        min = Vector2Min(min, groups[i].minNdc);
+        max = Vector2Max(max, groups[i].maxNdc);
+    }
+
+    /* --- Compose --- */
+
+    R3D_TARGET_BIND_LOAD(0, true, sceneTarget);   // with depth: see pass_deferred_fog (local patch 20)
+    R3D_SHADER_USE(deferred.fogbankCompose);
+    R3D_SHADER_BIND_SAMPLER(deferred.fogbankCompose, uBankLightTex, r3d_target_get_level(R3D_TARGET_FOG_BANK, 1));
+    R3D_SHADER_BIND_SAMPLER(deferred.fogbankCompose, uDepthTex, r3d_target_get_levels(R3D_TARGET_DEPTH, 0, 1));
+
+    r3d_rect_t r = ndc_rect(min, max, R3D_TARGET_SIZE_W, R3D_TARGET_SIZE_H, 4);
+    if (r.w > 0 && r.h > 0)
+    {
+        r3d_driver_set_scissor(r.x, r.y, r.w, r.h);
+        R3D_RENDER_SCREEN();
+    }
+
+    r3d_driver_set_scissor(0, 0, R3D_TARGET_SIZE_W, R3D_TARGET_SIZE_H);
+    r3d_driver_disable(GL_SCISSOR_TEST);
+}
+
+void pass_scene_forward(r3d_target_t sceneTarget, bool fogBanks)
 {
     R3D_TARGET_BIND_LOAD(0, true, sceneTarget);
 
@@ -3328,7 +3450,7 @@ void pass_scene_forward(r3d_target_t sceneTarget)
     #define COND (IS_MESH_VISIBLE_CAMERA(call->mesh.instance) && (call->mesh.material.unlit))
     R3D_RENDER_FOR_EACH(call, COND, &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
     {
-        raster_unlit(call, true);
+        raster_unlit(call, true, fogBanks);
     }
     #undef COND
 
@@ -3342,11 +3464,11 @@ void pass_scene_forward(r3d_target_t sceneTarget)
         if (!call->mesh.material.unlit)
         {
             upload_light_array_block_for_mesh(call, true);
-            raster_forward(call);
+            raster_forward(call, fogBanks);
         }
         else
         {
-            raster_unlit(call, false);
+            raster_unlit(call, false, fogBanks);
         }
     }
 
@@ -4010,6 +4132,7 @@ static const char* PROF_PASS_NAMES[R3D_PROFILER_PASS_COUNT] = {
     [R3D_PROFILER_VFOG_TRANSMITTANCE] = "vfog transmit",
     [R3D_PROFILER_VFOG_RADIANCE]      = "vfog radiance",
     [R3D_PROFILER_VFOG_COMPOSE]       = "fog + vfog compose",
+    [R3D_PROFILER_FOG_BANKS]          = "fog banks",
     [R3D_PROFILER_FORWARD]            = "forward",
     [R3D_PROFILER_DOF]                = "DoF",
     [R3D_PROFILER_BLOOM]              = "bloom",

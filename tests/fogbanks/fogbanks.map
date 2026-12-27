@@ -1,0 +1,1320 @@
+monolith 3
+# fogbanks.map -- fog banks (docs/fog-banks.md): a lake before a conifer forest under a low, bright sun.
+# Boxes and shapes only. Water at y = 0, the far shore at z = -46, the near one at z = 26.
+
+material "ground" albedo 74 80 58 roughness 1
+material "bed" albedo 40 48 46 roughness 1
+material "rock" albedo 104 102 98 roughness 0.9
+material "bark" albedo 62 50 42 roughness 1
+material "needles" albedo 34 54 42 roughness 1
+material "needles far" albedo 44 66 56 roughness 1
+material "water" albedo 58 76 84 190 roughness 0.06 metalness 0 transparency alpha collide off shadow off
+material "glass" albedo 150 190 200 70 roughness 0.1 transparency alpha collide off shadow off
+material "lamp" albedo 255 214 150 unlit on collide off shadow off
+
+env sun.enabled on
+env sun.direction 0.72 -0.4 0.42
+env sun.color 255 226 188
+env sun.energy 3.2
+env sun.range 140
+env sun.shadow on
+env shadow.size 4096
+env sky.mode procedural
+env sky.skyTopColor 132 154 184
+env sky.skyHorizonColor 226 218 206
+env sky.groundHorizonColor 206 204 196
+env sky.groundBottomColor 90 92 84
+env sky.sunColor 255 244 224
+env sky.sunEnergy 4
+env sky.sunSizeDeg 1.5
+env sky.sunCurve 0.05
+env ambient.energy 1
+env fog.mode exp2
+env fog.color 206 206 202
+env fog.density 0.0045
+env fog.skyAffect 0
+env volumetricFog.enabled off
+env tonemap.mode aces
+
+spawn 0 1 34 0
+viewpoint "Lake" 4 2.4 20 -4 4 -40
+viewpoint "Toward the sun" 34 2.2 -4 -30 5 -40
+viewpoint "Inside a bank" -8 1.6 -8 6 2.5 -46
+viewpoint "Above" 34 30 28 -4 0 -20
+viewpoint "Shafts" -34 3 -14 0 2 -34
+
+group "ground"
+use "bed"
+box -160 -6 -46 160 -3 26
+use "ground"
+box -160 -6 26 160 0.7 80
+box -160 -6 -160 160 0.9 -46
+
+group "hills behind the forest"
+use "needles far"
+shape sphere -70 -22 -150 190 50 60
+shape sphere 60 -26 -155 230 64 60
+use "ground"
+box -400 -6 -400 400 0.5 -160
+
+group "water"
+use "water"
+box -160 -0.4 -46 160 0 26
+
+group "rocks"
+use "rock"
+shape sphere -9.0 -0.6 14.0 3.6 2.4 2.9 rot 165 -8 0
+shape sphere -6.6 -0.6 15.2 2.2 1.5 1.8 rot 333 -11 -10
+shape sphere 7.0 -0.6 8.0 4.2 2.8 3.4 rot 274 -9 -1
+shape sphere 10.4 -0.6 9.5 2.4 1.6 1.9 rot 298 -11 4
+shape sphere -3.0 -0.6 -14.0 5.4 3.6 4.3 rot 109 -11 -10
+shape sphere 1.2 -0.6 -13.0 3.3 2.2 2.6 rot 222 1 -10
+shape sphere 17.0 -0.6 -20.0 4.8 3.2 3.8 rot 123 -10 5
+shape sphere -22.0 -0.6 -24.0 6.0 4.0 4.8 rot 217 -11 6
+shape sphere -67.7 -0.5 -46.1 3.0 2.0 2.4 rot 31 6 6
+shape sphere -18.6 -0.5 -44.0 1.6 1.1 1.3 rot 68 -3 1
+shape sphere -64.0 -0.5 -46.4 2.2 1.5 1.8 rot 349 -7 -9
+shape sphere 14.7 -0.5 -44.9 2.4 1.6 1.9 rot 280 10 -10
+shape sphere 11.6 -0.5 -45.0 2.7 1.8 2.2 rot 272 1 12
+shape sphere -33.5 -0.5 -45.1 2.6 1.7 2.1 rot 153 -5 -7
+shape sphere 35.8 -0.5 -46.0 2.9 1.9 2.3 rot 268 3 -2
+shape sphere 41.3 -0.5 -45.9 3.9 2.6 3.1 rot 60 4 1
+shape sphere -60.3 -0.5 -45.7 3.7 2.5 3.0 rot 215 -11 9
+shape sphere -76.0 -0.5 -45.1 3.4 2.3 2.7 rot 160 -2 10
+shape sphere -27.0 -0.5 -45.3 3.4 2.3 2.7 rot 35 -10 -4
+shape sphere -4.7 -0.5 -44.8 1.6 1.1 1.3 rot 359 -3 8
+shape sphere 14.0 -0.5 -44.8 2.6 1.7 2.1 rot 197 9 -1
+shape sphere -85.9 -0.5 -45.4 1.9 1.3 1.5 rot 59 3 -11
+shape sphere -50.7 -0.5 -45.9 3.3 2.2 2.6 rot 203 0 3
+shape sphere -75.5 -0.5 -45.4 2.8 1.9 2.3 rot 70 1 5
+shape sphere -39.9 -0.5 -45.5 2.4 1.6 1.9 rot 194 -5 -8
+shape sphere -75.1 -0.5 -46.3 3.1 2.1 2.5 rot 6 3 6
+shape sphere -57.2 -0.5 -45.9 1.8 1.2 1.5 rot 273 -1 7
+shape sphere 11.9 -0.5 -44.0 3.2 2.1 2.5 rot 263 7 8
+shape sphere 31.7 -0.5 -46.5 3.7 2.4 2.9 rot 348 5 0
+shape sphere -18.3 -0.5 -45.6 2.7 1.8 2.1 rot 205 -11 -6
+shape sphere -77.9 -0.5 -46.1 1.9 1.3 1.5 rot 174 7 -11
+shape sphere -71.6 -0.5 -45.1 2.8 1.9 2.2 rot 186 7 -12
+shape sphere -77.3 -0.5 -46.1 2.4 1.6 1.9 rot 324 -4 -1
+shape sphere 18.4 -0.5 -45.4 1.8 1.2 1.4 rot 249 2 3
+shape sphere -2.9 -0.5 -46.5 1.7 1.2 1.4 rot 175 11 -4
+shape sphere -3.8 -0.5 -44.8 2.7 1.8 2.2 rot 105 4 -1
+shape sphere -63.6 -0.5 -45.2 1.6 1.0 1.3 rot 270 -3 8
+shape sphere 65.4 -0.5 -44.8 2.1 1.4 1.7 rot 187 -7 -1
+shape sphere 48.9 -0.5 -45.2 3.4 2.2 2.7 rot 168 8 -5
+shape sphere 20.4 -0.5 -44.5 3.3 2.2 2.7 rot 99 -5 0
+shape sphere 43.2 -0.5 -46.1 2.7 1.8 2.2 rot 182 11 -12
+shape sphere 88.1 -0.5 -44.5 2.6 1.8 2.1 rot 99 10 7
+shape sphere 82.2 -0.5 -45.4 3.7 2.5 3.0 rot 178 -1 -10
+shape sphere -50.3 -0.5 -46.1 2.0 1.3 1.6 rot 104 3 7
+shape sphere 87.3 -0.5 -45.0 1.5 1.0 1.2 rot 334 -1 8
+shape sphere -74.7 -0.5 -44.9 3.7 2.5 2.9 rot 102 3 -7
+shape sphere -11.9 -0.5 -44.9 1.7 1.1 1.4 rot 202 2 0
+shape sphere 43.8 -0.5 -46.5 1.9 1.3 1.5 rot 65 -12 -8
+
+group "forest"
+use "bark"
+shape cylinder -97.4 0.9 -50.2 0.61 8.8 0.61
+use "needles"
+shape cone -97.4 3.0 -50.2 4.9 5.6 4.9 rot 305 0 0
+shape cone -97.4 6.5 -50.2 4.0 5.6 4.0 rot 312 0 0
+shape cone -97.4 10.0 -50.2 3.1 5.6 3.1 rot 319 0 0
+shape cone -97.4 13.5 -50.2 2.2 5.6 2.2 rot 326 0 0
+use "bark"
+shape cylinder -91.6 0.9 -49.2 0.51 7.3 0.51
+use "needles"
+shape cone -91.6 2.6 -49.2 4.0 4.6 4.0 rot 67 0 0
+shape cone -91.6 5.5 -49.2 3.2 4.6 3.2 rot 74 0 0
+shape cone -91.6 8.4 -49.2 2.5 4.6 2.5 rot 81 0 0
+shape cone -91.6 11.3 -49.2 1.8 4.6 1.8 rot 88 0 0
+use "bark"
+shape cylinder -90.2 0.9 -48.6 0.64 9.1 0.64
+use "needles"
+shape cone -90.2 3.1 -48.6 4.5 5.8 4.5 rot 71 0 0
+shape cone -90.2 6.7 -48.6 3.7 5.8 3.7 rot 78 0 0
+shape cone -90.2 10.4 -48.6 2.9 5.8 2.9 rot 85 0 0
+shape cone -90.2 14.0 -48.6 2.1 5.8 2.1 rot 92 0 0
+use "bark"
+shape cylinder -84.3 0.9 -48.2 0.67 9.6 0.67
+use "needles"
+shape cone -84.3 3.2 -48.2 4.9 6.2 4.9 rot 128 0 0
+shape cone -84.3 7.1 -48.2 4.0 6.2 4.0 rot 135 0 0
+shape cone -84.3 10.9 -48.2 3.1 6.2 3.1 rot 142 0 0
+shape cone -84.3 14.8 -48.2 2.2 6.2 2.2 rot 149 0 0
+use "bark"
+shape cylinder -80.5 0.9 -50.0 0.65 9.3 0.65
+use "needles"
+shape cone -80.5 3.1 -50.0 4.8 6.0 4.8 rot 278 0 0
+shape cone -80.5 6.9 -50.0 4.0 6.0 4.0 rot 285 0 0
+shape cone -80.5 10.6 -50.0 3.1 6.0 3.1 rot 292 0 0
+shape cone -80.5 14.3 -50.0 2.2 6.0 2.2 rot 299 0 0
+use "bark"
+shape cylinder -75.3 0.9 -51.8 0.70 10.1 0.70
+use "needles"
+shape cone -75.3 3.3 -51.8 5.3 6.4 5.3 rot 234 0 0
+shape cone -75.3 7.3 -51.8 4.3 6.4 4.3 rot 241 0 0
+shape cone -75.3 11.4 -51.8 3.4 6.4 3.4 rot 248 0 0
+shape cone -75.3 15.4 -51.8 2.4 6.4 2.4 rot 255 0 0
+use "bark"
+shape cylinder -69.9 0.9 -48.5 0.57 8.1 0.57
+use "needles"
+shape cone -69.9 2.8 -48.5 4.7 5.2 4.7 rot 256 0 0
+shape cone -69.9 6.1 -48.5 3.8 5.2 3.8 rot 263 0 0
+shape cone -69.9 9.3 -48.5 3.0 5.2 3.0 rot 270 0 0
+shape cone -69.9 12.5 -48.5 2.2 5.2 2.2 rot 277 0 0
+use "bark"
+shape cylinder -67.1 0.9 -51.7 0.56 8.1 0.56
+use "needles"
+shape cone -67.1 2.8 -51.7 4.7 5.2 4.7 rot 93 0 0
+shape cone -67.1 6.1 -51.7 3.9 5.2 3.9 rot 100 0 0
+shape cone -67.1 9.3 -51.7 3.0 5.2 3.0 rot 107 0 0
+shape cone -67.1 12.5 -51.7 2.2 5.2 2.2 rot 114 0 0
+use "bark"
+shape cylinder -61.0 0.9 -48.7 0.44 6.2 0.44
+use "needles"
+shape cone -61.0 2.4 -48.7 3.1 4.0 3.1 rot 316 0 0
+shape cone -61.0 4.9 -48.7 2.5 4.0 2.5 rot 323 0 0
+shape cone -61.0 7.4 -48.7 2.0 4.0 2.0 rot 330 0 0
+shape cone -61.0 9.9 -48.7 1.4 4.0 1.4 rot 337 0 0
+use "bark"
+shape cylinder -56.1 0.9 -49.7 0.50 7.1 0.50
+use "needles"
+shape cone -56.1 2.6 -49.7 3.9 4.6 3.9 rot 284 0 0
+shape cone -56.1 5.5 -49.7 3.2 4.6 3.2 rot 291 0 0
+shape cone -56.1 8.3 -49.7 2.5 4.6 2.5 rot 298 0 0
+shape cone -56.1 11.2 -49.7 1.8 4.6 1.8 rot 305 0 0
+use "bark"
+shape cylinder -52.3 0.9 -48.7 0.69 9.9 0.69
+use "needles"
+shape cone -52.3 3.3 -48.7 4.8 6.3 4.8 rot 97 0 0
+shape cone -52.3 7.2 -48.7 4.0 6.3 4.0 rot 104 0 0
+shape cone -52.3 11.2 -48.7 3.1 6.3 3.1 rot 111 0 0
+shape cone -52.3 15.2 -48.7 2.2 6.3 2.2 rot 118 0 0
+use "bark"
+shape cylinder -48.4 0.9 -48.7 0.56 8.0 0.56
+use "needles"
+shape cone -48.4 2.8 -48.7 4.4 5.1 4.4 rot 32 0 0
+shape cone -48.4 6.0 -48.7 3.6 5.1 3.6 rot 39 0 0
+shape cone -48.4 9.3 -48.7 2.8 5.1 2.8 rot 46 0 0
+shape cone -48.4 12.5 -48.7 2.0 5.1 2.0 rot 53 0 0
+use "bark"
+shape cylinder -43.4 0.9 -49.5 0.56 8.0 0.56
+use "needles"
+shape cone -43.4 2.8 -49.5 4.3 5.1 4.3 rot 354 0 0
+shape cone -43.4 6.0 -49.5 3.6 5.1 3.6 rot 361 0 0
+shape cone -43.4 9.2 -49.5 2.8 5.1 2.8 rot 368 0 0
+shape cone -43.4 12.5 -49.5 2.0 5.1 2.0 rot 375 0 0
+use "bark"
+shape cylinder -39.3 0.9 -50.0 0.67 9.5 0.67
+use "needles"
+shape cone -39.3 3.2 -50.0 5.2 6.1 5.2 rot 126 0 0
+shape cone -39.3 7.0 -50.0 4.2 6.1 4.2 rot 133 0 0
+shape cone -39.3 10.8 -50.0 3.3 6.1 3.3 rot 140 0 0
+shape cone -39.3 14.6 -50.0 2.4 6.1 2.4 rot 147 0 0
+use "bark"
+shape cylinder -33.5 0.9 -48.2 0.71 10.2 0.71
+use "needles"
+shape cone -33.5 3.4 -48.2 5.2 6.5 5.2 rot 286 0 0
+shape cone -33.5 7.4 -48.2 4.3 6.5 4.3 rot 293 0 0
+shape cone -33.5 11.5 -48.2 3.3 6.5 3.3 rot 300 0 0
+shape cone -33.5 15.6 -48.2 2.4 6.5 2.4 rot 307 0 0
+use "bark"
+shape cylinder -28.3 0.9 -51.4 0.54 7.7 0.54
+use "needles"
+shape cone -28.3 2.8 -51.4 4.1 5.0 4.1 rot 200 0 0
+shape cone -28.3 5.9 -51.4 3.4 5.0 3.4 rot 207 0 0
+shape cone -28.3 8.9 -51.4 2.6 5.0 2.6 rot 214 0 0
+shape cone -28.3 12.0 -51.4 1.9 5.0 1.9 rot 221 0 0
+use "bark"
+shape cylinder -25.2 0.9 -52.1 0.47 6.7 0.47
+use "needles"
+shape cone -25.2 2.5 -52.1 3.3 4.3 3.3 rot 342 0 0
+shape cone -25.2 5.2 -52.1 2.7 4.3 2.7 rot 349 0 0
+shape cone -25.2 7.9 -52.1 2.1 4.3 2.1 rot 356 0 0
+shape cone -25.2 10.6 -52.1 1.5 4.3 1.5 rot 363 0 0
+use "bark"
+shape cylinder -21.1 0.9 -51.8 0.66 9.4 0.66
+use "needles"
+shape cone -21.1 3.2 -51.8 5.6 6.0 5.6 rot 329 0 0
+shape cone -21.1 6.9 -51.8 4.6 6.0 4.6 rot 336 0 0
+shape cone -21.1 10.7 -51.8 3.6 6.0 3.6 rot 343 0 0
+shape cone -21.1 14.4 -51.8 2.6 6.0 2.6 rot 350 0 0
+use "bark"
+shape cylinder -15.4 0.9 -51.7 0.69 9.9 0.69
+use "needles"
+shape cone -15.4 3.3 -51.7 5.9 6.3 5.9 rot 112 0 0
+shape cone -15.4 7.2 -51.7 4.8 6.3 4.8 rot 119 0 0
+shape cone -15.4 11.2 -51.7 3.8 6.3 3.8 rot 126 0 0
+shape cone -15.4 15.2 -51.7 2.7 6.3 2.7 rot 133 0 0
+use "bark"
+shape cylinder -10.6 0.9 -51.9 0.69 9.9 0.69
+use "needles"
+shape cone -10.6 3.3 -51.9 5.0 6.4 5.0 rot 341 0 0
+shape cone -10.6 7.3 -51.9 4.1 6.4 4.1 rot 348 0 0
+shape cone -10.6 11.2 -51.9 3.2 6.4 3.2 rot 355 0 0
+shape cone -10.6 15.2 -51.9 2.3 6.4 2.3 rot 362 0 0
+use "bark"
+shape cylinder -5.8 0.9 -51.6 0.54 7.7 0.54
+use "needles"
+shape cone -5.8 2.7 -51.6 4.1 4.9 4.1 rot 173 0 0
+shape cone -5.8 5.8 -51.6 3.4 4.9 3.4 rot 180 0 0
+shape cone -5.8 8.9 -51.6 2.7 4.9 2.7 rot 187 0 0
+shape cone -5.8 11.9 -51.6 1.9 4.9 1.9 rot 194 0 0
+use "bark"
+shape cylinder -2.5 0.9 -50.7 0.42 6.0 0.42
+use "needles"
+shape cone -2.5 2.3 -50.7 3.1 3.8 3.1 rot 173 0 0
+shape cone -2.5 4.7 -50.7 2.6 3.8 2.6 rot 180 0 0
+shape cone -2.5 7.1 -50.7 2.0 3.8 2.0 rot 187 0 0
+shape cone -2.5 9.5 -50.7 1.4 3.8 1.4 rot 194 0 0
+use "bark"
+shape cylinder 2.4 0.9 -50.3 0.39 5.6 0.39
+use "needles"
+shape cone 2.4 2.2 -50.3 2.9 3.6 2.9 rot 319 0 0
+shape cone 2.4 4.5 -50.3 2.4 3.6 2.4 rot 326 0 0
+shape cone 2.4 6.7 -50.3 1.9 3.6 1.9 rot 333 0 0
+shape cone 2.4 9.0 -50.3 1.3 3.6 1.3 rot 340 0 0
+use "bark"
+shape cylinder 6.2 0.9 -47.8 0.42 6.1 0.42
+use "needles"
+shape cone 6.2 2.4 -47.8 3.6 3.9 3.6 rot 117 0 0
+shape cone 6.2 4.8 -47.8 2.9 3.9 2.9 rot 124 0 0
+shape cone 6.2 7.2 -47.8 2.3 3.9 2.3 rot 131 0 0
+shape cone 6.2 9.6 -47.8 1.6 3.9 1.6 rot 138 0 0
+use "bark"
+shape cylinder 12.9 0.9 -51.9 0.48 6.8 0.48
+use "needles"
+shape cone 12.9 2.5 -51.9 3.3 4.4 3.3 rot 92 0 0
+shape cone 12.9 5.3 -51.9 2.7 4.4 2.7 rot 99 0 0
+shape cone 12.9 8.0 -51.9 2.1 4.4 2.1 rot 106 0 0
+shape cone 12.9 10.7 -51.9 1.5 4.4 1.5 rot 113 0 0
+use "bark"
+shape cylinder 15.2 0.9 -51.8 0.53 7.6 0.53
+use "needles"
+shape cone 15.2 2.7 -51.8 4.5 4.9 4.5 rot 132 0 0
+shape cone 15.2 5.8 -51.8 3.7 4.9 3.7 rot 139 0 0
+shape cone 15.2 8.8 -51.8 2.9 4.9 2.9 rot 146 0 0
+shape cone 15.2 11.9 -51.8 2.1 4.9 2.1 rot 153 0 0
+use "bark"
+shape cylinder 20.2 0.9 -49.8 0.57 8.1 0.57
+use "needles"
+shape cone 20.2 2.8 -49.8 4.4 5.2 4.4 rot 167 0 0
+shape cone 20.2 6.1 -49.8 3.6 5.2 3.6 rot 174 0 0
+shape cone 20.2 9.3 -49.8 2.8 5.2 2.8 rot 181 0 0
+shape cone 20.2 12.5 -49.8 2.0 5.2 2.0 rot 188 0 0
+use "bark"
+shape cylinder 23.7 0.9 -52.1 0.63 8.9 0.63
+use "needles"
+shape cone 23.7 3.0 -52.1 4.7 5.7 4.7 rot 37 0 0
+shape cone 23.7 6.6 -52.1 3.9 5.7 3.9 rot 44 0 0
+shape cone 23.7 10.2 -52.1 3.0 5.7 3.0 rot 51 0 0
+shape cone 23.7 13.8 -52.1 2.2 5.7 2.2 rot 58 0 0
+use "bark"
+shape cylinder 28.8 0.9 -52.3 0.42 5.9 0.42
+use "needles"
+shape cone 28.8 2.3 -52.3 3.0 3.8 3.0 rot 311 0 0
+shape cone 28.8 4.7 -52.3 2.5 3.8 2.5 rot 318 0 0
+shape cone 28.8 7.1 -52.3 1.9 3.8 1.9 rot 325 0 0
+shape cone 28.8 9.5 -52.3 1.4 3.8 1.4 rot 332 0 0
+use "bark"
+shape cylinder 35.2 0.9 -52.1 0.69 9.8 0.69
+use "needles"
+shape cone 35.2 3.3 -52.1 5.2 6.3 5.2 rot 173 0 0
+shape cone 35.2 7.2 -52.1 4.3 6.3 4.3 rot 180 0 0
+shape cone 35.2 11.1 -52.1 3.4 6.3 3.4 rot 187 0 0
+shape cone 35.2 15.0 -52.1 2.4 6.3 2.4 rot 194 0 0
+use "bark"
+shape cylinder 40.2 0.9 -50.4 0.71 10.1 0.71
+use "needles"
+shape cone 40.2 3.3 -50.4 5.6 6.4 5.6 rot 22 0 0
+shape cone 40.2 7.3 -50.4 4.6 6.4 4.6 rot 29 0 0
+shape cone 40.2 11.4 -50.4 3.6 6.4 3.6 rot 36 0 0
+shape cone 40.2 15.4 -50.4 2.6 6.4 2.6 rot 43 0 0
+use "bark"
+shape cylinder 43.3 0.9 -51.3 0.42 6.0 0.42
+use "needles"
+shape cone 43.3 2.4 -51.3 3.0 3.9 3.0 rot 25 0 0
+shape cone 43.3 4.8 -51.3 2.5 3.9 2.5 rot 32 0 0
+shape cone 43.3 7.2 -51.3 1.9 3.9 1.9 rot 39 0 0
+shape cone 43.3 9.6 -51.3 1.4 3.9 1.4 rot 46 0 0
+use "bark"
+shape cylinder 46.7 0.9 -47.9 0.61 8.6 0.61
+use "needles"
+shape cone 46.7 3.0 -47.9 4.7 5.5 4.7 rot 105 0 0
+shape cone 46.7 6.4 -47.9 3.9 5.5 3.9 rot 112 0 0
+shape cone 46.7 9.9 -47.9 3.0 5.5 3.0 rot 119 0 0
+shape cone 46.7 13.3 -47.9 2.2 5.5 2.2 rot 126 0 0
+use "bark"
+shape cylinder 51.6 0.9 -50.0 0.45 6.4 0.45
+use "needles"
+shape cone 51.6 2.4 -50.0 3.3 4.1 3.3 rot 9 0 0
+shape cone 51.6 5.0 -50.0 2.7 4.1 2.7 rot 16 0 0
+shape cone 51.6 7.5 -50.0 2.1 4.1 2.1 rot 23 0 0
+shape cone 51.6 10.1 -50.0 1.5 4.1 1.5 rot 30 0 0
+use "bark"
+shape cylinder 58.4 0.9 -52.2 0.39 5.6 0.39
+use "needles"
+shape cone 58.4 2.2 -52.2 3.0 3.6 3.0 rot 97 0 0
+shape cone 58.4 4.5 -52.2 2.5 3.6 2.5 rot 104 0 0
+shape cone 58.4 6.7 -52.2 1.9 3.6 1.9 rot 111 0 0
+shape cone 58.4 9.0 -52.2 1.4 3.6 1.4 rot 118 0 0
+use "bark"
+shape cylinder 61.4 0.9 -51.2 0.54 7.7 0.54
+use "needles"
+shape cone 61.4 2.8 -51.2 4.3 5.0 4.3 rot 332 0 0
+shape cone 61.4 5.9 -51.2 3.5 5.0 3.5 rot 339 0 0
+shape cone 61.4 8.9 -51.2 2.8 5.0 2.8 rot 346 0 0
+shape cone 61.4 12.0 -51.2 2.0 5.0 2.0 rot 353 0 0
+use "bark"
+shape cylinder 65.7 0.9 -50.0 0.68 9.7 0.68
+use "needles"
+shape cone 65.7 3.2 -50.0 5.1 6.2 5.1 rot 259 0 0
+shape cone 65.7 7.1 -50.0 4.2 6.2 4.2 rot 266 0 0
+shape cone 65.7 11.0 -50.0 3.3 6.2 3.3 rot 273 0 0
+shape cone 65.7 14.8 -50.0 2.3 6.2 2.3 rot 280 0 0
+use "bark"
+shape cylinder 69.8 0.9 -51.4 0.47 6.6 0.47
+use "needles"
+shape cone 69.8 2.5 -51.4 3.3 4.3 3.3 rot 325 0 0
+shape cone 69.8 5.2 -51.4 2.7 4.3 2.7 rot 332 0 0
+shape cone 69.8 7.8 -51.4 2.1 4.3 2.1 rot 339 0 0
+shape cone 69.8 10.5 -51.4 1.5 4.3 1.5 rot 346 0 0
+use "bark"
+shape cylinder 73.8 0.9 -47.7 0.73 10.4 0.73
+use "needles"
+shape cone 73.8 3.4 -47.7 6.0 6.7 6.0 rot 7 0 0
+shape cone 73.8 7.6 -47.7 5.0 6.7 5.0 rot 14 0 0
+shape cone 73.8 11.7 -47.7 3.9 6.7 3.9 rot 21 0 0
+shape cone 73.8 15.9 -47.7 2.8 6.7 2.8 rot 28 0 0
+use "bark"
+shape cylinder 78.2 0.9 -48.8 0.47 6.8 0.47
+use "needles"
+shape cone 78.2 2.5 -48.8 3.4 4.3 3.4 rot 43 0 0
+shape cone 78.2 5.2 -48.8 2.8 4.3 2.8 rot 50 0 0
+shape cone 78.2 7.9 -48.8 2.2 4.3 2.2 rot 57 0 0
+shape cone 78.2 10.7 -48.8 1.6 4.3 1.6 rot 64 0 0
+use "bark"
+shape cylinder 84.6 0.9 -50.6 0.56 8.0 0.56
+use "needles"
+shape cone 84.6 2.8 -50.6 4.8 5.1 4.8 rot 306 0 0
+shape cone 84.6 6.0 -50.6 3.9 5.1 3.9 rot 313 0 0
+shape cone 84.6 9.3 -50.6 3.1 5.1 3.1 rot 320 0 0
+shape cone 84.6 12.5 -50.6 2.2 5.1 2.2 rot 327 0 0
+use "bark"
+shape cylinder 87.8 0.9 -51.0 0.55 7.8 0.55
+use "needles"
+shape cone 87.8 2.8 -51.0 3.9 5.0 3.9 rot 228 0 0
+shape cone 87.8 5.9 -51.0 3.2 5.0 3.2 rot 235 0 0
+shape cone 87.8 9.0 -51.0 2.5 5.0 2.5 rot 242 0 0
+shape cone 87.8 12.1 -51.0 1.8 5.0 1.8 rot 249 0 0
+use "bark"
+shape cylinder 91.6 0.9 -50.7 0.50 7.1 0.50
+use "needles"
+shape cone 91.6 2.6 -50.7 4.3 4.6 4.3 rot 165 0 0
+shape cone 91.6 5.5 -50.7 3.5 4.6 3.5 rot 172 0 0
+shape cone 91.6 8.3 -50.7 2.7 4.6 2.7 rot 179 0 0
+shape cone 91.6 11.2 -50.7 2.0 4.6 2.0 rot 186 0 0
+use "bark"
+shape cylinder 96.9 0.9 -47.8 0.49 7.0 0.49
+use "needles"
+shape cone 96.9 2.6 -47.8 3.7 4.5 3.7 rot 0 0 0
+shape cone 96.9 5.4 -47.8 3.0 4.5 3.0 rot 7 0 0
+shape cone 96.9 8.2 -47.8 2.4 4.5 2.4 rot 14 0 0
+shape cone 96.9 11.0 -47.8 1.7 4.5 1.7 rot 21 0 0
+use "bark"
+shape cylinder -98.1 0.9 -59.0 0.54 7.7 0.54
+use "needles"
+shape cone -98.1 2.7 -59.0 4.3 4.9 4.3 rot 127 0 0
+shape cone -98.1 5.8 -59.0 3.5 4.9 3.5 rot 134 0 0
+shape cone -98.1 8.9 -59.0 2.8 4.9 2.8 rot 141 0 0
+shape cone -98.1 12.0 -59.0 2.0 4.9 2.0 rot 148 0 0
+use "bark"
+shape cylinder -92.8 0.9 -59.4 0.53 7.6 0.53
+use "needles"
+shape cone -92.8 2.7 -59.4 3.7 4.9 3.7 rot 204 0 0
+shape cone -92.8 5.8 -59.4 3.1 4.9 3.1 rot 211 0 0
+shape cone -92.8 8.8 -59.4 2.4 4.9 2.4 rot 218 0 0
+shape cone -92.8 11.9 -59.4 1.7 4.9 1.7 rot 225 0 0
+use "bark"
+shape cylinder -87.8 0.9 -57.5 0.55 7.8 0.55
+use "needles"
+shape cone -87.8 2.8 -57.5 4.3 5.0 4.3 rot 43 0 0
+shape cone -87.8 5.9 -57.5 3.6 5.0 3.6 rot 50 0 0
+shape cone -87.8 9.0 -57.5 2.8 5.0 2.8 rot 57 0 0
+shape cone -87.8 12.1 -57.5 2.0 5.0 2.0 rot 64 0 0
+use "bark"
+shape cylinder -83.1 0.9 -56.9 0.70 10.1 0.70
+use "needles"
+shape cone -83.1 3.3 -56.9 5.6 6.4 5.6 rot 305 0 0
+shape cone -83.1 7.3 -56.9 4.6 6.4 4.6 rot 312 0 0
+shape cone -83.1 11.4 -56.9 3.6 6.4 3.6 rot 319 0 0
+shape cone -83.1 15.4 -56.9 2.6 6.4 2.6 rot 326 0 0
+use "bark"
+shape cylinder -78.9 0.9 -57.8 0.79 11.2 0.79
+use "needles"
+shape cone -78.9 3.6 -57.8 5.6 7.2 5.6 rot 316 0 0
+shape cone -78.9 8.1 -57.8 4.6 7.2 4.6 rot 323 0 0
+shape cone -78.9 12.6 -57.8 3.6 7.2 3.6 rot 330 0 0
+shape cone -78.9 17.1 -57.8 2.6 7.2 2.6 rot 337 0 0
+use "bark"
+shape cylinder -73.4 0.9 -59.2 0.73 10.5 0.73
+use "needles"
+shape cone -73.4 3.4 -59.2 6.2 6.7 6.2 rot 321 0 0
+shape cone -73.4 7.6 -59.2 5.0 6.7 5.0 rot 328 0 0
+shape cone -73.4 11.8 -59.2 3.9 6.7 3.9 rot 335 0 0
+shape cone -73.4 16.0 -59.2 2.8 6.7 2.8 rot 342 0 0
+use "bark"
+shape cylinder -69.3 0.9 -56.0 0.62 8.8 0.62
+use "needles"
+shape cone -69.3 3.0 -56.0 5.2 5.6 5.2 rot 258 0 0
+shape cone -69.3 6.5 -56.0 4.3 5.6 4.3 rot 265 0 0
+shape cone -69.3 10.1 -56.0 3.3 5.6 3.3 rot 272 0 0
+shape cone -69.3 13.6 -56.0 2.4 5.6 2.4 rot 279 0 0
+use "bark"
+shape cylinder -64.1 0.9 -55.5 0.45 6.4 0.45
+use "needles"
+shape cone -64.1 2.4 -55.5 3.6 4.1 3.6 rot 349 0 0
+shape cone -64.1 5.0 -55.5 2.9 4.1 2.9 rot 356 0 0
+shape cone -64.1 7.5 -55.5 2.3 4.1 2.3 rot 363 0 0
+shape cone -64.1 10.1 -55.5 1.7 4.1 1.7 rot 370 0 0
+use "bark"
+shape cylinder -58.1 0.9 -56.3 0.47 6.7 0.47
+use "needles"
+shape cone -58.1 2.5 -56.3 3.3 4.3 3.3 rot 326 0 0
+shape cone -58.1 5.2 -56.3 2.7 4.3 2.7 rot 333 0 0
+shape cone -58.1 7.9 -56.3 2.1 4.3 2.1 rot 340 0 0
+shape cone -58.1 10.6 -56.3 1.5 4.3 1.5 rot 347 0 0
+use "bark"
+shape cylinder -55.2 0.9 -58.9 0.73 10.5 0.73
+use "needles"
+shape cone -55.2 3.4 -58.9 5.7 6.7 5.7 rot 321 0 0
+shape cone -55.2 7.6 -58.9 4.7 6.7 4.7 rot 328 0 0
+shape cone -55.2 11.8 -58.9 3.7 6.7 3.7 rot 335 0 0
+shape cone -55.2 16.0 -58.9 2.6 6.7 2.6 rot 342 0 0
+use "bark"
+shape cylinder -51.5 0.9 -56.8 0.53 7.5 0.53
+use "needles"
+shape cone -51.5 2.7 -56.8 3.8 4.8 3.8 rot 233 0 0
+shape cone -51.5 5.7 -56.8 3.2 4.8 3.2 rot 240 0 0
+shape cone -51.5 8.7 -56.8 2.5 4.8 2.5 rot 247 0 0
+shape cone -51.5 11.7 -56.8 1.8 4.8 1.8 rot 254 0 0
+use "bark"
+shape cylinder -44.3 0.9 -55.8 0.62 8.8 0.62
+use "needles"
+shape cone -44.3 3.0 -55.8 4.8 5.6 4.8 rot 337 0 0
+shape cone -44.3 6.5 -55.8 3.9 5.6 3.9 rot 344 0 0
+shape cone -44.3 10.1 -55.8 3.1 5.6 3.1 rot 351 0 0
+shape cone -44.3 13.6 -55.8 2.2 5.6 2.2 rot 358 0 0
+use "bark"
+shape cylinder -40.4 0.9 -55.8 0.61 8.7 0.61
+use "needles"
+shape cone -40.4 3.0 -55.8 5.0 5.5 5.0 rot 135 0 0
+shape cone -40.4 6.4 -55.8 4.1 5.5 4.1 rot 142 0 0
+shape cone -40.4 9.9 -55.8 3.2 5.5 3.2 rot 149 0 0
+shape cone -40.4 13.4 -55.8 2.3 5.5 2.3 rot 156 0 0
+use "bark"
+shape cylinder -36.6 0.9 -55.8 0.52 7.5 0.52
+use "needles"
+shape cone -36.6 2.7 -55.8 4.2 4.8 4.2 rot 235 0 0
+shape cone -36.6 5.7 -55.8 3.4 4.8 3.4 rot 242 0 0
+shape cone -36.6 8.7 -55.8 2.7 4.8 2.7 rot 249 0 0
+shape cone -36.6 11.6 -55.8 1.9 4.8 1.9 rot 256 0 0
+use "bark"
+shape cylinder -31.0 0.9 -57.6 0.61 8.7 0.61
+use "needles"
+shape cone -31.0 3.0 -57.6 4.9 5.6 4.9 rot 23 0 0
+shape cone -31.0 6.5 -57.6 4.0 5.6 4.0 rot 30 0 0
+shape cone -31.0 9.9 -57.6 3.1 5.6 3.1 rot 37 0 0
+shape cone -31.0 13.4 -57.6 2.2 5.6 2.2 rot 44 0 0
+use "bark"
+shape cylinder -25.8 0.9 -56.3 0.47 6.7 0.47
+use "needles"
+shape cone -25.8 2.5 -56.3 3.3 4.3 3.3 rot 130 0 0
+shape cone -25.8 5.2 -56.3 2.7 4.3 2.7 rot 137 0 0
+shape cone -25.8 7.9 -56.3 2.1 4.3 2.1 rot 144 0 0
+shape cone -25.8 10.5 -56.3 1.5 4.3 1.5 rot 151 0 0
+use "bark"
+shape cylinder -20.9 0.9 -56.1 0.66 9.4 0.66
+use "needles"
+shape cone -20.9 3.2 -56.1 4.7 6.0 4.7 rot 246 0 0
+shape cone -20.9 6.9 -56.1 3.8 6.0 3.8 rot 253 0 0
+shape cone -20.9 10.7 -56.1 3.0 6.0 3.0 rot 260 0 0
+shape cone -20.9 14.4 -56.1 2.1 6.0 2.1 rot 267 0 0
+use "bark"
+shape cylinder -18.1 0.9 -58.1 0.68 9.7 0.68
+use "needles"
+shape cone -18.1 3.2 -58.1 5.4 6.2 5.4 rot 345 0 0
+shape cone -18.1 7.1 -58.1 4.5 6.2 4.5 rot 352 0 0
+shape cone -18.1 10.9 -58.1 3.5 6.2 3.5 rot 359 0 0
+shape cone -18.1 14.8 -58.1 2.5 6.2 2.5 rot 366 0 0
+use "bark"
+shape cylinder -11.9 0.9 -56.0 0.54 7.7 0.54
+use "needles"
+shape cone -11.9 2.8 -56.0 4.1 4.9 4.1 rot 60 0 0
+shape cone -11.9 5.8 -56.0 3.4 4.9 3.4 rot 67 0 0
+shape cone -11.9 8.9 -56.0 2.7 4.9 2.7 rot 74 0 0
+shape cone -11.9 12.0 -56.0 1.9 4.9 1.9 rot 81 0 0
+use "bark"
+shape cylinder -5.6 0.9 -56.8 0.55 7.9 0.55
+use "needles"
+shape cone -5.6 2.8 -56.8 3.9 5.0 3.9 rot 242 0 0
+shape cone -5.6 5.9 -56.8 3.2 5.0 3.2 rot 249 0 0
+shape cone -5.6 9.1 -56.8 2.5 5.0 2.5 rot 256 0 0
+shape cone -5.6 12.2 -56.8 1.8 5.0 1.8 rot 263 0 0
+use "bark"
+shape cylinder -3.9 0.9 -57.2 0.73 10.4 0.73
+use "needles"
+shape cone -3.9 3.4 -57.2 6.2 6.7 6.2 rot 230 0 0
+shape cone -3.9 7.6 -57.2 5.1 6.7 5.1 rot 237 0 0
+shape cone -3.9 11.7 -57.2 4.0 6.7 4.0 rot 244 0 0
+shape cone -3.9 15.9 -57.2 2.9 6.7 2.9 rot 251 0 0
+use "bark"
+shape cylinder 4.0 0.9 -57.5 0.76 10.9 0.76
+use "needles"
+shape cone 4.0 3.5 -57.5 6.4 7.0 6.4 rot 38 0 0
+shape cone 4.0 7.9 -57.5 5.3 7.0 5.3 rot 45 0 0
+shape cone 4.0 12.2 -57.5 4.1 7.0 4.1 rot 52 0 0
+shape cone 4.0 16.6 -57.5 3.0 7.0 3.0 rot 59 0 0
+use "bark"
+shape cylinder 7.4 0.9 -58.7 0.62 8.9 0.62
+use "needles"
+shape cone 7.4 3.0 -58.7 5.3 5.7 5.3 rot 67 0 0
+shape cone 7.4 6.6 -58.7 4.3 5.7 4.3 rot 74 0 0
+shape cone 7.4 10.2 -58.7 3.4 5.7 3.4 rot 81 0 0
+shape cone 7.4 13.7 -58.7 2.4 5.7 2.4 rot 88 0 0
+use "bark"
+shape cylinder 12.2 0.9 -56.4 0.54 7.7 0.54
+use "needles"
+shape cone 12.2 2.7 -56.4 3.8 4.9 3.8 rot 186 0 0
+shape cone 12.2 5.8 -56.4 3.1 4.9 3.1 rot 193 0 0
+shape cone 12.2 8.9 -56.4 2.4 4.9 2.4 rot 200 0 0
+shape cone 12.2 12.0 -56.4 1.7 4.9 1.7 rot 207 0 0
+use "bark"
+shape cylinder 15.8 0.9 -55.1 0.61 8.7 0.61
+use "needles"
+shape cone 15.8 3.0 -55.1 4.2 5.6 4.2 rot 1 0 0
+shape cone 15.8 6.5 -55.1 3.5 5.6 3.5 rot 8 0 0
+shape cone 15.8 10.0 -55.1 2.7 5.6 2.7 rot 15 0 0
+shape cone 15.8 13.5 -55.1 1.9 5.6 1.9 rot 22 0 0
+use "bark"
+shape cylinder 22.9 0.9 -56.1 0.58 8.3 0.58
+use "needles"
+shape cone 22.9 2.9 -56.1 4.7 5.3 4.7 rot 213 0 0
+shape cone 22.9 6.2 -56.1 3.9 5.3 3.9 rot 220 0 0
+shape cone 22.9 9.6 -56.1 3.0 5.3 3.0 rot 227 0 0
+shape cone 22.9 12.9 -56.1 2.2 5.3 2.2 rot 234 0 0
+use "bark"
+shape cylinder 25.7 0.9 -57.9 0.74 10.5 0.74
+use "needles"
+shape cone 25.7 3.4 -57.9 5.0 6.7 5.0 rot 173 0 0
+shape cone 25.7 7.6 -57.9 4.1 6.7 4.1 rot 180 0 0
+shape cone 25.7 11.8 -57.9 3.2 6.7 3.2 rot 187 0 0
+shape cone 25.7 16.0 -57.9 2.3 6.7 2.3 rot 194 0 0
+use "bark"
+shape cylinder 32.0 0.9 -58.8 0.77 10.9 0.77
+use "needles"
+shape cone 32.0 3.5 -58.8 6.2 7.0 6.2 rot 148 0 0
+shape cone 32.0 7.9 -58.8 5.1 7.0 5.1 rot 155 0 0
+shape cone 32.0 12.3 -58.8 4.0 7.0 4.0 rot 162 0 0
+shape cone 32.0 16.6 -58.8 2.8 7.0 2.8 rot 169 0 0
+use "bark"
+shape cylinder 34.9 0.9 -59.1 0.58 8.3 0.58
+use "needles"
+shape cone 34.9 2.9 -59.1 4.8 5.3 4.8 rot 39 0 0
+shape cone 34.9 6.2 -59.1 4.0 5.3 4.0 rot 46 0 0
+shape cone 34.9 9.5 -59.1 3.1 5.3 3.1 rot 53 0 0
+shape cone 34.9 12.8 -59.1 2.2 5.3 2.2 rot 60 0 0
+use "bark"
+shape cylinder 40.0 0.9 -57.3 0.54 7.7 0.54
+use "needles"
+shape cone 40.0 2.7 -57.3 3.7 4.9 3.7 rot 52 0 0
+shape cone 40.0 5.8 -57.3 3.1 4.9 3.1 rot 59 0 0
+shape cone 40.0 8.9 -57.3 2.4 4.9 2.4 rot 66 0 0
+shape cone 40.0 12.0 -57.3 1.7 4.9 1.7 rot 73 0 0
+use "bark"
+shape cylinder 43.8 0.9 -56.2 0.66 9.5 0.66
+use "needles"
+shape cone 43.8 3.2 -56.2 4.7 6.1 4.7 rot 136 0 0
+shape cone 43.8 7.0 -56.2 3.9 6.1 3.9 rot 143 0 0
+shape cone 43.8 10.8 -56.2 3.0 6.1 3.0 rot 150 0 0
+shape cone 43.8 14.5 -56.2 2.2 6.1 2.2 rot 157 0 0
+use "bark"
+shape cylinder 49.8 0.9 -57.9 0.71 10.2 0.71
+use "needles"
+shape cone 49.8 3.3 -57.9 5.8 6.5 5.8 rot 219 0 0
+shape cone 49.8 7.4 -57.9 4.8 6.5 4.8 rot 226 0 0
+shape cone 49.8 11.5 -57.9 3.7 6.5 3.7 rot 233 0 0
+shape cone 49.8 15.5 -57.9 2.7 6.5 2.7 rot 240 0 0
+use "bark"
+shape cylinder 56.0 0.9 -55.5 0.66 9.5 0.66
+use "needles"
+shape cone 56.0 3.2 -55.5 5.6 6.1 5.6 rot 283 0 0
+shape cone 56.0 7.0 -55.5 4.6 6.1 4.6 rot 290 0 0
+shape cone 56.0 10.7 -55.5 3.6 6.1 3.6 rot 297 0 0
+shape cone 56.0 14.5 -55.5 2.6 6.1 2.6 rot 304 0 0
+use "bark"
+shape cylinder 59.7 0.9 -55.9 0.46 6.5 0.46
+use "needles"
+shape cone 59.7 2.5 -55.9 3.7 4.2 3.7 rot 230 0 0
+shape cone 59.7 5.1 -55.9 3.0 4.2 3.0 rot 237 0 0
+shape cone 59.7 7.7 -55.9 2.4 4.2 2.4 rot 244 0 0
+shape cone 59.7 10.3 -55.9 1.7 4.2 1.7 rot 251 0 0
+use "bark"
+shape cylinder 64.7 0.9 -58.7 0.75 10.6 0.75
+use "needles"
+shape cone 64.7 3.5 -58.7 5.7 6.8 5.7 rot 281 0 0
+shape cone 64.7 7.7 -58.7 4.7 6.8 4.7 rot 288 0 0
+shape cone 64.7 12.0 -58.7 3.7 6.8 3.7 rot 295 0 0
+shape cone 64.7 16.2 -58.7 2.6 6.8 2.6 rot 302 0 0
+use "bark"
+shape cylinder 67.9 0.9 -57.1 0.56 8.0 0.56
+use "needles"
+shape cone 67.9 2.8 -57.1 4.1 5.1 4.1 rot 334 0 0
+shape cone 67.9 6.0 -57.1 3.4 5.1 3.4 rot 341 0 0
+shape cone 67.9 9.2 -57.1 2.6 5.1 2.6 rot 348 0 0
+shape cone 67.9 12.4 -57.1 1.9 5.1 1.9 rot 355 0 0
+use "bark"
+shape cylinder 73.0 0.9 -56.3 0.55 7.8 0.55
+use "needles"
+shape cone 73.0 2.8 -56.3 4.3 5.0 4.3 rot 201 0 0
+shape cone 73.0 5.9 -56.3 3.5 5.0 3.5 rot 208 0 0
+shape cone 73.0 9.0 -56.3 2.7 5.0 2.7 rot 215 0 0
+shape cone 73.0 12.1 -56.3 2.0 5.0 2.0 rot 222 0 0
+use "bark"
+shape cylinder 77.4 0.9 -56.3 0.47 6.7 0.47
+use "needles"
+shape cone 77.4 2.5 -56.3 3.6 4.3 3.6 rot 254 0 0
+shape cone 77.4 5.2 -56.3 3.0 4.3 3.0 rot 261 0 0
+shape cone 77.4 7.8 -56.3 2.3 4.3 2.3 rot 268 0 0
+shape cone 77.4 10.5 -56.3 1.7 4.3 1.7 rot 275 0 0
+use "bark"
+shape cylinder 83.5 0.9 -57.2 0.56 8.0 0.56
+use "needles"
+shape cone 83.5 2.8 -57.2 4.5 5.1 4.5 rot 218 0 0
+shape cone 83.5 6.0 -57.2 3.7 5.1 3.7 rot 225 0 0
+shape cone 83.5 9.2 -57.2 2.9 5.1 2.9 rot 232 0 0
+shape cone 83.5 12.4 -57.2 2.1 5.1 2.1 rot 239 0 0
+use "bark"
+shape cylinder 86.9 0.9 -58.5 0.47 6.8 0.47
+use "needles"
+shape cone 86.9 2.5 -58.5 3.5 4.3 3.5 rot 46 0 0
+shape cone 86.9 5.2 -58.5 2.9 4.3 2.9 rot 53 0 0
+shape cone 86.9 7.9 -58.5 2.3 4.3 2.3 rot 60 0 0
+shape cone 86.9 10.6 -58.5 1.6 4.3 1.6 rot 67 0 0
+use "bark"
+shape cylinder 92.3 0.9 -57.6 0.72 10.3 0.72
+use "needles"
+shape cone 92.3 3.4 -57.6 5.2 6.6 5.2 rot 10 0 0
+shape cone 92.3 7.5 -57.6 4.3 6.6 4.3 rot 17 0 0
+shape cone 92.3 11.7 -57.6 3.3 6.6 3.3 rot 24 0 0
+shape cone 92.3 15.8 -57.6 2.4 6.6 2.4 rot 31 0 0
+use "bark"
+shape cylinder 98.4 0.9 -57.4 0.59 8.4 0.59
+use "needles"
+shape cone 98.4 2.9 -57.4 4.5 5.4 4.5 rot 192 0 0
+shape cone 98.4 6.3 -57.4 3.7 5.4 3.7 rot 199 0 0
+shape cone 98.4 9.6 -57.4 2.9 5.4 2.9 rot 206 0 0
+shape cone 98.4 13.0 -57.4 2.1 5.4 2.1 rot 213 0 0
+use "bark"
+shape cylinder -98.2 0.9 -64.8 0.67 9.6 0.67
+use "needles far"
+shape cone -98.2 3.2 -64.8 5.3 6.1 5.3 rot 184 0 0
+shape cone -98.2 7.0 -64.8 4.3 6.1 4.3 rot 191 0 0
+shape cone -98.2 10.9 -64.8 3.4 6.1 3.4 rot 198 0 0
+shape cone -98.2 14.7 -64.8 2.4 6.1 2.4 rot 205 0 0
+use "bark"
+shape cylinder -93.7 0.9 -66.0 0.72 10.2 0.72
+use "needles far"
+shape cone -93.7 3.4 -66.0 6.0 6.6 6.0 rot 110 0 0
+shape cone -93.7 7.5 -66.0 4.9 6.6 4.9 rot 117 0 0
+shape cone -93.7 11.6 -66.0 3.8 6.6 3.8 rot 124 0 0
+shape cone -93.7 15.7 -66.0 2.8 6.6 2.8 rot 131 0 0
+use "bark"
+shape cylinder -88.8 0.9 -64.1 0.63 9.0 0.63
+use "needles far"
+shape cone -88.8 3.1 -64.1 5.0 5.8 5.0 rot 221 0 0
+shape cone -88.8 6.7 -64.1 4.1 5.8 4.1 rot 228 0 0
+shape cone -88.8 10.3 -64.1 3.2 5.8 3.2 rot 235 0 0
+shape cone -88.8 13.9 -64.1 2.3 5.8 2.3 rot 242 0 0
+use "bark"
+shape cylinder -81.0 0.9 -64.3 0.80 11.5 0.80
+use "needles far"
+shape cone -81.0 3.7 -64.3 5.5 7.3 5.5 rot 16 0 0
+shape cone -81.0 8.2 -64.3 4.5 7.3 4.5 rot 23 0 0
+shape cone -81.0 12.8 -64.3 3.5 7.3 3.5 rot 30 0 0
+shape cone -81.0 17.4 -64.3 2.5 7.3 2.5 rot 37 0 0
+use "bark"
+shape cylinder -77.7 0.9 -64.7 0.78 11.1 0.78
+use "needles far"
+shape cone -77.7 3.6 -64.7 6.6 7.1 6.6 rot 250 0 0
+shape cone -77.7 8.0 -64.7 5.4 7.1 5.4 rot 257 0 0
+shape cone -77.7 12.5 -64.7 4.2 7.1 4.2 rot 264 0 0
+shape cone -77.7 16.9 -64.7 3.0 7.1 3.0 rot 271 0 0
+use "bark"
+shape cylinder -74.1 0.9 -66.5 0.82 11.7 0.82
+use "needles far"
+shape cone -74.1 3.7 -66.5 6.8 7.5 6.8 rot 239 0 0
+shape cone -74.1 8.4 -66.5 5.6 7.5 5.6 rot 246 0 0
+shape cone -74.1 13.1 -66.5 4.3 7.5 4.3 rot 253 0 0
+shape cone -74.1 17.8 -66.5 3.1 7.5 3.1 rot 260 0 0
+use "bark"
+shape cylinder -66.0 0.9 -67.2 0.54 7.6 0.54
+use "needles far"
+shape cone -66.0 2.7 -67.2 3.8 4.9 3.8 rot 267 0 0
+shape cone -66.0 5.8 -67.2 3.1 4.9 3.1 rot 274 0 0
+shape cone -66.0 8.9 -67.2 2.4 4.9 2.4 rot 281 0 0
+shape cone -66.0 11.9 -67.2 1.8 4.9 1.8 rot 288 0 0
+use "bark"
+shape cylinder -61.0 0.9 -67.9 0.79 11.2 0.79
+use "needles far"
+shape cone -61.0 3.6 -67.9 6.3 7.2 6.3 rot 234 0 0
+shape cone -61.0 8.1 -67.9 5.2 7.2 5.2 rot 241 0 0
+shape cone -61.0 12.6 -67.9 4.1 7.2 4.1 rot 248 0 0
+shape cone -61.0 17.1 -67.9 2.9 7.2 2.9 rot 255 0 0
+use "bark"
+shape cylinder -58.8 0.9 -64.7 0.50 7.1 0.50
+use "needles far"
+shape cone -58.8 2.6 -64.7 3.5 4.5 3.5 rot 291 0 0
+shape cone -58.8 5.4 -64.7 2.9 4.5 2.9 rot 298 0 0
+shape cone -58.8 8.3 -64.7 2.3 4.5 2.3 rot 305 0 0
+shape cone -58.8 11.1 -64.7 1.6 4.5 1.6 rot 312 0 0
+use "bark"
+shape cylinder -51.2 0.9 -65.3 0.60 8.6 0.60
+use "needles far"
+shape cone -51.2 3.0 -65.3 4.3 5.5 4.3 rot 128 0 0
+shape cone -51.2 6.4 -65.3 3.5 5.5 3.5 rot 135 0 0
+shape cone -51.2 9.9 -65.3 2.7 5.5 2.7 rot 142 0 0
+shape cone -51.2 13.3 -65.3 2.0 5.5 2.0 rot 149 0 0
+use "bark"
+shape cylinder -47.4 0.9 -66.3 0.76 10.9 0.76
+use "needles far"
+shape cone -47.4 3.5 -66.3 5.4 7.0 5.4 rot 153 0 0
+shape cone -47.4 7.9 -66.3 4.4 7.0 4.4 rot 160 0 0
+shape cone -47.4 12.3 -66.3 3.4 7.0 3.4 rot 167 0 0
+shape cone -47.4 16.6 -66.3 2.5 7.0 2.5 rot 174 0 0
+use "bark"
+shape cylinder -42.4 0.9 -65.6 0.63 9.0 0.63
+use "needles far"
+shape cone -42.4 3.1 -65.6 4.6 5.8 4.6 rot 307 0 0
+shape cone -42.4 6.7 -65.6 3.8 5.8 3.8 rot 314 0 0
+shape cone -42.4 10.3 -65.6 2.9 5.8 2.9 rot 321 0 0
+shape cone -42.4 13.9 -65.6 2.1 5.8 2.1 rot 328 0 0
+use "bark"
+shape cylinder -39.1 0.9 -65.8 0.85 12.1 0.85
+use "needles far"
+shape cone -39.1 3.8 -65.8 6.2 7.7 6.2 rot 161 0 0
+shape cone -39.1 8.6 -65.8 5.1 7.7 5.1 rot 168 0 0
+shape cone -39.1 13.5 -65.8 4.0 7.7 4.0 rot 175 0 0
+shape cone -39.1 18.3 -65.8 2.9 7.7 2.9 rot 182 0 0
+use "bark"
+shape cylinder -32.0 0.9 -64.2 0.66 9.5 0.66
+use "needles far"
+shape cone -32.0 3.2 -64.2 4.8 6.1 4.8 rot 126 0 0
+shape cone -32.0 7.0 -64.2 3.9 6.1 3.9 rot 133 0 0
+shape cone -32.0 10.8 -64.2 3.1 6.1 3.1 rot 140 0 0
+shape cone -32.0 14.5 -64.2 2.2 6.1 2.2 rot 147 0 0
+use "bark"
+shape cylinder -29.0 0.9 -66.4 0.72 10.3 0.72
+use "needles far"
+shape cone -29.0 3.4 -66.4 5.0 6.6 5.0 rot 99 0 0
+shape cone -29.0 7.5 -66.4 4.1 6.6 4.1 rot 106 0 0
+shape cone -29.0 11.7 -66.4 3.2 6.6 3.2 rot 113 0 0
+shape cone -29.0 15.8 -66.4 2.3 6.6 2.3 rot 120 0 0
+use "bark"
+shape cylinder -22.5 0.9 -65.2 0.64 9.2 0.64
+use "needles far"
+shape cone -22.5 3.1 -65.2 4.7 5.9 4.7 rot 341 0 0
+shape cone -22.5 6.8 -65.2 3.9 5.9 3.9 rot 348 0 0
+shape cone -22.5 10.5 -65.2 3.0 5.9 3.0 rot 355 0 0
+shape cone -22.5 14.1 -65.2 2.2 5.9 2.2 rot 362 0 0
+use "bark"
+shape cylinder -17.7 0.9 -66.6 0.67 9.6 0.67
+use "needles far"
+shape cone -17.7 3.2 -66.6 5.4 6.1 5.4 rot 215 0 0
+shape cone -17.7 7.0 -66.6 4.4 6.1 4.4 rot 222 0 0
+shape cone -17.7 10.8 -66.6 3.4 6.1 3.4 rot 229 0 0
+shape cone -17.7 14.7 -66.6 2.5 6.1 2.5 rot 236 0 0
+use "bark"
+shape cylinder -12.9 0.9 -66.5 0.50 7.1 0.50
+use "needles far"
+shape cone -12.9 2.6 -66.5 3.7 4.6 3.7 rot 258 0 0
+shape cone -12.9 5.5 -66.5 3.0 4.6 3.0 rot 265 0 0
+shape cone -12.9 8.3 -66.5 2.4 4.6 2.4 rot 272 0 0
+shape cone -12.9 11.2 -66.5 1.7 4.6 1.7 rot 279 0 0
+use "bark"
+shape cylinder -8.9 0.9 -66.0 0.57 8.1 0.57
+use "needles far"
+shape cone -8.9 2.8 -66.0 4.6 5.2 4.6 rot 99 0 0
+shape cone -8.9 6.1 -66.0 3.8 5.2 3.8 rot 106 0 0
+shape cone -8.9 9.3 -66.0 3.0 5.2 3.0 rot 113 0 0
+shape cone -8.9 12.6 -66.0 2.1 5.2 2.1 rot 120 0 0
+use "bark"
+shape cylinder -3.4 0.9 -67.3 0.76 10.9 0.76
+use "needles far"
+shape cone -3.4 3.5 -67.3 5.6 7.0 5.6 rot 319 0 0
+shape cone -3.4 7.9 -67.3 4.6 7.0 4.6 rot 326 0 0
+shape cone -3.4 12.2 -67.3 3.6 7.0 3.6 rot 333 0 0
+shape cone -3.4 16.6 -67.3 2.6 7.0 2.6 rot 340 0 0
+use "bark"
+shape cylinder 2.5 0.9 -67.5 0.58 8.2 0.58
+use "needles far"
+shape cone 2.5 2.9 -67.5 4.4 5.3 4.4 rot 340 0 0
+shape cone 2.5 6.2 -67.5 3.6 5.3 3.6 rot 347 0 0
+shape cone 2.5 9.4 -67.5 2.8 5.3 2.8 rot 354 0 0
+shape cone 2.5 12.7 -67.5 2.0 5.3 2.0 rot 361 0 0
+use "bark"
+shape cylinder 6.1 0.9 -65.5 0.82 11.7 0.82
+use "needles far"
+shape cone 6.1 3.7 -65.5 5.7 7.5 5.7 rot 12 0 0
+shape cone 6.1 8.4 -65.5 4.7 7.5 4.7 rot 19 0 0
+shape cone 6.1 13.1 -65.5 3.6 7.5 3.6 rot 26 0 0
+shape cone 6.1 17.8 -65.5 2.6 7.5 2.6 rot 33 0 0
+use "bark"
+shape cylinder 14.0 0.9 -67.7 0.52 7.4 0.52
+use "needles far"
+shape cone 14.0 2.7 -67.7 3.6 4.7 3.6 rot 201 0 0
+shape cone 14.0 5.6 -67.7 2.9 4.7 2.9 rot 208 0 0
+shape cone 14.0 8.6 -67.7 2.3 4.7 2.3 rot 215 0 0
+shape cone 14.0 11.5 -67.7 1.6 4.7 1.6 rot 222 0 0
+use "bark"
+shape cylinder 17.3 0.9 -65.0 0.61 8.7 0.61
+use "needles far"
+shape cone 17.3 3.0 -65.0 4.3 5.5 4.3 rot 40 0 0
+shape cone 17.3 6.4 -65.0 3.5 5.5 3.5 rot 47 0 0
+shape cone 17.3 9.9 -65.0 2.7 5.5 2.7 rot 54 0 0
+shape cone 17.3 13.4 -65.0 2.0 5.5 2.0 rot 61 0 0
+use "bark"
+shape cylinder 23.9 0.9 -66.8 0.56 8.0 0.56
+use "needles far"
+shape cone 23.9 2.8 -66.8 4.8 5.1 4.8 rot 239 0 0
+shape cone 23.9 6.0 -66.8 3.9 5.1 3.9 rot 246 0 0
+shape cone 23.9 9.2 -66.8 3.0 5.1 3.0 rot 253 0 0
+shape cone 23.9 12.5 -66.8 2.2 5.1 2.2 rot 260 0 0
+use "bark"
+shape cylinder 26.0 0.9 -65.2 0.63 9.0 0.63
+use "needles far"
+shape cone 26.0 3.1 -65.2 4.7 5.8 4.7 rot 169 0 0
+shape cone 26.0 6.7 -65.2 3.9 5.8 3.9 rot 176 0 0
+shape cone 26.0 10.3 -65.2 3.0 5.8 3.0 rot 183 0 0
+shape cone 26.0 13.9 -65.2 2.2 5.8 2.2 rot 190 0 0
+use "bark"
+shape cylinder 32.3 0.9 -67.9 0.52 7.5 0.52
+use "needles far"
+shape cone 32.3 2.7 -67.9 3.7 4.8 3.7 rot 215 0 0
+shape cone 32.3 5.7 -67.9 3.0 4.8 3.0 rot 222 0 0
+shape cone 32.3 8.7 -67.9 2.3 4.8 2.3 rot 229 0 0
+shape cone 32.3 11.7 -67.9 1.7 4.8 1.7 rot 236 0 0
+use "bark"
+shape cylinder 39.0 0.9 -67.8 0.83 11.9 0.83
+use "needles far"
+shape cone 39.0 3.8 -67.8 6.0 7.6 6.0 rot 182 0 0
+shape cone 39.0 8.5 -67.8 4.9 7.6 4.9 rot 189 0 0
+shape cone 39.0 13.3 -67.8 3.9 7.6 3.9 rot 196 0 0
+shape cone 39.0 18.1 -67.8 2.8 7.6 2.8 rot 203 0 0
+use "bark"
+shape cylinder 43.4 0.9 -66.9 0.78 11.1 0.78
+use "needles far"
+shape cone 43.4 3.6 -66.9 5.5 7.1 5.5 rot 242 0 0
+shape cone 43.4 8.0 -66.9 4.5 7.1 4.5 rot 249 0 0
+shape cone 43.4 12.5 -66.9 3.5 7.1 3.5 rot 256 0 0
+shape cone 43.4 16.9 -66.9 2.5 7.1 2.5 rot 263 0 0
+use "bark"
+shape cylinder 46.5 0.9 -65.8 0.65 9.3 0.65
+use "needles far"
+shape cone 46.5 3.1 -65.8 4.8 6.0 4.8 rot 242 0 0
+shape cone 46.5 6.9 -65.8 4.0 6.0 4.0 rot 249 0 0
+shape cone 46.5 10.6 -65.8 3.1 6.0 3.1 rot 256 0 0
+shape cone 46.5 14.3 -65.8 2.2 6.0 2.2 rot 263 0 0
+use "bark"
+shape cylinder 51.0 0.9 -66.4 0.78 11.2 0.78
+use "needles far"
+shape cone 51.0 3.6 -66.4 6.4 7.1 6.4 rot 20 0 0
+shape cone 51.0 8.0 -66.4 5.2 7.1 5.2 rot 27 0 0
+shape cone 51.0 12.5 -66.4 4.1 7.1 4.1 rot 34 0 0
+shape cone 51.0 17.0 -66.4 2.9 7.1 2.9 rot 41 0 0
+use "bark"
+shape cylinder 57.1 0.9 -66.2 0.78 11.1 0.78
+use "needles far"
+shape cone 57.1 3.6 -66.2 5.4 7.1 5.4 rot 99 0 0
+shape cone 57.1 8.0 -66.2 4.4 7.1 4.4 rot 106 0 0
+shape cone 57.1 12.5 -66.2 3.5 7.1 3.5 rot 113 0 0
+shape cone 57.1 16.9 -66.2 2.5 7.1 2.5 rot 120 0 0
+use "bark"
+shape cylinder 63.3 0.9 -64.1 0.62 8.8 0.62
+use "needles far"
+shape cone 63.3 3.0 -64.1 4.5 5.6 4.5 rot 315 0 0
+shape cone 63.3 6.5 -64.1 3.7 5.6 3.7 rot 322 0 0
+shape cone 63.3 10.0 -64.1 2.9 5.6 2.9 rot 329 0 0
+shape cone 63.3 13.6 -64.1 2.1 5.6 2.1 rot 336 0 0
+use "bark"
+shape cylinder 66.0 0.9 -64.8 0.74 10.5 0.74
+use "needles far"
+shape cone 66.0 3.4 -64.8 6.2 6.8 6.2 rot 152 0 0
+shape cone 66.0 7.7 -64.8 5.1 6.8 5.1 rot 159 0 0
+shape cone 66.0 11.9 -64.8 4.0 6.8 4.0 rot 166 0 0
+shape cone 66.0 16.1 -64.8 2.9 6.8 2.9 rot 173 0 0
+use "bark"
+shape cylinder 70.9 0.9 -64.8 0.82 11.7 0.82
+use "needles far"
+shape cone 70.9 3.7 -64.8 6.5 7.5 6.5 rot 33 0 0
+shape cone 70.9 8.4 -64.8 5.3 7.5 5.3 rot 40 0 0
+shape cone 70.9 13.0 -64.8 4.2 7.5 4.2 rot 47 0 0
+shape cone 70.9 17.7 -64.8 3.0 7.5 3.0 rot 54 0 0
+use "bark"
+shape cylinder 76.0 0.9 -67.3 0.66 9.5 0.66
+use "needles far"
+shape cone 76.0 3.2 -67.3 5.6 6.1 5.6 rot 197 0 0
+shape cone 76.0 7.0 -67.3 4.6 6.1 4.6 rot 204 0 0
+shape cone 76.0 10.8 -67.3 3.6 6.1 3.6 rot 211 0 0
+shape cone 76.0 14.5 -67.3 2.6 6.1 2.6 rot 218 0 0
+use "bark"
+shape cylinder 83.4 0.9 -64.0 0.78 11.2 0.78
+use "needles far"
+shape cone 83.4 3.6 -64.0 5.5 7.2 5.5 rot 254 0 0
+shape cone 83.4 8.1 -64.0 4.5 7.2 4.5 rot 261 0 0
+shape cone 83.4 12.5 -64.0 3.5 7.2 3.5 rot 268 0 0
+shape cone 83.4 17.0 -64.0 2.5 7.2 2.5 rot 275 0 0
+use "bark"
+shape cylinder 86.5 0.9 -64.5 0.76 10.8 0.76
+use "needles far"
+shape cone 86.5 3.5 -64.5 6.2 6.9 6.2 rot 77 0 0
+shape cone 86.5 7.8 -64.5 5.1 6.9 5.1 rot 84 0 0
+shape cone 86.5 12.1 -64.5 4.0 6.9 4.0 rot 91 0 0
+shape cone 86.5 16.4 -64.5 2.9 6.9 2.9 rot 98 0 0
+use "bark"
+shape cylinder 92.8 0.9 -66.8 0.61 8.7 0.61
+use "needles far"
+shape cone 92.8 3.0 -66.8 4.6 5.6 4.6 rot 305 0 0
+shape cone 92.8 6.5 -66.8 3.7 5.6 3.7 rot 312 0 0
+shape cone 92.8 9.9 -66.8 2.9 5.6 2.9 rot 319 0 0
+shape cone 92.8 13.4 -66.8 2.1 5.6 2.1 rot 326 0 0
+use "bark"
+shape cylinder 96.2 0.9 -67.5 0.76 10.9 0.76
+use "needles far"
+shape cone 96.2 3.5 -67.5 5.5 7.0 5.5 rot 33 0 0
+shape cone 96.2 7.9 -67.5 4.5 7.0 4.5 rot 40 0 0
+shape cone 96.2 12.2 -67.5 3.5 7.0 3.5 rot 47 0 0
+shape cone 96.2 16.5 -67.5 2.5 7.0 2.5 rot 54 0 0
+use "bark"
+shape cylinder -97.0 0.9 -78.1 0.74 10.6 0.74
+use "needles far"
+shape cone -97.0 3.4 -78.1 5.3 6.8 5.3 rot 218 0 0
+shape cone -97.0 7.7 -78.1 4.3 6.8 4.3 rot 225 0 0
+shape cone -97.0 11.9 -78.1 3.4 6.8 3.4 rot 232 0 0
+shape cone -97.0 16.2 -78.1 2.4 6.8 2.4 rot 239 0 0
+use "bark"
+shape cylinder -91.3 0.9 -75.7 0.65 9.2 0.65
+use "needles far"
+shape cone -91.3 3.1 -75.7 4.5 5.9 4.5 rot 49 0 0
+shape cone -91.3 6.8 -75.7 3.7 5.9 3.7 rot 56 0 0
+shape cone -91.3 10.5 -75.7 2.9 5.9 2.9 rot 63 0 0
+shape cone -91.3 14.2 -75.7 2.1 5.9 2.1 rot 70 0 0
+use "bark"
+shape cylinder -87.8 0.9 -75.7 0.89 12.8 0.89
+use "needles far"
+shape cone -87.8 4.0 -75.7 6.4 8.2 6.4 rot 68 0 0
+shape cone -87.8 9.1 -75.7 5.2 8.2 5.2 rot 75 0 0
+shape cone -87.8 14.2 -75.7 4.1 8.2 4.1 rot 82 0 0
+shape cone -87.8 19.3 -75.7 2.9 8.2 2.9 rot 89 0 0
+use "bark"
+shape cylinder -82.8 0.9 -77.4 0.79 11.3 0.79
+use "needles far"
+shape cone -82.8 3.6 -77.4 6.4 7.2 6.4 rot 340 0 0
+shape cone -82.8 8.1 -77.4 5.3 7.2 5.3 rot 347 0 0
+shape cone -82.8 12.6 -77.4 4.1 7.2 4.1 rot 354 0 0
+shape cone -82.8 17.1 -77.4 3.0 7.2 3.0 rot 361 0 0
+use "bark"
+shape cylinder -76.7 0.9 -76.7 0.66 9.4 0.66
+use "needles far"
+shape cone -76.7 3.1 -76.7 4.8 6.0 4.8 rot 137 0 0
+shape cone -76.7 6.9 -76.7 3.9 6.0 3.9 rot 144 0 0
+shape cone -76.7 10.6 -76.7 3.1 6.0 3.1 rot 151 0 0
+shape cone -76.7 14.4 -76.7 2.2 6.0 2.2 rot 158 0 0
+use "bark"
+shape cylinder -72.9 0.9 -76.9 0.62 8.9 0.62
+use "needles far"
+shape cone -72.9 3.0 -76.9 4.5 5.7 4.5 rot 125 0 0
+shape cone -72.9 6.6 -76.9 3.7 5.7 3.7 rot 132 0 0
+shape cone -72.9 10.2 -76.9 2.9 5.7 2.9 rot 139 0 0
+shape cone -72.9 13.7 -76.9 2.1 5.7 2.1 rot 146 0 0
+use "bark"
+shape cylinder -68.3 0.9 -79.0 0.87 12.4 0.87
+use "needles far"
+shape cone -68.3 3.9 -79.0 6.3 8.0 6.3 rot 33 0 0
+shape cone -68.3 8.9 -79.0 5.1 8.0 5.1 rot 40 0 0
+shape cone -68.3 13.8 -79.0 4.0 8.0 4.0 rot 47 0 0
+shape cone -68.3 18.8 -79.0 2.9 8.0 2.9 rot 54 0 0
+use "bark"
+shape cylinder -62.8 0.9 -75.6 0.73 10.4 0.73
+use "needles far"
+shape cone -62.8 3.4 -75.6 5.3 6.7 5.3 rot 51 0 0
+shape cone -62.8 7.6 -75.6 4.3 6.7 4.3 rot 58 0 0
+shape cone -62.8 11.8 -75.6 3.4 6.7 3.4 rot 65 0 0
+shape cone -62.8 15.9 -75.6 2.4 6.7 2.4 rot 72 0 0
+use "bark"
+shape cylinder -57.0 0.9 -75.6 0.59 8.4 0.59
+use "needles far"
+shape cone -57.0 2.9 -75.6 4.5 5.4 4.5 rot 118 0 0
+shape cone -57.0 6.3 -75.6 3.7 5.4 3.7 rot 125 0 0
+shape cone -57.0 9.6 -75.6 2.9 5.4 2.9 rot 132 0 0
+shape cone -57.0 13.0 -75.6 2.1 5.4 2.1 rot 139 0 0
+use "bark"
+shape cylinder -51.4 0.9 -76.0 0.57 8.1 0.57
+use "needles far"
+shape cone -51.4 2.8 -76.0 4.2 5.2 4.2 rot 61 0 0
+shape cone -51.4 6.1 -76.0 3.4 5.2 3.4 rot 68 0 0
+shape cone -51.4 9.3 -76.0 2.7 5.2 2.7 rot 75 0 0
+shape cone -51.4 12.6 -76.0 1.9 5.2 1.9 rot 82 0 0
+use "bark"
+shape cylinder -48.9 0.9 -77.5 0.84 12.0 0.84
+use "needles far"
+shape cone -48.9 3.8 -77.5 6.1 7.7 6.1 rot 38 0 0
+shape cone -48.9 8.6 -77.5 5.0 7.7 5.0 rot 45 0 0
+shape cone -48.9 13.4 -77.5 3.9 7.7 3.9 rot 52 0 0
+shape cone -48.9 18.2 -77.5 2.8 7.7 2.8 rot 59 0 0
+use "bark"
+shape cylinder -42.9 0.9 -76.2 0.71 10.1 0.71
+use "needles far"
+shape cone -42.9 3.3 -76.2 5.2 6.5 5.2 rot 340 0 0
+shape cone -42.9 7.4 -76.2 4.3 6.5 4.3 rot 347 0 0
+shape cone -42.9 11.5 -76.2 3.3 6.5 3.3 rot 354 0 0
+shape cone -42.9 15.5 -76.2 2.4 6.5 2.4 rot 361 0 0
+use "bark"
+shape cylinder -36.1 0.9 -79.9 0.76 10.9 0.76
+use "needles far"
+shape cone -36.1 3.5 -79.9 6.0 7.0 6.0 rot 111 0 0
+shape cone -36.1 7.9 -79.9 4.9 7.0 4.9 rot 118 0 0
+shape cone -36.1 12.2 -79.9 3.9 7.0 3.9 rot 125 0 0
+shape cone -36.1 16.6 -79.9 2.8 7.0 2.8 rot 132 0 0
+use "bark"
+shape cylinder -34.0 0.9 -78.8 0.57 8.1 0.57
+use "needles far"
+shape cone -34.0 2.8 -78.8 4.9 5.2 4.9 rot 19 0 0
+shape cone -34.0 6.1 -78.8 4.0 5.2 4.0 rot 26 0 0
+shape cone -34.0 9.3 -78.8 3.1 5.2 3.1 rot 33 0 0
+shape cone -34.0 12.6 -78.8 2.2 5.2 2.2 rot 40 0 0
+use "bark"
+shape cylinder -27.2 0.9 -77.3 0.62 8.9 0.62
+use "needles far"
+shape cone -27.2 3.0 -77.3 4.3 5.7 4.3 rot 167 0 0
+shape cone -27.2 6.6 -77.3 3.5 5.7 3.5 rot 174 0 0
+shape cone -27.2 10.2 -77.3 2.7 5.7 2.7 rot 181 0 0
+shape cone -27.2 13.7 -77.3 2.0 5.7 2.0 rot 188 0 0
+use "bark"
+shape cylinder -22.8 0.9 -78.6 0.77 11.0 0.77
+use "needles far"
+shape cone -22.8 3.5 -78.6 5.4 7.0 5.4 rot 16 0 0
+shape cone -22.8 7.9 -78.6 4.4 7.0 4.4 rot 23 0 0
+shape cone -22.8 12.3 -78.6 3.4 7.0 3.4 rot 30 0 0
+shape cone -22.8 16.7 -78.6 2.5 7.0 2.5 rot 37 0 0
+use "bark"
+shape cylinder -16.6 0.9 -77.8 0.58 8.2 0.58
+use "needles far"
+shape cone -16.6 2.9 -77.8 4.0 5.3 4.0 rot 202 0 0
+shape cone -16.6 6.2 -77.8 3.3 5.3 3.3 rot 209 0 0
+shape cone -16.6 9.4 -77.8 2.6 5.3 2.6 rot 216 0 0
+shape cone -16.6 12.7 -77.8 1.9 5.3 1.9 rot 223 0 0
+use "bark"
+shape cylinder -12.0 0.9 -79.7 0.74 10.6 0.74
+use "needles far"
+shape cone -12.0 3.4 -79.7 5.9 6.8 5.9 rot 203 0 0
+shape cone -12.0 7.7 -79.7 4.8 6.8 4.8 rot 210 0 0
+shape cone -12.0 11.9 -79.7 3.8 6.8 3.8 rot 217 0 0
+shape cone -12.0 16.1 -79.7 2.7 6.8 2.7 rot 224 0 0
+use "bark"
+shape cylinder -6.9 0.9 -78.4 0.65 9.3 0.65
+use "needles far"
+shape cone -6.9 3.1 -78.4 4.8 6.0 4.8 rot 26 0 0
+shape cone -6.9 6.9 -78.4 3.9 6.0 3.9 rot 33 0 0
+shape cone -6.9 10.6 -78.4 3.1 6.0 3.1 rot 40 0 0
+shape cone -6.9 14.3 -78.4 2.2 6.0 2.2 rot 47 0 0
+use "bark"
+shape cylinder -3.1 0.9 -77.7 0.68 9.7 0.68
+use "needles far"
+shape cone -3.1 3.2 -77.7 5.1 6.2 5.1 rot 186 0 0
+shape cone -3.1 7.1 -77.7 4.2 6.2 4.2 rot 193 0 0
+shape cone -3.1 11.0 -77.7 3.3 6.2 3.3 rot 200 0 0
+shape cone -3.1 14.8 -77.7 2.4 6.2 2.4 rot 207 0 0
+use "bark"
+shape cylinder 3.0 0.9 -78.5 0.69 9.9 0.69
+use "needles far"
+shape cone 3.0 3.3 -78.5 5.9 6.4 5.9 rot 222 0 0
+shape cone 3.0 7.3 -78.5 4.8 6.4 4.8 rot 229 0 0
+shape cone 3.0 11.2 -78.5 3.8 6.4 3.8 rot 236 0 0
+shape cone 3.0 15.2 -78.5 2.7 6.4 2.7 rot 243 0 0
+use "bark"
+shape cylinder 8.8 0.9 -78.4 0.84 12.0 0.84
+use "needles far"
+shape cone 8.8 3.8 -78.4 6.3 7.7 6.3 rot 186 0 0
+shape cone 8.8 8.6 -78.4 5.2 7.7 5.2 rot 193 0 0
+shape cone 8.8 13.4 -78.4 4.1 7.7 4.1 rot 200 0 0
+shape cone 8.8 18.2 -78.4 2.9 7.7 2.9 rot 207 0 0
+use "bark"
+shape cylinder 12.4 0.9 -79.6 0.56 8.0 0.56
+use "needles far"
+shape cone 12.4 2.8 -79.6 4.4 5.1 4.4 rot 328 0 0
+shape cone 12.4 6.0 -79.6 3.6 5.1 3.6 rot 335 0 0
+shape cone 12.4 9.2 -79.6 2.8 5.1 2.8 rot 342 0 0
+shape cone 12.4 12.4 -79.6 2.0 5.1 2.0 rot 349 0 0
+use "bark"
+shape cylinder 18.5 0.9 -78.5 0.75 10.8 0.75
+use "needles far"
+shape cone 18.5 3.5 -78.5 6.4 6.9 6.4 rot 258 0 0
+shape cone 18.5 7.8 -78.5 5.2 6.9 5.2 rot 265 0 0
+shape cone 18.5 12.1 -78.5 4.1 6.9 4.1 rot 272 0 0
+shape cone 18.5 16.4 -78.5 2.9 6.9 2.9 rot 279 0 0
+use "bark"
+shape cylinder 21.4 0.9 -78.7 0.61 8.7 0.61
+use "needles far"
+shape cone 21.4 3.0 -78.7 4.4 5.6 4.4 rot 34 0 0
+shape cone 21.4 6.5 -78.7 3.6 5.6 3.6 rot 41 0 0
+shape cone 21.4 10.0 -78.7 2.8 5.6 2.8 rot 48 0 0
+shape cone 21.4 13.4 -78.7 2.0 5.6 2.0 rot 55 0 0
+use "bark"
+shape cylinder 26.2 0.9 -78.0 0.83 11.9 0.83
+use "needles far"
+shape cone 26.2 3.8 -78.0 7.1 7.6 7.1 rot 101 0 0
+shape cone 26.2 8.5 -78.0 5.8 7.6 5.8 rot 108 0 0
+shape cone 26.2 13.3 -78.0 4.5 7.6 4.5 rot 115 0 0
+shape cone 26.2 18.1 -78.0 3.3 7.6 3.3 rot 122 0 0
+use "bark"
+shape cylinder 31.9 0.9 -76.4 0.57 8.1 0.57
+use "needles far"
+shape cone 31.9 2.8 -76.4 4.8 5.2 4.8 rot 161 0 0
+shape cone 31.9 6.1 -76.4 3.9 5.2 3.9 rot 168 0 0
+shape cone 31.9 9.3 -76.4 3.1 5.2 3.1 rot 175 0 0
+shape cone 31.9 12.6 -76.4 2.2 5.2 2.2 rot 182 0 0
+use "bark"
+shape cylinder 36.1 0.9 -76.0 0.69 9.8 0.69
+use "needles far"
+shape cone 36.1 3.3 -76.0 5.8 6.3 5.8 rot 317 0 0
+shape cone 36.1 7.2 -76.0 4.7 6.3 4.7 rot 324 0 0
+shape cone 36.1 11.1 -76.0 3.7 6.3 3.7 rot 331 0 0
+shape cone 36.1 15.1 -76.0 2.7 6.3 2.7 rot 338 0 0
+use "bark"
+shape cylinder 43.1 0.9 -76.1 0.78 11.1 0.78
+use "needles far"
+shape cone 43.1 3.6 -76.1 6.5 7.1 6.5 rot 317 0 0
+shape cone 43.1 8.0 -76.1 5.3 7.1 5.3 rot 324 0 0
+shape cone 43.1 12.4 -76.1 4.1 7.1 4.1 rot 331 0 0
+shape cone 43.1 16.9 -76.1 3.0 7.1 3.0 rot 338 0 0
+use "bark"
+shape cylinder 47.2 0.9 -76.3 0.84 12.0 0.84
+use "needles far"
+shape cone 47.2 3.8 -76.3 6.0 7.7 6.0 rot 111 0 0
+shape cone 47.2 8.6 -76.3 5.0 7.7 5.0 rot 118 0 0
+shape cone 47.2 13.4 -76.3 3.9 7.7 3.9 rot 125 0 0
+shape cone 47.2 18.2 -76.3 2.8 7.7 2.8 rot 132 0 0
+use "bark"
+shape cylinder 51.0 0.9 -75.9 0.61 8.7 0.61
+use "needles far"
+shape cone 51.0 3.0 -75.9 4.5 5.6 4.5 rot 76 0 0
+shape cone 51.0 6.5 -75.9 3.7 5.6 3.7 rot 83 0 0
+shape cone 51.0 9.9 -75.9 2.9 5.6 2.9 rot 90 0 0
+shape cone 51.0 13.4 -75.9 2.1 5.6 2.1 rot 97 0 0
+use "bark"
+shape cylinder 56.7 0.9 -76.9 0.87 12.4 0.87
+use "needles far"
+shape cone 56.7 3.9 -76.9 6.0 7.9 6.0 rot 287 0 0
+shape cone 56.7 8.8 -76.9 4.9 7.9 4.9 rot 294 0 0
+shape cone 56.7 13.8 -76.9 3.8 7.9 3.8 rot 301 0 0
+shape cone 56.7 18.7 -76.9 2.8 7.9 2.8 rot 308 0 0
+use "bark"
+shape cylinder 63.6 0.9 -77.2 0.79 11.2 0.79
+use "needles far"
+shape cone 63.6 3.6 -77.2 5.8 7.2 5.8 rot 199 0 0
+shape cone 63.6 8.1 -77.2 4.8 7.2 4.8 rot 206 0 0
+shape cone 63.6 12.6 -77.2 3.7 7.2 3.7 rot 213 0 0
+shape cone 63.6 17.1 -77.2 2.7 7.2 2.7 rot 220 0 0
+use "bark"
+shape cylinder 67.8 0.9 -77.8 0.77 11.0 0.77
+use "needles far"
+shape cone 67.8 3.5 -77.8 5.7 7.1 5.7 rot 215 0 0
+shape cone 67.8 8.0 -77.8 4.7 7.1 4.7 rot 222 0 0
+shape cone 67.8 12.4 -77.8 3.6 7.1 3.6 rot 229 0 0
+shape cone 67.8 16.8 -77.8 2.6 7.1 2.6 rot 236 0 0
+use "bark"
+shape cylinder 71.9 0.9 -79.2 0.69 9.8 0.69
+use "needles far"
+shape cone 71.9 3.3 -79.2 5.2 6.3 5.2 rot 257 0 0
+shape cone 71.9 7.2 -79.2 4.2 6.3 4.2 rot 264 0 0
+shape cone 71.9 11.1 -79.2 3.3 6.3 3.3 rot 271 0 0
+shape cone 71.9 15.1 -79.2 2.4 6.3 2.4 rot 278 0 0
+use "bark"
+shape cylinder 77.3 0.9 -80.3 0.77 11.0 0.77
+use "needles far"
+shape cone 77.3 3.5 -80.3 5.9 7.0 5.9 rot 120 0 0
+shape cone 77.3 7.9 -80.3 4.9 7.0 4.9 rot 127 0 0
+shape cone 77.3 12.3 -80.3 3.8 7.0 3.8 rot 134 0 0
+shape cone 77.3 16.7 -80.3 2.7 7.0 2.7 rot 141 0 0
+use "bark"
+shape cylinder 82.3 0.9 -77.4 0.84 12.0 0.84
+use "needles far"
+shape cone 82.3 3.8 -77.4 7.0 7.7 7.0 rot 242 0 0
+shape cone 82.3 8.6 -77.4 5.7 7.7 5.7 rot 249 0 0
+shape cone 82.3 13.4 -77.4 4.5 7.7 4.5 rot 256 0 0
+shape cone 82.3 18.2 -77.4 3.2 7.7 3.2 rot 263 0 0
+use "bark"
+shape cylinder 87.2 0.9 -80.1 0.68 9.7 0.68
+use "needles far"
+shape cone 87.2 3.2 -80.1 5.1 6.2 5.1 rot 226 0 0
+shape cone 87.2 7.1 -80.1 4.2 6.2 4.2 rot 233 0 0
+shape cone 87.2 11.0 -80.1 3.2 6.2 3.2 rot 240 0 0
+shape cone 87.2 14.9 -80.1 2.3 6.2 2.3 rot 247 0 0
+use "bark"
+shape cylinder 92.5 0.9 -77.2 0.57 8.1 0.57
+use "needles far"
+shape cone 92.5 2.8 -77.2 4.0 5.2 4.0 rot 160 0 0
+shape cone 92.5 6.1 -77.2 3.3 5.2 3.3 rot 167 0 0
+shape cone 92.5 9.3 -77.2 2.6 5.2 2.6 rot 174 0 0
+shape cone 92.5 12.6 -77.2 1.8 5.2 1.8 rot 181 0 0
+use "bark"
+shape cylinder 98.4 0.9 -77.9 0.57 8.2 0.57
+use "needles far"
+shape cone 98.4 2.9 -77.9 4.4 5.2 4.4 rot 193 0 0
+shape cone 98.4 6.1 -77.9 3.6 5.2 3.6 rot 200 0 0
+shape cone 98.4 9.4 -77.9 2.8 5.2 2.8 rot 207 0 0
+shape cone 98.4 12.7 -77.9 2.0 5.2 2.0 rot 214 0 0
+
+group "trees in the water: their shadows fall through the banks"
+use "bark"
+shape cylinder -15.0 -0.5 -33.0 0.46 6.5 0.46
+use "needles"
+shape cone -15.0 1.1 -33.0 3.6 4.2 3.6 rot 69 0 0
+shape cone -15.0 3.7 -33.0 3.0 4.2 3.0 rot 76 0 0
+shape cone -15.0 6.3 -33.0 2.3 4.2 2.3 rot 83 0 0
+shape cone -15.0 8.9 -33.0 1.7 4.2 1.7 rot 90 0 0
+use "bark"
+shape cylinder -10.5 -0.5 -36.0 0.53 7.5 0.53
+use "needles"
+shape cone -10.5 1.3 -36.0 3.6 4.8 3.6 rot 33 0 0
+shape cone -10.5 4.3 -36.0 3.0 4.8 3.0 rot 40 0 0
+shape cone -10.5 7.3 -36.0 2.3 4.8 2.3 rot 47 0 0
+shape cone -10.5 10.3 -36.0 1.7 4.8 1.7 rot 54 0 0
+use "bark"
+shape cylinder -5.0 -0.5 -34.0 0.42 6.0 0.42
+use "needles"
+shape cone -5.0 0.9 -34.0 3.6 3.8 3.6 rot 354 0 0
+shape cone -5.0 3.3 -34.0 2.9 3.8 2.9 rot 361 0 0
+shape cone -5.0 5.7 -34.0 2.3 3.8 2.3 rot 368 0 0
+shape cone -5.0 8.1 -34.0 1.7 3.8 1.7 rot 375 0 0
+use "bark"
+shape cylinder 24.0 -0.5 -37.0 0.49 7.0 0.49
+use "needles"
+shape cone 24.0 1.2 -37.0 4.0 4.5 4.0 rot 99 0 0
+shape cone 24.0 4.0 -37.0 3.3 4.5 3.3 rot 106 0 0
+shape cone 24.0 6.8 -37.0 2.6 4.5 2.6 rot 113 0 0
+shape cone 24.0 9.6 -37.0 1.9 4.5 1.9 rot 120 0 0
+
+group "panes: see-through surfaces before, in and behind a bank"
+use "glass"
+block 13 0.2 2 4 3 0.05
+block 18 0.2 -14 4 3 0.05
+use "lamp"
+block 16 1 -12 0.4 0.4 0.4
+
+group "fog banks"
+fogbank -28 -0.2 -37 56 15 22 density 0.13 drift 0.25 0 0.05
+fogbank 30 -0.2 -39 46 11 16 density 0.1 drift 0.2 0 0
+fogbank 14 -0.2 -20 30 5.5 12 density 0.14 rot 14 0 0 drift 0.2 0 0.04
+fogbank -13 -0.2 -6 24 4 11 density 0.12 rot -10 0 0 drift 0.18 0 0

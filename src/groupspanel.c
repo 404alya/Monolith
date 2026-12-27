@@ -87,7 +87,7 @@ static void Rebuild(GroupsPanel *p)
         GroupEntry *it = &g[uniq[r->group]];
         const MS_Source *s = &scene->entitySources[e];
         it->objects++;
-        if (o.kind != MS_OBJ_LIGHT) {
+        if (!EditKindNoSurface(o.kind)) {
             BoundingBox b = MS_ObjectBounds(scene, o);
             it->bounds.min = Vector3Min(it->bounds.min, b.min);
             it->bounds.max = Vector3Max(it->bounds.max, b.max);

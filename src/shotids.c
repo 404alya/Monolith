@@ -67,7 +67,7 @@ static Color ColorOf(int k)
 
 static void PrintSeen(FILE *f, const Seen *s, size_t pixels)
 {
-    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape" };
+    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape", "fog bank" };
     const MS_Ref *r = MS_ObjectRef(scene, s->obj);
     const MS_MapFile *file = r ? MS_MapFileAt(scene, r->file) : NULL;
     if (!r) return;

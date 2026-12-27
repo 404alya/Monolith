@@ -130,7 +130,7 @@ static void CheckGroupPose(const MS_Scene *scene, int group, const Snapshot *res
         Vector3 want = Turned(rest->xf[k].position, pivot, q), got = scene->entityTransforms[e].position;
         bool ok = Vector3Distance(want, got) < TOLERANCE;
         const char *kind = o.kind == MS_OBJ_BOX ? "box" : o.kind == MS_OBJ_MODEL ? "model" : o.kind == MS_OBJ_LIGHT ? "light"
-                         : o.kind == MS_OBJ_SHAPE ? "shape" : "barrier";
+                         : o.kind == MS_OBJ_SHAPE ? "shape" : o.kind == MS_OBJ_FOG_BANK ? "fog bank" : "barrier";
         if (o.kind == MS_OBJ_BOX && scene->boxTurned && scene->boxTurned[o.index] >= 0) {
             // its own axes: the rotation's columns (the box was axis-aligned at rest)
             const MS_TurnedBox *t = &scene->turnedBoxes[scene->boxTurned[o.index]];

@@ -43,7 +43,7 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | Offset | Type | Field |
 |---|---|---|
 | 0 | `u8[8]` | magic `89 4D 41 50 42 0D 0A 1A` (`\x89MAPB\r\n\x1a`: not text, and catches a file mangled by newline conversion) |
-| 8 | `u32` | binary-format version, `MS_COMPILED_VERSION` (20; see *Versions* below). Separate from the map format version `MS_FORMAT_VERSION`; bumped whenever a record or section changes |
+| 8 | `u32` | binary-format version, `MS_COMPILED_VERSION` (21; see *Versions* below). Separate from the map format version `MS_FORMAT_VERSION`; bumped whenever a record or section changes |
 | 12 | `u32` | header size (64) |
 | 16 | `u32` | byte-order tag `0x01020304` (a big-endian reader sees `0x04030201` and refuses the file) |
 | 20 | `u32` | map format version of the source (`MS_FORMAT_VERSION`, 3) |
@@ -92,7 +92,7 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | 29 | swaps | `u32 variation, group, from, to; i32 line, file`: `in "<v>" [group "<g>"] swap "<from>" "<to>"`; `group` a group name's string offset, `0xFFFFFFFF` for the map-wide form; materials of the map, different, each swapped once per variation and group | 24 |
 | 30 | group keys | `u32 variation, group, set, shadow; i32 material, line, file`: one record per (variation, group) with `in "<v>" group "<g>" shadow` / `material` keys: `set` bit 0 shadow (`shadow` 1 = on), bit 1 material (`material` its index, else −1). The group exists and has a model or light (shadow) or a box, shape or model (material) | 28 |
 | 31 | presence | `u32 what, index, kind, listFirst, listCount`: `only` (kind 1) / `except` (2) on statement `index` (what 0) or on fog zone `index` (what 1, its index among the `fogzone` lines), naming the variations of section 26's `[listFirst, listFirst + listCount)`; sorted by what, then index; no variation twice or inside another in one list | 20 |
-| 32 | variant statements | `u32 variation, stmt; u32 first[6], count[6]; u32 keys; i32 line, file`: the records of statement `stmt` in variation `variation` (a variation that writes a `variant` on the line; its parents' variants applied first), per kind (box, model, light, shape, barrier, pivot) a range of sections 33–38, each kind's ranges consecutive in record order; `keys` the `VK_*` bits of the keys its variants set (1 numbers, 2 rot, 4 scale, 8 origin, 16 model file, 32 shape kind, 64 collide, 128 material, 256 shadow, 512 a light's look, 1024 biases, 2048 pivot: a group key yields to a key the line's variant set). Sorted by statement, then variation; as many boxes, models, lights, shapes and barriers as the line makes; only for a variation the line is there in | 68 |
+| 32 | variant statements | `u32 variation, stmt; u32 first[7], count[7]; u32 keys; i32 line, file`: the records of statement `stmt` in variation `variation` (a variation that writes a `variant` on the line; its parents' variants applied first), per kind (box, model, light, shape, barrier, fog bank, pivot) a range of sections 33–37, 43 and 38, each kind's ranges consecutive in record order; `keys` the `VK_*` bits of the keys its variants set (1 numbers, 2 rot, 4 scale, 8 origin, 16 model file, 32 shape kind, 64 collide, 128 material, 256 shadow, 512 a light's look, 1024 biases, 2048 pivot: a group key yields to a key the line's variant set). Sorted by statement, then variation; as many boxes, models, lights, shapes, barriers and fog banks as the line makes; only for a variation the line is there in | 76 |
 | 33 | variant boxes | section 2's layout (a turned one as written, its turn in section 39) | 52 |
 | 34 | variant models | section 10's layout; their `collide box` boxes and slots are in sections 11 and 12 with the map's | 96 |
 | 35 | variant lights | section 7's layout | 128 |
@@ -102,19 +102,22 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 | 39 | variant box turns | section 17's layout (`box`: an index into section 33) | 16 |
 | 40 | sky light | `u32 dim[3], outBytes, edgeBytes, pad; u64 key, hash`: the sky-visibility volume (`env skyLight.*`) baked when the map was compiled, at most one record (none for a map without sky light): its size in voxels, the fingerprint of everything it was baked from, the packed bytes of its values and of its edge words, and the FNV-1a 64 of those bytes | 40 |
 | 41 | sky light bytes | the packed volume, `count` bytes: `outBytes` of values, then `edgeBytes` of edge words (see *Stored sky light*) | 1 |
+| 42 | fog banks | `f32 position[3], size[3], rotationDeg[3]; u8 color[4]; f32 density, softness, noise, noiseSize, drift[3]; i32 line, file, prim, group, material, copy, part`: one record per `fogbank` copy (after `repeat`) in map order, with the defaults filled in. The reader checks every number against the parser's ranges, the reference and the order | 96 |
+| 43 | variant fog banks | section 42's layout | 96 |
 
 **Stored sky light** (sections 40 and 41): baking the volume takes seconds on a large map, unpacking it a few tens of milliseconds. Each byte is compared with the one a z slice before it (0 in the first slice); the packing alternates between a count of equal bytes and a count of others followed by those bytes (counts: 7 bits a byte, the lowest first, the top bit set while more follow). At load the runtime works out the fingerprint of its own scene (the bake's version, the volume's region, size and voxel, and every box it sees): when it equals `key` the stored volume is used, otherwise (another variation, objects made movable, a GPU with a smaller 3D texture limit) the volume is baked as from text. `skyLight.floor` and `skyLight.full` aren't part of it. The bytes are checked against `hash` when they are unpacked for the GPU; damaged ones are logged and the volume is baked. The volume is the last thing in the file, so a map without sky light is the same but for two empty table entries. A volume that would take the file over its size cap, or longer than 16 384 voxels on an axis, is left out.
 
 **Turned boxes:** for a box with a box turn record, its `boxes` record holds the box **as written** (the two corners before the turn, ordered), not its world AABB; the reader rebuilds the turned-box record (centre, size, axes) and the AABB with the parser's own code, so the bits match a text load. Every other box is stored as its corners.
 
-**Versions:** the reader reads exactly one binary-format version, 20, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
+**Versions:** the reader reads exactly one binary-format version, 21, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
 
-- another binary-format version: `compiled map version 19; this runtime reads compiled map version 20: compile the map again`;
+- another binary-format version: `compiled map version 20; this runtime reads compiled map version 21: compile the map again`;
 - compiled from an older map format (every file an earlier monolith wrote): `compiled map of map format 2; this runtime reads map format 3: compile the map again`;
 - compiled from a newer map format: `compiled map of map format 4 is newer than this runtime (3): update monolith`.
 
 **Version history** (the versions before 7 are in the git history of this file and of `CM_VERSION`):
 
+- 21 (2026-12-27, fog banks, [fog-banks.md](fog-banks.md)): the new sections 42, `fog banks`, and 43, `variant fog banks`; variant statements (section 32) gain the kind fog bank before pivot (68 → 76 bytes). Every existing `.mapb` must be compiled again.
 - 20 (2026-12-24, stored sky light): the new sections 40, `sky light`, and 41, `sky light bytes`. Sections 1–39 keep their layouts. Every existing `.mapb` must be compiled again.
 - 19 (2026-12-17, runtime paint's opt-out, [painting.md](painting.md) §19.1): materials gain `i8 paintRuntime, u8 pad3[3]` at the end (`paint_runtime`; 216 → 220 bytes, a variation material 232 → 236). The map-wide `env paint.runtime` needs no layout change (an env record by name). Every existing `.mapb` must be compiled again.
 - 18 (2026-12-13, sun keys in fog zones, [map-format.md](map-format.md) §2.5): fog zone records (section 20) gain `f32 sunEnergy; u8 sunColor[4]` at the end (52 → 60 bytes) and the bits 5 `sun.color` and 6 `sun.energy`. Every existing `.mapb` must be compiled again.

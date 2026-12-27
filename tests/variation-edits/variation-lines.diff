@@ -48,6 +48,10 @@ file variations.map
 +112 light point 6 2 -3 color 255 220 180 energy 2 range 6 shadow on depthBias 0.02 variant "deep winter" shadow off variant "thaw" no depthBias
 -119 id 21 block 6 0 -6 1 2.2 0.1 pivot edge -x -z movable variant "winter" material "frozen wood"
 +120 id 21 block 6 0 -6 1 2.2 0.1 pivot edge -x -z movable variant "deep winter" material "frozen wood"
+-127 fogbank -4 0 -9 6 2 4 density 0.3 variant "winter" -3 0 -9 8 1.5 5 density 0.5 color 200 215 255 variant "thaw" color 236 240 244 variant "night" rot 30 0 0 soft 0.9 noise 0.3 2 drift 0.1 0 0
+-128 only "winter" fogbank 6 0 -9 5 1 5 density 0.4
++128 fogbank -4 0 -9 6 2 4 density 0.3 variant "deep winter" -3 0 -9 8 1.5 5 density 0.5 color 200 215 255 variant "thaw" color 236 240 244 variant "night" rot 30 0 0 soft 0.9 noise 0.3 2 drift 0.1 0 0
++129 only "deep winter" fogbank 6 0 -9 5 1 5 density 0.4
 file parts/camp.map
 -7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
 -8 except "winter" block 12 0 1 0.6 0.5 0.6
@@ -55,3 +59,5 @@ file parts/camp.map
 +7 id 41 box 8.2 0.4 0.2 10.8 2 2.8 rot 0 0 5 variant "deep winter" "thaw" 8.2 0.4 0.2 10.8 2.4 2.8
 +8 except "deep winter" block 12 0 1 0.6 0.5 0.6
 +9 only "deep winter" box 8 2 0 11 2.3 3 material "snow"
+-13 fogbank 9.5 0 4 4 1.5 2 density 0.3 variant "winter" density 0.6 variant "night" 10 0 4 4 2 3
++13 fogbank 9.5 0 4 4 1.5 2 density 0.3 variant "deep winter" density 0.6 variant "night" 10 0 4 4 2 3

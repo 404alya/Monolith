@@ -365,8 +365,14 @@ typedef enum {
   R3D_SHADER_SAMPLER_SOURCE_2D_1 = 43,
   R3D_SHADER_SAMPLER_SOURCE_CUBE_0 = 44,
 
+  // Fog banks (local patch 62)
+  R3D_SHADER_SAMPLER_FOG_BANK_DATA = 45,
+  R3D_SHADER_SAMPLER_FOG_BANK_NOISE = 46,
+  R3D_SHADER_SAMPLER_FOG_BANK_LIGHT = 47,
+  R3D_SHADER_SAMPLER_FOG_BANK_RANGE = 48,
+
   // Custom samplers
-  R3D_SHADER_SAMPLER_CUSTOM_1D = 45,
+  R3D_SHADER_SAMPLER_CUSTOM_1D = 49,
   R3D_SHADER_SAMPLER_CUSTOM_2D =
       R3D_SHADER_SAMPLER_CUSTOM_1D + R3D_MAX_SHADER_SAMPLERS,
   R3D_SHADER_SAMPLER_CUSTOM_3D =
@@ -435,6 +441,10 @@ static const GLenum R3D_MOD_SHADER_SAMPLER_TYPES[R3D_SHADER_SAMPLER_COUNT] = {
     [R3D_SHADER_SAMPLER_SOURCE_2D_0] = GL_TEXTURE_2D,
     [R3D_SHADER_SAMPLER_SOURCE_2D_1] = GL_TEXTURE_2D,
     [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = GL_TEXTURE_CUBE_MAP,
+    [R3D_SHADER_SAMPLER_FOG_BANK_DATA] = GL_TEXTURE_2D,
+    [R3D_SHADER_SAMPLER_FOG_BANK_NOISE] = GL_TEXTURE_3D,
+    [R3D_SHADER_SAMPLER_FOG_BANK_LIGHT] = GL_TEXTURE_2D,
+    [R3D_SHADER_SAMPLER_FOG_BANK_RANGE] = GL_TEXTURE_2D,
 
     // NOTE: Custom samplers are defined at initialization
     //       time in `R3D_MOD_SHADER.samplerTargets`
@@ -1016,6 +1026,9 @@ typedef struct {
   r3d_shader_uniform_float_t uSpecular;
   r3d_shader_uniform_vec3_t uViewPosition;
   r3d_shader_uniform_vec2_t uFade;
+  r3d_shader_uniform_sampler_t uBankLightTex;   // the FOG_BANKS variant's (local patch 62)
+  r3d_shader_uniform_sampler_t uBankRangeTex;
+  r3d_shader_uniform_int_t uBankBlend;
 } r3d_shader_scene_forward_t;
 
 typedef struct {
@@ -1034,6 +1047,9 @@ typedef struct {
   r3d_shader_uniform_float_t uCutoffSign;
   r3d_shader_uniform_vec2_t uFade;
   r3d_shader_uniform_vec3_t uViewPosition;
+  r3d_shader_uniform_sampler_t uBankLightTex;   // the FOG_BANKS variant's (local patch 62)
+  r3d_shader_uniform_sampler_t uBankRangeTex;
+  r3d_shader_uniform_int_t uBankBlend;
 } r3d_shader_scene_unlit_t;
 
 typedef struct {
@@ -1272,6 +1288,36 @@ typedef struct {
 #endif
 } r3d_shader_deferred_vfog_compose_t;
 
+// Local patch 62
+typedef struct {
+  GLuint id;
+  r3d_shader_uniform_sampler_t uDepthTex;
+  r3d_shader_uniform_sampler_t uRadianceTex;
+  r3d_shader_uniform_sampler_t uBankTex;
+  r3d_shader_uniform_sampler_t uNoiseTex;
+  r3d_shader_uniform_sampler_t uIrradianceTex;
+  r3d_shader_uniform_sampler_t uShadowDirTex;
+  r3d_shader_uniform_sampler_t uShadowSpotTex;
+  r3d_shader_uniform_sampler_t uShadowOmniTex;
+  r3d_shader_uniform_sampler_t uShadowDirMinMaxTex;
+  r3d_shader_uniform_sampler_t uFogSunVolTex;
+  r3d_shader_uniform_int_t uFogSunVolEnabled;
+  r3d_shader_uniform_vec3_t uFogSunVolMin;
+  r3d_shader_uniform_vec3_t uFogSunVolInvExtent;
+  r3d_shader_uniform_vec3_t uFogSunVolHalfTexel;
+  r3d_shader_uniform_int_t uFirst;
+  r3d_shader_uniform_int_t uCount;
+  r3d_shader_uniform_int_t uSteps;
+  r3d_shader_uniform_int_t uSunEnabled;
+  r3d_shader_uniform_int_t uVFogLight;
+} r3d_shader_deferred_fogbank_t;
+
+typedef struct {
+  GLuint id;
+  r3d_shader_uniform_sampler_t uBankLightTex;
+  r3d_shader_uniform_sampler_t uDepthTex;
+} r3d_shader_deferred_fogbank_compose_t;
+
 typedef struct {
   GLuint id;
   r3d_shader_uniform_sampler_t uSceneTex;
@@ -1387,6 +1433,8 @@ typedef struct {
       r3d_shader_scene_geometry_t geometryFade;     //< Dissolving over a distance band (local patch 58)
       r3d_shader_scene_forward_t forward;
       r3d_shader_scene_unlit_t unlit;
+      r3d_shader_scene_forward_t forwardBanks;      //< Fogged by the fog banks in front (local patch 62)
+      r3d_shader_scene_unlit_t unlitBanks;
       r3d_shader_scene_depth_t depth;
       r3d_shader_scene_depth_cube_t depthCube;
       r3d_shader_scene_probe_forward_t probeForward;
@@ -1487,6 +1535,8 @@ extern struct r3d_mod_shader {
     r3d_shader_scene_geometry_t geometryFade;       //< Dissolving over a distance band (local patch 58)
     r3d_shader_scene_forward_t forward;
     r3d_shader_scene_unlit_t unlit;
+    r3d_shader_scene_forward_t forwardBanks;        //< Fogged by the fog banks in front (local patch 62)
+    r3d_shader_scene_unlit_t unlitBanks;
     r3d_shader_scene_background_t background;
     r3d_shader_scene_skybox_t skybox;
     r3d_shader_scene_depth_t depth;
@@ -1508,6 +1558,8 @@ extern struct r3d_mod_shader {
     r3d_shader_deferred_vfog_transmittance_t vfogTransmittance;
     r3d_shader_deferred_vfog_radiance_t vfogRadiance;
     r3d_shader_deferred_vfog_compose_t vfogCompose;
+    r3d_shader_deferred_fogbank_t fogbank;
+    r3d_shader_deferred_fogbank_compose_t fogbankCompose;
   } deferred;
 
   // Post shaders
@@ -1605,6 +1657,10 @@ bool r3d_shader_load_deferred_fog(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_vfog_transmittance(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_vfog_radiance(r3d_shader_custom_t *custom);
 bool r3d_shader_load_deferred_vfog_compose(r3d_shader_custom_t *custom);
+bool r3d_shader_load_deferred_fogbank(r3d_shader_custom_t *custom);
+bool r3d_shader_load_deferred_fogbank_compose(r3d_shader_custom_t *custom);
+bool r3d_shader_load_scene_forward_banks(r3d_shader_custom_t *custom);
+bool r3d_shader_load_scene_unlit_banks(r3d_shader_custom_t *custom);
 bool r3d_shader_load_post_dof(r3d_shader_custom_t *custom);
 bool r3d_shader_load_post_bloom(r3d_shader_custom_t *custom);
 bool r3d_shader_load_post_auto_exposure(r3d_shader_custom_t *custom);
@@ -1666,6 +1722,8 @@ static const struct r3d_shader_loader {
     r3d_shader_loader_func geometry;
     r3d_shader_loader_func geometryPrepass;
     r3d_shader_loader_func geometryFade;
+    r3d_shader_loader_func forwardBanks;
+    r3d_shader_loader_func unlitBanks;
     r3d_shader_loader_func forward;
     r3d_shader_loader_func unlit;
     r3d_shader_loader_func background;
@@ -1688,6 +1746,8 @@ static const struct r3d_shader_loader {
     r3d_shader_loader_func vfogTransmittance;
     r3d_shader_loader_func vfogRadiance;
     r3d_shader_loader_func vfogCompose;
+    r3d_shader_loader_func fogbank;
+    r3d_shader_loader_func fogbankCompose;
   } deferred;
 
   // Post shaders
@@ -1768,6 +1828,8 @@ static const struct r3d_shader_loader {
             .geometry = r3d_shader_load_scene_geometry,
             .geometryPrepass = r3d_shader_load_scene_geometry_prepass,
             .geometryFade = r3d_shader_load_scene_geometry_fade,
+            .forwardBanks = r3d_shader_load_scene_forward_banks,
+            .unlitBanks = r3d_shader_load_scene_unlit_banks,
             .forward = r3d_shader_load_scene_forward,
             .unlit = r3d_shader_load_scene_unlit,
             .background = r3d_shader_load_scene_background,
@@ -1790,6 +1852,8 @@ static const struct r3d_shader_loader {
             .vfogTransmittance = r3d_shader_load_deferred_vfog_transmittance,
             .vfogRadiance = r3d_shader_load_deferred_vfog_radiance,
             .vfogCompose = r3d_shader_load_deferred_vfog_compose,
+            .fogbank = r3d_shader_load_deferred_fogbank,
+            .fogbankCompose = r3d_shader_load_deferred_fogbank_compose,
         },
 
     .post =

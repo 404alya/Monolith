@@ -5,6 +5,7 @@
 #include "designer.h"
 #include "spectator.h"
 #include "workers.h"
+#include "mapedit.h"
 #include <math.h>
 
 #define EYE_ROOM        0.15f   // m free around the eye on every side
@@ -60,7 +61,7 @@ Camera3D ShotPlaceCamera(const ShotPlace *place, Camera3D like)
 
 char *ShotObjectLabel(MS_ObjRef obj)
 {
-    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape" };
+    static const char *const KIND[] = { "nothing", "box", "model", "light", "barrier", "shape", "fog bank" };
     const MS_Ref *r = MS_ObjectRef(scene, obj);
     if (!r) return MonoStrf("nothing");
     const MS_MapFile *f = MS_MapFileAt(scene, r->file);
@@ -406,15 +407,16 @@ unsigned char ShotFindSide(Vector3 p, float distance, float azimuth, float aspec
 unsigned char ShotFindLine(int file, int line, int copy, float aspect, ShotPlace *out, int *copyUsed)
 {
     MS_ObjRef *objs = NULL, *one = NULL;
-    int count = 0, cap = 0, oneCap = 0, last = -1, lights = 0, barriers = 0;
+    int count = 0, cap = 0, oneCap = 0, last = -1, lights = 0, banks = 0, barriers = 0;
     unsigned char status = 0;
     for (int e = 0; status == 0 && e < scene->entityCount; e++) {
         MS_ObjRef o = scene->entityObjects[e];
         const MS_Ref *r = MS_ObjectRef(scene, o);
         if (!r || r->line != line || r->file != file || !MS_EntityPresent(scene, e)) continue;
         lights += o.kind == MS_OBJ_LIGHT;
+        banks += o.kind == MS_OBJ_FOG_BANK;
         barriers += o.kind == MS_OBJ_BARRIER;
-        if (o.kind == MS_OBJ_LIGHT || o.kind == MS_OBJ_BARRIER) continue;
+        if (EditKindNoSurface(o.kind) || o.kind == MS_OBJ_BARRIER) continue;
         if (r->copy > last) last = r->copy;
         MS_ObjRef *slot = MS_PUSH(objs, count, cap);
         if (slot) *slot = o;
@@ -424,6 +426,7 @@ unsigned char ShotFindLine(int file, int line, int copy, float aspect, ShotPlace
     if (status != 0) MS_SetError("out of memory (the search for a camera)");
     else if (count == 0) {
         MS_SetError(lights ? "the line is a light: look at its place (look-at)" :
+                    banks ? "the line is a fog bank, which has no surface: look at its place (look-at)" :
                     barriers ? "the line is a barrier, which is invisible: look at its place (look-at)" :
                     "the line makes no object of this map");
         status = 2;
