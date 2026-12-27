@@ -21,7 +21,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-#define MS_FORMAT_VERSION       3       // the map format this runtime reads (the only one)
+#define MS_FORMAT_VERSION       4       // the map format this runtime reads (the only one)
 
 // No content limits: boxes, models, groups, materials, lights, viewpoints, dependencies,
 // names and map lines live in heap arrays sized to the map. The remaining caps only stop
@@ -648,6 +648,18 @@ typedef struct {
     int importFile, importLine; // the `import` line that reached it: file index and line (-1 0 for [0])
 } MS_MapFile;
 
+// A `macro NAME` key: the name of an id (a line's, or a group's) in the package's id header
+// (docs/map-code.md 8). In map order; a group whose statements repeat it has one per statement.
+// A compiled map has none
+typedef struct {
+    const char *name;
+    int id;
+    int group;                  // scene->groups[] index of the statement, -1: an object line's id
+    int file, line;
+} MS_IdMacro;
+
+const MS_IdMacro *MS_IdMacros(const MS_Scene *scene, int *count);
+
 // How many map-text files the scene has (1 without imports; 0 when nothing is loaded)
 int MS_MapFileCount(const MS_Scene *scene);
 // File `file`, NULL when out of range
@@ -854,8 +866,8 @@ typedef struct {
     // rest. false: all of it. streamBudgetMB > 0 caps what is kept (0: by distance only)
     bool streaming;
     int streamBudgetMB;
-    int rainDetail;         // rain (env rain.*): 1 two distance bands, wet surfaces; 2 three bands, rings and
-                            // splashes; 3 (default) drips from roof edges too
+    int effectDetail;       // how much of a map's own effects is drawn: 1 least, 2, 3 (default) all. The map's
+                            // code reads it ("Map code" below)
 } MS_RenderSettings;
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
@@ -931,7 +943,7 @@ typedef struct {
     float lodPixels;                // level of detail error in pixels (MS_RenderSettings), 0 = off
     bool streaming;                 // level 0 streamed (MS_RenderSettings)
     int streamBudgetMB;             //   and its cap, 0 = none
-    int rainDetail;                 // 1..3 (MS_RenderSettings.rainDetail), 0 = 3
+    int effectDetail;                 // 1..3 (MS_RenderSettings.effectDetail), 0 = 3
 } MS_Quality;
 
 // Low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
@@ -964,16 +976,6 @@ void MS_ApplyRenderResolution(const MS_Scene *scene, int outW, int outH);
 // geometry, R3D_End. Returns true when a sun shadow map was (re)rendered this frame.
 bool MS_Draw(MS_Scene *scene, Camera3D camera, RenderTexture target);
 
-// Rain (a map with env rain.strength or rain.wetness above 0). It is a screen shader in R3D's SCENE
-// stage: MS_DrawGeometry puts it into the chain (replacing what the program had there) and MS_Draw
-// takes it out again after R3D_End. A program that calls MS_DrawGeometry inside its own R3D_Begin /
-// R3D_End and renders other things with R3D calls MS_RainEnd after its R3D_End.
-bool MS_RainActive(const MS_Scene *scene);      // the map rains: its image moves while the camera is still
-// The rain's clock, in seconds: the same time gives the same image (screenshots, replays, a paused
-// game). Below 0: the wall clock again (the default).
-void MS_SetRainTime(MS_Scene *scene, double seconds);
-void MS_RainEnd(MS_Scene *scene);
-
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,
 // so R3D frustum-culls the level): don't call it between your own BeginCluster and EndCluster.
@@ -990,6 +992,117 @@ void MS_DrawGeometry(MS_Scene *scene);
 // reads them when a frame begins, so call it before R3D_Begin*: MS_Draw does, and MS_PushLights does
 // for the next frame. A far plane the program set itself is left alone; MS_Unload puts 1000 m back.
 void MS_FitClipPlanes(MS_Scene *scene, Camera3D camera);
+
+// ======================================================================================
+// Map code (monolith's docs/map-code.md)
+// ======================================================================================
+
+#define MS_MAP_CODE_VERSION 1       // of this section; code built for another one is refused
+
+// A map's own code. Any function may be NULL. `state` is what init stored.
+typedef struct {
+    int version;                    // MS_MAP_CODE_VERSION (MS_MAP_CODE fills it in)
+    const char *name;               // the package's name as an identifier (MS_MAP_CODE fills it in)
+
+    // Once, after the upload. False: the map runs without its code (free what you made first)
+    bool (*init)(MS_Scene *scene, void **state);
+    // After init, and after every real change of the scene: a reload, an edit, a variation switch. Not
+    // for a pose. Bake again here. Don't pose objects here
+    void (*changed)(MS_Scene *scene, void *state);
+    // Behaviour: 0..n times a frame, `step` always the same. Never read key presses here
+    void (*fixed_update)(MS_Scene *scene, void *state, float step);
+    // Once a frame, outside R3D_Begin .. R3D_End: input, and poses for this picture only
+    void (*update)(MS_Scene *scene, void *state, float dt, float alpha);
+    // Inside every R3D frame that draws the scene: effects. `time`: the effect clock, in seconds
+    void (*draw3d)(MS_Scene *scene, void *state, double time);
+    // After R3D_End: text, HUD
+    void (*draw2d)(MS_Scene *scene, void *state);
+    // True while the picture moves although camera and scene stand still. NULL: never
+    bool (*animated)(const MS_Scene *scene, void *state);
+    // Once, before the scene is freed (R3D and the window are still there)
+    void (*shutdown)(MS_Scene *scene, void *state);
+} MS_MapCode;
+
+// Defines a map's entry point, MS_MapCode_<ident>(). <ident>: the package's name with '_' for every
+// character that is not a letter, digit or '_' (voxel-test: voxel_test)
+//     MS_MAP_CODE(voxel_test, .init = Init, .draw3d = Draw);
+#define MS_MAP_CODE(ident, ...) \
+    const MS_MapCode *MS_MapCode_##ident(void); \
+    const MS_MapCode *MS_MapCode_##ident(void) \
+    { \
+        static const MS_MapCode code = { .version = MS_MAP_CODE_VERSION, .name = #ident, __VA_ARGS__ }; \
+        return &code; \
+    } \
+    _Static_assert(MS_MAP_CODE_VERSION == 1, "map code interface")
+
+// --- For the program
+
+// Gives the scene its map's code: init, then changed. After MS_Upload. False: the reason in
+// MS_LastError(), and the scene draws without code. MS_Unload calls shutdown; MS_DetachMapCode earlier
+bool MS_AttachMapCode(MS_Scene *scene, const MS_MapCode *code);
+void MS_DetachMapCode(MS_Scene *scene);
+
+// Once a frame, before R3D_Begin / MS_Draw. dt: the frame's time. Runs the steps that are due, then update
+void MS_UpdateMapCode(MS_Scene *scene, float dt);
+// For a game with a fixed loop of its own, in place of MS_UpdateMapCode: MS_StepMapCode once per step
+// of the game, then MS_FrameMapCode once a frame (alpha 0..1: how far it is past the last step)
+void MS_StepMapCode(MS_Scene *scene);
+void MS_FrameMapCode(MS_Scene *scene, float dt, float alpha);
+// The step in seconds (default 1/60) and the most steps in one MS_UpdateMapCode (default 5)
+void MS_SetMapCodeStep(MS_Scene *scene, float step, int maxSteps);
+
+// After R3D_End, where the program draws its own text
+void MS_DrawMapCode2D(MS_Scene *scene);
+
+// Pause: no steps, no update, and the effect clock stands. Going on drops the time in between
+void MS_PauseMapCode(MS_Scene *scene, bool paused);
+// The effect clock: >= 0 holds it at that time (repeatable pictures), below 0 lets it run again
+void MS_SetEffectTime(MS_Scene *scene, double seconds);
+double MS_EffectTime(const MS_Scene *scene);
+// The picture moves while the camera stands still (a program that reuses its last picture asks this)
+bool MS_MapCodeAnimated(const MS_Scene *scene);
+
+// After R3D_End, for a program with its own R3D frame: takes the frame's screen shaders out of R3D, so
+// other R3D renders don't get them. MS_Draw does it itself
+void MS_EndFrame(MS_Scene *scene);
+
+// --- For effects (map code, and the program's own)
+
+// A screen shader of the package ("shaders/haze.glsl"), loaded at the first call and kept. The scene
+// owns it: don't unload it. NULL when it doesn't load (logged once). Ask for it every frame: after a
+// reload it is a new one
+R3D_ScreenShader *MS_GetScreenShader(MS_Scene *scene, const char *path);
+// Adds a screen shader to a stage for this R3D frame only, after those already added. In draw3d, or in the
+// program before MS_DrawGeometry. False (logged once) when the stage has R3D's most (4)
+bool MS_AddScreenShader(MS_Scene *scene, R3D_ScreenShaderStage stage, R3D_ScreenShader *shader);
+// Sets a uniform on every material drawn with this surface shader file ("shaders/water.glsl"); value as for
+// R3D_SetSurfaceShaderUniform. False when no material of the variation shown uses the file
+bool MS_SetMaterialShaderUniform(MS_Scene *scene, const char *path, const char *name, const void *value);
+// The environment as the map writes it for the variation shown: before quality settings and fog zones,
+// which change R3D_GetEnvironment()
+const R3D_Environment *MS_GetMapEnvironment(const MS_Scene *scene);
+
+// What covers the ground: per cell the height of the highest solid along a slanted fall. Solids are boxes,
+// turned boxes and shapes that are present and don't move; models are not. Coordinates are sheared:
+// q = (x + lean.x * y, z + lean.y * y) is the same for every point of one fall, so "is this point in the
+// open" is one lookup: y >= height at q
+typedef struct {
+    Vector2 lean;                   // horizontal shift per metre of height; 0 0: straight down
+    float cell;                     // m, 0 = 0.25; larger when the map needs more than maxCells
+    int maxCells;                   // most cells along a side, 0 = 4096
+    float margin;                   // m around the region, 0 = 2
+    bool hasRegion;                 // false: the sky light's region if the map sets one, else its content
+    BoundingBox region;
+} MS_CoverOptions;
+typedef struct {
+    Texture2D texture;              // R16F, one texel per cell, point filter; -1000: nothing there
+    Vector2 origin;                 // q of the first cell's corner
+    int width, height;              // cells
+    float cell;                     // m
+} MS_CoverMap;
+// Bakes into *map (zeroed, or an earlier bake, which is replaced). False when out of memory (logged)
+bool MS_BakeCoverMap(const MS_Scene *scene, const MS_CoverOptions *options, MS_CoverMap *map);
+void MS_FreeCoverMap(MS_CoverMap *map);
 
 // ======================================================================================
 // Queries

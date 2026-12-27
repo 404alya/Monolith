@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # shapes.map -- the test package of `shape` lines (generated primitives, docs/map-format.md 2, Shapes):
 # every kind (cube, sphere, cylinder, cone, capsule, plane) plain and turned, with flat, textured
 # (a CC0 texture), metallic and surface-shader materials; `repeat`, `id`, a capsule whose caps meet,

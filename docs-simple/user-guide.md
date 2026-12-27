@@ -19,6 +19,8 @@ The editor starts in **walk mode** at the map's spawn point. The HUD shows state
 | **F2** | graphics settings |
 | **F3**, **Shift+F3**, **F4** | render inspector (below) |
 | **F5** / **F6** | id panel / groups panel (below) |
+| **F7** | the map's own code: movement on or off ([map code](map-code.md)) |
+| **F8** | accept the map's own code, so the editor runs it (**SHIFT+F8**: also its later changes) |
 | **F9** | export the open map to `export/<map>-<stamp>/` ([export](export.md)) |
 | **F12** | screenshot into `screenshots/` |
 
@@ -97,7 +99,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 
 **LOD pixels** sets how early far boxes are drawn simplified (off: never); **Streaming** keeps only the nearby detail in video memory (**Stream budget** caps it); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
-**Rain detail** (1 to 3) trades splashes, drips and the far drops of a raining map for speed.
+**Effect detail** (1 to 3) trades details of a map's own effects for speed: in a map with rain the splashes, drips and far drops.
 
 ## The view-only build
 

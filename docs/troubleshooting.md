@@ -16,11 +16,15 @@ Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubl
 
 **`cannot load the map`.** Without `--map` monolith opens `maps/pine_forest`; another package needs `--map maps/<name>` (`maps/monolith` is not in this repository). Or create a map with `--new-map <name>` (or `/new-map <name> [description]` in Claude Code).
 
-**`map format N is older than this monolith (3)`.** The map was written for an earlier monolith, which read another map format; this one reads only the current format. Run `/migrate-map <package>` in Claude Code in this repository (the message names the map): it rewrites the map to the current format, proves the result identical against a build of the last monolith that read the old format, and keeps the original as `<name>.map.v<N>`. If it refuses, its report says why, and the map is left as it was ([map-format.md](map-format.md) §1.3). A map without a `monolith N` line at the top counts as format 1.
+**`map format N is older than this monolith (4)`.** The map was written for an earlier monolith, which read another map format; this one reads only the current format. Run `/migrate-map <package>` in Claude Code in this repository (the message names the map): it rewrites the map to the current format, proves the result identical against a build of the last monolith that read the old format, and keeps the original as `<name>.map.v<N>`. If it refuses, its report says why, and the map is left as it was ([map-format.md](map-format.md) §1.3). A map without a `monolith N` line at the top counts as format 1.
 
-**`map format N is newer than this monolith (3): update monolith`.** The map comes from a later monolith: update your checkout and build again.
+**`map format N is newer than this monolith (4): update monolith`.** The map comes from a later monolith: update your checkout and build again.
 
 **`compiled map version …` or `compiled map of map format …`.** A `.mapb` compiled by another monolith, or from an older map format. Compile it again from its `.map` (`--compile`, or `--export`), migrating the `.map` first if it is older ([compiled-map.md](compiled-map.md)). An exported game is not affected: it ships the runtime that reads its own compiled map ([export.md](export.md)).
+
+**It no longer rains on a map, or `map code: the code in runtime/ isn't accepted`.** The map has code of its own, and monolith asks before it runs any. Read the files in the map's `runtime/` folder, then press **F8** ([map code](map-code.md)). The same after every change of those files; **SHIFT+F8** also accepts later changes until you close monolith.
+
+**monolith crashes with one map only.** Its own code may have a mistake. Start with `--no-map-code` to open the map without it. Unsaved edits were written to `~/.config/monolith/unsaved/`.
 
 **A red `file:line: message` in the HUD.** The map file has an error; the editor keeps showing the last version that loaded. Fix the line and save; to see the error without the editor, run `./build/linux/monolith --dump-boxes ~/tmp-work/x.txt --map <map>`.
 

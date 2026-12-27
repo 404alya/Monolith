@@ -742,8 +742,19 @@ Machine A (RTX 4050 Laptop, driver 615.71.09, Ryzen 7 7435HS), `--bench --headle
 
 - **The volumetric fog did not grow** (1.29 -> 1.31 ms). About 2 ms of it in the heavy views is the sun's march (`sun.fogEnergy 0`: 2.02 -> 0.02 ms); all lamps' fog together is below 0.05 ms.
 - **Skipping lamps beyond `fadeEnd` in the fog pass** (up to 190 of 200 visible; exact): no measurable gain (their fragments exit early, the draws are cheap). Not kept.
-- **Rain's cost:** falling bands about 0.55 ms, wet surfaces about 0.2 (with the stage's copy), drips nothing measurable.
+- **Rain's cost** (then part of the scene runtime; since 2026-12-27 the maps' own code with the same shader): falling bands about 0.55 ms, wet surfaces about 0.2 (with the stage's copy), drips nothing measurable.
 - **Kept (pixel-identical):** `Band` doesn't look up a column whose cell the ray passes too far from, and the two `OpenSoft` calls share their four cover texels: untimed rest 0.838 -> 0.735 ms (-12 %) in 3 interleaved full-run pairs on 6 views (-0.11, -0.09, -0.11); in one full pair over all 88 views only -0.04 ms (most views see less rain work), frame time within noise.
+
+## Rain as map code instead of runtime code (2026-12-27, machine A)
+
+Machine A (RTX 4050 Laptop, driver 615.71.09, Ryzen 7 7435HS), `--bench --headless`, 1920 x 1006, ultra, full runs, 3 interleaved pairs; before: commit abc12ce, after: the same shader and bake called from the maps' `runtime/rain.c`. Rain is in the "untimed rest" of the GPU table.
+
+| Map (views) | untimed rest, before | after | frame time, before | after |
+|---|---|---|---|---|
+| `liminal_voxel` (1, 20) | 0.41 / 0.40 / 0.39 ms | 0.40 / 0.40 / 0.40 ms | 15.2 / 14.4 / 14.4 ms | 15.1 / 14.8 / 14.2 ms |
+| `neon_district` (1, 3, 5, 7) | 0.51 / 0.70 / 0.59 ms | 0.54 / 0.72 / 0.51 ms | no result: the GPU's clock states moved both builds between 11 and 21 ms | |
+
+No measurable difference. Cover map of `liminal_voxel` (1840 x 1540 cells): 130 ms before, 133 ms after; of `neon_district`: 8 and 10 ms.
 
 ## Levels of detail, chunk streaming, joined cells (2026-12-24, machine B)
 

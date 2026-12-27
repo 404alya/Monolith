@@ -11,6 +11,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [main.md](main.md) | `src/main.c`: every key (walking, spectator, map designer, modes), every command-line flag, the environment variables, the view-only build |
 | [launcher.md](launcher.md) | `src/launcher.c`: request bundles, the coordinator and per-request modes, terminals, permissions, models, workspaces |
 | [mapedit.md](mapedit.md) | `src/mapedit.c`: manual edits as minimal text edits, entity ids, undo / redo and rebase, the edit-script language |
+| [mapcode.md](mapcode.md) | `src/mapcode.c`, `src/mapids.c`: a package's own C code in the editor: accepting, building, loading and swapping it; the generated id header |
 | [editmode.md](editmode.md) | `src/editmode.c`: the edit mode (**M**): how edits work, its keys, undo with open requests |
 | [transform.md](transform.md) | `src/transform.c`: the transform modal (locks, typed values, snapping) and the rotate gizmo |
 | [drawmode.md](drawmode.md) | `src/drawmode.c`: the draw mode: paint atlases, allocation and undo, unwrapping, strokes, saving |

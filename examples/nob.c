@@ -856,7 +856,9 @@ static bool WillCompile(const char *obj)
 // one of its objects about to be compiled (WillCompile), or older than one of its objects, R3D's libraries
 // or this program's source. Returns the program's path, for
 // the "built: <path>" line main() prints after Build().
-static const char *Example(const char *dir, const char *prog, const char *mainFile, const char **flags, bool runtime)
+// `mapCode` (NULL: none): the runtime/map.c of the program's map, compiled as the game's own file, as an export does
+static const char *Example(const char *dir, const char *prog, const char *mainFile, const char **flags, bool runtime,
+                           const char *mapCode)
 {
     bool editor = false;
     for (const char **f = flags; *f; f++) editor = editor || strcmp(*f, "-DMONOLITH_EDITOR") == 0;
@@ -879,6 +881,16 @@ static const char *Example(const char *dir, const char *prog, const char *mainFi
     Object(&cmd, mainFile, obj);
     Nob_Cmd objects = {0};
     nob_cmd_append(&objects, obj);
+    if (mapCode) {
+        cmd.count = 0;
+        nob_cmd_append(&cmd, gCc);
+        nob_da_append_many(&cmd, gCflags.items, gCflags.count);
+        nob_da_append_many(&cmd, gIncludes.items, gIncludes.count);
+        nob_cmd_append(&cmd, "-DMS_PATCHED_R3D", "-Wno-unused-parameter");
+        const char *mapObj = nob_temp_sprintf("%s-obj/%s/package_code.o", gOutDir, dir);
+        Object(&cmd, mapCode, mapObj);
+        nob_cmd_append(&objects, mapObj);
+    }
     RuntimeObjects(editor, runtime, &objects);
 
     // link: $CC CFLAGS INCLUDES -DMS_PATCHED_R3D [-DMONOLITH_EDITOR] <obj> [runtime] <extra> -o <exe> LIBS
@@ -1094,20 +1106,22 @@ int main(int argc, char **argv)
     // First every program is registered (its objects and its link), then Build() compiles all out-of-date
     // objects in one pool and links in a second; the data copies and scene compiles follow, per example in
     // the script's order.
-    const char *minimal = Example("01_minimal", "minimal", nob_temp_sprintf("%s/01_minimal/main.c", gHere), none, true);
+    const char *minimal = Example("01_minimal", "minimal", nob_temp_sprintf("%s/01_minimal/main.c", gHere), none, true, NULL);
     const char *before = Example("02_existing_project", "before",
-                                 nob_temp_sprintf("%s/02_existing_project/before.c", gHere), noArgs, false);
+                                 nob_temp_sprintf("%s/02_existing_project/before.c", gHere), noArgs, false, NULL);
     const char *after = Example("02_existing_project", "after",
-                                nob_temp_sprintf("%s/02_existing_project/after.c", gHere), none, true);
+                                nob_temp_sprintf("%s/02_existing_project/after.c", gHere), none, true, NULL);
     const char *live = Example("03_live_editing", "live_editing", nob_temp_sprintf("%s/03_live_editing/main.c", gHere),
-                               editor, true);
+                               editor, true, NULL);
     const char *entities = Example("05_entities", "entities", nob_temp_sprintf("%s/05_entities/main.c", gHere), none,
-                                   true);
-    const char *doors = Example("06_doors", "doors", nob_temp_sprintf("%s/06_doors/main.c", gHere), none, true);
+                                   true, NULL);
+    const char *doors = Example("06_doors", "doors", nob_temp_sprintf("%s/06_doors/main.c", gHere), none, true, NULL);
     const char *variations = Example("07_variations", "variations", nob_temp_sprintf("%s/07_variations/main.c", gHere),
-                                     none, true);
+                                     none, true, NULL);
     const char *runtimePaint = Example("08_runtime_paint", "runtime_paint", nob_temp_sprintf("%s/08_runtime_paint/main.c", gHere),
-                                       none, true);
+                                       none, true, NULL);
+    const char *mapCode = Example("09_map_code", "map_code", nob_temp_sprintf("%s/09_map_code/main.c", gHere), none, true,
+                                  nob_temp_sprintf("%s/09_map_code/gate/runtime/map.c", gHere));
     Build();
 
     Say("built: %s", RelativeToRoot(minimal));
@@ -1141,6 +1155,10 @@ int main(int argc, char **argv)
     Say("built: %s", RelativeToRoot(runtimePaint));
     Data("08_runtime_paint", "../tests/runtime-paint", "scene");
     Compiled("08_runtime_paint", "scene");
+
+    Say("built: %s", RelativeToRoot(mapCode));
+    Data("09_map_code", "09_map_code/gate", "gate");
+    Compiled("09_map_code", "gate");
 
     PrintSummary();
     return 0;

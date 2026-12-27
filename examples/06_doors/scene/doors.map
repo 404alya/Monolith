@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # doors.map -- the scene of examples/06_doors: tests/pivots/pivots.map (the doors of
 # docs/movable-objects.md) with a shadowed lamp in front of the single-line door, so the example shows a
 # door's shadow in the sun and in a shadowed point light's range. The model comes from tests/pivots/models

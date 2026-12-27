@@ -1907,7 +1907,7 @@ static time_t LastLimit(void)
 static bool Seen(Nob_File_Paths *seen, const char *event);
 static void AppendBullets(Nob_String_Builder *text, const Nob_String_Builder *lines);
 static void ProgramNote(const char *d);
-static bool UnapprovedCode(const char *d);
+static bool UnapprovedCode(const char *d, const char *commit);
 static bool EndRequest(const char *d, const char *cur, const char *to, bool unapproved);
 static int Finish(const char *d, const char *to, const char *summary, bool interrupted);
 
@@ -2881,6 +2881,25 @@ static LoadResult LoadCheck(const char *folder, char **message)
     return r;
 }
 
+// Brings the id header of a package that loads up to date (runtime/<ident>_ids.h, docs/map-code.md 8): two requests
+// may each have changed the map's ids. monolith writes it only when its text changes; ids that give the same macro
+// leave the old header, and the queue's log says so.
+static void WriteIdHeader(const char *folder, const char *id)
+{
+    Nob_Cmd cmd = {0};
+    Nob_String_Builder out = {0};
+    nob_cmd_append(&cmd, nob_temp_sprintf("%s/build/linux/monolith", gToolRoot), "--map", folder, "--write-ids", "--dump-entities", "/dev/null");
+    if (CaptureIn(gToolRoot, &cmd, &out, (ToolIo){.errToOut = true}) != 0) {
+        // (the reason is its last line)
+        while (out.count > 0 && isspace((unsigned char)out.items[out.count - 1])) out.count--;
+        size_t from = out.count;
+        while (from > 0 && out.items[from - 1] != '\n') from--;
+        Log("ids-failed %s: %.*s", id, (int)(out.count - from), out.items + from);
+    }
+    nob_cmd_free(cmd);
+    nob_sb_free(out);
+}
+
 // Whether a line of the text starts with one of git's conflict markers.
 static bool HasMarkers(const Nob_String_Builder *text)
 {
@@ -3247,6 +3266,10 @@ static int Land(const char *d, const char *id, const char *pkg, const char *copy
             result = LAND_CONFLICT;
         } else if (loads == LOAD_UNKNOWN) {
             why = strdup(message);
+        } else {
+            WriteIdHeader(copy, id);
+            char *with = CopyTree(d, copy, onto);
+            if (with) { free(tree); tree = with; }
         }
         if (result == LAND_CONFLICT) {
             SetText(&l.merged, NULL);       // (the next merge starts from the request's own change)
@@ -3662,7 +3685,7 @@ static int FinishCopy(const char *d, const char *cur, const char *to, const char
     }
     if (r == LAND_OK) {
         ProgramNote(d);
-        bool unapproved = UnapprovedCode(d);
+        bool unapproved = UnapprovedCode(d, commit);
         CopyHistory(d, id, pkg, commit, unapproved);
         if (done) StopAfter(8);
         // (the state first: without it the same command runs again, and needs the landing's record and the copy)
@@ -3764,17 +3787,71 @@ static void SweepCopies(void)
 
 // #region State changes
 
-// Whether the code changed since the claim although nobody allowed it: the developer approved no code change
-// (their last decision) and didn't ask for one either (claimed with `claim <id> code`). It may be their own
-// edit: the hash can't tell, so this is only reported.
-static bool UnapprovedCode(const char *d)
+// Whether one of these paths ("\n" after each, relative to a package) is code of the map: a file of the package's
+// runtime/ folder, except the id header that monolith generates (<ident>_ids.h)
+static bool NamesMapCode(const Nob_String_Builder *names)
+{
+    for (size_t i = 0; i < names->count;) {
+        const char *at = names->items + i, *nl = memchr(at, '\n', names->count - i);
+        size_t n = nl ? (size_t)(nl - at) : names->count - i;
+        bool header = n >= 6 && memcmp(at + n - 6, "_ids.h", 6) == 0 && !memchr(at + 8, '/', n > 8 ? n - 8 : 0);
+        if (n > 8 && memcmp(at, "runtime/", 8) == 0 && !header) return true;
+        i += n + 1;
+    }
+    return false;
+}
+
+// Whether the request changed the code of its map (docs/request-queue.md section 5b). With a copy: its own commits,
+// the landed parts and `commit` (NULL: none), so another request's or the developer's change never counts. Without
+// one: the package against the claim's baseline.
+static bool MapCodeChanged(const char *d, const char *commit)
+{
+    char *name = JsonStr(d, "package"), *pkg = PackageAbs(name), *work = ClaimValue(d, "work ");
+    char *base = ClaimValue(d, "base-map ");
+    if (!base) base = ClaimValue(d, "base-map-tree ");
+    Nob_String_Builder names = {0};
+    if (work) {
+        Nob_File_Paths parts = LandedParts(d);
+        for (size_t i = 0; i <= parts.count; i++) {
+            char *sha = i < parts.count ? PartSha(parts.items[i]) : commit ? strdup(commit) : NULL;
+            if (!sha) continue;
+            Nob_Cmd args = {0};
+            nob_cmd_append(&args, "-c", "core.quotePath=off", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", sha, "--", "runtime");
+            GitRun(pkg, NULL, &args, &names);
+            nob_cmd_free(args);
+            free(sha);
+        }
+        FreeNames(&parts);
+    } else if (base) {
+        Nob_Cmd changed = {0}, added = {0};
+        nob_cmd_append(&changed, "-c", "core.quotePath=off", "diff", "--no-renames", "--relative", "--name-only", base, "--", "runtime");
+        GitRun(pkg, NULL, &changed, &names);
+        nob_cmd_append(&added, "-c", "core.quotePath=off", "ls-files", "--others", "--exclude-standard", "--", "runtime");
+        GitRun(pkg, NULL, &added, &names);
+        nob_cmd_free(changed);
+        nob_cmd_free(added);
+    }
+    bool code = NamesMapCode(&names);
+    nob_sb_free(names);
+    free(base);
+    free(work);
+    free(pkg);
+    free(name);
+    return code;
+}
+
+// Whether code changed since the claim although nobody allowed it: the developer approved no code change
+// (their last decision) and didn't ask for one either (claimed with `claim <id> code`). The engine's code may be
+// their own edit (the hash can't tell), so this is only reported. commit: what a request with a copy landed at its
+// end (NULL: nothing), for the code of its map.
+static bool UnapprovedCode(const char *d, const char *commit)
 {
     if (!IsFile(nob_temp_sprintf("%s/claim.txt", d)) || strcmp(Decision(d), "approved") == 0) return false;
     char *asked = ClaimValue(d, "code-request");
     bool codeRequest = asked != NULL;
     free(asked);
     if (codeRequest) return false;
-    return CodeChanged(d);
+    return CodeChanged(d) || MapCodeChanged(d, commit);
 }
 
 // Adds each of the lines as "- <line>".
@@ -3886,7 +3963,7 @@ static int Finish(const char *d, const char *to, const char *summary, bool inter
     if (Running(cur)) ProgramNote(d);
     // the history before the state: a crash in between leaves the bundle claimed, and its recovery's finish
     // finds the commit already made (FinishHistory doesn't commit twice)
-    bool unapproved = UnapprovedCode(d);
+    bool unapproved = UnapprovedCode(d, NULL);
     FinishHistory(d, id, interrupted ? "interrupted" : to, unapproved);
     bool ended = EndRequest(d, cur, to, unapproved);
     free(resultPath);

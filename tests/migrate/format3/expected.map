@@ -1,0 +1,11 @@
+monolith 4   # a small rainy yard, written for the 3 -> 4 rules
+material "default" albedo 150 150 150
+env fog.mode linear   # (the rain takes the fog's colour)
+env fog.start 20
+env fog.end 90
+spawn 0 0 8 180
+viewpoint "Yard" 0 1.62 8 0 1 0
+group "env rain.strength 1"
+box -20 -1 -20 20 0 20
+box -3 2.5 -3 3 2.75 3
+box -3 0 -3 -2.75 2.5 3   # a wall under the roof

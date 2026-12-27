@@ -16,6 +16,7 @@
 #ifndef MONOLITH_VISION_H
 #define MONOLITH_VISION_H
 
+#include "monolith_scene.h"
 #include <r3d/r3d.h>
 #include <stdbool.h>
 
@@ -63,7 +64,6 @@ typedef struct {
     R3D_ShadowMap shadow;           // the flashlight's spot shadow map (valid once loaded)
     bool shadowLoaded;
     R3D_ScreenShader *shader;       // night vision (NULL until first needed)
-    bool chainSet;                  // the POST stage holds the shader now
     bool pushed;                    // the flashlight was pushed at least once since the map was loaded
     Camera3D lastCamera;            // the camera and scene version the shadow map was drawn for
     unsigned int lastVersion;
@@ -81,23 +81,21 @@ typedef struct {
 // Both off, the default parameters; no R3D object
 void VisionInit(Vision *v);
 
-// After R3D_Init (the start, and every RestartRenderer): loads what an aid that is on needs and sets
-// the screen-shader chain (VisionApply). Returns false (and turns that aid off) if R3D refused an
-// object; why is in the log.
+// After R3D_Init (the start, and every RestartRenderer): loads what an aid that is on needs. Returns false
+// (and turns that aid off) if R3D refused an object; why is in the log.
 bool VisionLoad(Vision *v);
 
-// Before R3D_Close (every RestartRenderer, and at exit): clears the chain, frees the shader and the
-// shadow map. The state (on / off, parameters) stays.
+// Before R3D_Close (every RestartRenderer, and at exit): frees the shader and the shadow map. The state
+// (on / off, parameters) stays.
 void VisionUnload(Vision *v);
 
 // Call after the map is loaded again (hot reload, restart): the flashlight's shadow is drawn anew
 void VisionSceneChanged(Vision *v);
 
-// Sets the POST stage's chain to the night-vision shader while it is on and `bufferView` is false
-// (an F4 buffer view stays exact), and clears it otherwise. Loads the shader the first time. Cheap
-// when nothing changed: call it before every R3D frame. `on` false: the chain cleared whatever the
-// state (renders that must show the map as it is: request images, snips).
-void VisionApply(Vision *v, bool on, bool bufferView);
+// Before MS_DrawGeometry, in each frame that shows it: adds the night-vision shader to this frame's POST stage
+// (MS_AddScreenShader) while it is on and `bufferView` is false (an F4 buffer view stays exact). Loads it the
+// first time. Renders that must show the map as it is (request images, snips) don't call it.
+void VisionAddShader(Vision *v, MS_Scene *scene, bool bufferView);
 
 // Inside the R3D frame (R3D_Begin .. R3D_End), after MS_PushLights: pushes the flashlight while it is
 // on, at the camera, with its shadow map drawn again when the camera or `sceneVersion` changed

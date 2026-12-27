@@ -15,6 +15,7 @@ Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, 
 | In the folder | What |
 |---|---|
 | `<name>/` | the map package: `<name>.mapb` (the compiled map the program loads), `<name>.map` (its source, never read by the program; its `note` lines stay in it, but never reach the `.mapb` or the program), `MAP.md`, `ASSETS.md`, every texture, model and shader it uses, with their licence files |
+| `<name>/runtime/` | the map's own code, if it has some; the build compiles it into the viewer |
 | `monolith_scene.h`, `monolith_scene.c` | the scene runtime, without the map text parser: it reads only compiled maps |
 | `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen; on a map with variations, V shows the next one (its name on screen; a short pause the first time each one is shown) and `--variation <n|name>` starts in one; `--quality low` (`medium`, `high`, `ultra`) applies a quality preset |
 | `page.html` | the web page around the viewer |
@@ -100,6 +101,8 @@ The exported `viewer.c` is the complete example; [examples](../examples/README.m
 3. `MS_ApplyEnvironment(scene)`, optionally `MS_ApplyQuality`, then `MS_ApplyRenderResolution(scene, w, h)`.
 4. Every frame: `MS_Draw`, or `MS_PushLights` and `MS_DrawGeometry` inside your own `R3D_Begin` and `R3D_End`.
 5. At exit: `MS_Unload` before `R3D_Close`, then `MS_ClearError`.
+
+If the map has [code of its own](map-code.md), compile its `runtime/map.c` with your sources, call `MS_AttachMapCode` after the load, and `MS_UpdateMapCode` and `MS_DrawMapCode2D` every frame. Without them the map draws without its effects.
 
 A failed `MS_Load` returns NULL and `MS_LastError()` says why (`file: message`). Other calls you will use:
 

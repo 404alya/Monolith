@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # The camp (imported by variations.map): wood that freezes in winter (the group's swap), a tent box that
 # grows a snow roof in winter, a stool that only stands in summer, a lamp post moved at night
 group "camp"

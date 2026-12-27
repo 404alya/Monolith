@@ -1272,6 +1272,17 @@ static const UnitTest UNIT_TESTS[] = {
         .args = (const char *[]){"{out}", NULL},
     },
     {
+        // the id header of a map's code and the `macro` key (tests/unit/map_ids_test.c): names, clashes, parts;
+        // it writes small packages into build/unit/map_ids/
+        .name = "map_ids",
+        .sources = (const char *[]){"tests/unit/map_ids_test.c", "src/mapids.c", "src/msg.c", "runtime/monolith_scene.c",
+                                    "runtime/monolith_lod.c", NULL},
+        .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
+        .includes = (const char *[]){"runtime", "src", NULL},
+        .r3d = true,
+        .args = (const char *[]){"{out}", NULL},
+    },
+    {
         // the walking physics against turned boxes (tests/unit/collision_test.c): src/player.c's PlayerStep
         // on a noGpu load of tests/rotated, with the editor's runtime (it parses the map text)
         .name = "collision",
@@ -1594,6 +1605,7 @@ static void Xatlas(const char *cxx, const char *obj, Nob_Cmd *extra)
 }
 
 static const char *RelativeToRoot(const char *path);
+static void WriteIfChanged(const char *path, const char *text);
 
 // Whether any prerequisite in the compiler's dependency file <dep> (-MMD -MF: "<obj>: <source> <header>
 // ..." in make syntax, backslash-newline continuations, "\ " for a space in a name) is newer than <obj> or
@@ -1805,6 +1817,48 @@ static void Exec(const char *program, Nob_Cmd *args, bool searchPath)
     exit(errno == ENOENT ? 127 : 126);
 }
 
+// Appends runtime/map.c of every package in maps/ to <sources> and writes the table of their entry points
+// (MAP_CODE_BUILT_IN, src/mapcode.c); returns its path. Two packages whose names give the same identifier can't be
+// in one program: refused here, with both names.
+static const char *MapCodeTable(Nob_Cmd *sources)
+{
+    Nob_Cmd found = {0};
+    AppendGlob(&found, nob_temp_sprintf("%s/maps/*/runtime/map.c", gRoot));
+    Nob_String_Builder decl = {0}, rows = {0};
+    nob_sb_append_cstr(&decl, "// Written by nob.c: the code of the packages in maps/\n#include \"monolith_scene.h\"\n"
+                              "typedef struct { const char *package; const MS_MapCode *(*code)(void); } BuiltIn;\n"
+                              "extern const BuiltIn MAP_CODE_BUILT_IN[];\n");
+    const char **idents = calloc(found.count + 1, sizeof(char *)), **names = calloc(found.count + 1, sizeof(char *));
+    if (!idents || !names) Fail(1);
+    size_t count = 0;
+    for (size_t i = 0; i < found.count; i++) {
+        if (!IsRegularFile(found.items[i])) continue;     // (the pattern itself, when nothing matches)
+        const char *name = nob_temp_file_name(nob_temp_dir_name(nob_temp_dir_name(found.items[i])));
+        char *ident = nob_temp_strdup(name);
+        for (char *p = ident; *p; p++) if (!isalnum((unsigned char)*p)) *p = '_';
+        for (size_t k = 0; k < count; k++) {
+            if (strcmp(idents[k], ident) == 0) {
+                SayErr("build: maps/%s and maps/%s: their code has the same name, MS_MapCode_%s", names[k], name, ident);
+                Fail(1);
+            }
+        }
+        names[count] = name;
+        idents[count++] = ident;
+        nob_cmd_append(sources, found.items[i]);
+        nob_sb_appendf(&decl, "const MS_MapCode *MS_MapCode_%s(void);\n", ident);
+        nob_sb_appendf(&rows, "    { \"%s\", MS_MapCode_%s },\n", name, ident);
+    }
+    nob_sb_append_null(&rows);
+    nob_sb_appendf(&decl, "const BuiltIn MAP_CODE_BUILT_IN[] = {\n%s    { 0 }\n};\n", rows.items);
+    nob_sb_append_null(&decl);
+    const char *path = nob_temp_sprintf("%s/build/win-obj/map-code-table.c", gRoot);
+    if (!MkdirP(nob_temp_sprintf("%s/build/win-obj", gRoot))) Fail(1);
+    WriteIfChanged(path, decl.items);
+    free(idents);
+    free(names);
+    return path;
+}
+
 // ./build.sh --win [run [args]]
 static int BuildWindows(int argc, char **argv)
 {
@@ -1881,6 +1935,16 @@ static int BuildWindows(int argc, char **argv)
     AppendGlob(&sources, nob_temp_sprintf("%s/runtime/*.c", gRoot));
     Nob_Cmd objects = {0};
     CompileObjects("monolith.exe (Windows)", &compile, &sources, nob_temp_sprintf("%s/build/win-obj", gRoot),
+                   &objects);
+    // The code of every package in maps/ (this build has no compiler at run time), and the table src/mapcode.c
+    // finds it in by the map's name
+    Nob_Cmd codeSources = {0};
+    const char *table = MapCodeTable(&codeSources);
+    Nob_Cmd codeCompile = {0};
+    nob_da_append_many(&codeCompile, compile.items, compile.count);
+    nob_cmd_append(&codeCompile, "-Wno-unused-parameter");
+    nob_cmd_append(&codeSources, table);
+    CompileObjects("the maps' code (Windows)", &codeCompile, &codeSources, nob_temp_sprintf("%s/build/win-obj/map-code", gRoot),
                    &objects);
     Nob_Cmd cmd = {0};
     nob_da_append_many(&cmd, compile.items, compile.count);
@@ -1994,6 +2058,38 @@ static int BuildWeb(int argc)
 }
 
 // ./build.sh [run [args] | debug | lsan | profile]
+// The names monolith exports to a map's own code, as a linker's dynamic list: MS_* and R3D_* by pattern, and
+// every function of raylib.h, raymath.h and rlgl.h (their declarations start with RLAPI or RMAPI).
+static void WriteExports(const char *path, const char *r3dBuild)
+{
+    Nob_String_Builder list = {0};
+    nob_sb_append_cstr(&list, "{\n    MS_*;\n    R3D_*;\n");
+    const char *headers[] = {"raylib.h", "raymath.h", "rlgl.h"};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(headers); i++) {
+        const char *header = nob_temp_sprintf("%s/external/raylib/raylib/include/%s", r3dBuild, headers[i]);
+        Nob_String_Builder text = {0};
+        if (!nob_read_entire_file(header, &text)) Fail(1);
+        nob_sb_append_null(&text);
+        for (const char *line = text.items; *line; ) {
+            size_t n = strcspn(line, "\n");
+            // RLAPI <type> *Name(...): the word before the first '('
+            const char *paren = strncmp(line, "RLAPI ", 6) == 0 || strncmp(line, "RMAPI ", 6) == 0 ? memchr(line, '(', n) : NULL;
+            if (paren) {
+                const char *start = paren;
+                while (start > line && (isalnum((unsigned char)start[-1]) || start[-1] == '_')) start--;
+                nob_sb_appendf(&list, "    %.*s;\n", (int)(paren - start), start);
+            }
+            line += n;
+            if (*line) line++;
+        }
+        nob_sb_free(text);
+    }
+    nob_sb_append_cstr(&list, "};\n");
+    nob_sb_append_null(&list);
+    WriteIfChanged(path, list.items);
+    nob_sb_free(list);
+}
+
 static int BuildLinux(int argc, char **argv)
 {
     const char *mode = argc > 0 ? argv[0] : "";
@@ -2112,6 +2208,8 @@ static int BuildLinux(int argc, char **argv)
                    nob_temp_sprintf("-DSCREENSHOTS_PATH=\"%s/screenshots/\"", gRoot),
                    nob_temp_sprintf("-DPROJECT_PATH=\"%s/\"", gRoot),
                    nob_temp_sprintf("-DR3D_SOURCE_PATH=\"%s/\"", gR3dDir),
+                   // (mapcode.c compiles a map's own code against the headers of this R3D)
+                   nob_temp_sprintf("-DR3D_BUILD_PATH=\"%s/\"", r3dLinux),
                    nob_temp_sprintf("-DR3D_BUILD_TYPE_NAME=\"%s\"", buildType),
                    nob_temp_sprintf("-I%s/runtime", gRoot), "-DMS_PATCHED_R3D", "-DMONOLITH_EDITOR");
 
@@ -2144,13 +2242,20 @@ static int BuildLinux(int argc, char **argv)
     Nob_Cmd cmd = {0};
     nob_da_append_many(&cmd, compile.items, compile.count);
     nob_da_append_many(&cmd, objects.items, objects.count);
+    // A map's own code (src/mapcode.c) is a shared library that uses this program's raylib, R3D and scene
+    // runtime: --whole-archive keeps the functions the editor itself never calls, and the dynamic list exports
+    // those names and no others (-rdynamic would also export the static libstdc++, which the GPU driver's
+    // libraries could then bind to).
+    const char *exports = nob_temp_sprintf("%s-obj/map-code-exports.txt", out);
+    WriteExports(exports, r3dLinux);
     nob_cmd_append(&cmd, xatlasObj, "-o", nob_temp_sprintf("%s/monolith", out),
-                   nob_temp_sprintf("-L%s/lib", r3dLinux), "-lr3d", "-lraylib", "-lassimp", "-lzlibstatic",
+                   nob_temp_sprintf("-L%s/lib", r3dLinux), "-Wl,--whole-archive", "-lr3d", "-lraylib", "-Wl,--no-whole-archive",
+                   "-lassimp", "-lzlibstatic", nob_temp_sprintf("-Wl,--dynamic-list=%s", exports),
                    "-l:libstdc++.a", "-lgcc_s", "-lGL", "-lm", "-lpthread", "-ldl", wrap.items);
     // what the link reads besides the objects: xatlas and R3D's static libraries
     Nob_Cmd linkInputs = {0};
     nob_da_append_many(&linkInputs, objects.items, objects.count);
-    nob_cmd_append(&linkInputs, xatlasObj);
+    nob_cmd_append(&linkInputs, xatlasObj, exports);
     const char *libs[] = {"r3d", "raylib", "assimp", "zlibstatic"};
     for (size_t i = 0; i < NOB_ARRAY_LEN(libs); i++) {
         nob_cmd_append(&linkInputs, nob_temp_sprintf("%s/lib/lib%s.a", r3dLinux, libs[i]));
@@ -2204,6 +2309,8 @@ static int BuildLinux(int argc, char **argv)
             {NULL, "examples/06_doors/main.c"},
             {NULL, "examples/07_variations/main.c"},
             {NULL, "examples/08_runtime_paint/main.c"},
+            {NULL, "examples/09_map_code/main.c"},
+            {"-Wno-unused-parameter", "examples/09_map_code/gate/runtime/map.c"},
         };
         for (size_t i = 0; i < NOB_ARRAY_LEN(examples); i++) {
             ENTRY_BEGIN();
@@ -2297,7 +2404,7 @@ static const char *LIBRARY_LIBS[] = {"-lstdc++", "-lm", "-lpthread"};
 static void WriteIfChanged(const char *path, const char *text)
 {
     Nob_String_Builder old = {0};
-    bool same = nob_read_entire_file(path, &old) && old.count == strlen(text) && memcmp(old.items, text, old.count) == 0;
+    bool same = nob_file_exists(path) == 1 && nob_read_entire_file(path, &old) && old.count == strlen(text) && memcmp(old.items, text, old.count) == 0;
     nob_sb_free(old);
     if (!same && !nob_write_entire_file(path, text, strlen(text))) Fail(1);
 }
@@ -2706,7 +2813,7 @@ static bool PrepareCompiled(const UnitTest *t, const char *out, Nob_Cmd *run)
     const char *longDir = nob_temp_sprintf("%s/longname", out);
     const char *deep = nob_temp_sprintf("%s/textures/%s/%s/%s", longDir, e.items, e.items, e.items);
     const char *mapText = nob_temp_sprintf(
-        "monolith 3\nmaterial \"long\" albedo_map \"textures/%s/%s/%s/tile.png\"\nuse \"long\"\nbox 0 0 0 1 1 1\nspawn 0 0 3 0",
+        "monolith 4\nmaterial \"long\" albedo_map \"textures/%s/%s/%s/tile.png\"\nuse \"long\"\nbox 0 0 0 1 1 1\nspawn 0 0 3 0",
         e.items, e.items, e.items);
     nob_sb_free(e);
 

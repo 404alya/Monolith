@@ -63,7 +63,7 @@ static void ExpectOlder(const char *what, const char *text, int line, int format
 {
     char path[1100], message[1400];
     snprintf(path, sizeof(path), "%s/%s.map", dir, what);
-    snprintf(message, sizeof(message), "map format %d is older than this monolith (3): run /migrate-map %s in "
+    snprintf(message, sizeof(message), "map format %d is older than this monolith (4): run /migrate-map %s in "
              "Claude Code (docs/map-format.md \xC2\xA7" "1.3)", format, path);
     ExpectExact(what, text, line, message);
 }
@@ -171,38 +171,38 @@ static void MainCapCases(void)
 {
 #define TAKES "main-cap takes one number: main-cap <number> (at least 1, such as 2 or 1.5)"
 #define BOX "box 0 0 0 1 1 1\n"
-    ExpectExact("cap-missing", "monolith 3\nmain-cap\n" BOX, 2, TAKES);
-    ExpectExact("cap-extra", "monolith 3\nmain-cap 2 3\n" BOX, 2, TAKES);
-    ExpectExact("cap-string", "monolith 3\nmain-cap \"2\"\n" BOX, 2, TAKES);
+    ExpectExact("cap-missing", "monolith 4\nmain-cap\n" BOX, 2, TAKES);
+    ExpectExact("cap-extra", "monolith 4\nmain-cap 2 3\n" BOX, 2, TAKES);
+    ExpectExact("cap-string", "monolith 4\nmain-cap \"2\"\n" BOX, 2, TAKES);
     static const char *const bad[] = { "0.5", "0", "0.999", "-2", "+2", "two", "1e3", "0x2", "inf", "nan", "2.", ".5", "1.5.1", "1,5" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         char what[32], text[128], message[128];
         snprintf(what, sizeof(what), "cap-bad-%zu", i);
-        snprintf(text, sizeof(text), "monolith 3\nmain-cap %s\n" BOX, bad[i]);
+        snprintf(text, sizeof(text), "monolith 4\nmain-cap %s\n" BOX, bad[i]);
         snprintf(message, sizeof(message), "main-cap: \"%s\" is not a number of at least 1 written as 2 or 1.5", bad[i]);
         ExpectExact(what, text, 2, message);
     }
-    ExpectExact("cap-large", "monolith 3\nmain-cap 1431656\n" BOX, 2,
+    ExpectExact("cap-large", "monolith 4\nmain-cap 1431656\n" BOX, 2,
                 "main-cap: 1431656 is too large (the line limit would overflow)");
-    ExpectExact("cap-huge", "monolith 3\nmain-cap 99999999999999999999999999\n" BOX, 2,
+    ExpectExact("cap-huge", "monolith 4\nmain-cap 99999999999999999999999999\n" BOX, 2,
                 "main-cap: 99999999999999999999999999 is too large (the line limit would overflow)");
-    ExpectExact("cap-twice", "monolith 3\nmain-cap 2\n" BOX "main-cap 2\n", 4,
+    ExpectExact("cap-twice", "monolith 4\nmain-cap 2\n" BOX "main-cap 2\n", 4,
                 "main-cap is written once per map (the first is on line 2)");
-    ExpectExact("cap-id", "monolith 3\nid 4 main-cap 2\n" BOX, 2, "main-cap takes no id or repeat prefix: main-cap <number>");
-    ExpectExact("cap-repeat", "monolith 3\nrepeat 2 1 0 0 main-cap 2\n" BOX, 2,
+    ExpectExact("cap-id", "monolith 4\nid 4 main-cap 2\n" BOX, 2, "main-cap takes no id or repeat prefix: main-cap <number>");
+    ExpectExact("cap-repeat", "monolith 4\nrepeat 2 1 0 0 main-cap 2\n" BOX, 2,
                 "main-cap takes no id or repeat prefix: main-cap <number>");
 
     // before the format line: the format line must come first
     char path[1100], head[1200];
-    WriteMap("cap-first", "main-cap 2\nmonolith 3\n" BOX, path, sizeof(path));
+    WriteMap("cap-first", "main-cap 2\nmonolith 4\n" BOX, path, sizeof(path));
     snprintf(head, sizeof(head), "%s:1: map format 1 is older", path);
     bool refused = Refused(path) && strncmp(MS_LastError(), head, strlen(head)) == 0;
     if (refused) printf("ok   cap-first: %s\n", MS_LastError());
     else { printf("FAIL cap-first: %s\n", MS_LastError()); fails++; }
 
     // in an imported file
-    WritePart("parts/cap.map", "monolith 3\nmain-cap 2\n" BOX);
-    ExpectIn("cap-part", "monolith 3\nimport \"parts/cap.map\"\n", "parts/cap.map", 2,
+    WritePart("parts/cap.map", "monolith 4\nmain-cap 2\n" BOX);
+    ExpectIn("cap-part", "monolith 4\nimport \"parts/cap.map\"\n", "parts/cap.map", 2,
              "main-cap lines belong in the main map file (cap-part.map)");
 
     // Accepted: the same scene as with a comment of the same length in its place, from the text and from
@@ -218,7 +218,7 @@ static void MainCapCases(void)
         for (int with = 0; ok && with < 2; with++) {
             char comment[32], text[256], compiled[1200];
             snprintf(comment, sizeof(comment), "#%*s", (int)strlen(good[i]) - 1, "");
-            snprintf(text, sizeof(text), "monolith 3\n%s\n%s", with ? good[i] : comment, boxes);
+            snprintf(text, sizeof(text), "monolith 4\n%s\n%s", with ? good[i] : comment, boxes);
             WriteMap("cap-ok", text, path, sizeof(path));
             snprintf(compiled, sizeof(compiled), "%s/cap-ok.mapb", dir);
             ok = SameBoxes(path, two, &hash[with]) && MS_Compile(path, compiled) && SameBoxes(compiled, two, NULL);
@@ -249,8 +249,8 @@ static void Check(bool ok, const char *what)
 // line; the scene stays as it was), else the file on disk
 static void LiveEditCases(void)
 {
-    const char *mainText = "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/live.map\"\n";
-    const char *partText = "monolith 3\nbox 2 0 0 3 1 1\n";
+    const char *mainText = "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/live.map\"\n";
+    const char *partText = "monolith 4\nbox 2 0 0 3 1 1\n";
     char path[1100], want[2048];
     WritePart("parts/live.map", partText);
     WriteMap("live", mainText, path, sizeof(path));
@@ -290,14 +290,14 @@ static void LiveEditCases(void)
     Check(watched, "live: the part is a dependency (hot reload watches it)");
 
     // A broken text given for the part: refused at the part's line, the scene unchanged
-    const char *bad = "monolith 3\nbox 2 0 0 3 1 abc\n";
+    const char *bad = "monolith 4\nbox 2 0 0 3 1 abc\n";
     MS_MapFileText files[2] = { { "live.map", mainText, (int)strlen(mainText) }, { "parts/live.map", bad, (int)strlen(bad) } };
     snprintf(want, sizeof(want), "%s/parts/live.map:2: bad number 'abc'", dir);
     Check(MS_EditSetText(s, files, 2, NULL) == MS_RELOAD_FAILED && strcmp(MS_LastError(), want) == 0 && s->boxCount == 2,
           "live: a broken part text is refused with the part's line");
 
     // A good one: the part's text is the given one (a box more), the hash follows it
-    const char *more = "monolith 3\nbox 2 0 0 3 1 1\nbox 4 0 0 5 1 1\n";
+    const char *more = "monolith 4\nbox 2 0 0 3 1 1\nbox 4 0 0 5 1 1\n";
     files[1].text = more;
     files[1].size = (int)strlen(more);
     int size;
@@ -334,56 +334,49 @@ int main(int argc, char **argv)
     snprintf(dir, sizeof(dir), "%s", argv[1]);
 
     // Short messages: the exact text
-    ExpectExact("short-number", "monolith 3\nbox 0 0 0 1 1 abc\n", 2, "bad number 'abc'");
-    ExpectExact("short-keyword", "monolith 3\nenv fog.mode fuzzy\n", 2,
+    ExpectExact("short-number", "monolith 4\nbox 0 0 0 1 1 abc\n", 2, "bad number 'abc'");
+    ExpectExact("short-keyword", "monolith 4\nenv fog.mode fuzzy\n", 2,
                 "bad fog mode 'fuzzy' (expected disabled linear exp2 exp)");
-    ExpectExact("short-format", "monolith 99\n", 1, "map format 99 is newer than this monolith (3): update monolith");
+    ExpectExact("short-format", "monolith 99\n", 1, "map format 99 is newer than this monolith (4): update monolith");
 
     // The paint grid (docs/painting.md 17.1): 0 or 1..1024 texels per metre, on a material and map-wide
-    ExpectExact("paint-grid-low", "monolith 3\nmaterial \"a\" paint_grid 0.5\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("paint-grid-low", "monolith 4\nmaterial \"a\" paint_grid 0.5\nbox 0 0 0 1 1 1\n", 2,
                 "paint_grid must be 0 (none) or 1..1024 texels per metre");
-    ExpectExact("paint-grid-high", "monolith 3\nmaterial \"a\" paint_grid 2000\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("paint-grid-high", "monolith 4\nmaterial \"a\" paint_grid 2000\nbox 0 0 0 1 1 1\n", 2,
                 "paint_grid must be 0 (none) or 1..1024 texels per metre");
-    ExpectExact("paint-grid-none", "monolith 3\nmaterial \"a\" paint_grid\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("paint-grid-none", "monolith 4\nmaterial \"a\" paint_grid\nbox 0 0 0 1 1 1\n", 2,
                 "material key 'paint_grid' takes 1 number");
-    ExpectExact("env-paint-grid-low", "monolith 3\nenv paint.grid 0.25\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("env-paint-grid-low", "monolith 4\nenv paint.grid 0.25\nbox 0 0 0 1 1 1\n", 2,
                 "paint.grid must be 0 (none) or 1..1024 texels per metre");
-    ExpectExact("env-paint-grid-high", "monolith 3\nenv paint.grid 1025\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("env-paint-grid-high", "monolith 4\nenv paint.grid 1025\nbox 0 0 0 1 1 1\n", 2,
                 "paint.grid must be >= 0 and <= 1024");
-    ExpectExact("env-paint-grid-negative", "monolith 3\nenv paint.grid -1\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("env-paint-grid-negative", "monolith 4\nenv paint.grid -1\nbox 0 0 0 1 1 1\n", 2,
                 "paint.grid must be >= 0 and <= 1024");
     // Runtime paint's opt-out (docs/painting.md 19.1): on / off on a material, 1 / 0 map-wide
-    ExpectExact("paint-runtime-word", "monolith 3\nmaterial \"a\" paint_runtime maybe\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("paint-runtime-word", "monolith 4\nmaterial \"a\" paint_runtime maybe\nbox 0 0 0 1 1 1\n", 2,
                 "bad switch 'maybe' (expected off on)");
-    ExpectExact("env-paint-runtime-two", "monolith 3\nenv paint.runtime 2\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("env-paint-runtime-two", "monolith 4\nenv paint.runtime 2\nbox 0 0 0 1 1 1\n", 2,
                 "paint.runtime must be 1 (materials take runtime paint) or 0");
     // The sun's shadow cascades (env shadow.cascades 1..4; 0 and 5 are refused)
-    ExpectExact("env-shadow-cascades-zero", "monolith 3\nenv shadow.cascades 0\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("env-shadow-cascades-zero", "monolith 4\nenv shadow.cascades 0\nbox 0 0 0 1 1 1\n", 2,
                 "shadow.cascades must be 1..4");
-    ExpectExact("env-shadow-cascades-five", "monolith 3\nenv shadow.cascades 5\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("env-shadow-cascades-five", "monolith 4\nenv shadow.cascades 5\nbox 0 0 0 1 1 1\n", 2,
                 "shadow.cascades must be 1..4");
-    // The weather (env rain.*): each key within its range
-    ExpectExact("env-rain-strength", "monolith 3\nenv rain.strength 1.5\nbox 0 0 0 1 1 1\n", 2,
-                "rain.strength must be >= 0 and <= 1");
-    ExpectExact("env-rain-slant", "monolith 3\nenv rain.slant 31\nbox 0 0 0 1 1 1\n", 2,
-                "rain.slant must be >= 0 and <= 30");
-    ExpectExact("env-rain-heading", "monolith 3\nenv rain.heading 400\nbox 0 0 0 1 1 1\n", 2,
-                "rain.heading must be >= -360 and <= 360");
-    ExpectExact("env-rain-wetness", "monolith 3\nenv rain.wetness -0.5\nbox 0 0 0 1 1 1\n", 2,
-                "rain.wetness must be >= 0 and <= 1");
     // A light's shadow biases: one number each, not negative
-    ExpectExact("light-depth-bias-negative", "monolith 3\nlight point 0 1 0 shadow on depthBias -0.1\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("light-depth-bias-negative", "monolith 4\nlight point 0 1 0 shadow on depthBias -0.1\nbox 0 0 0 1 1 1\n", 2,
                 "light key 'depthBias' must not be negative");
-    ExpectExact("light-slope-bias-none", "monolith 3\nlight point 0 1 0 slopeBias shadow on\nbox 0 0 0 1 1 1\n", 2,
+    ExpectExact("light-slope-bias-none", "monolith 4\nlight point 0 1 0 slopeBias shadow on\nbox 0 0 0 1 1 1\n", 2,
                 "light key 'slopeBias' takes one number");
 
-    // The format line: exactly the current format (3). Without one a file is format 1, reported at
+    // The format line: exactly the current format (4). Without one a file is format 1, reported at
     // its first statement; a file of only comments has nothing to migrate
     ExpectOlder("format-none", "# an old map\n\nbox 0 0 0 1 1 1\n", 3, 1);
     ExpectOlder("format-2", "monolith 2\nbox 0 0 0 1 1 1\n", 1, 2);
-    ExpectExact("format-4", "# a newer map\nmonolith 4\nbox 0 0 0 1 1 1\n", 2,
-                "map format 4 is newer than this monolith (3): update monolith");
-    ExpectExact("format-3-at", "monolith 3\nrepeat 2 0 0 1 at 0 0 5 box 0 0 0 1 1 1\n", 2,
+    // (format 3 had weather keys: the message names the skill that says where they went)
+    ExpectOlder("format-3", "monolith 3\nenv rain.strength 0.5\nbox 0 0 0 1 1 1\n", 1, 3);
+    ExpectExact("format-5", "# a newer map\nmonolith 5\nbox 0 0 0 1 1 1\n", 2,
+                "map format 5 is newer than this monolith (4): update monolith");
+    ExpectExact("format-3-at", "monolith 4\nrepeat 2 0 0 1 at 0 0 5 box 0 0 0 1 1 1\n", 2,
                 "unknown keyword 'at' (expected group, box, block, stairs, waffle, barrier, shape, model, light, "
                 "material, use, env, fogzone, paint, import, spawn, viewpoint, note, variation, in, id or repeat)");
     ExpectFile("comments-only", "# nothing\n\n   # but comments\n", "map is empty (no boxes, models or shapes)");
@@ -394,210 +387,210 @@ int main(int argc, char **argv)
     // line (the migration named for the main file); an error in a part names the part and its line;
     // a duplicate id names both files' lines
     char msg[2048];
-    WritePart("imp-a.map", "monolith 3\nbox 0 0 0 1 1 1\n");
-    ExpectExact("import-twice", "monolith 3\nimport \"imp-a.map\"\nimport \"./imp-a.map\"\n", 3,
+    WritePart("imp-a.map", "monolith 4\nbox 0 0 0 1 1 1\n");
+    ExpectExact("import-twice", "monolith 4\nimport \"imp-a.map\"\nimport \"./imp-a.map\"\n", 3,
                 "\"imp-a.map\" is already imported (at import-twice.map:2): a file is read once per map");
-    ExpectExact("import-self", "monolith 3\nbox 0 0 0 1 1 1\nimport \"import-self.map\"\n", 3,
+    ExpectExact("import-self", "monolith 4\nbox 0 0 0 1 1 1\nimport \"import-self.map\"\n", 3,
                 "import cycle: \"import-self.map\" is already being read: import-self.map -> import-self.map");
-    WritePart("cyc-a.map", "monolith 3\nimport \"cyc-b.map\"\n");
-    WritePart("cyc-b.map", "monolith 3\nbox 0 0 0 1 1 1\nimport \"cyc-a.map\"\n");
-    ExpectIn("import-cycle", "monolith 3\nimport \"cyc-a.map\"\n", "cyc-b.map", 3,
+    WritePart("cyc-a.map", "monolith 4\nimport \"cyc-b.map\"\n");
+    WritePart("cyc-b.map", "monolith 4\nbox 0 0 0 1 1 1\nimport \"cyc-a.map\"\n");
+    ExpectIn("import-cycle", "monolith 4\nimport \"cyc-a.map\"\n", "cyc-b.map", 3,
              "import cycle: \"cyc-a.map\" is already being read: cyc-a.map -> cyc-b.map -> cyc-a.map");
-    ExpectExact("import-outside", "monolith 3\nimport \"../imp-a.map\"\n", 2,
+    ExpectExact("import-outside", "monolith 4\nimport \"../imp-a.map\"\n", 2,
                 "path must stay inside the package: \"../imp-a.map\"");
-    ExpectExact("import-missing", "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/nope.map\"\n", 3,
+    ExpectExact("import-missing", "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/nope.map\"\n", 3,
                 "file not found: \"parts/nope.map\" (paths are relative to the package folder)");
-    ExpectExact("import-not-map", "monolith 3\nimport \"textures/a.png\"\n", 2,
+    ExpectExact("import-not-map", "monolith 4\nimport \"textures/a.png\"\n", 2,
                 "import: \"textures/a.png\" is not a map-text file (an imported file's name ends in .map)");
-    ExpectExact("import-unquoted", "monolith 3\nimport imp-a.map\n", 2, "a path must be in double quotes: \"imp-a.map\"");
-    ExpectExact("import-two-paths", "monolith 3\nimport \"imp-a.map\" \"cyc-a.map\"\n", 2,
+    ExpectExact("import-unquoted", "monolith 4\nimport imp-a.map\n", 2, "a path must be in double quotes: \"imp-a.map\"");
+    ExpectExact("import-two-paths", "monolith 4\nimport \"imp-a.map\" \"cyc-a.map\"\n", 2,
                 "import takes one path in double quotes: import \"parts/name.map\"");
-    ExpectExact("import-none", "monolith 3\nimport\n", 2, "import takes one path in double quotes: import \"parts/name.map\"");
-    ExpectExact("import-id-prefix", "monolith 3\nid 4 import \"imp-a.map\"\n", 2,
+    ExpectExact("import-none", "monolith 4\nimport\n", 2, "import takes one path in double quotes: import \"parts/name.map\"");
+    ExpectExact("import-id-prefix", "monolith 4\nid 4 import \"imp-a.map\"\n", 2,
                 "import takes no id or repeat prefix: import \"parts/name.map\"");
-    ExpectExact("import-repeat-prefix", "monolith 3\nrepeat 3 1 0 0 import \"imp-a.map\"\n", 2,
+    ExpectExact("import-repeat-prefix", "monolith 4\nrepeat 3 1 0 0 import \"imp-a.map\"\n", 2,
                 "import takes no id or repeat prefix: import \"parts/name.map\"");
     // Nesting cap: deep/d1.map imports deep/d2.map ... each one level deeper; the main file is
     // level 1, so deep/d256.map's import is the 257th open file
     for (int k = 1; k <= 257; k++) {
         char rel[64], text[128];
         snprintf(rel, sizeof(rel), "deep/d%d.map", k);
-        snprintf(text, sizeof(text), "monolith 3\nbox 0 0 0 1 1 1\nimport \"deep/d%d.map\"\n", k + 1);
+        snprintf(text, sizeof(text), "monolith 4\nbox 0 0 0 1 1 1\nimport \"deep/d%d.map\"\n", k + 1);
         WritePart(rel, text);
     }
-    ExpectIn("import-too-deep", "monolith 3\nimport \"deep/d1.map\"\n", "deep/d255.map", 3,
+    ExpectIn("import-too-deep", "monolith 4\nimport \"deep/d1.map\"\n", "deep/d255.map", 3,
              "imports nested more than 256 files deep");
-    WritePart("parts/env.map", "monolith 3\nbox 0 0 0 1 1 1\nenv fog.density 0.01\n");
-    WritePart("parts/spawn.map", "monolith 3\nspawn 0 0 3 0\n");
-    WritePart("parts/view.map", "monolith 3\n\nviewpoint \"v\" 0 1 5 0 1 0\n");
-    ExpectIn("import-env", "monolith 3\nimport \"parts/env.map\"\n", "parts/env.map", 3,
+    WritePart("parts/env.map", "monolith 4\nbox 0 0 0 1 1 1\nenv fog.density 0.01\n");
+    WritePart("parts/spawn.map", "monolith 4\nspawn 0 0 3 0\n");
+    WritePart("parts/view.map", "monolith 4\n\nviewpoint \"v\" 0 1 5 0 1 0\n");
+    ExpectIn("import-env", "monolith 4\nimport \"parts/env.map\"\n", "parts/env.map", 3,
              "env lines belong in the main map file (import-env.map)");
-    ExpectIn("import-spawn", "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/spawn.map\"\n", "parts/spawn.map", 2,
+    ExpectIn("import-spawn", "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/spawn.map\"\n", "parts/spawn.map", 2,
              "spawn lines belong in the main map file (import-spawn.map)");
-    ExpectIn("import-viewpoint", "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/view.map\"\n", "parts/view.map", 3,
+    ExpectIn("import-viewpoint", "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/view.map\"\n", "parts/view.map", 3,
              "viewpoint lines belong in the main map file (import-viewpoint.map)");
-    WritePart("parts/fogzone.map", "monolith 3\nfogzone 0 0 0 1 1 1 fade 5 fog.density 0.01\n");
-    ExpectIn("import-fogzone", "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/fogzone.map\"\n", "parts/fogzone.map", 2,
+    WritePart("parts/fogzone.map", "monolith 4\nfogzone 0 0 0 1 1 1 fade 5 fog.density 0.01\n");
+    ExpectIn("import-fogzone", "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/fogzone.map\"\n", "parts/fogzone.map", 2,
              "fogzone lines belong in the main map file (import-fogzone.map)");
     // fogzone (docs/map-format.md 2.6): the fade, the keys and their values
-    ExpectExact("fogzone-no-fade", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fog.density 0.01\n", 3,
+    ExpectExact("fogzone-no-fade", "monolith 4\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fog.density 0.01\n", 3,
                 "fogzone takes a box, a fade and fog keys: fogzone x0 y0 z0 x1 y1 z1 fade 20 fog.density 0.015 "
                 "fog.color 114 94 230");
-    ExpectExact("fogzone-key", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.mode exp\n", 3,
+    ExpectExact("fogzone-key", "monolith 4\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.mode exp\n", 3,
                 "fogzone: unknown key 'fog.mode' (fog.density, fog.color, fog.start, fog.end, fog.skyAffect, "
                 "sun.color, sun.energy)");
-    ExpectExact("fogzone-twice", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.density 1 fog.density 2\n", 3,
+    ExpectExact("fogzone-twice", "monolith 4\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.density 1 fog.density 2\n", 3,
                 "fogzone: fog.density given twice");
-    ExpectExact("fogzone-fade", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade -1 fog.density 0.01\n", 3,
+    ExpectExact("fogzone-fade", "monolith 4\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade -1 fog.density 0.01\n", 3,
                 "fogzone: fade must be 0 or more metres");
-    ExpectExact("fogzone-density", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.density -1\n", 3,
+    ExpectExact("fogzone-density", "monolith 4\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 fog.density -1\n", 3,
                 "fog.density must be >= 0 and <= 1000000");
-    ExpectExact("fogzone-sun-energy", "monolith 3\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 sun.color 255 60 45 sun.energy -1\n", 3,
+    ExpectExact("fogzone-sun-energy", "monolith 4\nbox 0 0 0 1 1 1\nfogzone 0 0 0 1 1 1 fade 5 sun.color 255 60 45 sun.energy -1\n", 3,
                 "sun.energy must be >= 0 and <= 1000000");
     // barrier (docs/map-format.md 2.2): two corners and an optional rot, like a box line
-    ExpectExact("barrier-few", "monolith 3\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1\n", 3,
+    ExpectExact("barrier-few", "monolith 4\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1\n", 3,
                 "barrier takes two corners: barrier x0 y0 z0 x1 y1 z1 [rot y p r]");
-    ExpectExact("barrier-many", "monolith 3\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1 1 2\n", 3,
+    ExpectExact("barrier-many", "monolith 4\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1 1 2\n", 3,
                 "barrier takes two corners: barrier x0 y0 z0 x1 y1 z1 [rot y p r]");
-    ExpectExact("barrier-rot", "monolith 3\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1 1 rot 30 0\n", 3,
+    ExpectExact("barrier-rot", "monolith 4\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 1 1 rot 30 0\n", 3,
                 "rot takes 3 numbers: rot yawDeg pitchDeg rollDeg");
-    ExpectExact("barrier-number", "monolith 3\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 x 1\n", 3, "bad number 'x'");
-    ExpectExact("barrier-string", "monolith 3\nbox 0 0 0 1 1 1\nbarrier \"a\" 0 0 1 1 1\n", 3, "unexpected string \"a\"");
-    ExpectExact("barrier-overflow", "monolith 3\nbox 0 0 0 1 1 1\nrepeat 2 3e38 0 0 barrier 3e38 0 0 3.1e38 1 1\n", 3,
+    ExpectExact("barrier-number", "monolith 4\nbox 0 0 0 1 1 1\nbarrier 0 0 0 1 x 1\n", 3, "bad number 'x'");
+    ExpectExact("barrier-string", "monolith 4\nbox 0 0 0 1 1 1\nbarrier \"a\" 0 0 1 1 1\n", 3, "unexpected string \"a\"");
+    ExpectExact("barrier-overflow", "monolith 4\nbox 0 0 0 1 1 1\nrepeat 2 3e38 0 0 barrier 3e38 0 0 3.1e38 1 1\n", 3,
                 "coordinate or size out of range");
-    ExpectFile("barrier-only", "monolith 3\nbarrier 0 0 0 1 1 1\n", "map is empty (no boxes, models or shapes)");
+    ExpectFile("barrier-only", "monolith 4\nbarrier 0 0 0 1 1 1\n", "map is empty (no boxes, models or shapes)");
     // shape (docs/map-format.md 2, Shapes): a known kind and a block's six numbers, an optional rot;
     // sx, sz > 0, sy > 0 (a plane: 0); a paint line names parts of the shape's kind
     static const char SHAPE_USAGE[] = "shape takes a kind and a block's six numbers: shape cube|sphere|cylinder|cone|capsule|plane "
                                       "cx y0 cz sx sy sz [rot y p r]";
-    ExpectExact("shape-kind", "monolith 3\nbox 0 0 0 1 1 1\nshape cubes 0 0 0 1 1 1\n", 3,
+    ExpectExact("shape-kind", "monolith 4\nbox 0 0 0 1 1 1\nshape cubes 0 0 0 1 1 1\n", 3,
                 "unknown shape kind 'cubes' (cube, sphere, cylinder, cone, capsule or plane)");
-    ExpectExact("shape-none", "monolith 3\nbox 0 0 0 1 1 1\nshape\n", 3, SHAPE_USAGE);
-    ExpectExact("shape-few", "monolith 3\nbox 0 0 0 1 1 1\nshape cube 0 0 0 1 1\n", 3, SHAPE_USAGE);
-    ExpectExact("shape-many", "monolith 3\nbox 0 0 0 1 1 1\nshape cube 0 0 0 1 1 1 2\n", 3, SHAPE_USAGE);
-    ExpectExact("shape-rot", "monolith 3\nbox 0 0 0 1 1 1\nshape cone 0 0 0 1 1 1 rot 30 0\n", 3,
+    ExpectExact("shape-none", "monolith 4\nbox 0 0 0 1 1 1\nshape\n", 3, SHAPE_USAGE);
+    ExpectExact("shape-few", "monolith 4\nbox 0 0 0 1 1 1\nshape cube 0 0 0 1 1\n", 3, SHAPE_USAGE);
+    ExpectExact("shape-many", "monolith 4\nbox 0 0 0 1 1 1\nshape cube 0 0 0 1 1 1 2\n", 3, SHAPE_USAGE);
+    ExpectExact("shape-rot", "monolith 4\nbox 0 0 0 1 1 1\nshape cone 0 0 0 1 1 1 rot 30 0\n", 3,
                 "rot takes 3 numbers: rot yawDeg pitchDeg rollDeg");
-    ExpectExact("shape-number", "monolith 3\nbox 0 0 0 1 1 1\nshape sphere 0 0 0 1 x 1\n", 3, "bad number 'x'");
-    ExpectExact("shape-string", "monolith 3\nbox 0 0 0 1 1 1\nshape \"cube\" 0 0 0 1 1 1\n", 3, "unexpected string \"cube\"");
-    ExpectExact("shape-width", "monolith 3\nbox 0 0 0 1 1 1\nshape sphere 0 0 0 0 1 1\n", 3,
+    ExpectExact("shape-number", "monolith 4\nbox 0 0 0 1 1 1\nshape sphere 0 0 0 1 x 1\n", 3, "bad number 'x'");
+    ExpectExact("shape-string", "monolith 4\nbox 0 0 0 1 1 1\nshape \"cube\" 0 0 0 1 1 1\n", 3, "unexpected string \"cube\"");
+    ExpectExact("shape-width", "monolith 4\nbox 0 0 0 1 1 1\nshape sphere 0 0 0 0 1 1\n", 3,
                 "a shape's sizes sx and sz must be > 0");
-    ExpectExact("shape-depth", "monolith 3\nbox 0 0 0 1 1 1\nshape capsule 0 0 0 1 1 -1\n", 3,
+    ExpectExact("shape-depth", "monolith 4\nbox 0 0 0 1 1 1\nshape capsule 0 0 0 1 1 -1\n", 3,
                 "a shape's sizes sx and sz must be > 0");
-    ExpectExact("shape-height", "monolith 3\nbox 0 0 0 1 1 1\nshape cylinder 0 0 0 1 0 1\n", 3,
+    ExpectExact("shape-height", "monolith 4\nbox 0 0 0 1 1 1\nshape cylinder 0 0 0 1 0 1\n", 3,
                 "a shape's height sy must be > 0 (only a plane has none: 0)");
-    ExpectExact("shape-plane-height", "monolith 3\nbox 0 0 0 1 1 1\nshape plane 0 0 0 2 1 2\n", 3,
+    ExpectExact("shape-plane-height", "monolith 4\nbox 0 0 0 1 1 1\nshape plane 0 0 0 2 1 2\n", 3,
                 "a plane has no height: write 0");
-    ExpectExact("shape-overflow", "monolith 3\nbox 0 0 0 1 1 1\nrepeat 2 3e38 0 0 shape cube 3e38 0 0 1 1 1\n", 3,
+    ExpectExact("shape-overflow", "monolith 4\nbox 0 0 0 1 1 1\nrepeat 2 3e38 0 0 shape cube 3e38 0 0 1 1 1\n", 3,
                 "coordinate or size out of range");
     WritePart("textures/p.png", "an atlas (only its name is checked here)\n");
-    ExpectExact("shape-paint-part", "monolith 3\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape sphere 0 0 0 1 1 1\n"
+    ExpectExact("shape-paint-part", "monolith 4\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape sphere 0 0 0 1 1 1\n"
                 "paint \"p\" 5:0 top 0 0 4 4\n", 5, "paint: a sphere has no part top (its parts: surface)");
-    ExpectExact("shape-paint-cone", "monolith 3\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape cone 0 0 0 1 1 1\n"
+    ExpectExact("shape-paint-cone", "monolith 4\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape cone 0 0 0 1 1 1\n"
                 "paint \"p\" 5:0 side,+x 0 0 4 4\n", 5, "paint: a cone has no part +x (its parts: side bottom)");
-    ExpectExact("shape-paint-twice", "monolith 3\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape cylinder 0 0 0 1 1 1\n"
+    ExpectExact("shape-paint-twice", "monolith 4\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape cylinder 0 0 0 1 1 1\n"
                 "paint \"p\" 5:0 side 0 0 4 4\npaint \"p\" 5:0 top,side 8 0 4 4\n", 6,
                 "paint: 5:0: a face of it is already in line 5's entry of p");
-    ExpectExact("box-paint-part", "monolith 3\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 box 0 0 0 1 1 1\n"
+    ExpectExact("box-paint-part", "monolith 4\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 box 0 0 0 1 1 1\n"
                 "paint \"p\" 5:0 side 0 0 4 4\n", 5, "paint: side is not a face of a box (faces +x -x +y -y +z -z)");
-    ExpectExact("shape-paint-slot", "monolith 3\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape cube 0 0 0 1 1 1\n"
+    ExpectExact("shape-paint-slot", "monolith 4\nmaterial \"p\" paint \"textures/p.png\"\nuse \"p\"\nid 5 shape cube 0 0 0 1 1 1\n"
                 "paint \"p\" 5:0 slot 0 0 0 4 4\n", 5, "paint: line 4 (id 5) makes no models (a box is painted by faces)");
     WritePart("parts/old.map", "monolith 2\nbox 0 0 0 1 1 1\n");
     WritePart("parts/none.map", "# no format line\nbox 0 0 0 1 1 1\n");
-    snprintf(msg, sizeof(msg), "map format 2 is older than this monolith (3): run /migrate-map %s/import-old.map in "
+    snprintf(msg, sizeof(msg), "map format 2 is older than this monolith (4): run /migrate-map %s/import-old.map in "
              "Claude Code (docs/map-format.md \xC2\xA7" "1.3)", dir);
-    ExpectIn("import-old", "monolith 3\nimport \"parts/old.map\"\n", "parts/old.map", 1, msg);
-    snprintf(msg, sizeof(msg), "map format 1 is older than this monolith (3): run /migrate-map %s/import-format-none.map in "
+    ExpectIn("import-old", "monolith 4\nimport \"parts/old.map\"\n", "parts/old.map", 1, msg);
+    snprintf(msg, sizeof(msg), "map format 1 is older than this monolith (4): run /migrate-map %s/import-format-none.map in "
              "Claude Code (docs/map-format.md \xC2\xA7" "1.3)", dir);
-    ExpectIn("import-format-none", "monolith 3\nimport \"parts/none.map\"\n", "parts/none.map", 2, msg);
-    WritePart("parts/bad.map", "monolith 3\n# a part\nbox 0 0 0 1 1 abc\n");
-    ExpectIn("import-error-in-part", "monolith 3\nbox 0 0 0 1 1 1\nimport \"parts/bad.map\"\nbox 0 0 0 1 1 1\n",
+    ExpectIn("import-format-none", "monolith 4\nimport \"parts/none.map\"\n", "parts/none.map", 2, msg);
+    WritePart("parts/bad.map", "monolith 4\n# a part\nbox 0 0 0 1 1 abc\n");
+    ExpectIn("import-error-in-part", "monolith 4\nbox 0 0 0 1 1 1\nimport \"parts/bad.map\"\nbox 0 0 0 1 1 1\n",
              "parts/bad.map", 3, "bad number 'abc'");
-    WritePart("parts/dup.map", "monolith 3\n\nid 5 box 0 0 0 1 1 1\n");
-    ExpectIn("import-duplicate-id", "monolith 3\nid 5 box 0 0 0 1 1 1\nimport \"parts/dup.map\"\n", "parts/dup.map", 3,
+    WritePart("parts/dup.map", "monolith 4\n\nid 5 box 0 0 0 1 1 1\n");
+    ExpectIn("import-duplicate-id", "monolith 4\nid 5 box 0 0 0 1 1 1\nimport \"parts/dup.map\"\n", "parts/dup.map", 3,
              "duplicate id 5 (also at import-duplicate-id.map:2)");
-    ExpectExact("duplicate-id", "monolith 3\nid 5 box 0 0 0 1 1 1\nid 5 box 0 0 0 1 1 1\n", 3, "duplicate id 5 (also on line 2)");
+    ExpectExact("duplicate-id", "monolith 4\nid 5 box 0 0 0 1 1 1\nid 5 box 0 0 0 1 1 1\n", 3, "duplicate id 5 (also on line 2)");
     // pivots, `movable` and group ids (docs/movable-objects.md 1): the forms and counts, a light, a group's
     // two pivots or two ids, an id shared by a group and a line (both ways) or by two groups, in another file
-    ExpectExact("pivot-count", "monolith 3\nbox 0 0 0 1 1 1 pivot 1 2\n", 2, "pivot takes 3 numbers: pivot x y z");
-    ExpectExact("pivot-count-many", "monolith 3\nbox 0 0 0 1 1 1 pivot 1 2 3 4\n", 2, "pivot takes 3 numbers: pivot x y z");
-    ExpectExact("pivot-word", "monolith 3\nbox 0 0 0 1 1 1 pivot hinge\n", 2, "bad pivot 'hinge' (expected center face edge corner)");
-    ExpectExact("pivot-axis-twice", "monolith 3\nbox 0 0 0 1 1 1 pivot edge -x +x\n", 2, "pivot edge names the x axis twice");
-    ExpectExact("pivot-edge-one", "monolith 3\nbox 0 0 0 1 1 1 pivot edge -x\n", 2,
+    ExpectExact("pivot-count", "monolith 4\nbox 0 0 0 1 1 1 pivot 1 2\n", 2, "pivot takes 3 numbers: pivot x y z");
+    ExpectExact("pivot-count-many", "monolith 4\nbox 0 0 0 1 1 1 pivot 1 2 3 4\n", 2, "pivot takes 3 numbers: pivot x y z");
+    ExpectExact("pivot-word", "monolith 4\nbox 0 0 0 1 1 1 pivot hinge\n", 2, "bad pivot 'hinge' (expected center face edge corner)");
+    ExpectExact("pivot-axis-twice", "monolith 4\nbox 0 0 0 1 1 1 pivot edge -x +x\n", 2, "pivot edge names the x axis twice");
+    ExpectExact("pivot-edge-one", "monolith 4\nbox 0 0 0 1 1 1 pivot edge -x\n", 2,
                 "pivot edge takes two different axes: pivot edge -x -z");
-    ExpectExact("pivot-corner-two", "monolith 3\nbox 0 0 0 1 1 1 pivot corner -x -y\n", 2,
+    ExpectExact("pivot-corner-two", "monolith 4\nbox 0 0 0 1 1 1 pivot corner -x -y\n", 2,
                 "pivot corner takes the three axes: pivot corner -x +y -z");
-    ExpectExact("pivot-twice", "monolith 3\nbox 0 0 0 1 1 1 pivot center pivot face +y\n", 2, "only one pivot per line");
-    ExpectExact("movable-twice", "monolith 3\nbox 0 0 0 1 1 1 movable movable\n", 2, "movable is written twice");
-    ExpectExact("pivot-light", "monolith 3\nbox 0 0 0 1 1 1\nlight point 0 2 0 movable\n", 3,
+    ExpectExact("pivot-twice", "monolith 4\nbox 0 0 0 1 1 1 pivot center pivot face +y\n", 2, "only one pivot per line");
+    ExpectExact("movable-twice", "monolith 4\nbox 0 0 0 1 1 1 movable movable\n", 2, "movable is written twice");
+    ExpectExact("pivot-light", "monolith 4\nbox 0 0 0 1 1 1\nlight point 0 2 0 movable\n", 3,
                 "a light turns with its group: it takes no pivot or movable");
-    ExpectExact("group-movable", "monolith 3\nbox 0 0 0 1 1 1\ngroup \"a\" movable\n", 3,
+    ExpectExact("group-movable", "monolith 4\nbox 0 0 0 1 1 1\ngroup \"a\" movable\n", 3,
                 "movable is for object lines (every group can be turned as it is)");
-    ExpectExact("group-two-pivots", "monolith 3\ngroup \"a\" pivot 0 0 0\nbox 0 0 0 1 1 1\ngroup \"a\" pivot edge -x -z\n", 4,
+    ExpectExact("group-two-pivots", "monolith 4\ngroup \"a\" pivot 0 0 0\nbox 0 0 0 1 1 1\ngroup \"a\" pivot edge -x -z\n", 4,
                 "group \"a\" has two pivots: here and on line 2 (write it on one of its group lines)");
-    ExpectExact("group-two-ids", "monolith 3\nid 40 group \"a\"\nbox 0 0 0 1 1 1\nid 41 group \"a\"\n", 4,
+    ExpectExact("group-two-ids", "monolith 4\nid 40 group \"a\"\nbox 0 0 0 1 1 1\nid 41 group \"a\"\n", 4,
                 "group \"a\" has two ids: 41 here and 40 on line 2 (write it on one of its group lines)");
-    ExpectExact("group-id-line", "monolith 3\nid 40 box 0 0 0 1 1 1\nid 40 group \"a\"\n", 3, "duplicate id 40 (also on line 2)");
-    ExpectExact("line-id-group", "monolith 3\nid 40 group \"a\"\nid 40 box 0 0 0 1 1 1\n", 3,
+    ExpectExact("group-id-line", "monolith 4\nid 40 box 0 0 0 1 1 1\nid 40 group \"a\"\n", 3, "duplicate id 40 (also on line 2)");
+    ExpectExact("line-id-group", "monolith 4\nid 40 group \"a\"\nid 40 box 0 0 0 1 1 1\n", 3,
                 "duplicate id 40 (also on line 2, group \"a\")");
-    ExpectExact("group-id-groups", "monolith 3\nid 40 group \"a\"\nbox 0 0 0 1 1 1\nid 40 group \"b\"\n", 4,
+    ExpectExact("group-id-groups", "monolith 4\nid 40 group \"a\"\nbox 0 0 0 1 1 1\nid 40 group \"b\"\n", 4,
                 "duplicate id 40 (also on line 2, group \"a\")");
-    WritePart("parts/door.map", "monolith 3\nid 40 group \"door\"\nbox 0 0 0 1 1 1\n");
-    ExpectIn("import-group-id", "monolith 3\nimport \"parts/door.map\"\nid 40 box 0 0 0 1 1 1\n", "import-group-id.map", 3,
+    WritePart("parts/door.map", "monolith 4\nid 40 group \"door\"\nbox 0 0 0 1 1 1\n");
+    ExpectIn("import-group-id", "monolith 4\nimport \"parts/door.map\"\nid 40 box 0 0 0 1 1 1\n", "import-group-id.map", 3,
              "duplicate id 40 (also on line parts/door.map:2, group \"door\")");
-    WritePart("parts/empty.map", "monolith 3\n# nothing\n");
-    ExpectFile("import-empty", "monolith 3\nimport \"parts/empty.map\"\n", "map is empty (no boxes, models or shapes)");
+    WritePart("parts/empty.map", "monolith 4\n# nothing\n");
+    ExpectFile("import-empty", "monolith 4\nimport \"parts/empty.map\"\n", "map is empty (no boxes, models or shapes)");
 
     // `note` lines (editor-only text): the text, the position, the optional keys, the id's number space
     const char *noteSyntax = "note \"text\" x y z [size px] [color R G B]";
     char want[256];
     snprintf(want, sizeof(want), "note takes its text in double quotes: %s", noteSyntax);
-    ExpectExact("note-no-text", "monolith 3\nbox 0 0 0 1 1 1\nnote 1 2 3\n", 3, want);
-    ExpectExact("note-bare", "monolith 3\nbox 0 0 0 1 1 1\nnote\n", 3, want);
-    ExpectExact("note-empty", "monolith 3\nbox 0 0 0 1 1 1\nnote \"\" 1 2 3\n", 3, "empty note text");
+    ExpectExact("note-no-text", "monolith 4\nbox 0 0 0 1 1 1\nnote 1 2 3\n", 3, want);
+    ExpectExact("note-bare", "monolith 4\nbox 0 0 0 1 1 1\nnote\n", 3, want);
+    ExpectExact("note-empty", "monolith 4\nbox 0 0 0 1 1 1\nnote \"\" 1 2 3\n", 3, "empty note text");
     snprintf(want, sizeof(want), "note takes a position after its text: %s", noteSyntax);
-    ExpectExact("note-no-position", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2\n", 3, want);
-    ExpectExact("note-bad-number", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 two 3\n", 3, "bad number 'two'");
+    ExpectExact("note-no-position", "monolith 4\nbox 0 0 0 1 1 1\nnote \"a\" 1 2\n", 3, want);
+    ExpectExact("note-bad-number", "monolith 4\nbox 0 0 0 1 1 1\nnote \"a\" 1 two 3\n", 3, "bad number 'two'");
     snprintf(want, sizeof(want), "unexpected '4' after the note's position: %s", noteSyntax);
-    ExpectExact("note-too-many", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 4\n", 3, want);
-    ExpectExact("note-two-texts", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 \"b\"\n", 3,
+    ExpectExact("note-too-many", "monolith 4\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 4\n", 3, want);
+    ExpectExact("note-two-texts", "monolith 4\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 \"b\"\n", 3,
                 "unexpected string \"b\" (a note has one text)");
-    ExpectExact("note-size-range", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 size 200\n", 3,
+    ExpectExact("note-size-range", "monolith 4\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 size 200\n", 3,
                 "integer out of range: 200 (allowed 8..96)");
-    ExpectExact("note-color-short", "monolith 3\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 color 1 2\n", 3,
+    ExpectExact("note-color-short", "monolith 4\nbox 0 0 0 1 1 1\nnote \"a\" 1 2 3 color 1 2\n", 3,
                 "color takes 3 numbers: color R G B (0..255)");
     snprintf(want, sizeof(want), "a note takes no repeat (one line is one note): %s", noteSyntax);
-    ExpectExact("note-repeat", "monolith 3\nbox 0 0 0 1 1 1\nrepeat 2 1 0 0 note \"a\" 1 2 3\n", 3, want);
-    ExpectExact("note-id-line", "monolith 3\nid 40 box 0 0 0 1 1 1\nid 40 note \"a\" 1 2 3\n", 3, "duplicate id 40 (also on line 2)");
-    ExpectExact("line-id-note", "monolith 3\nid 40 note \"a\" 1 2 3\nid 40 box 0 0 0 1 1 1\n", 3,
+    ExpectExact("note-repeat", "monolith 4\nbox 0 0 0 1 1 1\nrepeat 2 1 0 0 note \"a\" 1 2 3\n", 3, want);
+    ExpectExact("note-id-line", "monolith 4\nid 40 box 0 0 0 1 1 1\nid 40 note \"a\" 1 2 3\n", 3, "duplicate id 40 (also on line 2)");
+    ExpectExact("line-id-note", "monolith 4\nid 40 note \"a\" 1 2 3\nid 40 box 0 0 0 1 1 1\n", 3,
                 "duplicate id 40 (also on line 2, a note)");
-    ExpectExact("group-id-note", "monolith 3\nid 40 note \"a\" 1 2 3\nid 40 group \"g\"\nbox 0 0 0 1 1 1\n", 3,
+    ExpectExact("group-id-note", "monolith 4\nid 40 note \"a\" 1 2 3\nid 40 group \"g\"\nbox 0 0 0 1 1 1\n", 3,
                 "duplicate id 40 (also on line 2, a note)");
-    ExpectExact("note-id-note", "monolith 3\nbox 0 0 0 1 1 1\nid 40 note \"a\" 1 2 3\nid 40 note \"b\" 1 2 3\n", 4,
+    ExpectExact("note-id-note", "monolith 4\nbox 0 0 0 1 1 1\nid 40 note \"a\" 1 2 3\nid 40 note \"b\" 1 2 3\n", 4,
                 "duplicate id 40 (also on line 3, a note)");
-    ExpectFile("notes-only", "monolith 3\nnote \"a\" 1 2 3\n", "map is empty (no boxes, models or shapes)");
-    WritePart("parts/note.map", "monolith 3\nid 40 note \"in a part\" 0 1 0\n");
-    ExpectIn("import-note-id", "monolith 3\nimport \"parts/note.map\"\nid 40 box 0 0 0 1 1 1\n", "import-note-id.map", 3,
+    ExpectFile("notes-only", "monolith 4\nnote \"a\" 1 2 3\n", "map is empty (no boxes, models or shapes)");
+    WritePart("parts/note.map", "monolith 4\nid 40 note \"in a part\" 0 1 0\n");
+    ExpectIn("import-note-id", "monolith 4\nimport \"parts/note.map\"\nid 40 box 0 0 0 1 1 1\n", "import-note-id.map", 3,
              "duplicate id 40 (also on line parts/note.map:2, a note)");
 
     // Variations (docs/variations.md 1.7): every message once. V: three variations (thaw inside winter)
     // and two materials on lines 1-6, the case's line is line 7
-#define V "monolith 3\nvariation 1 \"w\"\nvariation 2 \"t\" parent \"w\"\nvariation 3 \"n\"\nmaterial \"a\"\nmaterial \"b\"\n"
+#define V "monolith 4\nvariation 1 \"w\"\nvariation 2 \"t\" parent \"w\"\nvariation 3 \"n\"\nmaterial \"a\"\nmaterial \"b\"\n"
 #define B "box 0 0 0 1 1 1"
     ExpectExact("var-unknown", V "only \"x\" " B "\n", 7,
                 "unknown variation \"x\" (declare it with a variation line before the lines that name it)");
-    ExpectExact("var-after-use", "monolith 3\nonly \"q\" " B "\nvariation 1 \"q\"\n", 2,
+    ExpectExact("var-after-use", "monolith 4\nonly \"q\" " B "\nvariation 1 \"q\"\n", 2,
                 "unknown variation \"q\" (declare it with a variation line before the lines that name it)");
     ExpectExact("var-twice-number", V "variation 1 \"z\"\n", 7, "variation 1 is declared twice (also on line 2)");
     ExpectExact("var-twice-name", V "variation 4 \"w\"\n", 7, "the name \"w\" is variation 1's already (names are unique)");
-    ExpectExact("var-gap", "monolith 3\nvariation 2 \"w\"\n" B "\n", 2,
+    ExpectExact("var-gap", "monolith 4\nvariation 2 \"w\"\n" B "\n", 2,
                 "variation 1 is missing (variations are numbered 1, 2, 3 ... without gaps)");
     ExpectExact("var-usage", V "variation 4\n", 7, "variation takes a number and a name: variation 1 \"winter\" [parent \"<name>\"]");
-    WritePart("parts/var.map", "monolith 3\nvariation 1 \"w\"\n");
-    ExpectIn("var-import", "monolith 3\nimport \"parts/var.map\"\n" B "\n", "parts/var.map", 2,
+    WritePart("parts/var.map", "monolith 4\nvariation 1 \"w\"\n");
+    ExpectIn("var-import", "monolith 4\nimport \"parts/var.map\"\n" B "\n", "parts/var.map", 2,
              "variation lines belong in the main map file (var-import.map)");
     ExpectExact("var-parent-unknown", V "variation 4 \"x\" parent \"zz\"\n", 7,
                 "unknown parent \"zz\" (a parent is declared before its child)");
-    ExpectExact("var-parent-after", "monolith 3\nvariation 2 \"x\"\nvariation 1 \"y\" parent \"x\"\n" B "\n", 3,
+    ExpectExact("var-parent-after", "monolith 4\nvariation 2 \"x\"\nvariation 1 \"y\" parent \"x\"\n" B "\n", 3,
                 "parent \"x\" is variation 2: a parent is declared before its child, with a lower number");
     ExpectExact("var-parent-zero", V "variation 4 \"x\" parent \"base\"\n", 7,
                 "no parent means variation 0: leave out parent \"base\"");
@@ -643,7 +636,7 @@ int main(int argc, char **argv)
     ExpectExact("var-env-range", V "in \"w\" env sun.range -1\n", 7, "sun.range must be > 0");
     ExpectExact("var-env-twice", V "in \"w\" env fog.density 0.01\nin \"w\" env fog.density 0.02\n", 8,
                 "in \"w\" env fog.density is given twice (also on line 7)");
-    WritePart("parts/varenv.map", "monolith 3\nin \"w\" env fog.density 0.01\n");
+    WritePart("parts/varenv.map", "monolith 4\nin \"w\" env fog.density 0.01\n");
     ExpectIn("var-env-import", V "import \"parts/varenv.map\"\n" B "\n", "parts/varenv.map", 2,
              "in ... env lines belong in the main map file (var-env-import.map)");
     ExpectExact("var-swap-unknown", V "in \"w\" swap \"a\" \"zz\"\n", 7,
@@ -684,9 +677,9 @@ int main(int argc, char **argv)
     char token[1200] = "", text[1400];
     for (int i = 0; i < 300; i++) strcat(token, "\xC3\xA9");
     for (int i = 0; i < 400; i++) strcat(token, "x");
-    snprintf(text, sizeof(text), "monolith 3\nbox 0 0 0 1 1 %s\n", token);
+    snprintf(text, sizeof(text), "monolith 4\nbox 0 0 0 1 1 %s\n", token);
     ExpectLong("long-number", text, 2, token, "x'");
-    snprintf(text, sizeof(text), "monolith 3\n\nenv fog.mode %s\n", token);
+    snprintf(text, sizeof(text), "monolith 4\n\nenv fog.mode %s\n", token);
     ExpectLong("long-keyword", text, 3, token, "' (expected disabled linear exp2 exp)");
 
     // No length limit at all: a token of 100 000 bytes
@@ -695,13 +688,13 @@ int main(int argc, char **argv)
     if (!huge || !hugeText) exit(1);
     memset(huge, 'y', hugeLen);
     huge[hugeLen] = '\0';
-    snprintf(hugeText, hugeLen + 64, "monolith 3\nbox 0 0 0 1 1 %s\n", huge);
+    snprintf(hugeText, hugeLen + 64, "monolith 4\nbox 0 0 0 1 1 %s\n", huge);
     ExpectLong("huge-number", hugeText, 2, huge, "y'");
     free(hugeText);
     free(huge);
 
     // A success after the failures clears the last error
-    ExpectCleared("loads", "monolith 3\nbox 0 0 0 1 1 1\nspawn 0 0 3 0\n");
+    ExpectCleared("loads", "monolith 4\nbox 0 0 0 1 1 1\nspawn 0 0 3 0\n");
 
     printf("%s: %d loads, %d failures\n", fails ? "FAILED" : "PASSED", loads, fails);
     MS_ClearError();

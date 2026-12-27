@@ -21,14 +21,14 @@ maps/<name>/
 
 ## Format versions
 
-The current format is **3**. The first statement of a map is `monolith 3`; a file without it counts as format 1. An older map is refused with a message naming the way out: run `/migrate-map <package>` in Claude Code in this repository. It rewrites the map one step at a time and checks each step against the last monolith that read the old format. A map from a newer monolith asks you to update monolith. Compiled maps (`.mapb`) are not migrated: compile again ([export](export.md)).
+The current format is **4**. The first statement of a map is `monolith 4`; a file without it counts as format 1. An older map is refused with a message naming the way out: run `/migrate-map <package>` in Claude Code in this repository. It rewrites the map one step at a time and checks each step against the last monolith that read the old format. A map from a newer monolith asks you to update monolith. Compiled maps (`.mapb`) are not migrated: compile again ([export](export.md)).
 
 ## The statements by example
 
 One statement per line; `#` starts a comment. Numbers are plain decimals. Y is up. A line number identifies an object.
 
 ```
-monolith 3
+monolith 4
 group "plaza"                                   # what follows belongs to this group
 box -4.5 0 40 -3 34 95                          # two opposite corners: a canyon wall, 34 m tall
 block 6 0 -12 3 2.6 2                           # centre x, floor y, centre z, sizes: a 3 x 2 m stall, 2.6 m high
@@ -75,7 +75,7 @@ env color.contrast 1                            # keep at 1 in dark maps
 
 Keys cover the sky, the sun, ambient light, fog, bloom, exposure and more. `shadow.cascades` (1 to 4, default 4) splits the sun's shadow into shells around the eye: finer shadow texels near the camera, the same soft edges as one map; `1` is the old single shadow map. Like `shadow.size`, it is read at start-up. A `fogzone x0 y0 z0 x1 y1 z1 fade 25 fog.density 0.015` line changes the fog while the camera is inside a box; with `sun.color` or `sun.energy` it changes the sun's colour or strength there too (`fogzone … fade 1 sun.color 255 40 28`: a red sun while you are in that room). A dusk or night map copies a similar map's `env` block and changes colours. Dark maps: keep contrast at 1, lower exposure instead, and keep the ambient sky brighter than the visible sky or shadows go black. `env skyLight.enabled on` makes places that see no sky dark: the sky's ambient light is dimmed by how much sky each spot sees (directly or through a window), so closed rooms and deep corridors go dark while the street stays as it was; `skyLight.floor` (default 0.1) is how much is left with no sky, `skyLight.full` (default 0.5) the visibility that keeps all of it. It is computed when the map loads and after every box edit (about a second on a very large map).
 
-`env rain.strength` (0 to 1, how much rain) makes it rain where the sky is open, `rain.slant` and `rain.heading` lean the drops, `rain.wetness` (0 to 1) wets open surfaces. All are 0 (off) by default.
+Rain and other weather are not `env` keys: they are effects of a map's own code, a C file in the package's `runtime/` folder. See [map code](map-code.md).
 
 **Lights, spawn, viewpoints:**
 
@@ -116,7 +116,7 @@ One line of text in double quotes (no `"` inside), then the point. `size` is the
 import "parts/lake.map"                         # read in place of this line
 ```
 
-No file of a map's text should have more than 1 500 lines. When one grows longer, the request queue splits it into parts by area by itself (see [how it works](how-it-works.md)). A part starts with its own `monolith 3` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn`, `viewpoint` or `main-cap`. A file is read once; ids stay unique across all files. Errors name the file and line.
+No file of a map's text should have more than 1 500 lines. When one grows longer, the request queue splits it into parts by area by itself (see [how it works](how-it-works.md)). A part starts with its own `monolith 4` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn`, `viewpoint` or `main-cap`. A file is read once; ids stay unique across all files. Errors name the file and line.
 
 **A higher limit for the main file.** `main-cap 2` in the main `.map` file doubles that file's limit to 3 000 lines; `main-cap 1.5` gives 2 250. The number is 1 or more. Imported files keep 1 500. Write it once, after the format line. It changes nothing in the map itself. It is for you to set: requests don't add it on their own. A monolith without this statement can't load a map that uses it.
 

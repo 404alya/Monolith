@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # notes.map -- the test package of `note` lines (editor-only text, docs/map-format.md 2.11): notes in
 # the main file and in an imported one, with and without `id`, `size` and `color`, inside groups, with
 # odd text ('#', quotes, UTF-8). The marker NOTEMARK-7f3a must never reach a compiled map or an

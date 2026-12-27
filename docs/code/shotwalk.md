@@ -21,7 +21,7 @@ monolith --map <package> --view 1 --look 180 0 --shot out.png --shot-walk x0 y0 
 The last line has the largest jump, its step, and the sum of all jumps.
 
 - With `--settings-set lod_pixels=0` both pictures are the same: every number must be 0. Anything else means the map draws differently from frame to frame (a shader that reads `TIME`).
-- The rain stands still, as in every shot (`--rain-time`).
+- The effects of the map's own code stand still, as in every shot (`--effect-time`).
 - Each picture is the second of two frames drawn at its place.
 - Exit status 1: a picture could not be read, or something failed that fails a shot ([shotcheck](shotcheck.md)).
 

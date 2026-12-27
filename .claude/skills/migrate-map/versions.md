@@ -76,3 +76,30 @@ It prints `48.4`. The proof is what decides, not this check.
 - `--dump-boxes`: the last-reader build on the original equals the current build on the result, byte for byte.
 - `--dump-scene`: equal apart from the `map "<path>" format N` line, line numbers included (this step never adds or removes a line).
 - `--shot` at every viewpoint, at the default start view, and on the yaw sweep: 0 changed pixels each (last-reader build on the original, current build on the result).
+
+## 3 → 4 (2026-12-27)
+
+**Changes:** format 4 removed the weather keys `env rain.strength`, `rain.slant`, `rain.heading` and `rain.wetness`. Rain is no longer part of the scene runtime: a map that rains has it as its own code (`runtime/rain.c`, called from `runtime/map.c`) with the shader `shaders/rain.glsl` (`docs/map-code.md`). Everything else in format 3 is unchanged.
+
+**Rewrite rules:**
+
+1. **The format line.** Replace `monolith 3` with `monolith 4` and keep the rest of that line (spacing, trailing comment), in the main file and in every part:
+   - before: `monolith 3   # the format line, with a comment`
+   - after: `monolith 4   # the format line, with a comment`
+2. **`env rain.<key> <value>`.** Write down the line and its value first (rule 3 needs them), then delete the whole line, comment included. Only a statement counts: the words in a comment, a group name or a longer line stay.
+   - before: `env fog.end 90` / `env rain.strength 0.4   # calm` / `spawn 0 0 8 180`
+   - after: `env fog.end 90` / `spawn 0 0 8 180`
+3. **The rain itself.** A key the map doesn't set was 0 (no rain, no lean, heading 0, dry). If strength and wetness are both 0, the map was dry: nothing more to do. Otherwise the map rained, and **the rain is gone until the package has code for it: never drop it silently.** Do one of these and say which in the report:
+   - **(a)** The package already has `runtime/rain.c`: compare its constants (`RAIN_STRENGTH`, `RAIN_SLANT`, `RAIN_HEADING`, `RAIN_WETNESS`) with the deleted values and report any difference.
+   - **(b)** Another package in `maps/` has `runtime/rain.c` and `shaders/rain.glsl`: copy both, and its `runtime/map.c` if this package has none (else call `RainChanged`, `RainDraw` and `RainFree` from the map's own functions as that one does); set the four constants to the deleted values; use this package's name as the C identifier in `MS_MAP_CODE`; take out the lines for that map's water shader unless this package's shader has `uniform vec2 u_ms_rain`.
+   - **(c)** No such package: change nothing more.
+
+   The report always has the line `rain: strength <s> slant <d> heading <h> wetness <w> -> <runtime/rain.c, as before (a) | copied from <package> (b) | NOT CARRIED OVER: no package has rain code (c)>`, and with (a) or (b): `the developer accepts the map's code in the editor (F8) before it rains there`.
+
+**Lossless:** the geometry, materials, lights and environment: yes. The rain: only with rule 3 (a) or (b), as map code.
+
+**last-reader:** `abc12ce9cf488ea0d532d5788bf998f9bf5d93ef` (reads format 3 only; the first commit that refuses 3 is the one that adds this entry).
+
+**Proof:**
+- `--dump-boxes`, `--dump-scene-diff`: equal apart from the `map` line. `--dump-scene`: the same, with the line numbers below the deleted lines smaller by the number of deleted lines above them (in the file that held them); a package whose keys stood in one block may keep the numbers by leaving blank or comment lines in their place while proving.
+- `--shot`: a map that was dry: 0 changed pixels at every view. A map that rained: 0 changed pixels with its map code accepted (`MONOLITH_ACCEPTED_MAP_CODE=<file>` names a scratch list of accepted code: one line `<hash> <package> <date>`; never write to the developer's own list), last reader with `--rain-time 0`, current build with `--effect-time 0`. With (c) the pictures differ by the rain: prove the step on a copy of the original whose `rain.strength` and `rain.wetness` are 0. Shaders that use `TIME` move with the wall clock in both builds: compare such a map on copies whose shaders have a number in its place.

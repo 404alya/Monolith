@@ -166,6 +166,8 @@ New or changed (`request-queue …`); exit 0 is success, 1 an error (nothing cha
 
 One at a time per package, under the lock. `finish <id> done` and `land <id>` do the same steps:
 
+**The id header.** After the merged map loaded, `land` and `finish` run `monolith --write-ids` on the copy, so `runtime/<name>_ids.h` ([map-code.md](map-code.md) §8) always fits the map that lands and is part of its commit. When it can't be written (two groups give the same macro) the change lands anyway and the queue's log has the reason.
+
 0. **Whose turn.** Another `claimed` bundle of this package with `landing=conflict`, `load-failed` or `merging` holds it: `waiting`, exit 4.
 1. **The request's change** becomes a commit object: the copy's state as a tree (a private index, as in §4a) on `work-base`. Written to `landing.txt` as `change` and `base`. Nothing changed: no landing, `commit none`, `map.patch` = `no changes`. After a merge, a conflict marker left in a file of the conflict counts as `conflict` again. So does a file git could not mark (a binary file both changed, a deleted or renamed one) that `merge.md` doesn't name: it looks merged although one side's work is missing. A copy where an older commit was checked out is compared with that commit, so it can't undo what landed since.
 2. **Hand edits** in the real package are committed, `Hand edits before request <slug>`. A merge or rebase the developer hasn't finished there is never ended for them: exit 1 (`claim` too). Its `HEAD` is `onto`.
@@ -454,7 +456,7 @@ The reset time is parsed from the error text (`resets 3:45pm`, `resets Mon 12:00
 
 ## 5b. Code changes need the developer's approval
 
-A map request may turn out to need a change to the engine (C, the runtime, R3D, shaders outside the map package, the build, tools). The developer decides whether the engine changes: sessions run without approval prompts, so this is the only point where they can.
+A map request may turn out to need a change to the engine (C, the runtime, R3D, shaders outside the map package, the build, tools) or to the map's own code (the C files in the package's `runtime/` folder, [map-code.md](map-code.md); its values too, and not the generated `*_ids.h` or the package's shaders). The developer decides whether code changes: sessions run without approval prompts, so this is the only point where they can.
 
 **The way of one request:**
 1. The subagent stops before changing any code, writes **`needs-code.md`** into the bundle and replies `NEEDS-CODE: <why>`.
@@ -477,7 +479,7 @@ Only a clear yes typed by the developer in that terminal approves. Anything else
 
 **Scheduling.** A bundle in `approval` is treated like one in `question`: it doesn't count towards the requests at once, and newer requests start meanwhile (on a package without copies its package stays taken). Like any open request it also keeps a code request from starting, because the code hash may change only while no other request is open (§4). Once approved it is a waiting code request: nothing newer starts until it has run. Several approved ones don't wait for each other: when nothing else is open, the oldest goes on, then the next. The `code.patch` of a later one then also holds the earlier one's change, since both were claimed before it.
 
-**The check at the end.** When the code hash differs from the claim's at `finish` (any end state, recovery too) and the bundle has neither an approval as its last decision nor `code-request` in `claim.txt`, the queue prints `<id>: code changed without approval` and adds the line `code changed without approval` to `commit.txt`. The coordinator repeats it to the developer. It is a note only, nothing is reverted: the hash can't tell a session's change from one the developer made by hand meanwhile. `code.patch` shows the change.
+**The check at the end.** When the code hash differs from the claim's at `finish` (any end state, recovery too) and the bundle has neither an approval as its last decision nor `code-request` in `claim.txt`, the queue prints `<id>: code changed without approval` and adds the line `code changed without approval` to `commit.txt`. The coordinator repeats it to the developer. The same goes for a changed file in the package's `runtime/` (compared with the package at the claim; the id header doesn't count). It is a note only, nothing is reverted, but the editor doesn't run changed map code until the developer accepts it (**F8**): the hash can't tell a session's change from one the developer made by hand meanwhile. `code.patch` shows the change.
 
 **Per-request mode** has no queue state: the session asks in its own terminal before it changes code.
 

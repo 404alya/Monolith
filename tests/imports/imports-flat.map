@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # imports-flat.map -- the single-file twin of imports.map (MAP.md): the same lines with every import
 # pasted in and the scope rules written out (`use "default"` where a part starts, the importing
 # file's `use` again where an import ends). Keep the two in step.

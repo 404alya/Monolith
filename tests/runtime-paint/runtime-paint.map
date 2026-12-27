@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # runtime-paint.map -- the test package of runtime paint (docs/painting.md 19): one object of every draw
 # kind, on free and grid materials, with editor paint, transparency, a cutout, emission, a movable unit, a
 # variation and a 500 m ground face, so scripted runtime paint (scripts/*.txt) can be checked kind by kind.

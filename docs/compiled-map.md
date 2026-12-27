@@ -110,7 +110,7 @@ Little-endian only, every field a fixed-width integer or an IEEE-754 `float`, ev
 **Versions:** the reader reads exactly one binary-format version, 20, and only files compiled from the current map format (3); the writer writes the same. Any other file is refused and nothing is loaded:
 
 - another binary-format version: `compiled map version 19; this runtime reads compiled map version 20: compile the map again`;
-- compiled from an older map format (every file an earlier monolith wrote): `compiled map of map format 2; this runtime reads map format 3: compile the map again`;
+- compiled from an older map format (every file an earlier monolith wrote): `compiled map of map format 3; this runtime reads map format 4: compile the map again`;
 - compiled from a newer map format: `compiled map of map format 4 is newer than this runtime (3): update monolith`.
 
 **Version history** (the versions before 7 are in the git history of this file and of `CM_VERSION`):

@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # The piers: a group with comments and blank lines inside its block
 group "piers"
 use "stone"

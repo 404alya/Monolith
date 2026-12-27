@@ -287,6 +287,9 @@ test fails while it is out of step. Sections marked *editing build* are not in t
 - `L`: Turn the flashlight on or off: a small light from the camera, where it looks, for dark places. Not part of the map; not in edit or draw mode.
 - `SHIFT+L`: Turn night vision on or off: a green view that amplifies the light there is and shows the shapes of unlit places. Not part of the map; not in edit or draw mode.
 - `F2`: Open the graphics settings.
+- `F7`: Turn the behaviour of the map's own code on (doors, platforms: runtime/map.c), or off: the map is then back as it is written. Its effects and text always run.
+- `F8`: Accept the map's own code as it is now, so the editor builds and runs it. Read runtime/ first. *(editing build)*
+- `SHIFT+F8`: Accept the map's own code and every change of it while this editor runs: for writing map code. *(editing build)*
 - `F9`: Export the map as a stand-alone C program, into export/<map>-<time>/ (not while the map has an error). *(editing build)*
 - `F12`: Save a screenshot in screenshots/.
 

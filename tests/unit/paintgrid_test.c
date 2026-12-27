@@ -224,7 +224,7 @@ static bool PartA(const char *dir)
 {
     char *path = Format("%s/grid.map", dir);
     bool written = WriteFile(path,
-        "monolith 3\n"
+        "monolith 4\n"
         "env paint.grid 8\n"
         "material \"g\" albedo 200 200 200\n"
         "material \"g20\" albedo 200 200 200 paint_grid 20\n"
@@ -280,7 +280,7 @@ static int Run(const char *monolith, const char *log, const char *const *args)
 
 // The package of part B: unlit white boxes on an 8 / m grid (no light, so a pixel is its albedo)
 static const char PACKAGE[] =
-    "monolith 3\n"
+    "monolith 4\n"
     "env paint.grid 8\n"
     "material \"white\" albedo 230 230 230 unlit on\n"
     "material \"white inst\" albedo 230 230 230 unlit on instanced on\n"

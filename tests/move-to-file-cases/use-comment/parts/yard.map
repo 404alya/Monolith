@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # The yard: a `use` line with an end-of-line comment
 group "yard"
 use "stone"   # the yard's paving (this comment must never be lost)

@@ -22,6 +22,8 @@ The HUD at the top shows what is going on (the mode, the effects, the selection,
 | F3 / Shift+F3 / F4 | render inspector (spectator mode): outlines, its panel, buffer views (*Render inspector* below) |
 | F5 | id panel (spectator mode): every line with an `id` (*Id panel* below) |
 | F6 | groups panel (spectator mode): every group, by area (*Groups panel* below) |
+| F7 | the map's own code: its behaviour (doors, platforms) on or off; off puts the map back as it is written ([map-code.md](map-code.md)) |
+| F8 / SHIFT+F8 | accept the map's own code so the editor runs it / also its later changes while this editor runs |
 | F9 | export the open map to `export/<map>-<stamp>/` ([export.md](export.md)) |
 | F12 | save a screenshot in `screenshots/` (named by date and time) |
 | Esc | close the prompt box, leave snip or volume mode or close the panel (it does not quit: close the window). With nothing to close it shows a **See keybindings** button: Enter or a click opens the keybindings panel, every key of the editor in one section per mode (←/→ or a click on a tab changes the section, typing searches all of them, Esc closes) |
@@ -323,7 +325,7 @@ The panel has a preset selector, rows for display, shadows, ambient occlusion, f
 
 **Streaming** (display rows; on in every preset): the full geometry is kept in video memory only near the camera, and built a few meshes a frame as you move; further away the coarser levels draw, so there are never holes. It changes no picture you can see, saves video memory and shortens the load on large maps; off keeps everything. **Stream budget** caps that memory in MB (auto: by distance only); too small a budget draws the coarse levels closer than they should be. An edit loads everything until the map is loaded again.
 
-**Rain detail** (display rows, 1 to 3) sets how much of a raining map's weather is drawn: 1 the two near layers of drops and the wet surfaces (preset low), 2 adds the far layer, splashes and rings (medium), 3 adds drips from edges (high and ultra). A map without rain is not affected.
+**Effect detail** (display rows, 1 to 3) is for the effects of a map's own code, which decides what each step leaves out. In the maps with rain: 1 the two near layers of drops and the wet surfaces (preset low), 2 adds the far layer, splashes and rings (medium), 3 adds drips from edges (high and ultra). A map without such effects is not affected.
 
 | Preset | What it trades |
 |---|---|
@@ -344,7 +346,7 @@ On any system but Linux (the Windows build `build/win/monolith.exe`, also under 
 
 A map is a folder in `maps/` ([map-format.md](map-format.md)): a text file of boxes, models, materials, lights and environment, plus `MAP.md`, the map's design brief.
 
-monolith reads one map format, the current one (3, the `monolith 3` line at the top of the file). A map made for an earlier monolith doesn't load: monolith says `map format N is older than this monolith (3): run /migrate-map <map> in Claude Code` (on start-up it prints that and exits; on a hot reload the HUD shows it and the old map stays). Run `/migrate-map <package>` in Claude Code to rewrite it to the current format; it proves the result looks and behaves exactly like the original and keeps the original next to it ([map-format.md](map-format.md) §1.3). A map from a newer monolith asks you to update monolith.
+monolith reads one map format, the current one (4, the `monolith 4` line at the top of the file). A map made for an earlier monolith doesn't load: monolith says `map format N is older than this monolith (4): run /migrate-map <map> in Claude Code` (on start-up it prints that and exits; on a hot reload the HUD shows it and the old map stays). Run `/migrate-map <package>` in Claude Code to rewrite it to the current format; it proves the result looks and behaves exactly like the original and keeps the original next to it ([map-format.md](map-format.md) §1.3). A map from a newer monolith asks you to update monolith.
 
 - **New map:** in Claude Code in this repository, `/new-map <name> <description>` (e.g. `/new-map harbour_night a small fishing harbour at night, wet stone quays, warm lamps, light fog`) creates `maps/<name>/`, writes its brief from the description, sets the sky, sun, fog and ground colour to match, and shows you a shot from each viewpoint; then `--map maps/<name>` opens it and your first request builds the place. Without Claude Code, or with `/new-map <name>` alone, you get the plain package: `./build/linux/monolith --new-map <name>` creates `maps/<name>/` with a ground slab, daylight and a brief template. Fill in the brief, or describe the map in your first request ("a foggy pine forest at dusk"): Claude writes the brief and builds to it.
 - **Edit by hand:** open the `.map` file in any editor while monolith runs; it reloads on save.

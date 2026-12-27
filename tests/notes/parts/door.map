@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # An imported part: a box and the notes that go with it (imports may hold notes)
 group "door"
 use "stone"

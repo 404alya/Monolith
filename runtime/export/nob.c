@@ -324,6 +324,24 @@ static const char *Relative(const char *path)
     return path;
 }
 
+// The map package's entries copied into dst, but runtime/, the map's code
+static bool CopyPackage(const char *src, const char *dst)
+{
+    Nob_File_Paths names = {0};
+    if (!nob_read_entire_dir(src, &names)) return false;
+    bool ok = true;
+    for (size_t i = 0; i < names.count && ok; i++) {
+        const char *name = names.items[i];
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strcmp(name, "runtime") == 0) continue;
+        const char *from = nob_temp_sprintf("%s/%s", src, name), *to = nob_temp_sprintf("%s/%s", dst, name);
+        struct stat st;
+        if (stat(from, &st) == 0 && S_ISDIR(st.st_mode)) ok = MkdirP(to) && CopyInto(from, to);
+        else ok = CopyFile(from, to);
+    }
+    nob_da_free(names);
+    return ok;
+}
+
 // What the target decides (set in main()): the compiler, the program's path and the link flags after -L<dir>.
 static bool gWin;
 static bool gWeb;
@@ -331,24 +349,75 @@ static Nob_Cmd gCflags;
 static Nob_Cmd gSources;
 static const char *gExe;
 
+// The map's own code, <map>/runtime/map.c (NULL: the package has none): one file, which includes the others of
+// its folder
+static const char *gMapCode;
+
+// Finds the map's code and adds what tells viewer.c about it to gCflags. False when the file names another
+// map's entry point: the package was renamed
+static bool FindMapCode(void)
+{
+    const char *file = nob_temp_sprintf("%s/%s/runtime/map.c", gHere, MAP_NAME);
+    if (!IsFile(file)) return true;
+    char *ident = nob_temp_strdup(MAP_NAME);
+    for (char *c = ident; *c; c++) if (!isalnum((unsigned char)*c)) *c = '_';
+    Nob_String_Builder text = {0};
+    if (!nob_read_entire_file(file, &text)) return false;
+    nob_sb_append_null(&text);
+    bool ok = true;
+    for (const char *p = text.items; ok && (p = strstr(p, "\nMS_MAP_CODE(")) != NULL; ) {
+        p += strlen("\nMS_MAP_CODE(");
+        while (*p == ' ') p++;
+        size_t n = 0;
+        while (isalnum((unsigned char)p[n]) || p[n] == '_') n++;
+        ok = n == strlen(ident) && strncmp(p, ident, n) == 0;
+        if (!ok) SayErr("%s: MS_MAP_CODE(%.*s, ...): this map is called %s, so write MS_MAP_CODE(%s, ...)", file, (int)n, p, MAP_NAME, ident);
+    }
+    nob_sb_free(text);
+    gMapCode = file;
+    nob_cmd_append(&gCflags, nob_temp_sprintf("-DMAP_CODE=MS_MapCode_%s", ident));
+    return ok;
+}
+
+// Compiles the map's code into `object` (nothing without one). Its functions have a fixed list of
+// parameters, and few use them all: -Wno-unused-parameter
+static bool CompileMapCode(const char *cc, const char *object, const char *const *extra)
+{
+    if (!gMapCode) return true;
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, cc);
+    nob_da_append_many(&cmd, gCflags.items, gCflags.count);
+    nob_cmd_append(&cmd, "-Wno-unused-parameter");
+    for (size_t i = 0; extra && extra[i]; i++) nob_cmd_append(&cmd, extra[i]);
+    nob_cmd_append(&cmd, "-c", gMapCode, "-o", object);
+    bool ok = MkdirP(nob_temp_dir_name(object)) && Run(&cmd, NULL);
+    nob_cmd_free(cmd);
+    return ok;
+}
+
 // Compiles and links the viewer against the R3D, raylib and assimp libraries in `libDir`; true when the
 // compiler succeeded (its own messages say why not).
 static bool Link(const char *libDir)
 {
     Nob_Cmd cmd = {0};
+    const char *mapObject = nob_temp_sprintf("%s/build/%s-obj/map_code.o", gHere, gWin ? "win" : "linux");
     if (gWin) {
+        if (!CompileMapCode("x86_64-w64-mingw32-gcc", mapObject, NULL)) return false;
         // -static: libgcc, libstdc++ (assimp) and winpthread go into the .exe too, leaving only system DLLs
         // (opengl32, gdi32, winmm, ...); -s strips it
         nob_cmd_append(&cmd, "x86_64-w64-mingw32-gcc");
         nob_da_append_many(&cmd, gCflags.items, gCflags.count);
         nob_da_append_many(&cmd, gSources.items, gSources.count);
+        if (gMapCode) nob_cmd_append(&cmd, mapObject);
         nob_cmd_append(&cmd, "-o", gExe, "-s", "-static", nob_temp_sprintf("-L%s", libDir), "-lr3d", "-lraylib",
                        "-lassimp", "-lzlibstatic", "-lstdc++", "-lopengl32", "-lgdi32", "-lwinmm", "-lshell32", "-lm");
     } else {
         const char *cc = getenv("CC") && *getenv("CC") ? getenv("CC") : "cc";
+        if (!CompileMapCode(cc, mapObject, NULL)) return false;
         nob_cmd_append(&cmd, cc);
         nob_da_append_many(&cmd, gCflags.items, gCflags.count);
         nob_da_append_many(&cmd, gSources.items, gSources.count);
+        if (gMapCode) nob_cmd_append(&cmd, mapObject);
         nob_cmd_append(&cmd, "-o", gExe, nob_temp_sprintf("-L%s", libDir), "-lr3d", "-lraylib", "-lassimp",
                        "-lzlibstatic", "-lstdc++", "-lGL", "-lm", "-lpthread", "-ldl");
     }
@@ -481,7 +550,7 @@ static int CompareNames(const void *a, const void *b)
 // The package's files for the web, from <folder>/<rel> down, in name order: what the program reads becomes a
 // --preload-file argument (each goes into index.data under its path in the package); the licence texts and
 // ASSETS.md, which whoever hosts the page needs, go to <licences>/<rel>. The rest stays out: the map's source
-// text (.map), notes (.md), hidden files.
+// text (.map), notes (.md), its code (runtime/), hidden files.
 static bool PackPackage(const char *folder, const char *rel, const char *licences, Nob_Cmd *preload)
 {
     Nob_File_Paths names = {0};
@@ -490,7 +559,7 @@ static bool PackPackage(const char *folder, const char *rel, const char *licence
     bool ok = true;
     for (size_t i = 0; i < names.count && ok; i++) {
         const char *name = names.items[i];
-        if (name[0] == '.') continue;
+        if (name[0] == '.' || (!*rel && strcmp(name, "runtime") == 0)) continue;     // (its code is compiled in)
         const char *at = *rel ? nob_temp_sprintf("%s/%s", rel, name) : name;
         const char *from = nob_temp_sprintf("%s/%s", folder, at);
         struct stat st;
@@ -600,6 +669,14 @@ static int BuildWeb(bool fromSource)
                        "-o", object);
         if (!Run(&cmd, NULL)) return 1;
         nob_cmd_free(cmd);
+        nob_cmd_append(&objects, object);
+    }
+
+    if (gMapCode) {
+        const char *object = nob_temp_sprintf("%s/build/web-obj/map_code.o", gHere);
+        const char *extra[] = {"-std=gnu11", "-fwasm-exceptions", NULL};
+        Say("compiling %s/runtime/map.c ...", MAP_NAME);
+        if (!CompileMapCode(nob_temp_sprintf("%s/emcc", em), object, extra)) return 1;
         nob_cmd_append(&objects, object);
     }
 
@@ -730,6 +807,8 @@ int main(int argc, char **argv)
     nob_cmd_append(&gSources, nob_temp_sprintf("%s/viewer.c", gHere), nob_temp_sprintf("%s/monolith_scene.c", gHere),
                    nob_temp_sprintf("%s/monolith_lod.c", gHere));
 
+    if (!FindMapCode()) return 1;
+
     if (gWeb) return BuildWeb(fromSource);
 
     // Per target: the output folder, the program, where a source build of the libraries goes and its extra
@@ -766,9 +845,9 @@ int main(int argc, char **argv)
         if (!Link(nob_temp_sprintf("%s/lib", sourceLibs))) return 1;
     }
 
-    // The map package next to the program (cp -R <map>/. <out>/<map>/), so the output folder runs anywhere
+    // The map package next to the program (without its code, which is compiled in), so the output folder runs anywhere
     const char *pkgOut = nob_temp_sprintf("%s/%s", out, MAP_NAME);
-    if (!MkdirP(pkgOut) || !CopyInto(nob_temp_sprintf("%s/%s", gHere, MAP_NAME), pkgOut)) return 1;
+    if (!MkdirP(pkgOut) || !CopyPackage(nob_temp_sprintf("%s/%s", gHere, MAP_NAME), pkgOut)) return 1;
     Say("built: %s (run it; the map package is next to it)", Relative(gExe));
     return 0;
 }

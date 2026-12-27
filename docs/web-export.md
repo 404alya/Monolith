@@ -99,6 +99,7 @@ Link with `em++` (assimp is C++). A game with its own `main` uses the same list.
 | URL parameter | Meaning |
 |---|---|
 | `view`, `variation`, `quality` | As the desktop viewer's switches. Without `quality` the map is drawn as written. In shot mode `view=all` and `variation=all` go through all of them |
+| `time` | The clock of the map code's effects stands at this many seconds. In shot mode it stands at 0 without it. |
 | `shot=1` | Shot mode: draw 30 frames at `width` × `height`, send the canvas, stop |
 | `without=EXT_a,EXT_b` | Shot mode only: hide these extensions from the page (tests the fallbacks) |
 

@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # parts/b.map -- imported by imports.map: a model and a painted box
 group "part b"
 material "painted" albedo 200 200 200 roughness 0.8 paint "textures/paint/painted.png"

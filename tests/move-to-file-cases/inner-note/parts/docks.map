@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # The docks
 group "docks"
 use "stone"
