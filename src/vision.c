@@ -92,15 +92,12 @@ bool VisionLoad(Vision *v)
     bool ok = true;
     if (v->flashlight) ok = LoadFlashShadow(v) && ok;
     if (v->nightVision) ok = LoadNvShader(v) && ok;
-    v->chainSet = false;        // (a new R3D has an empty chain)
     v->pushed = false;
     return ok;
 }
 
 void VisionUnload(Vision *v)
 {
-    if (v->chainSet) R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_POST, NULL, 0);
-    v->chainSet = false;
     if (v->shader) R3D_UnloadScreenShader(v->shader);
     v->shader = NULL;
     if (v->shadowLoaded) R3D_UnloadShadowMap(v->shadow);
@@ -110,13 +107,9 @@ void VisionUnload(Vision *v)
 
 void VisionSceneChanged(Vision *v) { v->pushed = false; }
 
-void VisionApply(Vision *v, bool on, bool bufferView)
+void VisionAddShader(Vision *v, MS_Scene *scene, bool bufferView)
 {
-    bool want = on && v->nightVision && !bufferView && LoadNvShader(v);
-    if (want == v->chainSet) return;
-    if (want) R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_POST, &v->shader, 1);
-    else R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_POST, NULL, 0);
-    v->chainSet = want;
+    if (v->nightVision && !bufferView && LoadNvShader(v)) MS_AddScreenShader(scene, R3D_SCREEN_SHADER_STAGE_POST, v->shader);
 }
 
 void VisionPushLights(Vision *v, Camera3D camera, unsigned int sceneVersion)

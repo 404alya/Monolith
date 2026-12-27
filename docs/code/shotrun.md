@@ -39,6 +39,6 @@ Every camera of the run on both maps: `--map` is the new one, `<old map>` a pack
 
 - **Models** are only their bounds in step 1, so a camera near a model can differ from the one a run without `--shot-diff` chooses. To compare from that one, put its printed `camera:` line into the list.
 - **`look-at-line`** with a line that makes no object in the new map is looked for in the old map; `old:` in front of the line asks for the old map at once. The output says which map it was.
-- **The time is fixed:** while these pictures are drawn, every frame gives shaders the same `TIME` (65537 s), so water stands in the same place before and after. The rain stands still as in every shot. Everything else runs on the ordinary clock, which goes on afterwards from where it was. `ShotRunHoldClock` sets GLFW's clock just before `R3D_End`, which reads it. Without `--shot-diff` nothing is changed.
+- **The time is fixed:** while these pictures are drawn, every frame gives shaders the same `TIME` (65537 s), so water stands in the same place before and after. The effects of the map's own code stand still as in every shot (`--effect-time`). Everything else runs on the ordinary clock, which goes on afterwards from where it was. `ShotRunHoldClock` sets GLFW's clock just before `R3D_End`, which reads it. Without `--shot-diff` nothing is changed.
 - `--view`, `--eye`, `--look`, `--off`, `--variation` and the graphics settings hold for both maps.
 - An old map that can't be loaded ends the run with exit 1, without pictures.

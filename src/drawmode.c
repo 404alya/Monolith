@@ -3509,6 +3509,7 @@ static bool AlbedoAt(Camera3D cam, int w, int h, Vector2 px, Color *out)
         MS_PushLights(scene, cam, (float)w / h);
         MS_DrawGeometry(scene);
     R3D_End();
+    MS_EndFrame(scene);
     R3D_SetOutputMode(mode);
     Image img = LoadImageFromTexture(rt.texture);
     UnloadRenderTexture(rt);

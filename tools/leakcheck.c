@@ -701,7 +701,7 @@ int main(int argc, char **argv)
     RUN("reload-to-models", 0, M, "--shot", T("r1.png"), "--view", "2", "--reload-test", "tests/models");
     RUN("reload-to-default", 0, M, "--shot", T("r2.png"), "--view", "1", "--map", "tests/models", "--reload-test",
         "maps/monolith", "--frame-reuse");
-    WriteText(T("broken.map"), "monolith 3\nbox 0 0 0 1 1 1\nbogus statement here\n", false);
+    WriteText(T("broken.map"), "monolith 4\nbox 0 0 0 1 1 1\nbogus statement here\n", false);
     RUN("reload-to-broken", 0, M, "--shot", T("r3.png"), "--view", "1", "--map", "tests/models", "--reload-test",
         T("broken.map"));
     RUN("broken-map", 1, M, "--dump-boxes", T("broken.txt"), "--map", T("broken.map"));
@@ -711,7 +711,7 @@ int main(int argc, char **argv)
     MkdirP(T("several"));
     for (int i = 1; i <= 60; i++) {
         WriteText(T(nob_temp_sprintf("several/candidate-%d-with-a-long-name-so-the-list-outgrows-old-buffers.map", i)),
-                  "monolith 3\nbox 0 0 0 1 1 1\n", false);
+                  "monolith 4\nbox 0 0 0 1 1 1\n", false);
     }
     RUN("several-maps", 1, M, "--dump-boxes", T("several.txt"), "--map", T("several"));
     RUN("reload-to-several", 0, M, "--shot", T("r4.png"), "--view", "1", "--map", "tests/models", "--reload-test",
@@ -725,7 +725,7 @@ int main(int argc, char **argv)
               "    ALBEDO = vec3(fract(POSITION.xy), float(MS_BAKE_LEVEL) / 8.0);\n#else\n    ALBEDO = vec3(0.5);\n"
               "#endif\n    ROUGHNESS = 0.5;\n}\n",
               false);
-    WriteText(T("bake/bake.map"), "monolith 3\nmaterial \"s\" shader \"shaders/s.glsl\" alpha_cutoff 0\nbox 0 0 0 1 1 1\n",
+    WriteText(T("bake/bake.map"), "monolith 4\nmaterial \"s\" shader \"shaders/s.glsl\" alpha_cutoff 0\nbox 0 0 0 1 1 1\n",
               false);
     RUN("bake-surface", 0, M, "--map", T("bake"), "--bake-surface", "s", T("bake/tile"), "--bake-size", "64",
         "--bake-levels", "3", "--bake-face", "side");
@@ -1686,6 +1686,40 @@ int main(int argc, char **argv)
         // 08: runtime paint: marks painted along a path for 20 frames (the paint calls, the commits, the shadows)
         RUN("ex-08-runtime-paint", 0, nob_temp_sprintf("%s/08_runtime_paint/runtime_paint", exDir), "--shot", T("e8.png"),
             "--auto", "--view", "2");
+        // 09: a map's own code: the self-check (steps at many frame rates, pause, own steps), its effect and text
+        RUN("ex-09-map-code", 0, nob_temp_sprintf("%s/09_map_code/map_code", exDir), "--shot", T("e9.png"), "--time",
+            "1.4", "--check");
+    }
+
+    // Map code in the editor (mapcode.c), on a copy with a list of accepted code of its own: not accepted; built,
+    // loaded and unloaded; its behaviour on and off again (the code starts again); a reload of another map and
+    // back to it by a renderer restart; code that doesn't compile
+    {
+        MkdirP(T("code"));
+        MkdirP(T("code-broken"));
+        CopyTree("examples/09_map_code/gate", T("code/gate"));
+        CopyTree("examples/09_map_code/gate", T("code-broken/gate"));
+        WriteText(T("code-broken/gate/runtime/map.c"), "int broken = nothing;\n", true);
+        WriteText(T("code-keys.txt"), "press F7\nwait 30\npress F7\nwait 10\n", false);
+        SavedEnv list = {0};
+        SetFor(&list, "MONOLITH_ACCEPTED_MAP_CODE", T("accepted-map-code"));
+        WriteText(T("accepted-map-code"), "", false);
+        RUN("map-code-not-accepted", 0, M, "--shot", T("c0.png"), "--map", T("code/gate"), "--shot-hud");
+        Nob_Cmd accept = {0};
+        nob_cmd_append(&accept, "python3", "-I", "tests/map-code/accept.py", T("accepted-map-code"), T("code/gate"), T("code-broken/gate"));
+        if (ToolRun(&accept, (ToolIo){0}) != 0) { ToolSay("tests/map-code/accept.py failed"); gFailed = true; }
+        nob_cmd_free(accept);
+        RUN("map-code", 0, M, "--shot", T("c1.png"), "--map", T("code/gate"), "--effect-time", "1.4");
+        RUN("map-code-behaviour", 0, M, "--shot", T("c2.png"), "--map", T("code/gate"), "--map-behaviour", "90");
+        RUN("map-code-keys", 0, M, "--shot", T("c3.png"), "--map", T("code/gate"), "--input-script", T("code-keys.txt"));
+        // (unsaved edits are applied again on top of the map that F7 loads)
+        WriteText(T("code-edits.txt"), "select line 45\nmove 0 1 0\n", false);
+        RUN("map-code-keys-edited", 0, M, "--shot", T("c7.png"), "--map", T("code/gate"), "--edit-script",
+            T("code-edits.txt"), "--input-script", T("code-keys.txt"));
+        RUN("map-code-restart", 0, M, "--shot", T("c4.png"), "--map", T("code/gate"), "--settings-change", "shadow_size=4096");
+        RUN("map-code-reload", 0, M, "--shot", T("c5.png"), "--map", T("code/gate"), "--reload-test", "tests/models");
+        RUN("map-code-broken", 0, M, "--shot", T("c6.png"), "--map", T("code-broken/gate"), "--shot-hud");
+        Restore(&list);
     }
 
     // ---------------------------------------------------------------------------------------------------------

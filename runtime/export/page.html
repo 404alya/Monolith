@@ -7,7 +7,8 @@
      URL parameters: view=<n>, variation=<n or name>, quality=low|medium|high|ultra.
      For automatic pictures: shot=1 with width=<px>, height=<px> draws 30 frames and posts the canvas to _shot/frame
      on the page's own server, with its log (_shot/log, _shot/error) and _shot/done at the end; view=all and
-     variation=all post one picture after the other; without=<extension,...> hides WebGL extensions. -->
+     variation=all post one picture after the other; time=<seconds> is where the clock of the map's effects stands
+     (0 without it); without=<extension,...> hides WebGL extensions. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -127,6 +128,7 @@ if (shot) {
 const page = {
     width: 0, height: 0, ratio: 1,
     shotFrames: shot ? 30 : 0,
+    effectTime: Math.max(0, Number(params.get("time")) || 0),     // shot mode: the clock of the map's effects stands here
     stopped() {
         if (broken) failBroken();
         return failed;

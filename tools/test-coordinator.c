@@ -728,7 +728,7 @@ static char *CapPackage(const char *name, const char *cap, long mainLines, long 
     ToolMkdirP(nob_temp_sprintf("%s/parts", dir));
     const char *main = nob_temp_sprintf("%s/%s.map", dir, name);
     char *mainPath = strdup(main);
-    AppendLine(mainPath, "monolith 3");
+    AppendLine(mainPath, "monolith 4");
     long header = 1;
     if (cap) {
         AppendLine(mainPath, cap);
@@ -739,7 +739,7 @@ static char *CapPackage(const char *name, const char *cap, long mainLines, long 
         header++;
         const char *part = nob_temp_sprintf("%s/parts/part.map", dir);
         char *partPath = strdup(part);
-        AppendLine(partPath, "monolith 3");
+        AppendLine(partPath, "monolith 4");
         AppendMapLines(partPath, partLines - 1, partGroups);
         free(partPath);
     }
@@ -981,7 +981,7 @@ static void MainCapEditCases(void)
     ToolMkdirP(pkg);
     char *map = strdup(nob_temp_sprintf("%s/cap_edit.map", pkg));
     char *part = strdup(nob_temp_sprintf("%s/parts/g0.map", pkg));
-    AppendLine(map, "monolith 3\ngroup \"g0\"\nbox 0 0 0 1 1 1\nmain-cap 2\nbox 2 0 0 3 1 1\ngroup \"g1\"\nbox 4 0 0 5 1 1");
+    AppendLine(map, "monolith 4\ngroup \"g0\"\nbox 0 0 0 1 1 1\nmain-cap 2\nbox 2 0 0 3 1 1\ngroup \"g1\"\nbox 4 0 0 5 1 1");
 
     int moved = ApplyEdits(pkg, "cap_edit", "select group \"g1\"\nmove 0 1 0");
     bool kept = FileHas(map, Exactly, "main-cap 2");
@@ -1621,6 +1621,41 @@ static void ExpectNote(const char *id, const char *code, bool want, const char *
     free(out);
 }
 
+// Claims a new bundle, changes `file` of its map's runtime/ (NULL: gives a group of the map an id) in its work copy, lands it, and looks for the note about a
+// missing approval. approved: the developer said yes to a code change first
+static void ExpectMapCode(const char *id, const char *pkg, const char *file, bool approved, bool want, const char *what)
+{
+    MakeBundle(id, pkg);
+    QueueT("claim", id, NULL);
+    if (approved) {
+        AppendLine(nob_temp_sprintf("%s/%s/needs-code.md", gR, id), "The map's code has to change");
+        QueueT("set", id, "approval", NULL);
+        QueueT("approve", id, NULL);
+    }
+    char *work = BundleValue(id, "claim.txt", "work ");
+    const char *landedText = id;
+    if (file) {
+        ToolMkdirP(nob_temp_sprintf("%s/runtime", work));
+        AppendLine(nob_temp_sprintf("%s/runtime/%s", work, file), nob_temp_sprintf("// %s", id));
+    } else {
+        // only the map text changes: the queue writes the id header that belongs to it
+        const char *name = strrchr(pkg, '/') + 1;
+        AppendLine(nob_temp_sprintf("%s/%s.map", work, name), "id 9901 group \"gate of the test\"");
+        AppendLine(nob_temp_sprintf("%s/%s.map", work, name), "box 90 0 90 91 1 91");
+        file = nob_temp_sprintf("%s_ids.h", name);
+        landedText = "#define GRP_GATE_OF_THE_TEST_";
+    }
+    AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, id), "A result");
+    char *out = QueueOut("finish", id, "done", NULL);
+    bool said = strstr(out, nob_temp_sprintf("%s: code changed without approval\n", id)) != NULL;
+    bool written = FileHas(nob_temp_sprintf("%s/%s/commit.txt", gR, id), Exactly, "code changed without approval");
+    bool landed = FileHas(nob_temp_sprintf("%s/runtime/%s", pkg, file), Contains, landedText);
+    if (said == want && written == want && landed && StateIs(id, "done")) Ok("%s: %s", what, want ? "reported, in commit.txt too" : "not reported");
+    else Bad("%s: said %d, in commit.txt %d (want %d), landed %d", what, said, written, want, landed);
+    free(out);
+    free(work);
+}
+
 // The bundle waits for the developer
 static bool AllApproval(const char **ids, size_t count)
 {
@@ -1685,6 +1720,11 @@ static void ApprovalCases(void)
     MakeBundle(N5, P);
     QueueT("claim", N5, NULL);
     ExpectNote(N5, code, true, "code changed and nobody was asked");
+
+    // code of the map itself (its runtime/ folder); the generated id header isn't code somebody wrote
+    ExpectMapCode("2026-01-01_000007_mapcode", P, "map.c", false, true, "the map's own code changed and nobody was asked");
+    ExpectMapCode("2026-01-01_000008_mapcode-yes", P, "map.c", true, false, "the map's own code changed after a yes");
+    ExpectMapCode("2026-01-01_000009_ids", P, NULL, false, false, "a group got an id: its id header landed with it");
 
     // a dead coordinator: back to the queue, and the earlier yes doesn't hold for the new run
     MakeBundle(N4, P);

@@ -67,7 +67,7 @@ They live in the requests folder: `$MONOLITH_REQUESTS_DIR` (tests) or `<repo>/re
 | `<scratch>/request-work/<id>/<package>/` | The work copy (`MonoScratchDir`: `MONOLITH_TMP`, else `~/tmp-work`). |
 | `.coordinator/land-<sha1>.lock` | The package's landing lock. |
 | `<id>/map.patch`, `<id>/code.patch` | The request's change: `git format-patch --binary` of its commit (a plain `diff-tree` diff without a commit; `no changes` when nothing changed), and the code change outside `maps/`, `requests/` and `.slop/` (only when there is one). |
-| `<id>/commit.txt` | `commit <short sha>` \| `commit none` \| `commit failed: <why>`, then `patch map` \| `map+code` \| `code` \| `none`, then `code changed without approval` when that is so. Written at the end. |
+| `<id>/commit.txt` | `commit <short sha>` \| `commit none` \| `commit failed: <why>`, then `patch map` \| `map+code` \| `code` \| `none`, then `code changed without approval` when that is so (engine code, or a file in the package's `runtime/` other than the id header). Written at the end. |
 | `<id>/approval` | The developer's decisions on a code change, one line each (`approved <time>`, `denied <time>`; `reclaimed <time>`: the bundle was claimed again, the earlier ones no longer hold). The last line counts. Only appended to. |
 | `<id>/needs-code.md` | The subagent's: line 1 what code would change and why. Only checked for being there. |
 | `<id>/commit-msg.txt`, `<id>/git.log` | The commit message (given to `git commit -F`), git's own output. |

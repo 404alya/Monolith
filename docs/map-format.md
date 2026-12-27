@@ -10,9 +10,10 @@ Everything inside a map package: the folder layout, the design brief (`MAP.md`) 
 
 ```
 maps/<name>/
-├── <name>.map     geometry, models, materials, lights, environment, spawn, viewpoints (format 3)
+├── <name>.map     geometry, models, materials, lights, environment, spawn, viewpoints (format 4)
 ├── MAP.md         the design brief: the map's style and rules (read first on every request)
-├── shaders/       surface shaders the map's materials use (e.g. maps/monolith/shaders/concrete.glsl)
+├── shaders/       surface shaders the map's materials use (e.g. maps/monolith/shaders/concrete.glsl), and its code's screen shaders
+├── runtime/       the map's own C code (map.c) and the generated header of its ids (map-code.md); optional. Not the repo's runtime/
 ├── models/        model files (+ the .bin / textures a .gltf names), each with a <file>.asset.md sidecar
 ├── textures/      textures (PNG, JPG; HDR panoramas for the sky)
 ├── parts/         imported map-text files (§2.10), map text only, subfolders too
@@ -41,17 +42,17 @@ The brief is what keeps a map consistent: every request on the map is carried ou
 
 ### 1.3 Format versions
 
-The current map format is **3**, and it is the only one monolith reads. Every map starts with the format line `monolith 3` as its first statement (comments and blank lines may come before it); a file without it counts as format 1.
+The current map format is **4**, and it is the only one monolith reads. Every map starts with the format line `monolith 4` as its first statement (comments and blank lines may come before it); a file without it counts as format 1.
 
 **An older map** is refused when it loads, with a message that names the map and the way out:
 
 ```
-maps/old/old.map:1: map format 2 is older than this monolith (3): run /migrate-map maps/old/old.map … (docs/map-format.md §1.3)
+maps/old/old.map:1: map format 2 is older than this monolith (4): run /migrate-map maps/old/old.map … (docs/map-format.md §1.3)
 ```
 
 To bring it to the current format, run `/migrate-map <package>` (or the `.map` file) in an AI session in this repository. The migration rewrites the map one format step at a time and proves each step against a build of the last monolith that read the old format: the box list, the scene dump and shots from every viewpoint must come out identical. If that old build can't be made, or any proof fails, it refuses and leaves the map untouched. On success it keeps the original next to the new file as `<name>.map.v<N>` (N: the old format), which you can remove once you no longer need it.
 
-**A newer map** (`map format N is newer than this monolith (3): update monolith`) was written for a later monolith: update monolith.
+**A newer map** (`map format N is newer than this monolith (4): update monolith`) was written for a later monolith: update monolith.
 
 **Compiled maps** (`.mapb`) aren't migrated: compile the map again from its `.map` text ([compiled-map.md](compiled-map.md)).
 
@@ -61,7 +62,8 @@ The versions:
 |---|---|---|
 | 1 | until 2026-10 | No format line: only `group`, `box`, `block`, `stairs`, `waffle`, `repeat` and `at`; everything else took the built-in defaults. |
 | 2 | 2026-10 to 2026-11-12 | The format line `monolith 2`, plus materials, models, lights, environment, paint, spawn, viewpoints and turned boxes. |
-| 3 | current | Format 2 without the `at` prefix; the format line is required. |
+| 3 | 2026-11-12 to 2026-12-27 | Format 2 without the `at` prefix; the format line is required. |
+| 4 | current | Format 3 without the weather keys (`env rain.*`): rain is code of the maps where it rains ([map-code.md](map-code.md)). |
 
 ### 1.4 The compiled form
 
@@ -73,7 +75,7 @@ Each statement takes one line, so a line number identifies an object. The parser
 
 ```
 # comment                      '#' starts a comment anywhere outside "quotes"
-monolith 3                     format version, the first statement (required)
+monolith 4                     format version, the first statement (required)
 [id n] group "name" [pivot …]  every following box, model, light, barrier, shape and fog bank belongs to this group, until the next group
 ```
 
@@ -169,6 +171,7 @@ Each shifted number is computed as `(i·d1 + j·d2 + k·d3) + value` in float, i
 | `pivot edge ±a ±b` | the middle of the edge where two faces meet: `edge -x -z` is the hinge at the −x −z side |
 | `pivot corner ±x ±y ±z` | a corner (each axis once, any order) |
 | `movable` | each copy of the line is a **movable object**: game code moves and turns it at run time (`MS_SetMovablePose`), about its pivot |
+| `macro NAME` | needs an `id`: the name this line gets in the generated id header, `LINE_NAME_<map>` ([map-code.md](map-code.md) §8). Capital letters, digits and `_`. No other line id is in the header. On a `group` line it replaces the name made from the group's, so the macro stays when the group is renamed. Only for the header: the compiled map and the picture don't change |
 
 The relative forms name a point of the object's **own** box in its own frame: turned with its `rot`, so a hinge stays on the same edge when the door is resized, moved or turned, and its text never changes. A model's box is its file's bounds as placed (scaled, turned, with the `origin` shift), a `stairs` or `waffle` copy's the box around its pieces. Without a pivot an object has its default: a box's, barrier's or shape's centre, a model's position as written (a `stairs` / `waffle` copy: the centre of its pieces). Lights take neither key (they turn with their group). A wrong word, a repeated axis (`edge -x +x`) or a wrong count of numbers is an error with the line.
 
@@ -237,7 +240,7 @@ paint own 41:0 slot 0 0 0 256 256 paint_filter nearest   a slot drawn with the m
 - **Quality presets:** `bloom.offExposure` (default 1.19): the exposure factor that replaces bloom when the low preset (or `--bloom off`) turns it off. A map whose bloom is stronger than the monolith map's (intensity 0.04) sets its own value, measured so the mean brightness of its viewpoints stays the same (`maps/pine_forest`: bloom 0.06, `bloom.offExposure 1.3`).
 - **Lamp fill:** `light.fill` (0..1, default 0 = off; R3D patch 55). A lamp lights only the faces turned toward it, so in a dark room the other sides of furniture go black. With `light.fill f` every spot and point light with a `clip` box also adds a dim diffuse light, `f` times its distance falloff, on faces turned away from it, on surfaces it strikes at a shallow angle and in its shadow; nothing on a surface it strikes head on, nothing outside its clip box or range, and no specular. A lamp without `clip` adds none, so the fill never passes a wall the clip box ends in. About 0.05 to 0.1 keeps shaded sides dark but readable (`maps/liminal_voxel`: 0.06).
 - **Sky light:** `skyLight.enabled on|off` (default off), `skyLight.voxel` (m, default 1), `skyLight.floor` (default 0.1), `skyLight.full` (default 0.5), `skyLight.region x0 y0 z0 x1 y1 z1` (optional). The ambient light (the sky's IBL) is the same everywhere in R3D, so a closed room is as bright as the street outside. With `skyLight.enabled on` monolith bakes, at every load and after every change of a box, a volume of how much sky each spot sees (directly, or over one bounce off a surface that sees it) and dims the ambient light by it: where no sky is seen `floor` of it is left, from a visibility of `full` up all of it, in between a linear blend. A room with a window gets the light the window lets in, a corridor deep inside a block goes dark, outdoors nothing changes. Boxes only block it (models and shapes don't); the region (default: the map's bounds, at most 32 M voxels of `skyLight.voxel`) bounds it. The bake takes about a second on a large map (48 000 boxes, 16 threads) and is redone after every box edit; lights (`light` lines, emissive materials and SSIL's bounce) are not dimmed. Walls, floors and ceilings thinner than a voxel don't blend the light of their other side into a room: the volume also records where boxes cut the space between its voxels, and the read leaves out what lies behind a wall (R3D patch 53). With dark interiors keep `color.contrast` at 1 (see *Dark maps*). A map without the keys draws exactly as before ([code/monolith_scene.md](code/monolith_scene.md), "Sky light").
-- **Rain:** `rain.strength` (0..1, default 0: the falling rain, ripples, splashes and drips; it sets how many drops and rings there are, not only how strong they look), `rain.slant` (0..30 degrees off the vertical, default 0), `rain.heading` (-360..360 degrees, default 0: the way the drops drift, as the player's yaw: 0 toward -Z, 90 toward +X), `rain.wetness` (0..1, default 0: open ground, roofs, stairs and ledges darker with a soft reflection of the sky, walls in streaks, puddles). With `strength` and `wetness` both 0 nothing is drawn or computed. Rain falls only where the sky is open: at load, and after a box edit, the runtime bakes a height map of the highest surface over every 0.25 m cell, along the slanted fall, from boxes, turned boxes and shapes. Models don't shelter, so give a canopy made of models a box. The map covers `skyLight.region` if the map sets one, else the boxes' bounds. A water shader that declares `uniform vec2 u_ms_rain;` is given x = `rain.strength` and y = the rain's time in seconds, to draw ripples (it decides where water is under cover). Runtime paint of a strong red (blood) keeps its colour: wet ground reflects nothing over it. Needs the patched R3D. See [code/monolith_scene.md](code/monolith_scene.md), "Rain".
+- **Weather:** there are no keys for it. Rain, snow or heat haze are effects of the map's own code ([map-code.md](map-code.md)); `maps/liminal_voxel/runtime/rain.c` is the worked example.
 - **Cache hints** (optional): `shadow.home x y z`, `fogCache.region x0 y0 z0 x1 y1 z1`. Without them both follow the map's bounds, which is what new maps want; the hints only exist to reproduce an older layout exactly.
 - Out-of-range values (e.g. `volumetricFog.stepSize` < 0.05) and zero directions are rejected with `file:line: message`.
 - **Engine pitfalls:** dense volumetric fog turns shadowed areas into a black curtain (keep `scatteringDensity` low, add a little `emissionEnergy`, raise shafts with `sun.fogEnergy`); keep `sun.range` ≥ `volumetricFog.length`; washed-out images want less `sun.energy` or `tonemap.exposure`, not brighter fog.
@@ -369,7 +372,7 @@ Every box, model instance, light, barrier, shape and fog bank is an **entity**: 
 A large map can split its text over several files. The main `<name>.map` names the others with an `import` line, and each one reads that file's lines in place of the import line, like pasting the file's text there:
 
 ```
-monolith 3
+monolith 4
 env sun.direction -0.3 -1 0.2
 material "stone" albedo 0.6 0.6 0.6
 import "parts/lake.map"                 # the lake: its own file
@@ -379,7 +382,7 @@ box 0 0 0 10 3 10
 ```
 
 ```
-monolith 3                              # parts/lake.map: a part starts with the same format line
+monolith 4                              # parts/lake.map: a part starts with the same format line
 group "lake"
 material "water" albedo 0.1 0.3 0.4 roughness 0.05
 use "water"
@@ -404,7 +407,7 @@ Splitting a map changes nothing it shows: the same lines in one file and split o
 **`main-cap <number>`** raises the line limit of the **main file** to the normal limit × the number, rounded down: with `main-cap 2` it may have 3 000 lines, with `main-cap 1.5` 2 250. Every imported file keeps the normal limit. It can only raise the limit, never lower it.
 
 ```
-monolith 3
+monolith 4
 main-cap 2          # this file: 3 000 lines; its parts: 1 500 each
 ```
 
@@ -418,7 +421,7 @@ main-cap 2          # this file: 3 000 lines; its parts: 1 500 each
 **Subfolders of `parts/`:** parts may lie in subfolders, and should when an area or a kind of part has more than a few files (balconies, interiors, grass blades, details, landmarks). Such files go into `parts/<area>/`, named after what is inside without repeating the folder's name (`parts/balconies/north-1.map`, not `parts/balconies/balconies-north-1.map`), one level deep as a rule. Where it helps, one file `parts/<area>.map` imports the folder's files in order and the main file imports only that one:
 
 ```
-monolith 3                              # parts/balconies.map
+monolith 4                              # parts/balconies.map
 import "parts/balconies/north.map"      # relative to the package folder, as every import is
 import "parts/balconies/south.map"
 ```

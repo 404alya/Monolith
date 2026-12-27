@@ -20,6 +20,7 @@ These are the short pages: what each feature does and how to use it. Each page e
 
 ## Using a level in your game
 
+- [Map code](map-code.md): give a map movement and effects with a C file of its own.
 - [Export](export.md): turn a map into a C program you can build and change, and load compiled maps from your own code.
 
 ## Reference

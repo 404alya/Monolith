@@ -1,4 +1,4 @@
-monolith 3   # monolith.map -- the brutalist test level. Edit while the game runs: it reloads on save.
+monolith 4   # monolith.map -- the brutalist test level. Edit while the game runs: it reloads on save.
 #
 # Format: one statement per line. Units are meters, +Y is up, the player starts near
 # (0, 0, 90) looking toward -Z. All boxes are axis-aligned concrete.

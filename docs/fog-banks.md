@@ -97,7 +97,7 @@ instead of raw gradient noise, which keeps so close to its mean that no patch wo
 Banks are part of what the map shows, not an effect: a preset makes them coarser, never absent. Key `1`, `--off 1` and
 `volumetricFog` in the settings act on the volumetric fog only.
 
-A bank with `drift` changes the picture while the camera stands still, so frame reuse is off while one is in the map, as with rain.
+A bank with `drift` changes the picture while the camera stands still, so frame reuse is off while one is in the map, as with map code that animates.
 
 ## 6. Editing
 

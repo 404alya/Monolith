@@ -20,6 +20,8 @@ Any other argument, or two targets at once, prints the usage and exits 2.
 - When the folder has them for the target, the static libraries in `prebuilt/<linux|win|web>/lib/` (built by monolith from `r3d/`) are used, so only the viewer and the scene runtime are compiled.
 - If linking against them fails (a compiler or C library older than the one they were built with), or with `--from-source`, they are built from `r3d/` with CMake into `build/r3d-linux/` (or `build/r3d-mingw/`): a few minutes the first time; later runs only rebuild what changed. Delete those folders to force a fresh configure.
 
+**The map's own code:** when `<name>/runtime/map.c` is there it is compiled with the viewer (`-Wall -Wextra -Wno-unused-parameter`), for every target, and `viewer.c` gets its entry point through a define. When its `MS_MAP_CODE(...)` line names another package (after a rename), the build says what to write there. No `.c` or `.h` file goes next to the program.
+
 The map package is copied next to the program, so `build/linux/` (or `build/win/`) can be moved anywhere as it is.
 
 ## The web build

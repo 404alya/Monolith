@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # move-to-file.map -- the test package of move-to-file's comment rule (docs/code/mapedit.md
 # "move-to-file"): the comment block directly above a `group` line goes with the group when the
 # line goes. parts/tail.map ends with an empty `group "crates"` line. Cases: tests/move-to-file-cases/.

@@ -574,6 +574,19 @@ The logs of 25 requests showed that sessions mostly waited: fixed sleeps for pic
 - **`suggest` looks at the processor, memory and waiting shots too**, and rises again only after 5 calm minutes: a limit that follows every reading would start requests in each short dip.
 - **Left for later:** dumps from the pictures' load (a request still loads the map about four times for dumps), taking the drawing slot only after the map is parsed.
 
+## Map code, and rain leaves the runtime (2026-12-27)
+
+Rain was a region of the scene runtime with four `env` keys: every game shipped it, and the next effect (snow, haze, doors that open) would have grown the runtime again. Now a package may hold C code (`runtime/map.c`), the same file runs in the editor, in exports and in games, and rain is the code of the two maps where it rains (`docs/map-code.md`).
+- **C, not a script language:** the exports are plain C held to the engine's rules; a script needs an interpreter in every game and a second API.
+- **One compiled file per map, everything `static`:** two maps with a `rain.c` link into one game. So `map.c` includes the others.
+- **Rain is copied per map, not shared.** The developer wanted no rain in the runtime. A shared library of effects would be the runtime under another name.
+- **What rain needed became general services** (cover map, screen shaders per frame, a uniform by shader file, the environment as written, an effect clock). Same arithmetic, so the pictures stayed identical (`liminal_voxel` 165 and `neon_district` 85 pictures, 0 changed pixels).
+- **Steps of one length, poses blended by the runtime.** Every map would otherwise repeat the same blending, and collisions would depend on the frame rate. In-between poses are taken back before the next step.
+- **Accepting by hash.** Request sessions write map packages without prompts, so a package's code must never run just because a map was opened. The hash covers `runtime/` without the generated id header; `.glsl` can't leave the graphics card and stays an ordinary edit.
+- **The queue reports unapproved map code, it doesn't block it,** as with engine code (`code changed without approval`). The editor's question is the barrier. **SHIFT+F8** lifts it for one editor run, for writing code.
+- **Decisions of the developer:** the interface as designed; the rain's heading was documented wrongly (0 is +Z), so the description was corrected, not the look; the Windows view-only editor has the code of `maps/` compiled in; map format 4, because removed keys are a format change.
+- **Pitfalls found:** the library needs `MONOLITH_EDITOR` (the editor's structs have extra fields in the middle) but must also compile without it. `scene->version` rises for a pose, so it can't trigger `changed`. A map whose shaders use `TIME` never gives the same picture twice: compare on copies with `TIME` replaced by a number. Pillow's `getbbox()` on RGBA looks only at alpha: use `getbbox(alpha_only=False)`, or a comparison reports everything as identical.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

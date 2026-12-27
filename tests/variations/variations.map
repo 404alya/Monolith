@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # variations.map -- the test package of map variations (docs/variations.md): every statement and key of
 # variation data, three variations and a nested one. "winter" adds and removes objects, swaps a model file,
 # moves and resizes boxes, turns shadows off and on and changes collision; "thaw" (inside winter) changes

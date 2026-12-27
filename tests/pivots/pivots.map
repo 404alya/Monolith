@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # pivots.map -- the test package of pivots, group ids and movable objects (docs/movable-objects.md):
 # a movable box door hinged at its edge, a door group (a box, a handle model and a light) with a group
 # id and a world pivot, a turned movable door, a repeated row of movable doors, and a pivot on each

@@ -1,4 +1,5 @@
 #include "newmap.h"
+#include "mapids.h"
 
 #if MONOLITH_EDITING
 // git is started through nob.h (an argument list, no shell), as the classifier starts claude; its
@@ -10,6 +11,40 @@
 // ======================================================================================
 // #region New map package
 // ======================================================================================
+
+// The starting map code: the package's name, then its C identifier twice. It does nothing: a map without it is the same.
+static const char *MAP_C =
+    "// %s's own code: moving things, effects, weather, text. It runs in the editor, in exports and in games.\n"
+    "// It does nothing yet. Fill in what the map needs and delete the rest; a map without this file works too.\n"
+    "// Every function a map's code can have, and the calls it can use: monolith's docs/map-code.md\n"
+    "//\n"
+    "// More files: put them next to this one and #include them here (only map.c is compiled).\n"
+    "// Lines and groups with a `macro` in the map get a name in a generated header, %s_ids.h.\n"
+    "\n"
+    "#include \"monolith_scene.h\"\n"
+    "\n"
+    "// Once, when the map is loaded. *state: whatever the other functions need (NULL: nothing)\n"
+    "static bool Init(MS_Scene *scene, void **state)\n"
+    "{\n"
+    "    return true;\n"
+    "}\n"
+    "\n"
+    "// Behaviour: called in steps of the same length, whatever the frame rate\n"
+    "static void Step(MS_Scene *scene, void *state, float step)\n"
+    "{\n"
+    "}\n"
+    "\n"
+    "// Effects: every frame, after the scene's own geometry. The same time gives the same picture\n"
+    "static void Draw(MS_Scene *scene, void *state, double time)\n"
+    "{\n"
+    "}\n"
+    "\n"
+    "// Frees what Init made\n"
+    "static void Shutdown(MS_Scene *scene, void *state)\n"
+    "{\n"
+    "}\n"
+    "\n"
+    "MS_MAP_CODE(%s, .init = Init, .fixed_update = Step, .draw3d = Draw, .shutdown = Shutdown);\n";
 
 static const char *MAP_MD =
     "# %s: design brief\n"
@@ -258,8 +293,8 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
         return false;
     }
     char *path = NULL, *mapFile = NULL;
-    static const char *const SUBDIRS[] = { "", "/shaders", "/models", "/textures", "/gen", "/brief" };
-    for (int i = 0; i < 6; i++) {
+    static const char *const SUBDIRS[] = { "", "/shaders", "/models", "/textures", "/gen", "/brief", "/runtime" };
+    for (int i = 0; i < 7; i++) {
         free(path);
         path = Join(dir, SUBDIRS[i]);
         if (!path || MakeDirectory(path) != 0 || !DirectoryExists(path)) {
@@ -278,7 +313,7 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
     FILE *f = fopen(path, "wb");
     if (!f) { fprintf(stderr, "monolith: cannot write %s\n", path); free(path); return false; }
     fprintf(f,
-        "monolith 3\n"
+        "monolith 4\n"
         "# %s.map -- created by `monolith --new-map %s`. Edit while the editor runs: it reloads on save.\n"
         "# Format: docs/code/monolith_scene.md (and docs/map-format.md). The\n"
         "# design brief is MAP.md next to this file: read it first, and write it before building.\n"
@@ -315,6 +350,13 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
     free(path);
     if (!ok) return false;
 
+    char *ident = MapIdent(name);
+    path = Join(dir, "/runtime/map.c");
+    ok = ident && path && WriteText(path, MAP_C, name, ident, ident);
+    free(path);
+    free(ident);
+    if (!ok) return false;
+
     // The package must load (it is generated, so a failure is a bug here)
     MS_Scene *check = MS_Load(dir, &(MS_LoadOptions){ .noGpu = true });
     if (!check) {
@@ -325,7 +367,7 @@ bool NewMapIn(const char *dir, const char *name, const char *mapsDir)
     static const char *const REPO[] = { "a git repository with its first commit", "not a git repository",
                                         "a git repository, nothing committed yet" };
     unsigned char git = NewMapGit(dir, name);
-    printf("monolith: created %s/ (%s.map, MAP.md, ASSETS.md, .gitignore, shaders/, models/, textures/, gen/, brief/; %s)\n", dir,
+    printf("monolith: created %s/ (%s.map, MAP.md, ASSETS.md, .gitignore, shaders/, models/, textures/, gen/, brief/, runtime/map.c; %s)\n", dir,
            name, REPO[git]);
     return true;
 }

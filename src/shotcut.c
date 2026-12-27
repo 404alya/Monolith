@@ -252,7 +252,7 @@ static void DrawFlat(const CutFrame *f, RenderTexture target)
         MS_DrawGeometry(scene);
     ShotRunHoldClock();
     R3D_End();
-    MS_RainEnd(scene);
+    MS_EndFrame(scene);
     glEnable(CUT_GL_DEPTH_CLAMP);
 
     R3D_SetOutputMode(ownMode);

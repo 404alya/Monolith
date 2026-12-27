@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # imports.map -- a test package for `import` (docs/map-format.md 2.10; MAP.md). This main file
 # imports parts/a.map (which imports parts/nested/c.map) and parts/b.map. imports-flat.map is the
 # same map in one file: keep the two in step.

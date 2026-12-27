@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 group "piers"
 
   # the second pier (indented, then a use line)

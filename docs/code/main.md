@@ -53,6 +53,8 @@ Every key, in the words people read, is one table: `src/keytable.c` ([keyhints.m
 | F6 | the groups panel (see below) |
 | F12 | screenshot into `screenshots/<date>_<time>.png` (`SCREENSHOTS_PATH`, else next to the executable) |
 | TAB | toggle spectator camera |
+| F7 | the map code's behaviour on / off (`fixed_update`, `update`). Off: the map is loaded again from its working text, so everything stands where it is written, and the code starts again |
+| F8 / SHIFT+F8 | accept the package's code as it is now / and every change of it while this editor runs ([mapcode.md](mapcode.md)); refused in an AI agent's shell |
 | F9 | export the open map as a self-contained folder (package, scene runtime, R3D, `build.sh`, README) into `export/<map>-<YYYY-MM-DD_HHMMSS>/` next to `requests/` (`export.c`, like `--export`) |
 | ESC | closes the prompt box / leaves snip or volume mode / closes the panel (no quit: close the window); with nothing to close: the menu (see below) |
 
@@ -256,7 +258,11 @@ An unknown flag, a missing or unparsable value, a value that is itself a `--flag
 | `--shot-list <cameras.txt>` | with `--shot`: after the picture one of every camera in the file, from the same load ([shotlist.md](shotlist.md)) |
 | `--look-at`, `--look-at-line`, `--orbit`, `--plan`, `--section` | with `--shot`: the same words as in a list's line, for one camera ([shotlist.md](shotlist.md)) |
 | `--shot-ids`, `--shot-diff <old map>`, `--sheet <columns>` | with `--shot`: objects by colour, before and after, all pictures on one ([shotrun.md](shotrun.md)); the old map's pictures are taken by `ShotOldPictures` before the map loads |
-| `--rain-time <t>` | the rain's time in seconds (`MS_SetRainTime`); without it `--shot` uses 0 and the window runs on the clock. While the map rains the editor doesn't reuse the last R3D image |
+| `--effect-time <t>` | the clock of the map code's effects in seconds (`MS_SetEffectTime`); without it `--shot` uses 0 and the window runs on the clock. While `MS_MapCodeAnimated` the editor doesn't reuse the last R3D image |
+| `--map-behaviour [steps]` | the map code's `fixed_update` and `update` run. With `--shot`: that many steps (default 60) at frame 10, then one `MS_FrameMapCode`; in a window the behaviour starts turned on (F7) |
+| `--no-map-code` | the package's own code isn't built or loaded |
+| `--accept-map-code` | alone with `--map`, no window: lists the files of the package's `runtime/` with their hash and accepts them. Refused in an AI agent's shell |
+| `--write-ids` | brings `runtime/<ident>_ids.h` of the map up to date ([map-code.md](../map-code.md) §8), alone or before another windowless mode |
 | `--show-barriers` | with `--shot`: the barrier overlay in the shot (and barriers pickable); without it no shot shows barriers |
 | `--show-variations` | with `--shot`: the variation overlay (SHIFT+O; `varview.c`) in the shot, and absent objects pickable; its label and legend with `--shot-hud`. SHIFT+O in an `--input-script` toggles it. Nothing on a map without variations |
 | `--show-notes` | with `--shot`: the notes overlay in the shot (and notes clickable in edit mode); without it no shot shows notes |

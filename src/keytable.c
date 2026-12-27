@@ -428,6 +428,13 @@ static const KeyRow ROWS[] = {
       "unlit places. Not part of the map; not in edit or draw mode.", NULL, 0, "dark green" },
     { S_PANELS, "Anywhere", "{F2}", 0, ANYWHERE | KM_DRAW, 0, 0, 0, 0, "settings",
       "Open the graphics settings." },
+    { S_PANELS, "Anywhere", "{F7}", 0, ANYWHERE | KM_DRAW, 0, 0, 0, 0, "map behaviour",
+      "Turn the behaviour of the map's own code on (doors, platforms: runtime/map.c), or off: the map is then "
+      "back as it is written. Its effects and text always run.", NULL, 0, "code run play" },
+    { S_PANELS, "Anywhere", "{F8}", 0, ANYWHERE | KM_DRAW, 0, 0, KB_EDITING, 0, "accept map code",
+      "Accept the map's own code as it is now, so the editor builds and runs it. Read runtime/ first.", NULL, 0, "trust" },
+    { S_PANELS, "Anywhere", "{SHIFT+F8}", SH, ANYWHERE | KM_DRAW, 0, 0, KB_EDITING, 0, "accept, and changes",
+      "Accept the map's own code and every change of it while this editor runs: for writing map code.", NULL, 0, "trust" },
     { S_PANELS, "Anywhere", "{F9}", 0, ANYWHERE | KM_DRAW, 0, 0, KB_EDITING, 0, "export",
       "Export the map as a stand-alone C program, into export/<map>-<time>/ (not while the map has an error)." },
     { S_PANELS, "Anywhere", "{F12}", 0, ANYWHERE | KM_DRAW, 0, 0, 0, 0, "screenshot",

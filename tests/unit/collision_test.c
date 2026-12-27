@@ -133,7 +133,7 @@ int main(int argc, char **argv)
     snprintf(path, sizeof(path), "%s/../../build/unit/collide_off.map", argv[1]);
     FILE *f = fopen(path, "w");
     if (!f) { fprintf(stderr, "collision_test: cannot write %s\n", path); return 1; }
-    fputs("monolith 3\n"
+    fputs("monolith 4\n"
           "material \"grass\" albedo 100 160 90 collide off\n"
           "box -5 -1 -5 5 0 5\n"
           "use \"grass\"\n"
@@ -156,7 +156,7 @@ int main(int argc, char **argv)
     snprintf(path, sizeof(path), "%s/../../build/unit/barrier.map", argv[1]);
     f = fopen(path, "w");
     if (!f) { fprintf(stderr, "collision_test: cannot write %s\n", path); return 1; }
-    fputs("monolith 3\n"
+    fputs("monolith 4\n"
           "box -100 -1 -100 100 0 100\n"
           "barrier 5 2.1268 -6.5 15 2.5268 -3.5 rot 0 0 30\n"
           "barrier 14.3 0 -7 20 5 -3\n"

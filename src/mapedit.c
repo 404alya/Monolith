@@ -8,6 +8,7 @@
 // group ops: a group is its name, every `group` statement with it in any file).
 // Reference: docs/code/mapedit.md
 #include "mapedit.h"
+#include "mapids.h"
 #include <stddef.h>
 #include <assert.h>
 #include <ctype.h>
@@ -148,6 +149,7 @@ typedef struct {
     int pivotPos;               // `pivot x y z`: posTok index of its x (its numbers are positional, shifted
                                 // and split like a position), -1 otherwise
     int movableTok;             // the `movable` flag, -1 = none
+    int macroTok;               // the `macro` key (its name after it; behind the others too), -1 = none
     int lastEnd;                // the end of the line's last token in line order (where a key is appended;
                                 // before the variants)
     // Variations (docs/variations.md 1; docs/code/mapedit.md "Variations"). tok[n .. all) are the line's
@@ -351,6 +353,22 @@ static bool TakePivotTokens(Stmt *st, int from, const char **why)
     return true;
 }
 
+// Takes `macro NAME` (the id header's name of the line's id, docs/map-code.md 8) out of tok[from ..] in the
+// same way. It belongs to the id: a rewrite that drops the id or makes a line with a new one drops it
+static bool TakeMacroTokens(Stmt *st, int from, const char **why)
+{
+    for (int i = from; i + 1 < st->n; i++) {
+        if (!TokIs(st, i, "macro")) continue;
+        if (i + 2 < st->n && TokNum(st, i + 2, NULL, NULL)) { *why = "unexpected line layout (a macro between numbers)"; return false; }
+        LTok key = st->tok[i], name = st->tok[i + 1];
+        memmove(&st->tok[i], &st->tok[i + 2], sizeof(LTok) * (size_t)(st->n - i - 2));
+        st->tok[st->n - 2] = key;
+        st->tok[st->n - 1] = name;
+        return true;
+    }
+    return true;
+}
+
 // The values key tok[k] of a variant takes (as the parser's VarKeyValues reads them; at most up to end)
 static int VarKeyValues(const Stmt *st, int k, int end)
 {
@@ -454,7 +472,7 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
     st->idTok = st->rotTok = st->zTok = st->scaleTok = -1;
     st->scaleN = 0;
     st->reps = st->posCount = 0;
-    st->pivotTok = st->movableTok = st->pivotPos = -1;
+    st->pivotTok = st->movableTok = st->pivotPos = st->macroTok = -1;
     st->pivotWords = 0;
     st->pivotForm = MS_PIVOT_DEFAULT;
     st->pivotSign[0] = st->pivotSign[1] = st->pivotSign[2] = 0;
@@ -509,7 +527,9 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
             if (!TokNum(st, st->posTok[k], NULL, NULL)) { *why = "unexpected note line layout"; return false; }
         return true;
     }
+    if (!TokIs(st, t, "group") && !TakeMacroTokens(st, t + 1, why)) return false;
     if (!TokIs(st, t, "light") && !TokIs(st, t, "fogbank") && !TokIs(st, t, "group") && !TakePivotTokens(st, t + 1, why)) return false;
+    for (int k = t + 1; k + 1 < st->n; k++) if (TokIs(st, k, "macro")) st->macroTok = k;
     if (TokIs(st, t, "light")) {
         st->kind = ST_LIGHT;
         int nPos = TokIs(st, t + 1, "dir") ? 0 : 3, nDir = TokIs(st, t + 1, "point") ? 0 : 3;
@@ -729,6 +749,12 @@ static void RwId(Rewrite *w, const Stmt *st, int id)
     RwStr(w, at, at, buf);
 }
 
+// Removes the line's `macro` (its id goes, or the text becomes a line with another id)
+static void RwDropMacro(Rewrite *w, const Stmt *st)
+{
+    if (st->macroTok >= 0) RwDropTokensBefore(w, st, st->macroTok, st->macroTok + 2);
+}
+
 // `repeat n dx dy dz [from k]` for level r with the line's own dx dy dz text
 static void RwRepeat(Rewrite *w, const Stmt *st, int r, int count, int from)
 {
@@ -829,6 +855,7 @@ static void PieceText(Rewrite *w, const Stmt *st, const Piece *pc, bool keepHead
     RwReset(w);
     if (!keepHead) {
         if (st->idTok >= 0) RwDropTokens(w, st, st->idTok, st->idTok + 2);
+        RwDropMacro(w, st);
         RwDropComment(w, st);
     }
     int all = PosAll(st);
@@ -1722,6 +1749,7 @@ static bool CopyLine(Ctx *C, const Stmt *st, int c, StrBuf *out)
         if (!SameNumber(vals[k], was[k], decs[k])) NoteSide(C, st, st->tok[st->posTok[k]].s);
         RwNumber(w, st, st->posTok[k], vals[k], decs[k]);
     }
+    RwDropMacro(w, st);
     RwId(w, st, C->nextId++);
     RwBuild(w, st, out);
     return !w->oom;
@@ -1759,6 +1787,7 @@ static bool WholeLine(Ctx *C, const Stmt *st, int *idOut, StrBuf *out)
     NoteSplices(C, st, 0);
     if (C->op->kind == EDIT_DUPLICATE) {
         RwDropComment(w, st);
+        RwDropMacro(w, st);
         RwId(w, st, *idOut = C->nextId++);
     } else if (st->idTok < 0) RwId(w, st, *idOut = C->nextId++);
     else *idOut = st->id;
@@ -2316,6 +2345,7 @@ static bool IdRemoveLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt
         if (!o) { Refuse(C, "out of memory"); return false; }
         RwReset(&C->rw);
         RwDropTokens(&C->rw, st, st->idTok, st->idTok + 2);
+        RwDropMacro(&C->rw, st);
         RwBuild(&C->rw, st, &o->text);
         if (C->rw.oom || o->text.oom) { Refuse(C, "out of memory"); return false; }
         lastId = st->id;
@@ -3301,10 +3331,11 @@ static bool SpanEq(Span a, Span b)
     return a.n == b.n && memcmp(a.s, b.s, (size_t)a.n) == 0;
 }
 
-// A `group` statement's tokens, `[id n] group "name" [pivot …]` (docs/movable-objects.md 1.3): its id
+// A `group` statement's tokens, `[id n] group "name" [macro NAME] [pivot …]` (docs/movable-objects.md 1.3): its id
 // (idTok -1: none), the quoted name's token, its pivot (pivotTok -1: none; its form, signs and words)
 typedef struct {
     int idTok, id, nameTok;
+    int macroTok;           // `macro NAME`, -1: none
     int pivotTok, pivotWords;
     unsigned char form;
     signed char sign[3];
@@ -3313,7 +3344,7 @@ typedef struct {
 // The tokenized line st as a `group` statement into *g; false when it is none
 static bool GroupLineAt(const Stmt *st, GLine *g)
 {
-    *g = (GLine){ .idTok = -1, .pivotTok = -1 };
+    *g = (GLine){ .idTok = -1, .macroTok = -1, .pivotTok = -1 };
     int k = 0;
     if (TokIs(st, 0, "id")) {
         if (!TokInt(st, 1, &g->id)) return false;
@@ -3322,10 +3353,16 @@ static bool GroupLineAt(const Stmt *st, GLine *g)
     }
     if (!TokIs(st, k, "group") || k + 1 >= st->n || !st->tok[k + 1].quoted) return false;
     g->nameTok = k + 1;
-    if (k + 2 == st->n) return true;
-    if (!TokIs(st, k + 2, "pivot") || !PivotWordsAt(st, k + 2, &g->pivotWords, &g->form, g->sign) ||
-        k + 3 + g->pivotWords != st->n) return false;
-    g->pivotTok = k + 2;
+    // (the keys, in either order)
+    for (k += 2; k < st->n; ) {
+        if (g->macroTok < 0 && TokIs(st, k, "macro") && k + 1 < st->n) {
+            g->macroTok = k;
+            k += 2;
+        } else if (g->pivotTok < 0 && TokIs(st, k, "pivot") && PivotWordsAt(st, k, &g->pivotWords, &g->form, g->sign)) {
+            g->pivotTok = k;
+            k += 1 + g->pivotWords;
+        } else return false;
+    }
     return true;
 }
 
@@ -3635,7 +3672,7 @@ static bool MoveToFile(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
         GLine gl;
         bool groupGone = curGroup >= 0 && movedIn[curGroup] > 0 && otherIn[curGroup] == 0;
         bool keys = groupGone && curGroup != keysWritten &&
-                    GroupLineOf(F, curGroup, st, &gl) && (gl.idTok >= 0 || gl.pivotTok >= 0);
+                    GroupLineOf(F, curGroup, st, &gl) && (gl.idTok >= 0 || gl.pivotTok >= 0 || gl.macroTok >= 0);
         bool writeGroup = !SpanEq(g, tg) || keys;
         if (writeGroup && g.n < 0) {
             Refuse(C, "move-to-file: line %s%s%d is in no group, but the end of %s is in group \"%.*s\" (a line can't "
@@ -4595,6 +4632,8 @@ static bool RewriteGroupLine(Ctx *C, PFile *F, int l, Stmt *st, const GLine *gl,
         snprintf(buf, sizeof(buf), "id %d ", id);
         RwStr(w, st->tok[0].s, st->tok[0].s, buf);
     } else if (id < 0 && gl->idTok >= 0) RwDropTokens(w, st, 0, 2);
+    // (a group without an id has no macro; one that only moves its id to another statement keeps it)
+    if (C->op->kind == EDIT_GROUP_ID && C->op->id == -1 && gl->macroTok >= 0) RwDropTokensBefore(w, st, gl->macroTok, gl->macroTok + 2);
     if (setPivot && form == MS_PIVOT_DEFAULT && gl->pivotTok >= 0) RwDropTokensBefore(w, st, gl->pivotTok, gl->pivotTok + 1 + gl->pivotWords);
     else if (setPivot && form != MS_PIVOT_DEFAULT) {
         char text[4 * NUMBER_MAX + 32];
@@ -7552,6 +7591,11 @@ unsigned char MapEditSave(MapEditor *E)
     ClearStack(E, E->lost, &E->lostCount);
     MsgSetf(&E->note, "saved %d edit%s to %s", n, n == 1 ? "" : "s", names.s ? names.s : scene->path);
     free(names.s);
+    // The id header of the map's code follows the text; the map is saved whether or not it can
+    if (MapIdsWrite(scene) == 2) {
+        TraceLog(LOG_WARNING, "monolith: the id header stays as it was: %s", MS_LastError());
+        MsgAppendf(&E->note, "; id header not written: %s", MS_LastError());
+    }
     return 0;
 }
 
@@ -8637,6 +8681,7 @@ int MapEditRunScript(const char *scriptPath)
     MapEditor E = { 0 };
     signed char status = (signed char)RunScript(&E, scriptPath, false);
     MapEditFree(&E);
+    if (status == 0 && MapIdsWrite(scene) == 2) fprintf(stderr, "monolith: the id header stays as it was: %s\n", MS_LastError());
     return status;
 }
 

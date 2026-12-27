@@ -368,7 +368,7 @@ static int KeyValues(const Tok *t, int k, int n)
         if (Is(v[0], "box")) while (c < avail && Is(v[c], "box")) c += 7;
         else c = 1;
     } else if (strcmp(key, "material") == 0 || strncmp(key, "material.", 9) == 0 || strcmp(key, "model") == 0 ||
-               strcmp(key, "shape") == 0 || strcmp(key, "origin") == 0 || strcmp(key, "shadow") == 0) c = 1;
+               strcmp(key, "shape") == 0 || strcmp(key, "origin") == 0 || strcmp(key, "shadow") == 0 || strcmp(key, "macro") == 0) c = 1;
     else if (strcmp(key, "movable") == 0) c = 0;
     else while (c < avail && IsNum(v[c])) c++;
     return c < avail ? c : avail;

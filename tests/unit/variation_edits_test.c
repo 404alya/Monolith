@@ -335,7 +335,7 @@ done:
 // fewer textures, the sooner GL gives a deleted one's name to the next
 static void LiveTwice(const char *scratch, const char *monolith)
 {
-    static const char MAP[] = "monolith 3\nvariation 0 \"a\"\nvariation 1 \"b\"\nenv sun.direction 0.4 -0.6 -0.5\nspawn 0 0 14 180\n"
+    static const char MAP[] = "monolith 4\nvariation 0 \"a\"\nvariation 1 \"b\"\nenv sun.direction 0.4 -0.6 -0.5\nspawn 0 0 14 180\n"
                               "viewpoint \"V\" 0 6 20 0 1 0\ngroup \"g\"\nbox -40 -1 -40 40 0 40\nid 5 box 1 0 -4 2 2 -3\n"
                               "only \"b\" box 5 0 5 6 1 6\n";
     static const char SCRIPT[] = "select id 5\nmove 1 0 0\nmove 1 0 0\n";

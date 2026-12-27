@@ -56,6 +56,12 @@ extern void *glfwGetProcAddress(const char *name);
 
 static const char *const MAP_NAME = "@MAP@";
 
+// The map's own code (<map>/runtime/map.c), when the package has some: nob.c compiles it and names its entry
+// point here. It moves, animates and draws through the calls named MS_...MapCode below
+#ifdef MAP_CODE
+const MS_MapCode *MAP_CODE(void);
+#endif
+
 typedef struct {
     Vector3 eye;
     float yaw, pitch;   // radians; yaw 0 looks toward +Z, pitch up
@@ -181,6 +187,7 @@ EM_JS(int, PageHeight, (void), { return Math.max(Module.page.height, 64); });
 EM_JS(double, PagePixelRatio, (void), { return Module.page.ratio; });   // screen pixels per CSS pixel
 EM_JS(int, PageStopped, (void), { return Module.page.stopped(); });     // it shows a message instead
 EM_JS(void, PageFirstFrame, (void), { Module.page.firstFrame(); });
+EM_JS(double, PageEffectTime, (void), { return Module.page.effectTime; });
 EM_JS(int, PageShotFrames, (void), { return Module.page.shotFrames; });
 EM_JS(void, PageSendShot, (int variation, int view), { Module.page.sendShot(variation, view); });
 EM_JS(void, PageShotsDone, (void), { Module.page.shotsDone(); });
@@ -255,9 +262,12 @@ static void Frame(void *user)
 #ifdef __EMSCRIPTEN__
     showText = !v->shotFrames;
 #endif
+    MS_UpdateMapCode(scene, dt);    // the map's own code: its steps and its update (nothing without one)
+
     BeginDrawing();
         ClearBackground(BLACK);
         MS_Draw(scene, ToCamera3D(v->cam), (RenderTexture){ 0 });   // one whole R3D frame
+        MS_DrawMapCode2D(scene);
         if (showText) {
             DrawText(TextFormat("viewpoint %d/%d: %s", v->view + 1, scene->viewpointCount, scene->viewpoints[v->view].name),
                      12 * text, 10 * text, 20 * text, RAYWHITE);
@@ -385,6 +395,12 @@ int main(int argc, char **argv)
         return 1;
     }
     ApplyLook(v);
+#ifdef MAP_CODE
+    if (!MS_AttachMapCode(v->scene, MAP_CODE())) TraceLog(LOG_WARNING, "viewer: %s", MS_LastError());
+#endif
+#ifdef __EMSCRIPTEN__
+    if (v->shotFrames) MS_SetEffectTime(v->scene, PageEffectTime());
+#endif
     v->cam = FromViewpoint(&v->scene->viewpoints[v->view]);
     v->checkAt = GetTime() + 10.0;
 

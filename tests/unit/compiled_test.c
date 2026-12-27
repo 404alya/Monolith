@@ -261,12 +261,12 @@ int main(int argc, char **argv)
     snprintf(want, sizeof(want), "compiled map version %u; this runtime reads compiled map version %u: compile the map again",
              version - 1, version);
     c = Copy(orig, size); Wr32(c, H_VERSION, version - 1); ExpectMessage("version - 1", c, size, want); free(c);
-    // The map format it was compiled from: exactly the runtime's (MS_FORMAT_VERSION, 3)
-    snprintf(want, sizeof(want), "compiled map of map format 2; this runtime reads map format %d: compile the map again",
+    // The map format it was compiled from: exactly the runtime's (MS_FORMAT_VERSION, 4)
+    snprintf(want, sizeof(want), "compiled map of map format 3; this runtime reads map format %d: compile the map again",
              MS_FORMAT_VERSION);
-    c = Copy(orig, size); Wr32(c, H_FORMAT, 2); ExpectMessage("map format 2", c, size, want); free(c);
-    snprintf(want, sizeof(want), "compiled map of map format 4 is newer than this runtime (%d): update monolith", MS_FORMAT_VERSION);
-    c = Copy(orig, size); Wr32(c, H_FORMAT, 4); ExpectMessage("map format 4", c, size, want); free(c);
+    c = Copy(orig, size); Wr32(c, H_FORMAT, 3); ExpectMessage("map format 3", c, size, want); free(c);
+    snprintf(want, sizeof(want), "compiled map of map format 5 is newer than this runtime (%d): update monolith", MS_FORMAT_VERSION);
+    c = Copy(orig, size); Wr32(c, H_FORMAT, 5); ExpectMessage("map format 5", c, size, want); free(c);
     CASE("header size", Wr32(c, H_SIZE, 60));
     CASE("big-endian byte order", Wr32(c, H_ORDER, 0x04030201u));
     CASE("map format 99", Wr32(c, H_FORMAT, 99));

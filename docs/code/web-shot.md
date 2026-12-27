@@ -16,7 +16,7 @@ build/tools/web-shot <export>/build/web --all [--out <folder>]
 | `--view <n>`, `--variation <n\|name>`, `--quality <preset>` | As the viewer's switches (default: viewpoint 1, the map as written). |
 | `--size <w> <h>` | The canvas in pixels (default 1600 × 900, as `monolith --shot`); with `--visitor` the browser window. |
 | `--log <file>` | A copy of the log. |
-| `--query <a=b&c=d>` | More URL parameters, e.g. `without=EXT_texture_norm16`. |
+| `--query <a=b&c=d>` | More URL parameters, e.g. `without=EXT_texture_norm16`, or `time=1.4` for the effects of the map's own code. |
 | `--browser <program>` | `brave`, `chromium`, `firefox` ... (default: the first found of chromium, google-chrome-stable, brave, firefox). |
 | `--timeout <seconds>` | The whole run's limit (default 180). |
 | `--script <file.js>` | Runs this JavaScript before anything of the page: to take a browser feature away (`WebAssembly.validate = () => false`) or to make an error, and see what the page says. |

@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # parts/nested/c.map -- imported by parts/a.map (nesting)
 group "part c (nested)"
 block -3 0 -14 1 1 1

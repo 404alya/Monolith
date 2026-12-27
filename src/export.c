@@ -14,6 +14,7 @@
 #endif
 
 #include "export.h"
+#include "mapids.h"
 #include "dirscan.h"
 #include <ctype.h>
 #include <errno.h>
@@ -603,8 +604,8 @@ static void WriteAssets(FILE *f, const char *assetsPath)
     fprintf(f, "\n");
 }
 
-// README.md as a malloc'd string (NULL on failure)
-static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsPath, int pkgFiles,
+// README.md as a malloc'd string (NULL on failure). ident: the map's C identifier when it has code of its own, else NULL
+static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, const char *assetsPath, int pkgFiles,
                         const bool prebuilt[PREBUILT_TARGET_COUNT])
 {
     char *buf = NULL;
@@ -811,7 +812,22 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "    R3D_PushLight(myLamp);                      // your own lights and draws as before\n"
         "    R3D_DrawMesh(playerMesh, playerMaterial, playerPos, 1.0f);\n"
         "R3D_End();\n"
+        "```\n\n", name, name);
+    if (ident) fprintf(f,
+        "**The map's own code:** `%s/runtime/map.c` is this map's code: what moves in it, its effects, its text. The viewer runs it. In your program, "
+        "compile that one file with your sources (it includes the others in its folder), once per map, and:\n\n"
+        "```c\n"
+        "const MS_MapCode *MS_MapCode_%s(void);      // MS_MAP_CODE(%s, ...) in map.c defines it\n\n"
+        "MS_AttachMapCode(scene, MS_MapCode_%s());   // after MS_Upload; MS_Unload shuts it down\n\n"
+        "// every frame\n"
+        "MS_UpdateMapCode(scene, GetFrameTime());      // before R3D_Begin / MS_Draw: its steps and input\n"
+        "MS_Draw(scene, camera, (RenderTexture){ 0 });  // draws its effects too\n"
+        "MS_DrawMapCode2D(scene);                      // after it: its text\n"
         "```\n\n"
+        "Without the attach call the map is drawn without its code. Inside your own R3D frame `MS_DrawGeometry` adds the "
+        "effects; call `MS_EndFrame(scene)` after `R3D_End()`. A game with a fixed loop of its own drives the steps itself: "
+        "`MS_StepMapCode` and `MS_FrameMapCode` in `monolith_scene.h`.\n\n", name, ident, ident, ident);
+    fprintf(f,
         "The scene sets R3D's environment (`MS_ApplyEnvironment`); change fields of `R3D_GetEnvironment()` after it "
         "if your game needs other settings. **Map data for your game**: `scene->spawnFeet` / `spawnYawDeg` (the "
         "player start), `scene->viewpoints` (named cameras), `scene->colliders` (world AABBs of the boxes and the "
@@ -830,8 +846,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *assetsP
         "`MS_Raycast(scene, origin, dir, maxDist)` (boxes, turned boxes included, shape and model triangles; it passes "
         "through barriers, `MS_RaycastBarriers` finds them), "
         "`MS_ObjectRef` / `MS_ObjectBounds` for what a ray hit. `MS_InitRenderer` calls `glEnable` from libGL / "
-        "opengl32, so link against it (as every raylib program does).\n\n",
-        name, name);
+        "opengl32, so link against it (as every raylib program does).\n\n");
 
     fprintf(f,
         "### Building it into your project\n\n"
@@ -1145,6 +1160,7 @@ typedef struct {
     int pkgFiles;           // files of the map part, the compiled map included
     int r3dFiles;           // R3D source files (the prebuilt libraries are counted apart)
     bool prebuilt[PREBUILT_TARGET_COUNT];   // prebuilt libraries added (PREBUILT_LINUX ...)
+    bool code;                  // the package has code of its own (runtime/map.c)
     bool ownFolder;         // the map is its package folder's own map (unused files are listed)
     int files[PART_INDEX_COUNT];
     long long bytes[PART_INDEX_COUNT];
@@ -1342,6 +1358,127 @@ static unsigned char CheckJobFolder(Job *jobs, int index, const char *stamp)
     return 0;
 }
 
+// #region The map's code (docs/map-code.md 7)
+
+// What a scan of the package's runtime/ folder works on
+typedef struct {
+    Plan *P;
+    const char *root, *name;
+    bool code;                  // runtime/map.c is there
+    char *error;                // the first name of a missing file, as a sentence (heap)
+} CodeScan;
+
+// One string literal of a code file: a file of the package it names is exported (with a model's parts); one
+// in a folder of assets that isn't there is an error. A path with a % is put together when the code runs: only
+// what can be known here is checked
+static void CodeLiteral(CodeScan *C, const char *file, int line, const char *s)
+{
+    if (!s[0] || s[0] == '/' || strstr(s, "..") || strchr(s, '%') || strchr(s, '\\')) return;
+    char *full = MonoStrf("%s%s", C->root, s);
+    if (!full) { C->P->errors++; return; }
+    if (IsPathFile(full)) {
+        AddPkg(C->P, C->root, C->name, s, NULL);
+        if (IsModelFile(s)) AddModelParts(C->P, C->root, C->name, s);
+    } else if (!DirectoryExists(full) && (strncmp(s, "shaders/", 8) == 0 || strncmp(s, "textures/", 9) == 0 || strncmp(s, "models/", 7) == 0)) {
+        fprintf(stderr, "monolith: export: %s:%d: the package has no file %s\n", file, line, s);
+        if (!C->error) C->error = MonoStrf("%s:%d: the package has no file %s", file, line, s);
+        C->P->errors++;
+    }
+    free(full);
+}
+
+// The string literals of a C text, comments, character literals and #include lines left out
+static void CodeLiterals(CodeScan *C, const char *file, const char *text)
+{
+    char *lit = malloc(strlen(text) + 1);
+    if (!lit) { C->P->errors++; return; }
+    int line = 1;
+    bool start = true, include = false;     // (nothing but blanks on the line yet; an #include line)
+    for (const char *p = text; *p; ) {
+        if (*p == '\n') { line++; start = true; include = false; p++; continue; }
+        if (p[0] == '/' && p[1] == '/') { while (*p && *p != '\n') p++; continue; }
+        if (p[0] == '/' && p[1] == '*') {
+            for (p += 2; *p && !(p[0] == '*' && p[1] == '/'); p++) line += *p == '\n';
+            if (*p) p += 2;
+            continue;
+        }
+        if (start && *p == '#') {
+            const char *q = p + 1;
+            while (*q == ' ' || *q == '\t') q++;
+            include = strncmp(q, "include", 7) == 0;
+        }
+        if (*p != ' ' && *p != '\t') start = false;
+        if (*p != '"' && *p != '\'') { p++; continue; }
+        char quote = *p++;
+        size_t n = 0;
+        while (*p && *p != quote && *p != '\n') {
+            if (*p == '\\' && p[1]) lit[n++] = *p++;
+            line += *p == '\n';
+            lit[n++] = *p++;
+        }
+        lit[n] = 0;
+        if (*p == quote) p++;
+        if (quote == '"' && !include) CodeLiteral(C, file, line, lit);
+    }
+    free(lit);
+}
+
+// A file of runtime/ (DirScan callback): every .c and .h goes along, but the generated id header, which is
+// written anew (PlanMapCode)
+static void CodeFile(const char *path, const char *rel, void *user)
+{
+    CodeScan *C = user;
+    size_t n = strlen(rel);
+    if (rel[0] == '.' || n < 3 || rel[n - 2] != '.' || (rel[n - 1] != 'c' && rel[n - 1] != 'h')) return;
+    if (n > 6 && strcmp(rel + n - 6, "_ids.h") == 0) return;
+    if (strcmp(rel, "map.c") == 0) C->code = true;
+    char *pkg = MonoStrf("runtime/%s", rel), *text = LoadFileText(path);
+    if (pkg && text) {
+        AddPkg(C->P, C->root, C->name, pkg, NULL);
+        CodeLiterals(C, path, text);
+    } else C->P->errors++;
+    UnloadFileText(text);
+    free(pkg);
+}
+
+// The package's code and every file it names. True, with *code whether there is any; false with the reason
+static bool PlanMapCode(Plan *P, const char *root, const char *name, bool *code)
+{
+    CodeScan C = { .P = P, .root = root, .name = name };
+    char *dir = MonoStrf("%sruntime", root);
+    DirScanStats st;
+    if (dir && DirectoryExists(dir)) DirScan(dir, true, CodeFile, &C, &st);
+    if (!dir) P->errors++;
+    free(dir);
+    *code = C.code;
+    if (C.error) MS_SetError("%s", C.error);
+    bool ok = !C.error;
+    free(C.error);
+    return ok;
+}
+
+// The id header, from the map as it is exported. A map without code of its own is exported without one when
+// its names clash (nothing reads it); with code that is an error
+static bool PlanIds(Plan *P, const MS_Scene *s, const char *name, bool code)
+{
+    char *text;
+    unsigned char r = MapIdsText(s, &text);
+    if (r == 1) return true;
+    if (r == 2) {
+        if (code) return false;
+        fprintf(stderr, "monolith: export: no id header: %s\n", MS_LastError());
+        return true;
+    }
+    char *ident = MapIdent(name), *to = ident ? MonoStrf("%s/runtime/%s_ids.h", name, ident) : NULL;
+    if (to) AddData(P, to, text, false);
+    else { free(text); P->errors++; }
+    free(ident);
+    free(to);
+    return true;
+}
+
+// #endregion
+
 // Plans every file of one export (J->P), by its parts. True when every source is there; false with
 // the whole "export: ...; nothing written" sentence in MS_LastError(). s: NULL when no part needs the
 // map; rt / r3d: the repo and the R3D tree ("" when no part reads them).
@@ -1374,6 +1511,7 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
             AddPkg(P, root, name, rel, NULL);
             if (IsModelFile(rel)) AddModelParts(P, root, name, rel);
         }
+        if (!PlanMapCode(P, root, name, &J->code)) failed = true;
         // Provenance and licence files next to what was copied: the <file>.asset.md sidecar of
         // every copied file (models and textures have them), and licence texts in the same folders
         // (e.g. models/kenney-License.txt), so the export carries the records ASSETS.md cites
@@ -1413,6 +1551,7 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
         static const char *const DOCS[] = { "MAP.md", "ASSETS.md" };
         for (int i = 0; i < 2; i++)
             if (FileExistsf("%s%s", root, DOCS[i])) AddPkg(P, root, name, DOCS[i], NULL);
+        if (!failed && !PlanIds(P, s, name, J->code)) failed = true;
         J->pkgFiles = P->count + 1;         // (+ the compiled map, made after writing the package)
     }
 
@@ -1499,7 +1638,11 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
         P->part = PART_README;
         char assets[MS_PATH_MAX + 16];
         snprintf(assets, sizeof(assets), "%sASSETS.md", root);
-        AddData(P, "README.md", MakeReadme(s, name, assets, J->pkgFiles, J->prebuilt), false);
+        char code[MS_PATH_MAX + 16];
+        snprintf(code, sizeof(code), "%sruntime/map.c", root);
+        char *ident = FileExists(code) ? MapIdent(name) : NULL;
+        AddData(P, "README.md", MakeReadme(s, name, ident, assets, J->pkgFiles, J->prebuilt), false);
+        free(ident);
     }
 
     // --- Every source must exist before anything is written
@@ -1516,7 +1659,7 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
     if (failed || P->errors) {
         if (missing > 1) MS_AppendError(" (and %d more, see the log)", missing - 1);
         MS_SetError("export: %s%s; nothing written", failed ? MS_LastError() : "errors while collecting the files (see the log)",
-                    failed && P->errors ? " (more errors in the log)" : "");
+                    failed && P->errors > 1 ? " (more errors in the log)" : "");
         return false;
     }
     if (J->t->overwrite && !PlanUnits(J)) {

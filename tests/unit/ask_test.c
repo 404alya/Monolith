@@ -14,7 +14,7 @@ static char monolith[1200], out[1024];
 static int fails;
 
 static const char ROOM[] =
-    "monolith 3\n"                                          // 1
+    "monolith 4\n"                                          // 1
     "material \"grey\" albedo 120 120 120\n"
     "spawn 0 0 3 180\n"
     "use \"grey\"\n"

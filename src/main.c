@@ -7,6 +7,10 @@
 // The keys, every flag and the environment variables are listed in the reference below.
 // Reference: docs/code/main.md
 
+#ifndef _XOPEN_SOURCE
+#define _DEFAULT_SOURCE
+#define _XOPEN_SOURCE 700          // sigaltstack
+#endif
 #include "common.h"
 #include "player.h"
 #include "spectator.h"
@@ -24,6 +28,8 @@
 #include "flatten.h"
 #include "trireport.h"
 #include "mapedit.h"
+#include "mapcode.h"
+#include "mapids.h"
 #include "editmode.h"
 #include "windowemu.h"
 #include "settings.h"
@@ -49,6 +55,10 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <signal.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 #include <time.h>
 
 // Only needed for glFinish() for --headless (depth clamp: MS_InitRenderer). Declared by hand
@@ -143,22 +153,86 @@ static bool DrawScene(Camera3D camera, RenderTexture target, bool depth, Vision 
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target });
         bool update = MS_PushLights(scene, camera, aspect);
         if (aids) VisionPushLights(aids, camera, scene->version);
+        if (aids) VisionAddShader(aids, scene, R3D_GetOutputMode() != R3D_OUTPUT_SCENE);    // (F4: the buffers stay exact)
         MS_DrawGeometry(scene);     // (also bakes the --fog-cache volume once per map load)
-    if (aids) VisionApply(aids, true, R3D_GetOutputMode() != R3D_OUTPUT_SCENE);  // (F4: the buffers stay exact)
     ShotRunHoldClock();
     double r3dEndStart = GetTime();
     R3D_SetOutputDepth(depth);
     R3D_End();
     lastR3DEndTime = GetTime() - r3dEndStart;   // CPU side of R3D_End, for the bench report
-    MS_RainEnd(scene);      // (R3D's other renders, thumbnails and reads, have no rain)
-    if (aids) VisionApply(aids, false, false);
+    MS_EndFrame(scene);     // (R3D's other renders, thumbnails and reads, have none of the map's or night vision's screen shaders)
     return update;
 }
+
+// The text of the map's own code (draw2d), over the scene in `target` (zero = the window)
+static void DrawMapText(RenderTexture target)
+{
+    if (!MapCodeLoaded()) return;
+    if (target.id) BeginTextureMode(target);
+    MS_DrawMapCode2D(scene);
+    if (target.id) EndTextureMode();
+}
+
+// The HUD line of the map's code: why it doesn't run, or that its behaviour is on. Returns its height
+static int DrawCodeNote(int x, int y, bool behaviour)
+{
+    const char *note = MapCodeNote();
+    if (note[0]) {
+        char *text = MonoStrf("map code: %s%s", note, MapCodeWaits() ? "   F8: accept   SHIFT+F8: also later changes" : "");
+        if (text) UiHudMark(text, x, y, UI_HUD_LINE, UI_S, MapCodeWaits() ? UI_ASK : UI_ERROR);
+        free(text);
+    } else if (behaviour) UiHudMark("map behaviour on   F7: off, and the map back as it is written", x, y, UI_HUD_LINE, UI_S, UI_WARN);
+    else return 0;
+    return UI_HUD_LINE + 4;
+}
+
+// #region A crash: the unsaved edits are written before the program ends
+// Map code runs inside the editor, so a mistake in it can end it at any time. The edits go where they go when
+// the editor is closed with unsaved ones; the map's files aren't touched. (The handler does more than POSIX
+// allows in one: the process is lost anyway, and an alarm ends it if it hangs.)
+
+static const MapEditor *crashEdits;
+
+#ifndef _WIN32
+static void CrashSave(int sig)
+{
+    signal(sig, SIG_DFL);
+    alarm(10);
+    const MapEditor *ed = crashEdits;
+    crashEdits = NULL;
+    int unsaved = ed ? MapEditUnsaved(ed) : 0;
+    char path[1400];
+    if (unsaved > 0 && scene) {
+        bool ok = GfxUnsavedPath(scene->path, path, sizeof(path)) && MapEditWriteWork(ed, path);
+        fprintf(stderr, ok ? "monolith: crashed (signal %d); %d unsaved edit(s) written to %s (the map file is unchanged)\n"
+                           : "monolith: crashed (signal %d); %d unsaved edit(s) could not be written\n", sig, unsaved, path);
+    } else fprintf(stderr, "monolith: crashed (signal %d); no edit was unsaved\n", sig);
+    raise(sig);
+}
+#endif
+
+// From now on a crash writes ed's unsaved edits; NULL: no longer
+static void CrashSaveSetup(const MapEditor *ed)
+{
+    crashEdits = ed;
+#ifndef _WIN32
+    static char stack[256 * 1024];      // (a stack overflow leaves none to run the handler on)
+    sigaltstack(&(stack_t){ .ss_sp = stack, .ss_size = sizeof(stack) }, NULL);
+    struct sigaction act = { .sa_flags = SA_ONSTACK };
+    act.sa_handler = ed ? CrashSave : SIG_DFL;
+    sigemptyset(&act.sa_mask);
+    const int SIGNALS[] = { SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT };
+    for (int i = 0; i < 5; i++) sigaction(SIGNALS[i], &act, NULL);
+#endif
+}
+
+// #endregion
 
 // --shot-walk's draw (shotwalk.h): the shot's own scene render from another place
 static void WalkDraw(Camera3D camera, RenderTexture target, void *user)
 {
     DrawScene(camera, target, false, user);     // (user: the Vision)
+    DrawMapText(target);
 }
 
 // ======================================================================================
@@ -228,6 +302,7 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
         return 2;
     }
     scene = peek;
+    MapCodeOpen(scene);         // (its init runs again)
     VisionLoad(&vision);
     return 0;
 }
@@ -501,7 +576,10 @@ static unsigned char Submit(Designer *d, Camera3D cam, float yaw, float pitch, R
     }
     bool own = rt.id == 0;
     if (own) rt = LoadRenderTexture(GetScreenWidth(), GetScreenHeight());
+    MapCodeClock(scene, true);          // (the same view always gives the same picture)
     DrawScene(cam, rt, true, NULL);     // (no flashlight or night vision: the map as it is)
+    DrawMapText(rt);
+    MapCodeClock(scene, false);
     Image view = ReadTarget(rt);
     BeginTextureMode(rt);
         DesignerDrawOverlay(d, cam, false);
@@ -910,7 +988,6 @@ typedef struct {
     const MS_LoadOptions *peekOpt;
     const MS_LoadOptions *loadOpt;
     EffectState fx;
-    double rainTime;
     const Player *player;
     int view;                       // --view, --eye, --look
     bool eyeSet, lookSet;
@@ -946,7 +1023,7 @@ static unsigned char ShotOldPictures(ShotRun *run, ShotOld *o)
     opt.noGpu = false;
     const bool ok = MS_Upload(scene, &opt);
     if (ok) {
-        MS_SetRainTime(scene, o->rainTime);
+        MapCodeOpen(scene);
         for (int k = 0; k < 6; k++) o->fx.flip[k] = strchr(o->offKeys, '1' + k) != NULL;
         ApplyEnvironment(&o->fx);
         VisionLoad(&vision);
@@ -957,6 +1034,7 @@ static unsigned char ShotOldPictures(ShotRun *run, ShotOld *o)
         VisionUnload(&vision);
     }
     MS_Unload(scene);
+    MapCodeClose();
     scene = NULL;
     R3D_Close();
     if (!ok) return 1;
@@ -1014,7 +1092,10 @@ static int Run(int argc, char **argv)
     const char *askPath = NULL;         // --ask
     int shotW = 1600, shotH = 900;  // --shot-size
     const char *offKeys = "";
-    double rainTime = -1.0;     // --rain-time; below 0: the wall clock (a --shot: 0)
+    double effectTime = -1.0;   // --effect-time, the clock of the map's effects; below 0: the wall clock (a --shot: 0)
+    bool noMapCode = false;     // --no-map-code
+    bool acceptMapCode = false; // --accept-map-code
+    int behaviourSteps = 0;     // --map-behaviour: with --shot this many steps of the map's behaviour; else it is on
     VisionInit(&vision);        // (both aids off; --flashlight / --night-vision turn them on)
     int startView = 0;
     int shadowSize = 0;         // --shadow; 0 = not given (the map's env shadow.size / sun.range)
@@ -1048,6 +1129,7 @@ static int Run(int argc, char **argv)
     const char *newMapName = NULL;
     int exportOnlyAt = -1, exportOverwriteAt = -1;  // the --export that got the last --export-only / --export-overwrite
     const char *compilePath = NULL;             // --compile
+    bool writeIds = false;                      // --write-ids
     float fogCacheVoxel = -1.0f;    // --fog-cache
     int fogCacheSub = 2;
     const char *benchNote = NULL;
@@ -1204,7 +1286,20 @@ static int Run(int argc, char **argv)
             i += 7;
         }
         else if (strcmp(a, "--off") == 0) { NEED(1); offKeys = argv[++i]; }
-        else if (strcmp(a, "--rain-time") == 0) { NEED(1); rainTime = atof(argv[++i]); }
+        else if (strcmp(a, "--effect-time") == 0) { NEED(1); NUM(1, 0.0, 1e9, effectTime); i++; }
+        else if (strcmp(a, "--no-map-code") == 0) noMapCode = true;
+        else if (strcmp(a, "--accept-map-code") == 0) acceptMapCode = true;
+        else if (strcmp(a, "--map-behaviour") == 0) {
+            behaviourSteps = 60;
+            if (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) {
+                INT(1, behaviourSteps);
+                i++;
+                if (behaviourSteps < 1 || behaviourSteps > 1000000) {
+                    fprintf(stderr, "monolith: --map-behaviour takes 1 to 1000000 steps\n");
+                    return 1;
+                }
+            }
+        }
         else if (strcmp(a, "--view") == 0) { NEED(1); INT(1, startView); i++; }
         else if (strcmp(a, "--ao") == 0) { NEED(1); aoMode = argv[++i]; }
         else if (strcmp(a, "--bloom") == 0) { NEED(1); bloomMode = argv[++i]; }
@@ -1310,6 +1405,7 @@ static int Run(int argc, char **argv)
             } else t->overwrite = true;
         }
         else if (strcmp(a, "--compile") == 0) { NEED(1); compilePath = argv[++i]; }
+        else if (strcmp(a, "--write-ids") == 0) writeIds = true;
         else if (strcmp(a, "--fog-cache") == 0) {
             // Clamped: 0.25 m is already 228 MB over the default region; 0 or less turns it off
             NEED(2);
@@ -1667,7 +1763,7 @@ static int Run(int argc, char **argv)
             "--close-submitted", "--type", "--classify", "--edit-mode", "--edit-id", "--edit-modal",
             "--edit-save", "--runtime-paint", "--runtime-paint-script", "--runtime-paint-budget", "--runtime-paint-atlas", "--model-picker", "--model-picker-key", "--draw-mode", "--draw-panel", "--draw-state", "--cursor", "--region",
             "--volume", "--sketch", "--work-plane", "--bake-surface", "--bake-face", "--bake-size", "--bake-texels", "--bake-levels", "--export",
-            "--export-only", "--export-overwrite", "--compile",
+            "--export-only", "--export-overwrite", "--compile", "--write-ids", "--accept-map-code",
         };
         for (int i = 1; i < argc; i++)
             for (size_t k = 0; k < sizeof(REFUSED) / sizeof(REFUSED[0]); k++)
@@ -1725,7 +1821,22 @@ static int Run(int argc, char **argv)
     // (--edit-script is no mode of its own: it runs before --shot or a --dump-* flag, see below)
     bool windowless = shotPath || (bench && headless) || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
                       mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath ||
-                      dumpCollisionPath || flattenArg || walk->on || askPath;
+                      dumpCollisionPath || flattenArg || walk->on || askPath || writeIds || acceptMapCode;
+    // (--write-ids alone ends after it; with another mode it goes first)
+    bool writeIdsOnly = writeIds && !(shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
+                                      mainHeap.exportCount || classifyText || bake.material || triReportPath ||
+                                      dumpCollisionPath || walk->on || askPath);
+    if (acceptMapCode && (shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
+                          compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || flattenArg || walk->on ||
+                          askPath || writeIds)) {
+        fprintf(stderr, "monolith: --accept-map-code goes alone, with --map <package>\n");
+        return 1;
+    }
+    MapCodeSetup(noMapCode, effectTime >= 0.0 || !shotPath ? effectTime : 0.0, !AgentShell());
+    if (writeIds && (compilePath || flattenArg)) {
+        fprintf(stderr, "monolith: --write-ids goes alone or with --shot, --export or a dump, not with --compile or --flatten-variation\n");
+        return 1;
+    }
     if (walkOption && !walk->on) {
         fprintf(stderr, "monolith: --walk-from, --walk-via, --walk-straight, --walk-jump, --walk-grid and --walk-every go with --walk-to <x y z>\n");
         return 1;
@@ -1847,7 +1958,7 @@ static int Run(int argc, char **argv)
     if (!windowless && AgentShell()) {
         fprintf(stderr, "monolith: refusing to open the editor window from an AI agent's shell (CLAUDECODE / AI_AGENT is set).\n"
                         "  Use --shot, --ask, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --dump-collision, --apply-edits,\n"
-                        "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface, --walk-to or --bench --headless;\n"
+                        "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface, --walk-to, --write-ids or --bench --headless;\n"
                         "  a person who wants the window from this shell sets\n"
                         "  MONOLITH_ALLOW_WINDOW=1.\n");
         return 1;
@@ -1861,7 +1972,7 @@ static int Run(int argc, char **argv)
     // --quality, then the single flags: they apply to this run and are never saved.
     // Last --settings-set: a change "as if made in the panel" (applies, and is saved).
     bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
-                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on || askPath;
+                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on || askPath || writeIds || acceptMapCode;
     const char *settingsFile = noSettings ? NULL : settingsPath ? settingsPath : automated ? NULL : GfxDefaultPath();
     GfxSettings gfx = GfxDefaults();
     if (settingsFile) {
@@ -1992,6 +2103,25 @@ static int Run(int argc, char **argv)
         if (!ApplyPoses(peek, poseArgs, poseArgCount) || !ApplyVariationArgs(peek, varArgs, varArgCount, -1)) {
             MS_Unload(peek);
             return 1;
+        }
+        // --accept-map-code: a mode of its own (mapcode.c)
+        if (acceptMapCode) {
+            int status = MapCodeAcceptPrint(peek);
+            MS_Unload(peek);
+            return status;
+        }
+        // --write-ids: the id header of the map's code (mapids.c), before anything else the run does
+        if (writeIds) {
+            unsigned char r = MapIdsWrite(peek);
+            char *header = MapIdsPath(peek);
+            if (r == 2) fprintf(stderr, "monolith: --write-ids: %s\n", MS_LastError());
+            else printf("monolith: --write-ids: %s %s\n", header ? header : "the id header",
+                        r == 0 ? "written" : "needs no change");
+            free(header);
+            if (r == 2 || writeIdsOnly) {
+                MS_Unload(peek);
+                return r == 2;
+            }
         }
         if (dumpEntitiesPath && !editScriptPath) {
             bool ok = DumpEntities(peek, dumpEntitiesPath, variationDump);
@@ -2153,7 +2283,7 @@ static int Run(int argc, char **argv)
     // --shot-diff: the old map's pictures first; it is gone again before this map loads
     if (run->oldMap) {
         ShotOld o = { .peek = &peek, .mapPath = mapPath, .peekOpt = &peekOpt, .loadOpt = &loadOpt, .offKeys = offKeys,
-                      .fx = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount }, .rainTime = rainTime >= 0.0 ? rainTime : 0.0,
+                      .fx = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount },
                       .player = &player, .view = startView, .eyeSet = eyeSet, .lookSet = lookSet, .eye = eye };
         if (ShotOldPictures(run, &o) != 0) {
             fprintf(stderr, "monolith: --shot-diff: %s\n", MS_LastError());
@@ -2191,8 +2321,6 @@ static int Run(int argc, char **argv)
             return 1;
         }
         scene = peek;
-        // (a shot is repeatable: the rain stands at one time; the editor runs on the wall clock)
-        MS_SetRainTime(scene, rainTime >= 0.0 || !shotPath ? rainTime : 0.0);
         if (!ApplyPoses(scene, poseArgs, poseArgCount) || !ApplyVariationArgs(scene, varArgs, varArgCount, -1)) {
             MS_Unload(scene);
             R3D_Close();
@@ -2315,6 +2443,12 @@ static int Run(int argc, char **argv)
     EffectState effects = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount };
     ApplyEnvironment(&effects);
     VisionLoad(&vision);        // (--flashlight / --night-vision: their R3D objects; nothing while both are off)
+    // The map's own code: its effects always run, its behaviour (steps, update) only while F7 or
+    // --map-behaviour has it on, so objects stand where the map text puts them
+    if (MapCodeOpen(scene) == 2 && automated) fprintf(stderr, "monolith: map code: %s\n", MapCodeNote());
+    bool behaviour = behaviourSteps > 0 && !shotPath && !bench;
+    bool behaviourEnd = false;      // turned off: the map is loaded again, as the working text has it
+    bool wasTyping = false;         // (the last frame: keys were text, or a panel's)
     // The renderer restarts when the panel changes one of these (R3D init hints)
     int appliedShadowSize = gfx.q.shadowSize;
     int appliedShadowCascades = gfx.q.shadowCascades, appliedShadowTaps = gfx.q.shadowTaps;
@@ -2383,6 +2517,7 @@ static int Run(int argc, char **argv)
     // Edit mode (M): manual edits of the selection (editmode.c); --edit-mode opens it for --shot-hud
     static EditMode edit;
     edit.ed.autoSave = gfx.editSave == 1;
+    if (!hidden || getenv("MONOLITH_ACCEPTED_MAP_CODE")) CrashSaveSetup(&edit.ed);      // (the variable: a test)
     if (editModeFlag) EditModeOpen(&edit, &designer);
     if (editModeFlag && editIdText) EditModeOpenIdPanel(&edit, &designer, editIdText);
     // The id panel (F5, idpanel.c); --id-panel opens it for a --shot-hud image
@@ -2557,6 +2692,11 @@ static int Run(int argc, char **argv)
         InputFrame(frame);      // (--input-script: this frame's keys and mouse)
         float dt = fminf(GetFrameTime(), 1.0f / 20.0f);
         if (swingSpeed > 0.0f) SwingUnits(scene, swingFrame++, swingSpeed);
+        // The map's behaviour. A shot's is counted in steps, one a frame, so it is repeatable
+        if (behaviour && !bench && !wasTyping && !behaviourEnd) {
+            if (!shotPath) MS_UpdateMapCode(scene, GetFrameTime());
+            else { MS_StepMapCode(scene); MS_FrameMapCode(scene, 1.0f / 60.0f, 1.0f); }
+        }
         // --switch-variation <v>@<frame> (a --shot run): the change, then the environment of the new variation
         bool switchNow = false;
         for (int k = 0; shotPath && k < varArgCount; k++) switchNow = switchNow || varArgs[k].frame == frame;
@@ -2586,6 +2726,29 @@ static int Run(int argc, char **argv)
             KeysUpdate(&keys, escFree);
         }
         typing = typing || KeysCapturesInput(&keys);
+        wasTyping = typing || PanelCapturesInput(&panel);
+
+        // The map's own code (mapcode.c): F7 its behaviour on / off, F8 accepts its files, SHIFT+F8 also what
+        // changes in them while this editor runs
+        if (!typing && !bench && IsKeyPressed(KEY_F7)) {
+            int unsaved = EditModeUnsaved(&edit);
+            if (!MapCodeLoaded()) MsgSetf(&mapMessage, "no map code is running%s%s", MapCodeNote()[0] ? ": " : "", MapCodeNote());
+            else if (behaviour) behaviourEnd = true;
+            else {
+                behaviour = true;
+                if (unsaved > 0) MsgSetf(&mapMessage, "map behaviour on (%d unsaved edit%s; F7 turns it off and puts the map back)", unsaved, unsaved == 1 ? "" : "s");
+                else MsgSetStatic(&mapMessage, "map behaviour on (F7 turns it off and puts the map back)");
+            }
+            mapMessageTime = 4.0f;
+        }
+        if (!typing && !bench && IsKeyPressed(KEY_F8)) {
+            bool changes = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+            unsigned char r = MapCodeAccept(scene, changes);
+            if (r == 0) MsgSetStatic(&mapMessage, changes ? "map code accepted, and what changes in it until monolith is closed" : "map code accepted");
+            else if (r == 1) MsgSetStatic(&mapMessage, MONOLITH_EDITING ? "no map code waits to be accepted" : MSG_VIEW_ONLY);
+            else MsgSetf(&mapMessage, "%s", MS_LastError());
+            mapMessageTime = 4.0f;
+        }
 
         // Graphics settings panel (F2, both modes; settingspanel.c). A change goes to this
         // run's settings and to the saved ones (the command-line overrides of other settings
@@ -2930,10 +3093,29 @@ static int Run(int argc, char **argv)
             }
         }
 
+        // The map's code: built again when its files change (a scripted shot too: the tests)
+        if (!bench && (!shotPath || scripted)) {
+            unsigned char r = MapCodePoll(scene, GetFrameTime());
+            if (r == 1) {
+                reuse.keyValid = reuse.cacheValid = false;
+                MsgSetStatic(&mapMessage, "map code built and running");
+                mapMessageTime = 3.0f;
+                TraceLog(LOG_INFO, "monolith: map code built and running");
+            }
+        }
+        if (behaviour && !MapCodeLoaded()) behaviourEnd = true;     // (its code is gone)
         // Map hot reload (not during --bench/--shot runs, which must stay deterministic)
-        if (!bench && (!shotPath || reloadTestPath)) {
+        if (!bench && (!shotPath || reloadTestPath || behaviourEnd)) {
             MS_ReloadResult r = MS_UNCHANGED;
-            if (!shotPath) r = MS_Poll(scene, GetFrameTime());
+            if (behaviourEnd) {
+                // Behaviour turned off: the map as its files have it, then (below) the unsaved edits on top;
+                // the units the code made, its poses and runtime paint are gone, and it starts again
+                behaviour = behaviourEnd = false;
+                r = MS_Reload(scene, NULL);
+                if (r == MS_RELOAD_FAILED)      // (broken on disk: at least everything goes back to its place)
+                    for (int m = 0; m < scene->movableCount; m++) MS_SetMovablePose(scene, m, QuaternionIdentity(), Vector3Zero());
+                MapCodeRestart(scene);
+            } else if (!shotPath) r = MS_Poll(scene, GetFrameTime());
             else if (frame == 10) {
                 // --reload-test: the same reload handling as a changed map package
                 r = MS_Reload(scene, reloadTestPath);
@@ -2944,6 +3126,7 @@ static int Run(int argc, char **argv)
                 // instance buffer names) and its caches key on scene->version. The map's
                 // environment applies again, then the overrides and the current toggles.
                 ApplyEnvironment(&effects);
+                MapCodeMapChanged();        // (its ids may have changed)
                 if (scene->modelCount > 0)
                     MsgSetf(&mapMessage, "map reloaded (%d boxes, %d models)", scene->boxCount, scene->modelCount);
                 else MsgSetf(&mapMessage, "map reloaded (%d boxes)", scene->boxCount);
@@ -2952,9 +3135,11 @@ static int Run(int argc, char **argv)
                 TraceLog(LOG_INFO, "monolith: %s", MsgText(&mapMessage));
                 // A change made elsewhere: unsaved manual edits (and paint) are applied again on top
                 // of it (else the undo history ends)
+                unsigned int applied = scene->version;
                 DrawModeBeforeSync(&drawMode);
                 EditModeSync(&edit, &designer, false);
                 DrawModeSync(&drawMode, &edit, false);
+                if (scene->version != applied) ApplyEnvironment(&effects);   // (their upload freed the sky set above)
             } else if (r == MS_RELOAD_FAILED) {
                 mapMessageError = true;      // (the HUD shows MS_Error(scene): the scene keeps it, whole)
                 TraceLog(LOG_WARNING, "monolith: map reload failed: %s", MS_Error(scene));
@@ -2987,6 +3172,11 @@ static int Run(int argc, char **argv)
             if (sr.own) UnloadRenderTexture(sr.target);
             if (!drawModeFlag && !drawPanelFlag) DrawModeClose(&drawMode);
             ApplyEnvironment(&effects);
+        }
+        // --map-behaviour with --shot: the steps of the map's behaviour after 10 frames, drawn at the last one
+        if (shotPath && behaviourSteps > 0 && frame == 10 && MapCodeLoaded()) {
+            for (int k = 0; k < behaviourSteps; k++) MS_StepMapCode(scene);
+            MS_FrameMapCode(scene, 1.0f / 60.0f, 1.0f);
         }
         // --runtime-paint-script: with --shot after 10 frames (every cache drawn once), with --bench --headless
         // at the first measured frame (docs/painting.md 19.9)
@@ -3230,7 +3420,7 @@ static int Run(int argc, char **argv)
         // Frame reuse (see its region): same key as the last frame -> composite the cache
         bool reused = false;
         bool unchanged = false;
-        if (reuse.enabled && (MS_RainActive(scene) || MS_FogBanksMoving(scene))) reuse.keyValid = reuse.cacheValid = false;  // (rain and mist move)
+        if (reuse.enabled && (MS_MapCodeAnimated(scene) || MS_FogBanksMoving(scene))) reuse.keyValid = reuse.cacheValid = false;  // (effects and mist that move)
         else if (reuse.enabled) {
             FrameKey key;
             MakeFrameKey(&key, camera, &gfx, &inspector, &varView);
@@ -3295,6 +3485,8 @@ static int Run(int argc, char **argv)
                                         : ReadScenePixel(0, GetRenderWidth(), GetRenderHeight(), screenX, screenY, &picked);
                 DrawModeScreenPicked(&drawMode, ok, picked);
             }
+
+            if (!bench) DrawMapText(shotTarget);
 
             // The barrier overlay first: every other overlay (the selection's outlines) goes over it
             if (barriersShown && (shotPath || (drawUi && hud))) {
@@ -3362,6 +3554,7 @@ static int Run(int argc, char **argv)
                 if (spec.active) {
                     // (the keys that work now: the key-hint strip at the bottom left, keyhints.c)
                     int y = 10 + UI_HUD_LINE + 8;
+                    y += DrawCodeNote(12, y, behaviour);
                     y += VarViewDrawHud(&varView, 12, y, varShown, GetFrameTime());     // (maps with variations)
                     if (!drawing) y += DesignerDrawHud(&designer, 12, y);
                     y += DrawModeDrawHud(&drawMode, &edit, 12, y);
@@ -3388,7 +3581,9 @@ static int Run(int argc, char **argv)
                         UiToast(MsgText(&spec.message), GetScreenWidth() / 2, GetScreenHeight() - 76, UI_XL, UI_INK, fminf(spec.messageTime, 1.0f));
                 } else if (!shotPath) {
                     // (finished requests also show while walking)
-                    LauncherDrawHud(12, 10 + UI_HUD_LINE + 4, GetScreenWidth(), GetScreenHeight() - LIST_ROOM, (Vector2){ 0 });
+                    int y = 10 + UI_HUD_LINE + 4;
+                    y += DrawCodeNote(12, y, behaviour);
+                    LauncherDrawHud(12, y, GetScreenWidth(), GetScreenHeight() - LIST_ROOM, (Vector2){ 0 });
                 }
                 // The key-hint strip (keyhints.c): the keys that work now, above the map message line;
                 // it makes way for a toast at the bottom centre (spectator messages) until it fades
@@ -3606,6 +3801,7 @@ static int Run(int argc, char **argv)
     BenchFree();
     DesignerFree(&designer);
     SpectatorFree(&spec);
+    CrashSaveSetup(NULL);
     // Closing with unsaved manual edits (raylib can't cancel a close): the working copy goes to
     // the settings folder's unsaved/, the map file is not touched (interactive runs only)
     int unsavedAtExit = EditModeUnsaved(&edit);
@@ -3642,6 +3838,7 @@ static int Run(int argc, char **argv)
     if (reuse.rt.id) UnloadRenderTexture(reuse.rt);
     if (reuse.composite.id) UnloadShader(reuse.composite);
     MS_Unload(scene);
+    MapCodeClose();
     VisionUnload(&vision);
     HwLimitShutdown();
     R3D_Close();

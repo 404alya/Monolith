@@ -21,14 +21,14 @@ maps/<name>/
 
 ## Format versions
 
-The current format is **3**. The first statement of a map is `monolith 3`; a file without it counts as format 1. An older map is refused with a message naming the way out: run `/migrate-map <package>` in Claude Code in this repository. It rewrites the map one step at a time and checks each step against the last monolith that read the old format. A map from a newer monolith asks you to update monolith. Compiled maps (`.mapb`) are not migrated: compile again ([export](export.md)).
+The current format is **4**. The first statement of a map is `monolith 4`; a file without it counts as format 1. An older map is refused with a message naming the way out: run `/migrate-map <package>` in Claude Code in this repository. It rewrites the map one step at a time and checks each step against the last monolith that read the old format. A map from a newer monolith asks you to update monolith. Compiled maps (`.mapb`) are not migrated: compile again ([export](export.md)).
 
 ## The statements by example
 
 One statement per line; `#` starts a comment. Numbers are plain decimals. Y is up. A line number identifies an object.
 
 ```
-monolith 3
+monolith 4
 group "plaza"                                   # what follows belongs to this group
 box -4.5 0 40 -3 34 95                          # two opposite corners: a canyon wall, 34 m tall
 block 6 0 -12 3 2.6 2                           # centre x, floor y, centre z, sizes: a 3 x 2 m stall, 2.6 m high
@@ -78,7 +78,7 @@ Keys cover the sky, the sun, ambient light, fog, bloom, exposure and more. `shad
 
 A `fogbank` line places separate mist: over a lake, in a hollow. `density` is how thick it is (0.05 thin, 0.12 a clear bank, 0.3 hides what is behind). Optional keys: `rot`, `color r g b`, `soft` (edge, 0 to 1), `noise <amount> <size>` (patches) and `drift <x> <y> <z>` (metres per second). Sun and shadows light it; lamps don't.
 
-`env rain.strength` (0 to 1, how much rain) makes it rain where the sky is open, `rain.slant` and `rain.heading` lean the drops, `rain.wetness` (0 to 1) wets open surfaces. All are 0 (off) by default.
+Rain and other weather are not `env` keys: they are effects of a map's own code, a C file in the package's `runtime/` folder. See [map code](map-code.md).
 
 **Lights, spawn, viewpoints:**
 
@@ -119,7 +119,7 @@ One line of text in double quotes (no `"` inside), then the point. `size` is the
 import "parts/lake.map"                         # read in place of this line
 ```
 
-No file of a map's text should have more than 1 500 lines. When one grows longer, the request queue splits it into parts by area by itself (see [how it works](how-it-works.md)). A part starts with its own `monolith 3` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn`, `viewpoint` or `main-cap`. A file is read once; ids stay unique across all files. Errors name the file and line.
+No file of a map's text should have more than 1 500 lines. When one grows longer, the request queue splits it into parts by area by itself (see [how it works](how-it-works.md)). A part starts with its own `monolith 4` line, begins with the default material and no group, and may not hold `env`, `fogzone`, `spawn`, `viewpoint` or `main-cap`. A file is read once; ids stay unique across all files. Errors name the file and line.
 
 **A higher limit for the main file.** `main-cap 2` in the main `.map` file doubles that file's limit to 3 000 lines; `main-cap 1.5` gives 2 250. The number is 1 or more. Imported files keep 1 500. Write it once, after the format line. It changes nothing in the map itself. It is for you to set: requests don't add it on their own. A monolith without this statement can't load a map that uses it.
 

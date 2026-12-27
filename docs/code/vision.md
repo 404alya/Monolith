@@ -33,7 +33,7 @@ reuse covers the still frames anyway.
 ### Night vision
 
 An R3D screen shader made from memory (`R3D_LoadScreenShaderFromMemory`, source:
-`VisionShaderSource()`), in the **POST** stage: it runs after bloom, on scene-referred HDR colour,
+`VisionShaderSource()`), in the **POST** stage, added to each frame with `MS_AddScreenShader`, after those of the map's own code: it runs after bloom, on scene-referred HDR colour,
 before R3D's output pass (exposure, tonemapping, gamma). So the gain amplifies light before the
 tonemapper compresses it, as a real image intensifier would, instead of stretching 8-bit display
 values. (The SCENE stage would feed bloom with the amplified image; OUTPUT and FINAL get LDR

@@ -11,6 +11,7 @@ The exported code is what ships in a game, so it is held to the same rules as th
 | Path | What |
 |---|---|
 | `<name>/` | the map package: `<name>.mapb` (the compiled map, [compiled-map.md](compiled-map.md): what the viewer and the runtime load), `<name>.map` (its source, byte for byte; never read by the program, kept so the map can be edited and compiled again; its `note` lines, editor-only text, stay in it as written, while the `.mapb`, the runtime and the built program have no note and no note code: [map-format.md](map-format.md) §2.11) and the map-text files it imports at their package paths (source too: the `.mapb` holds the whole map, there is no compiled file per part), `MAP.md`, `ASSETS.md`, every file the map references, sidecars, licence files next to them, the files model files refer to (`.gltf` URIs, `.obj` → `.mtl` → maps), and the paint layer's files: each painted material's atlas (`textures/paint/*.png`) and each painted model's unwrap sidecar (`models/*.paintuv`) ([painting.md](painting.md) §4.6; the exported runtime draws paint like the editor, and a game can paint at run time with it: `MS_LoadOptions.runtimePaint` and `MS_PaintAt` / `MS_PaintHit`, [painting.md](painting.md) §19, nothing of it written back to these files). Unreferenced files are listed, not copied. Shapes (`shape` lines: cube, sphere, cylinder, cone, capsule, plane) need no file: the runtime generates their meshes itself, with the same fixed segment counts as the editor. |
+| `<name>/runtime/` | the map's own code, when it has some: every `.c` and `.h` with a fresh id header, plus every package file the code names in a string ([map-code.md](map-code.md) §7). The build compiles `map.c` with the viewer; the source isn't copied next to the program |
 | `monolith_scene.h/.c` | the scene runtime **without its `#ifdef MONOLITH_EDITOR` blocks**: no text parser (it reads only the compiled map), no compiler, hot reload, source lines, writers or editor toggles; loading, drawing, quality presets, spawn / viewpoints / colliders and the queries stay. `./build.sh test export_strip` checks that no parser is left |
 | `monolith_lod.h/.c` | automatic mesh levels of detail ([code/monolith_lod.md](code/monolith_lod.md)); libc and libm only |
 | `viewer.c`, `page.html`, `nob.c` from `runtime/export/` with `@MAP@` = the map's name; `build.sh` (the launcher: compiles `nob.c` into `build/nob` and runs it); `nob.h` from `src/vendor/nob/` | a plain example program (window, fly camera, viewpoint names on screen, `--view <n>`; on a map with variations **V** shows the next one, its name on screen, and `--variation <n|name>` starts in one; the viewer builds each variation at its first switch, a short pause the first time, to keep its memory and load time down; a map without variations shows no line and V does nothing; `--quality low\|medium\|high\|ultra` applies a quality preset, by default the map is drawn as written), the web page around it and the one-step build (R3D + raylib + assimp as static libraries via CMake, `-DMS_PATCHED_R3D`) |
@@ -94,6 +95,17 @@ MS_SetGroupPose(scene, gate, q, (Vector3){ 0 });
 ```
 
 Drawing, shadows, `MS_Collides` / `MS_FirstCollision`, `MS_Raycast`, the objects' records (`boxes[]`, `turnedBoxes`, `models[]`, `lights[]`, `entityTransforms`) and a group's lights follow the pose; a pose allocates nothing. `scene->movables` may move when a group's unit is made (read it again after `MS_MakeGroupMovable`). While a unit moves, the shadow maps it reaches draw it again each frame over their cached static depth (`MS_GetCacheStats` counts them; one more shadow layer per map a unit reaches); a unit that stays where it is costs nothing.
+
+**The map's own code** ([map-code.md](map-code.md); `examples/09_map_code`). Compile the package's `runtime/map.c` with your sources, once per map, then attach it after the upload and call it twice a frame:
+
+```c
+const MS_MapCode *MS_MapCode_harbour(void);     // MS_MAP_CODE(harbour, ...) in map.c defines it
+MS_AttachMapCode(scene, MS_MapCode_harbour());  // once; MS_Unload shuts it down
+MS_UpdateMapCode(scene, GetFrameTime());        // every frame, before R3D_Begin / MS_Draw
+MS_DrawMapCode2D(scene);                        // every frame, after it
+```
+
+Without the attach call the map draws without its code (no rain, for example). In your own R3D frame also call `MS_EndFrame(scene)` after `R3D_End`.
 
 **Variations** (a winter, a night of the same level: [variations.md](variations.md); `examples/07_variations`). A map with `variation` lines ships every variation in its `.mapb`, and the export copies every file any of them uses (a model only a variant names, a texture only an `in "<v>" material` line or a swap target uses). Every variation is built at the load (`MS_VARIATIONS_PREBUILD`), so a map switch only shows another built one:
 

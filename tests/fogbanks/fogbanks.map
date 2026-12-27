@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # fogbanks.map -- fog banks (docs/fog-banks.md): a lake before a conifer forest under a low, bright sun.
 # Boxes and shapes only. Water at y = 0, the far shore at z = -46, the near one at z = 26.
 

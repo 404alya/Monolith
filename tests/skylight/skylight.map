@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # skylight.map -- the test package of the sky-visibility volume (`env skyLight.*`, docs/map-format.md 2.5): a
 # closed room with one doorway, a turned slab and a small region, so that a compiled map stores a
 # volume (docs/compiled-map.md, sections 40 and 41). Used by `./build.sh test compiled`. Brief: MAP.md.

@@ -1,4 +1,4 @@
-monolith 3   # format2.map -- migration fixture: every case of the 2 -> 3 rules (see tests/migrate/README.md)
+monolith 4   # format2.map -- migration fixture: every case of the 2 -> 3 rules (see tests/migrate/README.md)
 
 material "stone" albedo 150 146 140 roughness 0.9 metalness 0
 material "brick" albedo 160 90 70 roughness 0.8 metalness 0

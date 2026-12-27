@@ -24,7 +24,7 @@ static void Check(bool ok, const char *what, double got, double want)
     if (!ok) fails++;
 }
 
-#define GROUND "monolith 3\nbox -20 -1 -20 20 0 20\nspawn 0 0 0 0\n"
+#define GROUND "monolith 4\nbox -20 -1 -20 20 0 20\nspawn 0 0 0 0\n"
 
 // The scene of this map text. The process ends when it doesn't load
 static void Load(const char *name, const char *text)
@@ -140,18 +140,18 @@ static void PhaseOne(void)
     Unload();
 
     // A drop: down is a way, and where the point is on this side's height the edge is named
-    Load("drop", "monolith 3\nbox -20 -1 -20 20 0 20\nspawn 0 3 0 0\nbox -5 0 -5 3 3 5\nbox 8 0 -5 14 3 5\n");
+    Load("drop", "monolith 4\nbox -20 -1 -20 20 0 20\nspawn 0 3 0 0\nbox -5 0 -5 3 3 5\nbox 8 0 -5 14 3 5\n");
     Arrives("down a drop of 3 m", to, true, false);
     Check(result.drops == 1 && fabs(result.dropMost - 3.0) < 0.05, "  it is counted, with its height", result.dropMost, 3);
     Stopped("over a drop", (Vector3){ 10, 3, 0 }, WALK_BLOCK_DROP, 3.0, 0);
     Check(fabs(result.at.x - 3.3) < 0.1 && fabs(result.at.y - 3.0) < 0.01, "  at its edge (x)", result.at.x, 3.3);
     Unload();
-    Load("void", "monolith 3\nbox -5 -1 -5 3 0 5\nbox 8 -1 -5 14 0 5\nspawn 0 0 0 0\n");
+    Load("void", "monolith 4\nbox -5 -1 -5 3 0 5\nbox 8 -1 -5 14 0 5\nspawn 0 0 0 0\n");
     Stopped("over a drop with no floor", (Vector3){ 10, 0, 0 }, WALK_BLOCK_DROP, 0.0, 0);
     s = Walk((Vector3){ 10, 0, 0 }, false, false);
     Check(s == 1, "  searched: no way", s, 1);
     Unload();
-    Load("jumpgap", "monolith 3\nbox -5 -1 -5 3 0 5\nbox 4.5 -1 -5 14 0 5\nspawn 0 0 0 0\n");
+    Load("jumpgap", "monolith 4\nbox -5 -1 -5 3 0 5\nbox 4.5 -1 -5 14 0 5\nspawn 0 0 0 0\n");
     Arrives("a jump over a gap of 1.5 m", (Vector3){ 10, 0, 0 }, true, true);
     Unload();
 }
@@ -212,7 +212,7 @@ static void PhaseTwo(void)
     Unload();
 
     // The same way up by a drop or by stairs: down the stairs, not over the edge
-    Load("stairs", "monolith 3\nbox -20 -1 -20 20 0 20\nspawn 0 3 0 0\nbox -5 0 -3 3 3 3\nstairs 0 0 9 3 12 0.25 0.5\n");
+    Load("stairs", "monolith 4\nbox -20 -1 -20 20 0 20\nspawn 0 3 0 0\nbox -5 0 -3 3 3 3\nstairs 0 0 9 3 12 0.25 0.5\n");
     Arrives("searched: down", (Vector3){ 0, 0, 12 }, false, false);
     Check(result.drops == 0, "  by the stairs, without a drop", result.drops, 0);
     Unload();

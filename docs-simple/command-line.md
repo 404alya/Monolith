@@ -31,6 +31,10 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--flatten-variation <n\|name> --out <file.map>` | write the `--map` text with that variation written into its lines (to check it) |
 | | `--dump-collision <file>` | collision and ray probes over the map, as text (compare two variations or builds) |
 | | `--walk-to x y z` | can a player walk there from the start (or from `--walk-from x y z`)? Finds a way and walks it, or says what is in the way; with `--shot` also pictures along the way |
+| Map code | `--accept-map-code` | accept the map's [own code](map-code.md), as **F8** does; no window |
+| | `--no-map-code` | open the map without its code (when the code crashes) |
+| | `--shot <file> --effect-time <t>` | the picture with the effects, such as rain, at that second (0 without it) |
+| | `--shot <file> --map-behaviour <steps>` | the picture after the map's code moved things for that many steps (60 are one second) |
 | Request, no window | `--shot <file> --submit-file <text file>` | send a request from a script or the chat session: the text from a file, the view from `--view` or `--pos`/`--look` ([how it works](how-it-works.md)) |
 | Edit, no window | `--apply-edits <script>` | run an edit script on the `--map` file (it rewrites the map) |
 | Export, compile | `--export <dir>` | write a self-contained folder ([export](export.md)); with `--export-only <parts>` and `--export-overwrite` |

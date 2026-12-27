@@ -14,11 +14,15 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **`cannot load the map`.** Without `--map` monolith opens `maps/pine_forest`; another map needs `--map maps/<name>`. Or create a map with `--new-map <name>` (or `/new-map <name>` in Claude Code).
 
-**`map format N is older than this monolith (3)`.** The map was written for an earlier monolith. Run `/migrate-map <package>` in Claude Code in this repository: it rewrites the map, checks the result against the old reader and keeps the original as `<name>.map.v<N>`. If it refuses, its report says why and the map stays as it was. A map with no `monolith N` line at the top counts as format 1.
+**`map format N is older than this monolith (4)`.** The map was written for an earlier monolith. Run `/migrate-map <package>` in Claude Code in this repository: it rewrites the map, checks the result against the old reader and keeps the original as `<name>.map.v<N>`. If it refuses, its report says why and the map stays as it was. A map with no `monolith N` line at the top counts as format 1.
 
-**`map format N is newer than this monolith (3): update monolith`.** The map comes from a later monolith. Update your checkout and build again.
+**`map format N is newer than this monolith (4): update monolith`.** The map comes from a later monolith. Update your checkout and build again.
 
 **`compiled map version …` or `compiled map of map format …`.** A `.mapb` made by another monolith. Compile it again from its `.map` with `--compile` ([export](export.md)). An exported game is not affected: it ships the runtime that reads its own map.
+
+**It no longer rains on a map, or `map code: the code in runtime/ isn't accepted`.** The map has code of its own, and monolith asks before it runs any. Read the files in the map's `runtime/` folder, then press **F8** ([map code](map-code.md)). The same after every change of those files; **SHIFT+F8** also accepts later changes until you close monolith.
+
+**monolith crashes with one map only.** Its own code may have a mistake. Start with `--no-map-code` to open the map without it. Unsaved edits were written to `~/.config/monolith/unsaved/`.
 
 **A red `file:line: message` in the HUD.** The map has an error; the editor keeps showing the last version that loaded. Fix the line and save. Without the editor: `./build/linux/monolith --dump-boxes ~/tmp-work/x.txt --map <map>` prints the same message.
 

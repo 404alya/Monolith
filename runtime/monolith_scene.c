@@ -243,9 +243,6 @@ typedef struct {
     bool skyLightEnabled, skyLightRegionSet;
     float skyLightVoxel, skyLightFloor, skyLightFull;
     BoundingBox skyLightRegion;
-    // `rain.*`: strength of the falling rain (0..1), its lean from the vertical (degrees), the way the
-    // drops drift (degrees, as a yaw) and how wet open surfaces are (0..1). All 0: no rain
-    float rainStrength, rainSlant, rainHeading, rainWetness;
     float lightFill;                    // `light.fill`: the dim fill of clipped spot and point lights on what
                                         // they don't hit directly (R3D patch 55); 0 = none
 } EnvDef;
@@ -272,7 +269,6 @@ typedef struct {
     const char *rel;                    // the materials' shader path (not owned)
     R3D_SurfaceShader *shader;          // never drawn with: aliases copy its default uniform values
     bool scanned, needsCube, cutout;    // ScanShader of its source (unreadable: both true)
-    bool rain;                          // it declares u_ms_rain (region "Rain")
     R3D_SurfaceShader *paint;           // its paint version (PaintShaderSource), NULL = not compiled
     bool paintTried;                    //   a compile was tried (paint NULL then: it failed)
     bool lentShader, lentPaint;  // that version is the set's this entry was borrowed from (never freed here)
@@ -612,6 +608,8 @@ typedef struct SceneData {
     char *brief;                        // "" when the package has no MAP.md
     unsigned long long hash;            // the map text's hash (MS_Scene.hash; a compiled map: of its bytes)
     long mtime;
+    MS_IdMacro *idMacros;               // the `macro` keys, in map order (names on the heap)
+    int idMacroCount, idMacroCap;
     bool compiled;                      // loaded from a compiled map (srcs[]: the hashes and sizes it was
                                         // compiled from)
 #endif
@@ -997,6 +995,27 @@ struct EditPreview {
 };
 #endif
 
+// --- Map code (region "Map code")
+
+enum { CODE_OUTSIDE, CODE_STEPS, CODE_UPDATES, CODE_BLENDS };           // MapCode.phase
+enum { CODE_NO_DRIVER, CODE_RUNTIME_DRIVES, CODE_PROGRAM_DRIVES };      // MapCode.driver
+#define CODE_CHAIN_MAX  4       // screen shaders in one stage (R3D_MAX_SCREEN_SHADERS, not in its headers)
+
+// A movable unit map code poses: its poses after the last two steps, and the one last drawn
+typedef struct {
+    bool on;
+    Quaternion q0, q1, shownQ;
+    Vector3 t0, t1, shownT;
+} UnitTrack;
+
+// A screen shader of the package (MS_GetScreenShader)
+typedef struct {
+    char *path;                 // package-relative
+    R3D_ScreenShader *shader;   // NULL: not loaded, or it doesn't load
+    bool tried;
+    long mtime;                 // of the file when it was loaded
+} CodeShader;
+
 struct MS_Private {
     SceneData *d;
     MS_LoadOptions opt;
@@ -1121,17 +1140,29 @@ struct MS_Private {
     unsigned long long skyKey;                  //   what it was baked from (SkyKey) and its skyLight.floor
     float skyFloor, skyFull;                    //   and .full: the same again needs no new one
     struct SkyAhead *skyAhead;                  // the volume being baked while the renderer starts (else NULL)
-    // Rain (region "Rain"): the screen shader, the cover texture and what it was baked for
-    R3D_ScreenShader *rainShader;
-    Texture2D rainCover;
-    Vector4 rainMap;                            // the cover's corner (sheared x, z) and cells along x, z
-    float rainCell;
-    unsigned int rainVersion;                   // scene version the cover was baked for, 0 = none
-    bool rainBaked, rainFailed;                 // the cover is there; the shader didn't load
-    bool rainArmed;                             // the pass is in R3D's chain
-    bool rainWater;                             // water shaders were given a strength above 0
-    double rainTime;                            // MS_SetRainTime, when rainTimeSet
-    bool rainTimeSet;
+    // Map code (region "Map code"): the functions, their state and what the scene keeps for them
+    struct MapCode {
+        const MS_MapCode *code;                 // NULL: none
+        void *state;                            // what init stored
+        unsigned int version;                   // scene version `changed` was last called for, 0 = never
+        unsigned char phase, driver;            // CODE_*: whose poses come in now; who runs the steps
+        float step;                             // s
+        int maxSteps;                           // in one MS_UpdateMapCode
+        double sum;                             // time collected for the next step (s)
+        bool forget;                            // the steps' poses are of a scene that changed since
+        UnitTrack *tracks;                      // per movable unit
+        int trackCount, trackCap;
+        bool paused, timeHeld;                  // the effect clock: GetTime() without the pauses, or a held time
+        double pausedAt, pausedFor, heldTime;
+        CodeShader *shaders;                    // the screen shaders asked for
+        int shaderCount, shaderCap;
+        R3D_ScreenShader *chain[R3D_SCREEN_SHADER_STAGE_COUNT][CODE_CHAIN_MAX];     // this frame's, per stage
+        int chainCount[R3D_SCREEN_SHADER_STAGE_COUNT];
+        bool chainsSet;                         // R3D has them (until MS_EndFrame)
+        int draws;                              // frames drawn, up to CODE_WARN_FRAMES
+        bool updated, texted;                   // the program called MS_UpdateMapCode (or the others) / MS_DrawMapCode2D
+        bool warnedDriver, warnedCalls, warnedChain;
+    } code;
 #ifdef MS_PATCHED_R3D
     R3D_FogBank *bankPush;                      // this frame's fog banks for R3D (PushFogBanks)
     int bankPushCap;
@@ -1170,9 +1201,14 @@ static bool RtHasEntry(const SceneData *d, int material, int own);
 static bool ShaderAliasOf(SceneData *d, int i, R3D_SurfaceShader **out);
 static inline R3D_SurfaceShader *MatDrawShader(const SceneData *d, int m);
 
-// Rain (region "Rain"), used by the drawing and MS_Unload
-static void RainApply(MS_Scene *s);
-static void RainFree(MS_Scene *s);
+// Map code (region "Map code"), used by the drawing, the poses and hot reload
+static void CodeDraw(MS_Scene *s);
+static void CodeTrackPose(MS_Private *p, int m, Quaternion q, Vector3 t);
+#ifdef MONOLITH_EDITOR
+static void CodePollShaders(MS_Scene *s);
+static void UnitsStamp(MS_Scene *s);
+#endif
+
 
 // The movable units (region "Movable units"), used by the load and the caches before it
 #ifdef MS_PATCHED_R3D
@@ -1859,10 +1895,6 @@ static const KeyDef DEF_KEYS[] = {
     KD("skyLight.full", T_F, skyLightFull),
     KD("skyLight.region", T_BOX, skyLightRegion),
     KD("light.fill", T_F, lightFill),
-    KD("rain.strength", T_F, rainStrength),
-    KD("rain.slant", T_F, rainSlant),
-    KD("rain.heading", T_F, rainHeading),
-    KD("rain.wetness", T_F, rainWetness),
 };
 
 // R3D_ProceduralSky fields, as sky.<name> and ambientSky.<name>
@@ -2122,8 +2154,6 @@ static const EnvRange ENV_RANGES[] = {
     { "paint.grid", 0, 1024, false },
     { "skyLight.voxel", 0.25f, 2, false }, { "skyLight.floor", 0, 1, false }, { "skyLight.full", 0, 1, true },
     { "light.fill", 0, 1, false },
-    { "rain.strength", 0, 1, false }, { "rain.slant", 0, 30, false }, { "rain.heading", -360, 360, false },
-    { "rain.wetness", 0, 1, false },
 };
 
 #ifdef MONOLITH_EDITOR
@@ -6171,6 +6201,61 @@ static bool AddPivotDefs(Parser *P, const Placement *pl, const PivotSpec *pv, bo
     return true;
 }
 
+// Takes `macro NAME` out of an object or group line (tok[from ..], up to its first `variant`): *name NULL
+// when it has none. The name of the id's macro in the package's id header (docs/map-code.md 8)
+static bool TakeMacro(Parser *P, Token *tok, int *n, int from, const char **name)
+{
+    *name = NULL;
+    for (int i = from; i < *n && (tok[i].quoted || strcmp(tok[i].s, "variant") != 0); i++) {
+        if (tok[i].quoted || strcmp(tok[i].s, "macro") != 0) continue;
+        if (*name) return Fail(P, "only one macro per line", NULL);
+        const char *s = i + 1 < *n && !tok[i + 1].quoted ? tok[i + 1].s : "";
+        size_t len = strlen(s);
+        if (!(s[0] >= 'A' && s[0] <= 'Z') || strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != len || len > 64)
+            return Fail(P, "macro takes a name of capitals, digits and _ (at most 64, a capital first): macro LIFT", NULL);
+        *name = s;
+        memmove(&tok[i], &tok[i + 2], sizeof(Token) * (size_t)(*n - i - 2));
+        *n -= 2;
+        i--;
+    }
+    return true;
+}
+
+// Keeps the macro of the line being parsed: id `id` (0: a group statement whose id is on another one of
+// the group's; MacrosFinish fills it in), group its groups[] index (-1: an object line)
+static bool AddMacro(Parser *P, const char *name, int id, int group)
+{
+    SceneData *d = P->d;
+    char *copy;
+    if (!Dup(P, name, &copy)) return false;
+    MS_IdMacro *m = MS_PUSH(d->idMacros, d->idMacroCount, d->idMacroCap);
+    if (!m) { free(copy); return Fail(P, "out of memory", NULL); }
+    *m = (MS_IdMacro){ .name = copy, .id = id, .group = group, .file = P->cur.file, .line = P->line };
+    return true;
+}
+
+// After the last line: every group's macro has its group's id, and a group has one macro
+static bool MacrosFinish(Parser *P)
+{
+    SceneData *d = P->d;
+    for (int i = 0; i < d->idMacroCount; i++) {
+        MS_IdMacro *m = &d->idMacros[i];
+        if (m->group < 0) continue;
+        const char *group = d->groups[m->group];
+        for (int g = 0; g < d->groupCount && !m->id; g++)
+            if (d->groupStmts[g].id && strcmp(d->groups[g], group) == 0) m->id = d->groupStmts[g].id;
+        if (!m->id)
+            return ErrSet("%s:%d: macro names an id: write id <n> in front of the group line", SrcName(d, m->file), m->line);
+        for (int k = 0; k < i; k++) {
+            const MS_IdMacro *o = &d->idMacros[k];
+            if (o->group >= 0 && o->id == m->id && strcmp(o->name, m->name) != 0)
+                return ErrSet("%s:%d: group \"%s\" has two macros: %s here and %s on line %s%s%d", SrcName(d, m->file), m->line,
+                              group, m->name, o->name, LINE_AT(d, o->file, o->line));
+        }
+    }
+    return true;
+}
+
 // `[id n] group "name" [pivot …]`: a new group statement (every statement of one name is one group).
 // The id and the pivot may be written on any one of the name's statements; another statement repeating
 // the same is fine, a different one is an error naming both lines. A group id shares the line ids'
@@ -7482,7 +7567,12 @@ static bool ParseStatement(Parser *P, Token *tok, int n)
     const char *prim = tok[t].quoted ? "" : tok[t].s;
     if (strcmp(prim, "import") == 0) return Fail(P, "import takes no id or repeat prefix: import \"parts/name.map\"", NULL);
     if (strcmp(prim, "main-cap") == 0) return Fail(P, "main-cap takes no id or repeat prefix: main-cap <number>", NULL);
-    if (strcmp(prim, "group") == 0) return ParseGroup(P, &pl, &tok[t], n - t);
+    const char *macro = NULL;
+    if (strcmp(prim, "note") != 0 && !TakeMacro(P, tok, &n, t + 1, &macro)) return false;
+    if (strcmp(prim, "group") == 0)
+        return ParseGroup(P, &pl, &tok[t], n - t) && (!macro || AddMacro(P, macro, pl.id, d->groupCount - 1));
+    if (macro && !pl.hasId) return Fail(P, "macro names an id: write id <n> in front of the line", NULL);
+    if (macro && !AddMacro(P, macro, pl.id, -1)) return false;
     if (strcmp(prim, "note") == 0) return ParseNote(P, &pl, &tok[t], n - t);     // (no statement: no object)
     P->cur.prim = P->prim++;
     if (!AddStatement(P, &pl, htok, hn)) return false;     // (its key from the whole line, pivot and variants included)
@@ -7546,7 +7636,7 @@ static bool ParseText(Parser *P, const char *text, int size)
     P->line = 0;
     if (P->d->boxCount == 0 && P->d->modelCount == 0 && P->d->shapeCount == 0)
         return Fail(P, "map is empty (no boxes, models or shapes)", NULL);
-    return ResolvePaintEntities(P) && VarFinishParse(P);
+    return MacrosFinish(P) && ResolvePaintEntities(P) && VarFinishParse(P);
 }
 
 #endif
@@ -9688,7 +9778,6 @@ static void CmPutEnvironment(CmWriter *W, const EnvDef *e)
             (strcmp(k, "fogCache.region") == 0 && !e->fogRegionSet) ||
             (strcmp(k, "skyLight.region") == 0 && !e->skyLightRegionSet) ||
             (strcmp(k, "light.fill") == 0 && !(e->lightFill > 0.0f)) ||
-            (strncmp(k, "rain.", 5) == 0 && *(const float *)((const char *)e + DEF_KEYS[i].off) == 0.0f) ||
             (DEF_KEYS[i].type == T_PATH && !((const char *)e + DEF_KEYS[i].off)[0]))
             continue;       // optional and not set by the map (the reader keeps the built-in value)
         CmPutEnv(W, k, DEF_KEYS[i].type, (const char *)e + DEF_KEYS[i].off);
@@ -15622,7 +15711,6 @@ static ShaderFile *ShaderFileOf(SceneData *d, const char *rel, int file, int lin
     f->scanned = src != NULL;
     if (src) ScanShader(src, &f->needsCube, &f->cutout);
     else f->needsCube = f->cutout = true;
-    f->rain = src && strstr(src, "uniform vec2 u_ms_rain;") != NULL;
     UnloadFileText(src);
     return f;
 }
@@ -16873,6 +16961,10 @@ static void FreeData(SceneData *d)
     free(d->groups);
     free(d->groupStmts);
     free(d->groupIdSet);
+#ifdef MONOLITH_EDITOR
+    for (int i = 0; i < d->idMacroCount; i++) free((char *)d->idMacros[i].name);
+    free(d->idMacros);
+#endif
     free(d->pivotDefs);
     FreePivots(d);
     UnitsFree(d);
@@ -18009,11 +18101,11 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .rainDetail = 3, .fogBankSteps = 18 };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18 };
 #else
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .rainDetail = 3, .fogBankSteps = 18 };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18 };
 #endif
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
@@ -18094,6 +18186,7 @@ void MS_Unload(MS_Scene *s)
     if (!s) return;
     MS_Private *p = s->priv;
     if (p) {
+        if (p->d) MS_DetachMapCode(s);  // (first: its shutdown sees the scene whole)
         RtFree(p);                      // (its textures are runtime paint's; the scene's go with it)
 #ifdef MONOLITH_EDITOR
         if (p->pv) MS_EditPreviewEnd(s);
@@ -18129,7 +18222,6 @@ void MS_Unload(MS_Scene *s)
         if (p->gpu && p->fogCacheVersion) R3D_ClearFogSunVisibility();
 #endif
         if (p->gpu) {
-            RainFree(s);
 #ifdef MS_PATCHED_R3D
             if (p->aoVersion) R3D_ClearWorldOcclusion();
             if (p->skyLoaded) R3D_ClearSkyVisibility();
@@ -18179,6 +18271,7 @@ MS_ReloadResult MS_Poll(MS_Scene *s, float dt)
     p->pollTimer += dt;
     if (p->pollTimer < MS_POLL_INTERVAL || p->watchCount == 0) return MS_UNCHANGED;
     p->pollTimer = 0.0f;
+    CodePollShaders(s);
 
     if (GetFileModTime(p->watch[0]) == 0) return MS_UNCHANGED;   // missing for a moment (editor rename): wait
     for (int i = 0; i < p->watchCount; i++) {
@@ -18229,6 +18322,13 @@ int MS_MapFileCount(const MS_Scene *s)
 {
     const SceneData *d = s->priv->d;
     return d ? d->srcCount : 0;
+}
+
+const MS_IdMacro *MS_IdMacros(const MS_Scene *s, int *count)
+{
+    const SceneData *d = s->priv->d;
+    *count = d ? d->idMacroCount : 0;
+    return d ? d->idMacros : NULL;
 }
 
 const MS_MapFile *MS_MapFileAt(const MS_Scene *s, int file)
@@ -22465,241 +22565,397 @@ void MS_PaintUnwrapFree(MS_PaintUnwrap *u)
 
 
 // ======================================================================================
-// #region Rain (env rain.*): the cover height map and the screen pass (monolith's docs/map-format.md)
+// #region Map code (monolith's docs/map-code.md)
 // ======================================================================================
-// A map with rain.strength or rain.wetness above 0 gets one screen shader in R3D's SCENE stage
-// (falling streaks, wet surfaces, rings, splashes, drips) and one texture: per cell, the top of the
-// highest thing on it, in coordinates sheared along the rain (q = xz + shear x y is the same for every
-// point of one drop's path), so "is this point rained on" is one lookup: y >= top. A map without rain
-// has neither, and is drawn as if this region didn't exist.
+// The map's own functions, called at fixed places: the steps and the once-a-frame update by the program
+// (MS_UpdateMapCode, or MS_StepMapCode and MS_FrameMapCode), draw3d by MS_DrawGeometry. The scene keeps the
+// poses of the last two steps of every unit map code moves (UnitTrack), draws in between them and puts the
+// last step's back before the next one, so nothing a step reads depends on the frame rate.
 
-#define RAIN_CELL       0.25f       // m; larger when the map is wider than RAIN_CELLS_MAX cells
-#define RAIN_CELLS_MAX  4096
-#define RAIN_MARGIN     2.0f        // m around the content bounds
-#define RAIN_NONE       (-1000.0f)  // a cell with nothing on it
+// A step counts as due this much before its time (s): the frame times' rounding never moves it a frame on
+#define CODE_STEP_EARLY     1e-4
+#define CODE_WARN_FRAMES    120     // frames drawn before a call the program leaves out is reported
 
-// The pass. Positions on surfaces are snapped to 1/16 m, so wet edges, puddles and rings keep the texel
-// look. Coordinates "q" are sheared (above); in them every drop falls straight down.
-static const char RAIN_SHADER[] =
-    "uniform sampler2D u_cover;\n"
-    "uniform vec4 u_a;\n"       // time (s), strength, wetness, detail (1..3)
-    "uniform vec4 u_b;\n"       // shear x, shear z, -, cell (m)
-    "uniform vec4 u_map;\n"     // q of the first cell's corner, cells along x, along z
-    "uniform vec4 u_col;\n"     // the rain's colour (linear)
-    "uniform vec4 u_mist;\n"    // the distance fog's colour (linear), its mode
-    "uniform vec4 u_fogp;\n"    // fog start, end, density
-    "float Hash(vec2 p) {\n"
-    "    vec3 q = fract(vec3(p.xyx) * 0.1031);\n"
-    "    q += dot(q, q.yzx + 33.33);\n"
-    "    return fract((q.x + q.y) * q.z);\n"
-    "}\n"
-    "float Noise(vec2 p) {\n"
-    "    vec2 i = floor(p);\n"
-    "    vec2 f = fract(p);\n"
-    "    f = f * f * (3.0 - 2.0 * f);\n"
-    "    return mix(mix(Hash(i), Hash(i + vec2(1.0, 0.0)), f.x), mix(Hash(i + vec2(0.0, 1.0)), Hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
-    "}\n"
-    // The top of what stands on q's cell
-    "float Top(vec2 q) {\n"
-    "    ivec2 c = ivec2(floor((q - u_map.xy) / u_b.w));\n"
-    "    if (c.x < 0 || c.y < 0 || c.x >= int(u_map.z) || c.y >= int(u_map.w)) return -1000.0;\n"
-    "    return texelFetch(u_cover, c, 0).r;\n"
-    "}\n"
-    // The four cells around q (their tops), and q's place between them
-    "vec4 Tops(vec2 q, out vec2 f) {\n"
-    "    vec2 g = (q - u_map.xy) / u_b.w - 0.5;\n"
-    "    f = fract(g);\n"
-    "    vec2 b = (floor(g) + 0.5) * u_b.w + u_map.xy;\n"
-    "    return vec4(Top(b), Top(b + vec2(u_b.w, 0.0)), Top(b + vec2(0.0, u_b.w)), Top(b + vec2(u_b.w)));\n"
-    "}\n"
-    // 0..1: how much of them is open at height y (the soft dry edge)
-    "float OpenSoft(vec4 tops, vec2 f, float y) {\n"
-    "    vec4 o = step(tops, vec4(y + 0.3));\n"
-    "    return mix(mix(o.x, o.y, f.x), mix(o.z, o.w, f.x), f.y);\n"
-    "}\n"
-    "float FogAt(float d) {\n"
-    "    int m = int(u_mist.w);\n"
-    "    if (m == 1) return clamp((d - u_fogp.x) / max(u_fogp.y - u_fogp.x, 0.001), 0.0, 1.0);\n"
-    "    if (m == 2) { float e = u_fogp.z * d; return 1.0 - exp2(-1.442695 * e * e); }\n"
-    "    if (m == 3) return 1.0 - exp(-u_fogp.z * d);\n"
-    "    return 0.0;\n"
-    "}\n"
-    // Falling drops of one distance band: a grid of vertical columns in q space, walked along the view
-    // ray; each cell holds one column of drops, and only a share of the cells (the strength) rains. A
-    // column fades in past `near` and out before `far`, so none pops while the camera moves. Returns
-    // the coverage (0..1) the band adds.
-    "float Band(vec3 o, vec3 r, float len, float depth, float near, float far, float cell, float period,\n"
-    "           float dash, float width, float seed, bool drips) {\n"
-    "    float ta = near / len;\n"
-    "    float tb = min(far / len, depth);\n"
-    "    float rr = dot(r.xz, r.xz);\n"
-    "    if (tb <= ta || rr < 1e-6) return 0.0;\n"
-    "    vec2 p = (o.xz + r.xz * ta) / cell;\n"
-    "    vec2 c = floor(p);\n"
-    "    vec2 s = vec2(r.x < 0.0 ? -1.0 : 1.0, r.z < 0.0 ? -1.0 : 1.0);\n"
-    "    vec2 inv = cell / max(abs(r.xz), vec2(1e-6));\n"
-    "    vec2 next = ta + (s * (c - p) + 0.5 * s + 0.5) * inv;\n"
-    "    float clear = 1.0;\n"
-    "    float last = ta;\n"
-    // A column stands within 0.3 cell of its cell's middle, each way, and is drawn within a line's
-    // width (at most a pixel at `far`) of the ray: a ray passing farther from the middle misses it,
-    // so it isn't even looked up.
-    "    vec2 side = vec2(-r.z, r.x) / sqrt(rr);\n"
-    "    float miss = 0.3 * cell * (abs(side.x) + abs(side.y)) + max(width, far * 2.0 / (MATRIX_PROJECTION[1][1] * RESOLUTION.y)) + 0.01;\n"
-    "    for (int i = 0; i < 12; i++) {\n"
-    "        if (abs(dot((c + 0.5) * cell - o.xz, side)) <= miss && Hash(c + seed + 31.0) < u_a.y) {\n"
-    "            float h = Hash(c + seed);\n"
-    "            vec2 at = (c + 0.2 + 0.6 * vec2(h, Hash(c + seed + 17.3))) * cell;\n"
-    "            float t = dot(at - o.xz, r.xz) / rr;\n"
-    "            if (t > ta && t < tb) {\n"
-    "                float px = t * len * 2.0 / (MATRIX_PROJECTION[1][1] * RESOLUTION.y);\n"
-    "                float d = length(o.xz + r.xz * t - at);\n"
-    "                float line = clamp(1.0 - d / max(width, px), 0.0, 1.0) * clamp(1.5 * width / px, 0.2, 1.0);\n"
-    "                line *= clamp((t * len - near) / (0.4 * near), 0.0, 1.0) * clamp((far - t * len) / (0.2 * far), 0.0, 1.0);\n"
-    "                if (line > 0.0) {\n"
-    "                    float y = o.y + r.y * t;\n"
-                        // every column its own speed, drop length and brightness
-    "                    vec3 v = fract(h * vec3(7.13, 13.71, 23.37));\n"
-    "                    float f = fract((y + u_a.x * (4.0 + 2.0 * v.x)) / period + h * 7.0) * period / (dash * (0.6 + 0.8 * v.y));\n"
-    "                    float top = Top(at);\n"
-    "                    if (f < 1.0 && y > top - 0.05) clear *= 1.0 - line * (0.45 + 0.55 * v.z) * sin(f * 3.14159);\n"
-    "                    if (drips && h < 0.35 && y > top - 0.05 && y < 40.0) {\n"
-    "                        float e = max(max(Top(at + vec2(0.6, 0.0)), Top(at - vec2(0.6, 0.0))),\n"
-    "                                      max(Top(at + vec2(0.0, 0.6)), Top(at - vec2(0.0, 0.6))));\n"
-    "                        if (e > top + 1.5 && y < e && e - y < 8.0) {\n"
-    "                            float g = fract((y + u_a.x * 3.5) / 2.2 + h * 13.0) * 12.0;\n"
-    "                            if (g < 1.0) clear *= 1.0 - min(1.5 * line, 0.6) * sin(g * 3.14159);\n"
-    "                        }\n"
-    "                    }\n"
-    "                }\n"
-    "            }\n"
-    "        }\n"
-    "        float e = min(next.x, next.y);\n"
-    "        if (e > tb || e < last) break;\n"
-    "        last = e;\n"
-    "        if (next.x < next.y) { c.x += s.x; next.x += inv.x; }\n"
-    "        else { c.y += s.y; next.y += inv.y; }\n"
-    "    }\n"
-    "    return 1.0 - clear;\n"
-    "}\n"
-    // Rings of single drops on a plane: a grid of cells, one drop at a time each, in a share of the
-    // cells per cycle. A ring fades in, and one thinner than a pixel (px) is widened and dimmed.
-    "float Rings(vec2 p, float cell, float rate, float radius, float width, float share, float px) {\n"
-    "    vec2 c = floor(p / cell);\n"
-    "    float h = Hash(c + 3.7);\n"
-    "    float n = u_a.x * rate + h;\n"
-    "    float k = floor(n);\n"
-    "    if (Hash(c * 1.31 + k * 0.73 + 11.0) >= share) return 0.0;\n"
-    "    float f = n - k;\n"
-    "    vec2 at = (c + 0.25 + 0.5 * vec2(Hash(c + k * 0.37), Hash(c - k * 0.53))) * cell;\n"
-    "    float w = max(width, px);\n"
-    "    float d = abs(length(p - at) - radius * (0.3 + 0.7 * f));\n"
-    "    return clamp(1.0 - d / w, 0.0, 1.0) * smoothstep(0.0, 0.3, f) * (1.0 - f) * width / w;\n"
-    "}\n"
-    "void fragment() {\n"
-    "    vec4 col = FetchColor(PIXCOORD);\n"
-    "    float depth = FetchDepth(PIXCOORD);\n"
-    "    vec3 vray = V_GetViewPosition(TEXCOORD, 1.0);\n"
-    "    vec3 ray = mat3(MATRIX_INV_VIEW) * vray;\n"
-    "    vec3 eye = CAMERA_POSITION;\n"
-    "    float len = length(ray);\n"
-    "    bool sky = depth > FAR_PLANE * 0.99;\n"
-    "    vec3 o = vec3(eye.x + u_b.x * eye.y, eye.y, eye.z + u_b.y * eye.y);\n"
-    "    vec3 r = vec3(ray.x + u_b.x * ray.y, ray.y, ray.z + u_b.y * ray.y);\n"
-    "    int detail = int(u_a.w);\n"
-    "    vec3 c = col.rgb;\n"
-    "    if (!sky) {\n"
-    "        vec3 P = eye + ray * depth;\n"
-    "        vec3 N = normalize(mat3(MATRIX_INV_VIEW) * FetchNormal(PIXCOORD));\n"
-    "        float dist = depth * len;\n"
-    "        vec3 S = (floor((P - N * 0.02) * 16.0) + 0.5) / 16.0;\n"
-    "        S = mix(S, P, step(0.9, abs(N)));\n"
-    "        float up = smoothstep(0.5, 0.9, N.y);\n"
-    "        float side = 1.0 - smoothstep(0.2, 0.5, abs(N.y));\n"
-    "        vec3 T = S + N * mix(0.3, 0.02, up);\n"
-    "        vec2 between;\n"
-    "        vec4 tops = Tops(vec2(T.x + u_b.x * T.y, T.z + u_b.y * T.y), between);\n"
-    "        float open = OpenSoft(tops, between, S.y);\n"
-    "        float wet = u_a.z * open;\n"
-    "        if (wet > 0.001) {\n"
-    "            float fog = FogAt(dist);\n"
-    "            vec3 haze = u_mist.rgb * fog;\n"
-    "            vec3 surf = max(c - haze, 0.0);\n"
-    // (blood and other strong red: less darkening, no pale sheen over it)
-    "            float red = smoothstep(0.35, 0.65, (surf.r - max(surf.g, surf.b)) / max(surf.r, 0.001));\n"
-    "            vec3 V = -ray / len;\n"
-    "            float fres = pow(1.0 - clamp(dot(normalize(mix(N, vec3(0.0, 1.0, 0.0), up)), V), 0.0, 1.0), 4.0);\n"
-    "            float puddle = 0.0;\n"
-    "            if (N.y > 0.98) puddle = smoothstep(0.58, 0.64, Noise(S.xz * 0.22) * 0.7 + Noise(S.xz * 0.9 + 31.0) * 0.3);\n"
-    "            float streak = 0.0;\n"
-    "            if (side > 0.0) {\n"
-    "                float u = floor((S.x * abs(N.z) + S.z * abs(N.x)) * 8.0);\n"
-    "                streak = smoothstep(0.55, 0.85, Noise(vec2(u * 0.37, S.y * 0.18 + Hash(vec2(u, 5.0)) * 9.0))) * side;\n"
-    "            }\n"
-    "            float dark = up * (0.4 + 0.18 * puddle) + 0.07 * side + 0.2 * streak;\n"
-    "            vec3 out_ = c - surf * dark * wet * mix(1.0, 0.4, red);\n"
-    "            float sheen = up * (0.012 + fres * (0.2 + 0.3 * puddle) + 0.06 * puddle) * wet * (1.0 - red) * (1.0 - fog);\n"
-    "            out_ = mix(out_, u_col.rgb, clamp(sheen, 0.0, 0.6));\n"
-    "            if (detail >= 2 && up > 0.5 && dist < 20.0) {\n"
-                    // few slow soft rings in the puddles, fewer and fainter splashes near the player
-    "                float fade = 1.0 - smoothstep(10.0, 20.0, dist);\n"
-    "                float px = dist * 2.0 / (MATRIX_PROJECTION[1][1] * RESOLUTION.y);\n"
-    "                float amount = sqrt(u_a.y);\n"
-    "                if (puddle > 0.5) out_ += u_col.rgb * 0.08 * Rings(P.xz, 0.7, 0.45, 0.2, 0.035, u_a.y, px) * fade * amount;\n"
-    "                if (dist < 10.0) out_ = mix(out_, u_col.rgb, 0.18 * Rings(P.xz + 7.1, 0.7, 0.8, 0.06, 0.022, 0.4 * u_a.y, px) * (1.0 - red) * amount * open * fade);\n"
-    "            }\n"
-    "            c = out_;\n"
-    "        }\n"
-    "        float far = 1.0 - exp(-max(dist - 25.0, 0.0) / 90.0);\n"
-    "        if (far > 0.0) c = mix(c, u_mist.rgb, far * 0.2 * u_a.y * OpenSoft(tops, between, P.y));\n"
-    "    }\n"
-    "    if (u_a.y > 0.001) {\n"
-    "        float stop = sky ? 1e6 : depth;\n"
-    // (most of the rain is a soft veil in the middle and far bands; the strength thins the columns
-    // out in Band and fades them a little here)
-    "        float a = 0.19 * Band(o, r, len, stop, 3.0, 8.0, 1.1, 2.6, 0.7, 0.0025, 0.0, detail >= 3);\n"
-    "        a += 0.19 * Band(o, r, len, stop, 6.5, 18.0, 1.6, 1.6, 1.0, 0.006, 41.0, detail >= 3);\n"
-    "        if (detail >= 2) a += 0.11 * Band(o, r, len, stop, 15.0, 45.0, 4.5, 2.8, 1.8, 0.02, 83.0, false);\n"
-    "        c = mix(c, u_col.rgb, clamp(a * mix(0.6, 1.0, u_a.y), 0.0, 0.75));\n"
-    "    }\n"
-    "    COLOR = vec4(c, col.a);\n"
-    "}\n";
-
-static bool RainOn(const SceneData *d)
+static bool CodePoseIs(const MS_Movable *m, Quaternion q, Vector3 t)
 {
-    return d && (d->env.rainStrength > 0.0f || d->env.rainWetness > 0.0f);
+    return memcmp(&q, &m->rotation, sizeof(q)) == 0 && memcmp(&t, &m->translation, sizeof(t)) == 0;
 }
 
-bool MS_RainActive(const MS_Scene *s)
+// Before a pose of unit m by someone: what it means for the steps' poses. A step's pose is the unit's new
+// one; one set in `update` is for this picture only; the program's own counts at once, without smoothing
+static void CodeTrackPose(MS_Private *p, int m, Quaternion q, Vector3 t)
 {
-    return s->priv->gpu && RainOn(s->priv->d);
+    struct MapCode *c = &p->code;
+    if (!c->code || c->phase == CODE_BLENDS) return;
+    if (c->phase == CODE_OUTSIDE && (m >= c->trackCount || !c->tracks[m].on)) return;
+    if (!MS_RESERVE(c->tracks, c->trackCap, m + 1)) return;     // (out of memory: the unit isn't smoothed)
+    if (c->trackCount < m + 1) c->trackCount = m + 1;
+    UnitTrack *u = &c->tracks[m];
+    if (!u->on) {
+        const MS_Movable *mv = &p->d->movables[m];
+        *u = (UnitTrack){ .on = true, .q0 = mv->rotation, .q1 = mv->rotation, .t0 = mv->translation, .t1 = mv->translation };
+    }
+    if (c->phase == CODE_UPDATES) return;
+    u->q1 = q;
+    u->t1 = t;
+    if (c->phase == CODE_OUTSIDE) { u->q0 = q; u->t0 = t; }
 }
 
-void MS_SetRainTime(MS_Scene *s, double seconds)
+// Poses every tracked unit between its last two steps (alpha 1: at the last one)
+static void CodeBlend(MS_Scene *s, float alpha)
 {
-    s->priv->rainTime = seconds;
-    s->priv->rainTimeSet = seconds >= 0.0 && isfinite(seconds);
+    struct MapCode *c = &s->priv->code;
+    c->phase = CODE_BLENDS;
+    for (int m = 0; m < c->trackCount && m < s->movableCount; m++) {
+        UnitTrack *u = &c->tracks[m];
+        if (!u->on) continue;
+        Quaternion q = u->q1;
+        Vector3 t = u->t1;
+        if (alpha < 1.0f && (memcmp(&u->q0, &u->q1, sizeof(q)) != 0 || memcmp(&u->t0, &u->t1, sizeof(t)) != 0)) {
+            q = QuaternionSlerp(u->q0, u->q1, alpha);
+            t = Vector3Lerp(u->t0, u->t1, alpha);
+        }
+        MS_SetMovablePose(s, m, q, t);
+        u->shownQ = s->movables[m].rotation;
+        u->shownT = s->movables[m].translation;
+    }
+    c->phase = CODE_OUTSIDE;
 }
 
-// Seconds of the clock that moves the rain and the fog banks: MS_SetRainTime's, else the wall clock
-static double EffectTime(const MS_Private *p)
+// After a real change of the scene (`changed`): the time collected is dropped and the steps' poses are
+// forgotten. A unit still as it was last drawn goes to its last step's pose first (a variation switch keeps
+// the units' poses); one that stands elsewhere was put there by a load.
+static void CodeForgetSteps(MS_Scene *s)
 {
-    return p->rainTimeSet ? p->rainTime : GetTime();
+    struct MapCode *c = &s->priv->code;
+    c->phase = CODE_BLENDS;
+    for (int m = 0; m < c->trackCount && m < s->movableCount; m++) {
+        const UnitTrack *u = &c->tracks[m];
+        if (u->on && CodePoseIs(&s->movables[m], u->shownQ, u->shownT)) MS_SetMovablePose(s, m, u->q1, u->t1);
+    }
+    c->phase = CODE_OUTSIDE;
+    if (c->trackCount > 0) memset(c->tracks, 0, sizeof(*c->tracks) * (size_t)c->trackCount);
+    c->trackCount = 0;
+    c->sum = 0.0;
+    c->forget = false;
 }
 
-void MS_RainEnd(MS_Scene *s)
+// Calls `changed` when the scene changed since the last call (a pose doesn't count: UnitsStamp). inFrame:
+// inside an R3D frame, where no unit may be posed: the steps are then forgotten by the next update
+static void CodeSync(MS_Scene *s, bool inFrame)
 {
-    if (!s->priv->rainArmed) return;
-    R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_SCENE, NULL, 0);
-    s->priv->rainArmed = false;
+    struct MapCode *c = &s->priv->code;
+    if (c->version != s->version) {
+        c->version = s->version;
+        c->forget = true;
+        if (c->code->changed) c->code->changed(s, c->state);
+    }
+    if (c->forget && !inFrame) {
+        CodeForgetSteps(s);
+        c->version = s->version;
+    }
 }
 
-// The horizontal shift per metre of height along the rain's path: xz + shear * y is constant on it
-static Vector2 RainShear(const EnvDef *e)
+bool MS_AttachMapCode(MS_Scene *s, const MS_MapCode *code)
 {
-    float t = tanf(e->rainSlant * DEG2RAD), h = e->rainHeading * DEG2RAD;
-    return (Vector2){ t * sinf(h), t * cosf(h) };
+    MS_Private *p = s->priv;
+    struct MapCode *c = &p->code;
+    if (!code) return ErrSet("%s: MS_AttachMapCode: no code", s->path);
+    const char *name = code->version == MS_MAP_CODE_VERSION && code->name ? code->name : "(unknown)";
+    if (code->version != MS_MAP_CODE_VERSION)
+        return ErrSet("%s: the map's code was built for interface %d, this runtime has %d: build it again", s->path,
+                      code->version, MS_MAP_CODE_VERSION);
+    if (!p->gpu) return ErrSet("%s: map code %s: attach it after MS_Upload", s->path, name);
+    MS_DetachMapCode(s);
+    void *state = NULL;
+    if (code->init && !code->init(s, &state)) return ErrSet("%s: map code %s: init failed", s->path, name);
+    c->code = code;
+    c->state = state;
+    c->version = 0;
+    c->driver = CODE_NO_DRIVER;
+    c->sum = 0.0;
+    c->draws = 0;
+    c->updated = c->texted = c->warnedDriver = c->warnedCalls = false;
+    if (c->step <= 0.0f) { c->step = 1.0f / 60.0f; c->maxSteps = 5; }
+    CodeSync(s, false);
+    ErrClear();
+    return true;
 }
+
+void MS_DetachMapCode(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    struct MapCode *c = &p->code;
+    MS_EndFrame(s);
+    if (c->code && c->code->shutdown) c->code->shutdown(s, c->state);
+    c->code = NULL;
+    c->state = NULL;
+    for (int i = 0; i < c->shaderCount; i++) {
+        if (c->shaders[i].shader) R3D_UnloadScreenShader(c->shaders[i].shader);
+        free(c->shaders[i].path);
+    }
+    free(c->shaders);
+    free(c->tracks);
+    c->shaders = NULL;
+    c->tracks = NULL;
+    c->shaderCount = c->shaderCap = c->trackCount = c->trackCap = 0;
+}
+
+void MS_SetMapCodeStep(MS_Scene *s, float step, int maxSteps)
+{
+    struct MapCode *c = &s->priv->code;
+    c->step = step > 0.0f && isfinite(step) ? Clamp(step, 0.001f, 1.0f) : 1.0f / 60.0f;
+    c->maxSteps = maxSteps > 0 ? maxSteps : 5;
+}
+
+// One step: the last one's poses are the ones to blend from
+static void CodeStep(MS_Scene *s)
+{
+    struct MapCode *c = &s->priv->code;
+    for (int m = 0; m < c->trackCount; m++) {
+        c->tracks[m].q0 = c->tracks[m].q1;
+        c->tracks[m].t0 = c->tracks[m].t1;
+    }
+    if (!c->code->fixed_update) return;
+    c->phase = CODE_STEPS;
+    c->code->fixed_update(s, c->state, c->step);
+    c->phase = CODE_OUTSIDE;
+}
+
+static void CodeFrame(MS_Scene *s, float dt, float alpha)
+{
+    struct MapCode *c = &s->priv->code;
+    CodeBlend(s, alpha);
+    if (!c->code->update) return;
+    c->phase = CODE_UPDATES;
+    c->code->update(s, c->state, dt, alpha);
+    c->phase = CODE_OUTSIDE;
+    for (int m = 0; m < c->trackCount && m < s->movableCount; m++) {
+        c->tracks[m].shownQ = s->movables[m].rotation;
+        c->tracks[m].shownT = s->movables[m].translation;
+    }
+}
+
+// Whether the caller may run the code now: attached, not paused, and the same kind of driver as before
+static bool CodeMayRun(MS_Scene *s, unsigned char driver)
+{
+    struct MapCode *c = &s->priv->code;
+    if (!c->code || c->paused) return false;
+    c->updated = true;
+    if (c->driver == CODE_NO_DRIVER) c->driver = driver;
+    if (c->driver == driver) return true;
+    if (!c->warnedDriver)
+        TraceLog(LOG_WARNING, "monolith_scene: map code %s: its steps are driven by %s: the other way does nothing",
+                 c->code->name, c->driver == CODE_RUNTIME_DRIVES ? "MS_UpdateMapCode" : "MS_StepMapCode / MS_FrameMapCode");
+    c->warnedDriver = true;
+    return false;
+}
+
+void MS_UpdateMapCode(MS_Scene *s, float dt)
+{
+    struct MapCode *c = &s->priv->code;
+    if (!CodeMayRun(s, CODE_RUNTIME_DRIVES)) return;
+    CodeSync(s, false);
+    if (!(dt > 0.0f) || !isfinite(dt)) dt = 0.0f;
+    c->sum += dt;
+    int steps = 0;
+    for (; steps < c->maxSteps && c->sum >= c->step - CODE_STEP_EARLY; steps++) {
+        if (steps == 0) CodeBlend(s, 1.0f);
+        CodeStep(s);
+        c->sum -= c->step;
+    }
+    if (c->sum >= c->step - CODE_STEP_EARLY) c->sum = 0.0;      // (a stall: the rest of its time is dropped)
+    CodeFrame(s, dt, Clamp((float)(c->sum / c->step), 0.0f, 1.0f));
+}
+
+void MS_StepMapCode(MS_Scene *s)
+{
+    if (!CodeMayRun(s, CODE_PROGRAM_DRIVES)) return;
+    CodeSync(s, false);
+    CodeBlend(s, 1.0f);
+    CodeStep(s);
+    CodeBlend(s, 1.0f);     // (the program's own collision after it sees the step's poses)
+}
+
+void MS_FrameMapCode(MS_Scene *s, float dt, float alpha)
+{
+    if (!CodeMayRun(s, CODE_PROGRAM_DRIVES)) return;
+    CodeSync(s, false);
+    CodeFrame(s, dt > 0.0f && isfinite(dt) ? dt : 0.0f, isfinite(alpha) ? Clamp(alpha, 0.0f, 1.0f) : 1.0f);
+}
+
+void MS_DrawMapCode2D(MS_Scene *s)
+{
+    struct MapCode *c = &s->priv->code;
+    c->texted = true;
+    if (c->code && c->code->draw2d) c->code->draw2d(s, c->state);
+}
+
+void MS_PauseMapCode(MS_Scene *s, bool paused)
+{
+    struct MapCode *c = &s->priv->code;
+    if (paused == c->paused) return;
+    if (paused) c->pausedAt = GetTime();
+    else {
+        c->pausedFor += GetTime() - c->pausedAt;
+        c->sum = 0.0;
+    }
+    c->paused = paused;
+}
+
+void MS_SetEffectTime(MS_Scene *s, double seconds)
+{
+    struct MapCode *c = &s->priv->code;
+    c->timeHeld = seconds >= 0.0 && isfinite(seconds);
+    c->heldTime = c->timeHeld ? seconds : 0.0;
+}
+
+double MS_EffectTime(const MS_Scene *s)
+{
+    const struct MapCode *c = &s->priv->code;
+    if (c->timeHeld) return c->heldTime;
+    return (c->paused ? c->pausedAt : GetTime()) - c->pausedFor;
+}
+
+bool MS_MapCodeAnimated(const MS_Scene *s)
+{
+    const struct MapCode *c = &s->priv->code;
+    return c->code && c->code->animated && c->code->animated(s, c->state);
+}
+
+// --- The frame's screen shaders
+
+bool MS_AddScreenShader(MS_Scene *s, R3D_ScreenShaderStage stage, R3D_ScreenShader *shader)
+{
+    struct MapCode *c = &s->priv->code;
+    if (!shader || (int)stage < 0 || (int)stage >= R3D_SCREEN_SHADER_STAGE_COUNT) return false;
+    if (c->chainsSet) MS_EndFrame(s);       // (the last frame's, of a program that didn't end it)
+    if (c->chainCount[stage] >= CODE_CHAIN_MAX) {
+        if (!c->warnedChain)
+            TraceLog(LOG_WARNING, "monolith_scene: more than %d screen shaders in one stage: the others are left out", CODE_CHAIN_MAX);
+        c->warnedChain = true;
+        return false;
+    }
+    c->chain[stage][c->chainCount[stage]++] = shader;
+    return true;
+}
+
+void MS_EndFrame(MS_Scene *s)
+{
+    struct MapCode *c = &s->priv->code;
+    for (int i = 0; i < R3D_SCREEN_SHADER_STAGE_COUNT; i++) {
+        if (c->chainsSet && c->chainCount[i] > 0) R3D_SetScreenShaderChain((R3D_ScreenShaderStage)i, NULL, 0);
+        c->chainCount[i] = 0;
+    }
+    c->chainsSet = false;
+}
+
+// The end of MS_DrawGeometry: the map's effects, then the frame's screen shaders, each stage set once
+static void CodeDraw(MS_Scene *s)
+{
+    MS_Private *p = s->priv;
+    struct MapCode *c = &p->code;
+    if (c->chainsSet) MS_EndFrame(s);
+    bool effects = c->code != NULL;
+#ifdef MONOLITH_EDITOR
+    if (p->clip && p->clipOn) effects = false;      // (3D snip images)
+#endif
+    if (effects) {
+        CodeSync(s, true);
+        if (c->code->draw3d) c->code->draw3d(s, c->state, MS_EffectTime(s));
+#ifndef MONOLITH_EDITOR
+        if (c->draws < CODE_WARN_FRAMES) c->draws++;
+        else if (!c->warnedCalls) {
+            c->warnedCalls = true;
+            if (!c->updated && (c->code->fixed_update || c->code->update))
+                TraceLog(LOG_WARNING, "monolith_scene: map code %s: the program never calls MS_UpdateMapCode: nothing moves", c->code->name);
+            if (!c->texted && c->code->draw2d)
+                TraceLog(LOG_WARNING, "monolith_scene: map code %s: the program never calls MS_DrawMapCode2D: its text isn't drawn", c->code->name);
+        }
+#endif
+    }
+    for (int i = 0; i < R3D_SCREEN_SHADER_STAGE_COUNT; i++) {
+        if (c->chainCount[i] == 0) continue;
+        R3D_SetScreenShaderChain((R3D_ScreenShaderStage)i, c->chain[i], c->chainCount[i]);
+        c->chainsSet = true;
+    }
+}
+
+R3D_ScreenShader *MS_GetScreenShader(MS_Scene *s, const char *path)
+{
+    struct MapCode *c = &s->priv->code;
+    if (!s->priv->gpu || !path || !path[0]) return NULL;
+    CodeShader *f = NULL;
+    for (int i = 0; i < c->shaderCount && !f; i++) if (strcmp(c->shaders[i].path, path) == 0) f = &c->shaders[i];
+    if (f && f->tried) return f->shader;
+    if (!f) {
+        char *copy = MS_StrDup(path);
+        f = copy ? MS_PUSH(c->shaders, c->shaderCount, c->shaderCap) : NULL;
+        if (!f) { free(copy); return NULL; }
+        f->path = copy;
+    }
+    char full[MS_PATH_MAX + MS_PATH_MAX];
+    snprintf(full, sizeof(full), "%s%s", s->root, path);
+    f->tried = true;
+    f->mtime = GetFileModTime(full);
+    char *text = LoadFileText(full);
+    f->shader = text ? R3D_LoadScreenShaderFromMemory(text) : NULL;
+    UnloadFileText(text);
+    if (!f->shader) TraceLog(LOG_WARNING, "monolith_scene: %s: the screen shader doesn't load (see above)", full);
+    return f->shader;
+}
+
+#ifdef MONOLITH_EDITOR
+// Hot reload of the screen shaders (MS_Poll): a file that changed is loaded again when it is next asked for,
+// and the frame is drawn again; the map stays as it is
+static void CodePollShaders(MS_Scene *s)
+{
+    struct MapCode *c = &s->priv->code;
+    bool any = false;
+    for (int i = 0; i < c->shaderCount; i++) {
+        CodeShader *f = &c->shaders[i];
+        char full[MS_PATH_MAX + MS_PATH_MAX];
+        snprintf(full, sizeof(full), "%s%s", s->root, f->path);
+        long m = GetFileModTime(full);
+        if (!f->tried || m == 0 || m == f->mtime) continue;
+        if (!any) MS_EndFrame(s);
+        if (f->shader) R3D_UnloadScreenShader(f->shader);
+        f->shader = NULL;
+        f->tried = false;
+        any = true;
+    }
+    if (any) UnitsStamp(s);
+}
+#endif
+
+bool MS_SetMaterialShaderUniform(MS_Scene *s, const char *path, const char *name, const void *value)
+{
+    const SceneData *d = s->priv->d;
+    if (!d || !path || !name || !value) return false;
+    bool any = false;
+    for (int m = 0; m < d->materialCount; m++) {
+        const char *rel = d->materials[m].shader;
+        if (!rel || strcmp(rel, path) != 0) continue;
+        R3D_SurfaceShader *sh = MatDrawShader(d, m);
+        if (!sh) continue;
+        R3D_SetSurfaceShaderUniform(sh, name, value);
+        any = true;
+    }
+    return any;
+}
+
+const R3D_Environment *MS_GetMapEnvironment(const MS_Scene *s)
+{
+    return &s->priv->d->env.env;
+}
+
+// #endregion
+
+// ======================================================================================
+// #region Cover map: the highest solid over each cell, along a slanted fall (for map code's effects)
+// ======================================================================================
+
+#define COVER_NONE  (-1000.0f)      // a cell with nothing on it
 
 // One map cell grid being filled: top[z * nx + x]
 typedef struct {
@@ -22707,20 +22963,20 @@ typedef struct {
     int nx, nz;
     float x0, z0, cell;
     Vector2 shear;
-} RainGrid;
+} CoverGrid;
 
 // The cells whose centres lie in q's rectangle [lo, hi]; a range of none has first > last
-static void RainCells(float lo, float hi, float origin, float cell, int n, int *first, int *last)
+static void CoverCells(float lo, float hi, float origin, float cell, int n, int *first, int *last)
 {
     float a = ceilf((lo - origin) / cell - 0.5f), b = floorf((hi - origin) / cell - 0.5f);
     *first = a > 0.0f ? (a < (float)n ? (int)a : n) : 0;
     *last = b < (float)(n - 1) ? (b >= 0.0f ? (int)b : -1) : n - 1;
 }
 
-// Raises the cells a solid covers: per cell, to the highest point of the drop path through it that is
+// Raises the cells a solid covers: per cell, to the highest point of the fall through it that is
 // inside the solid. t NULL: the axis-aligned box; else the turned box t (box: its bounds). (The box's top
-// for every cell of the sheared bounds would be wrong: a tall thin pole would keep a roof beside it dry.)
-static void RainSplat(RainGrid *G, const BoundingBox *box, const MS_TurnedBox *t)
+// for every cell of the sheared bounds would be wrong: a tall thin pole would cover a roof beside it.)
+static void CoverSplat(CoverGrid *G, const BoundingBox *box, const MS_TurnedBox *t)
 {
     float k[2] = { G->shear.x, G->shear.y };
     float lo[2] = { box->min.x, box->min.z }, hi[2] = { box->max.x, box->max.z };
@@ -22729,8 +22985,8 @@ static void RainSplat(RainGrid *G, const BoundingBox *box, const MS_TurnedBox *t
         hi[a] += fmaxf(k[a] * box->min.y, k[a] * box->max.y);
     }
     int x0, x1, z0, z1;
-    RainCells(lo[0], hi[0], G->x0, G->cell, G->nx, &x0, &x1);
-    RainCells(lo[1], hi[1], G->z0, G->cell, G->nz, &z0, &z1);
+    CoverCells(lo[0], hi[0], G->x0, G->cell, G->nx, &x0, &x1);
+    CoverCells(lo[1], hi[1], G->z0, G->cell, G->nz, &z0, &z1);
 
     for (int z = z0; z <= z1; z++)
         for (int x = x0; x <= x1; x++) {
@@ -22773,7 +23029,7 @@ static void RainSplat(RainGrid *G, const BoundingBox *box, const MS_TurnedBox *t
         }
 }
 
-static unsigned short RainHalf(float f)
+static unsigned short CoverHalf(float f)
 {
     union { float f; unsigned int u; } v = { f };
     unsigned int sign = (v.u >> 16) & 0x8000u, m = v.u & 0x7FFFFFu;
@@ -22783,26 +23039,29 @@ static unsigned short RainHalf(float f)
     return (unsigned short)(sign | (unsigned int)(e << 10) | (m >> 13));
 }
 
-// The cover texture of the scene as it is now (boxes, turned boxes and shapes; not models, movable
-// units or what a variation leaves out). False when out of memory (logged).
-static bool BakeRainCover(MS_Private *p)
+// The region is where the map is played (the sky light's, when the map sets one): past it nothing covers, so
+// a far skyline costs nothing
+bool MS_BakeCoverMap(const MS_Scene *s, const MS_CoverOptions *options, MS_CoverMap *map)
 {
-    const SceneData *d = p->d;
+    const SceneData *d = s->priv->d;
+    const MS_CoverOptions o = options ? *options : (MS_CoverOptions){ 0 };
+    if (!d || !s->priv->gpu) return ErrSet("%s: MS_BakeCoverMap: the scene isn't on the GPU", s->path);
     double t0 = GetTime();
-    // (the sky light's region is where the map is played: past it nothing covers, so the far skyline costs nothing)
 #ifdef MS_PATCHED_R3D
-    BoundingBox b = d->env.skyLightRegionSet ? d->env.skyLightRegion : ContentBounds(d);
+    BoundingBox b = o.hasRegion ? o.region : d->env.skyLightRegionSet ? d->env.skyLightRegion : ContentBounds(d);
 #else
-    BoundingBox b = d->env.skyLightRegionSet ? d->env.skyLightRegion : d->bounds;
+    BoundingBox b = o.hasRegion ? o.region : d->env.skyLightRegionSet ? d->env.skyLightRegion : d->bounds;
 #endif
-    RainGrid G = { .shear = RainShear(&d->env) };
-    float margin[2] = { RAIN_MARGIN + fabsf(G.shear.x) * Clamp(b.max.y, 0.0f, 128.0f), RAIN_MARGIN + fabsf(G.shear.y) * Clamp(b.max.y, 0.0f, 128.0f) };
+    const float around = o.margin > 0.0f ? o.margin : 2.0f, finest = o.cell > 0.0f ? o.cell : 0.25f;
+    const int most = o.maxCells > 0 ? o.maxCells : 4096;
+    CoverGrid G = { .shear = o.lean };
+    float margin[2] = { around + fabsf(G.shear.x) * Clamp(b.max.y, 0.0f, 128.0f), around + fabsf(G.shear.y) * Clamp(b.max.y, 0.0f, 128.0f) };
     G.x0 = b.min.x - margin[0];
     G.z0 = b.min.z - margin[1];
     float wx = b.max.x + margin[0] - G.x0, wz = b.max.z + margin[1] - G.z0;
-    G.cell = fmaxf(RAIN_CELL, fmaxf(wx, wz) / RAIN_CELLS_MAX);
-    G.nx = (int)Clamp(ceilf(wx / G.cell), 1.0f, RAIN_CELLS_MAX);
-    G.nz = (int)Clamp(ceilf(wz / G.cell), 1.0f, RAIN_CELLS_MAX);
+    G.cell = fmaxf(finest, fmaxf(wx, wz) / (float)most);
+    G.nx = (int)Clamp(ceilf(wx / G.cell), 1.0f, (float)most);
+    G.nz = (int)Clamp(ceilf(wz / G.cell), 1.0f, (float)most);
 
     size_t count = (size_t)G.nx * G.nz;
     G.top = malloc(count * sizeof(float));
@@ -22810,113 +23069,41 @@ static bool BakeRainCover(MS_Private *p)
     if (!G.top || !half) {
         free(G.top);
         free(half);
-        TraceLog(LOG_WARNING, "monolith_scene: rain: out of memory (%d x %d cells)", G.nx, G.nz);
-        return false;
+        TraceLog(LOG_WARNING, "monolith_scene: cover map: out of memory (%d x %d cells)", G.nx, G.nz);
+        return ErrSet("out of memory");
     }
-    for (size_t i = 0; i < count; i++) G.top[i] = RAIN_NONE;
+    for (size_t i = 0; i < count; i++) G.top[i] = COVER_NONE;
 
     for (int i = 0; i < d->boxCount; i++) {
         if ((d->boxOut && d->boxOut[i]) || Gone(d->boxGone, i)) continue;
-        RainSplat(&G, &d->boxes[i], TurnedOf(d, i));
+        CoverSplat(&G, &d->boxes[i], TurnedOf(d, i));
     }
     for (int i = 0; i < d->shapeCount; i++) {
         int e = d->objEntities[d->boxCount + d->modelCount + d->lightCount + d->barrierCount + i];
         if (Gone(d->shapeGone, i) || (d->units && d->entityMovables[e] >= 0)) continue;
-        RainSplat(&G, &d->shapes[i].box, d->shapes[i].turned ? &d->shapeHull[i] : NULL);
+        CoverSplat(&G, &d->shapes[i].box, d->shapes[i].turned ? &d->shapeHull[i] : NULL);
     }
-    for (size_t i = 0; i < count; i++) half[i] = RainHalf(G.top[i]);
+    for (size_t i = 0; i < count; i++) half[i] = CoverHalf(G.top[i]);
 
-    if (p->rainCover.id) UnloadTexture(p->rainCover);
+    MS_FreeCoverMap(map);
     Image img = { .data = half, .width = G.nx, .height = G.nz, .mipmaps = 1, .format = PIXELFORMAT_UNCOMPRESSED_R16 };
-    p->rainCover = LoadTextureFromImage(img);
-    SetTextureFilter(p->rainCover, TEXTURE_FILTER_POINT);
-    p->rainMap = (Vector4){ G.x0, G.z0, (float)G.nx, (float)G.nz };
-    p->rainCell = G.cell;
+    map->texture = LoadTextureFromImage(img);
+    SetTextureFilter(map->texture, TEXTURE_FILTER_POINT);
+    map->origin = (Vector2){ G.x0, G.z0 };
+    map->width = G.nx;
+    map->height = G.nz;
+    map->cell = G.cell;
     free(G.top);
     free(half);
-    TraceLog(LOG_INFO, "monolith_scene: rain cover %d x %d (%.1f MB, %.2f m cells) baked in %.0f ms",
+    TraceLog(LOG_INFO, "monolith_scene: cover map %d x %d (%.1f MB, %.2f m cells) baked in %.0f ms",
              G.nx, G.nz, 2.0 * (double)count / (1024.0 * 1024.0), G.cell, (GetTime() - t0) * 1000.0);
-    return p->rainCover.id != 0;
+    return map->texture.id != 0;
 }
 
-static Vector3 RainLinear(Color c)
+void MS_FreeCoverMap(MS_CoverMap *map)
 {
-    return (Vector3){ powf(c.r / 255.0f, 2.2f), powf(c.g / 255.0f, 2.2f), powf(c.b / 255.0f, 2.2f) };
-}
-
-// Tells the map's water shaders (they declare `uniform vec2 u_ms_rain`) the strength and the rain's time
-static void RainWater(const SceneData *d, float strength, float time)
-{
-    Vector2 v = { strength, time };
-    for (int m = 0; m < d->materialCount; m++) {
-        const char *rel = d->materials[m].shader;
-        if (!rel || !rel[0]) continue;
-        for (int i = 0; i < d->shaderFileCount; i++) {
-            const ShaderFile *f = &d->shaderFiles[i];
-            if (!f->rain || !f->rel || strcmp(f->rel, rel) != 0) continue;
-            R3D_SurfaceShader *sh = MatDrawShader(d, m);
-            if (sh) R3D_SetSurfaceShaderUniform(sh, "u_ms_rain", &v);
-            break;
-        }
-    }
-}
-
-// Before R3D_End: the cover baked when the scene changed, the pass in the chain (or out of it)
-static void RainApply(MS_Scene *s)
-{
-    MS_Private *p = s->priv;
-    const SceneData *d = p->d;
-    bool on = p->gpu && RainOn(d);
-#ifdef MONOLITH_EDITOR
-    if (p->clip && p->clipOn) on = false;       // (3D snip images)
-#endif
-    if (on && !p->rainShader && !p->rainFailed) {
-        p->rainShader = R3D_LoadScreenShaderFromMemory(RAIN_SHADER);
-        p->rainFailed = p->rainShader == NULL;
-        if (p->rainFailed) TraceLog(LOG_WARNING, "monolith_scene: rain: its screen shader doesn't load (see above)");
-    }
-    if (on && p->rainVersion != s->version) {
-        p->rainBaked = BakeRainCover(p);
-        p->rainVersion = s->version;
-    }
-    if (!on || !p->rainShader || !p->rainBaked) {
-        MS_RainEnd(s);
-        if (d && !RainOn(d) && p->rainWater) { RainWater(d, 0.0f, 0.0f); p->rainWater = false; }
-        return;
-    }
-
-    const EnvDef *e = &d->env;
-    // (periodic: the shader's floats stay fine after days of play)
-    float time = (float)fmod(EffectTime(p), 3600.0);
-    Vector2 shear = RainShear(e);
-    Vector3 fog = RainLinear(e->env.fog.color);
-    Vector4 a = { time, e->rainStrength, e->rainWetness, (float)p->rs.rainDetail };
-    Vector4 b = { shear.x, shear.y, 0.0f, p->rainCell };
-    // the drops and the sheen take the sky's pale light: the fog's colour, lifted
-    Vector4 col = { fog.x * 1.25f + 0.015f, fog.y * 1.25f + 0.015f, fog.z * 1.25f + 0.015f, 1.0f };
-    Vector4 mist = { fog.x, fog.y, fog.z, (float)e->env.fog.mode };
-    Vector4 fogp = { e->env.fog.start, e->env.fog.end, e->env.fog.density, 0.0f };
-    R3D_SetScreenShaderUniform(p->rainShader, "u_a", &a);
-    R3D_SetScreenShaderUniform(p->rainShader, "u_b", &b);
-    R3D_SetScreenShaderUniform(p->rainShader, "u_map", &p->rainMap);
-    R3D_SetScreenShaderUniform(p->rainShader, "u_col", &col);
-    R3D_SetScreenShaderUniform(p->rainShader, "u_mist", &mist);
-    R3D_SetScreenShaderUniform(p->rainShader, "u_fogp", &fogp);
-    R3D_SetScreenShaderSampler(p->rainShader, "u_cover", p->rainCover);
-    R3D_SetScreenShaderChain(R3D_SCREEN_SHADER_STAGE_SCENE, &p->rainShader, 1);
-    p->rainArmed = true;
-    RainWater(d, e->rainStrength, time);
-    p->rainWater = true;
-}
-
-static void RainFree(MS_Scene *s)
-{
-    MS_Private *p = s->priv;
-    MS_RainEnd(s);
-    if (p->rainShader) R3D_UnloadScreenShader(p->rainShader);
-    if (p->rainCover.id) UnloadTexture(p->rainCover);
-    p->rainShader = NULL;
-    p->rainCover = (Texture2D){ 0 };
+    if (map->texture.id) UnloadTexture(map->texture);
+    *map = (MS_CoverMap){ 0 };
 }
 
 // #endregion
@@ -22965,7 +23152,7 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
     rs.shadowSoftness = rs.shadowSoftness > 0.0f ? rs.shadowSoftness : 0.0f;
     rs.lodPixels = rs.lodPixels > 0.0f ? Clamp(rs.lodPixels, 0.1f, 100.0f) : 0.0f;   // (NaN: off)
     if (rs.streamBudgetMB < 0) rs.streamBudgetMB = 0;
-    if (rs.rainDetail < 1 || rs.rainDetail > 3) rs.rainDetail = 3;
+    if (rs.effectDetail < 1 || rs.effectDetail > 3) rs.effectDetail = 3;
     rs.fogBankSteps = rs.fogBankSteps > 0 ? (int)Clamp((float)rs.fogBankSteps, 4.0f, 128.0f) : 18;
     if ((int)rs.upscale < (int)R3D_UPSCALE_NEAREST || (int)rs.upscale > (int)R3D_UPSCALE_LANCZOS) rs.upscale = R3D_UPSCALE_BICUBIC;
     MS_RenderSettings old = p->rs;
@@ -23026,7 +23213,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         .depthPrepass = true,
         .lodPixels = 1.0f,          // (ultra too: under a pixel nothing visible is lost)
         .streaming = true,
-        .rainDetail = 3,
+        .effectDetail = 3,
         .fogBankSteps = 18,
     };
     switch (level) {
@@ -23041,7 +23228,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.shadowTaps = 8;
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
-        q.rainDetail = 1;
+        q.effectDetail = 1;
         q.fogBankSteps = 8;
         break;
     case MS_QUALITY_MEDIUM:
@@ -23054,7 +23241,7 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         q.shadowTaps = 16;
         q.fogCacheVoxel = 0.5f;
         q.fogStepScale = 2.0f;
-        q.rainDetail = 2;
+        q.effectDetail = 2;
         q.fogBankSteps = 10;
         break;
     case MS_QUALITY_HIGH:
@@ -23102,7 +23289,7 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
            EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(lodPixels) &&
-           EQ(streaming) && EQ(streamBudgetMB) && EQ(rainDetail) && EQ(fogBankSteps);
+           EQ(streaming) && EQ(streamBudgetMB) && EQ(effectDetail) && EQ(fogBankSteps);
 #undef EQ
 }
 
@@ -23176,7 +23363,7 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.lodPixels = q->lodPixels;
     rs.streaming = q->streaming;
     rs.streamBudgetMB = q->streamBudgetMB;
-    rs.rainDetail = q->rainDetail;
+    rs.effectDetail = q->effectDetail;
     rs.fogBankSteps = q->fogBankSteps;
     if (q->ao == MS_AO_BAKED) {
         // 0.6 matched the mean brightness of full SSAO + SSIL in views 1-3 within 1.3/255
@@ -23621,11 +23808,13 @@ bool MS_FogBanksMoving(const MS_Scene *s)
     return false;
 }
 
-static void PushFogBanks(MS_Private *p, const SceneData *d)
+static void PushFogBanks(const MS_Scene *s)
 {
 #ifdef MS_PATCHED_R3D
+    MS_Private *p = s->priv;
+    const SceneData *d = p->d;
     if (d->fogBankCount == 0 || !MS_RESERVE(p->bankPush, p->bankPushCap, d->fogBankCount)) return;
-    double time = EffectTime(p);
+    double time = MS_EffectTime(s);
     int n = 0;
     for (int i = 0; i < d->fogBankCount; i++) {
         if (Gone(d->fogBankGone, i)) continue;
@@ -23640,7 +23829,7 @@ static void PushFogBanks(MS_Private *p, const SceneData *d)
     }
     if (n > 0) R3D_PushFogBanks(p->bankPush, n, p->rs.fogBankSteps);
 #else
-    (void)p; (void)d;
+    (void)s;
 #endif
 }
 
@@ -23650,7 +23839,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     SceneData *d = p->d;
     bool update = false;
     ApplyFogZones(p, camera.position);
-    PushFogBanks(p, d);
+    PushFogBanks(s);
     // The first frames after a load compile the shader variants they draw with (some only in the
     // second frame): the first two are logged, each from this call to the next one (the whole
     // frame, its present included)
@@ -24440,7 +24629,7 @@ void MS_DrawGeometry(MS_Scene *s)
         p->stats.fogCacheBakes++;
     }
 #endif
-    RainApply(s);
+    CodeDraw(s);
 }
 
 bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
@@ -24452,7 +24641,7 @@ bool MS_Draw(MS_Scene *s, Camera3D camera, RenderTexture target)
         bool update = MS_PushLights(s, camera, aspect);
         MS_DrawGeometry(s);
     R3D_End();
-    MS_RainEnd(s);
+    MS_EndFrame(s);
     return update;
 }
 
@@ -24472,7 +24661,7 @@ static void UnitsStamp(MS_Scene *s)
     if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
     if (p->skyVersion && p->skyVersion == old) p->skyVersion = s->version;
-    if (p->rainVersion && p->rainVersion == old) p->rainVersion = s->version;
+    if (p->code.version && p->code.version == old) p->code.version = s->version;
 #ifdef MONOLITH_EDITOR
     if (p->clip && p->clip->version == old) p->clip->version = s->version;
 #endif
@@ -24564,6 +24753,7 @@ bool MS_SetMovablePose(MS_Scene *s, int m, Quaternion rotation, Vector3 translat
     float len = QuaternionLength(rotation);
     Quaternion q = len > 0.0f && isfinite(len) ? QuaternionNormalize(rotation) : QuaternionIdentity();
     if (q.x == 0.0f && q.y == 0.0f && q.z == 0.0f) q = QuaternionIdentity();
+    CodeTrackPose(s->priv, m, q, translation);
     const MS_Movable *mv = &d->movables[m];
     if (memcmp(&q, &mv->rotation, sizeof(q)) == 0 && memcmp(&translation, &mv->translation, sizeof(translation)) == 0) return true;
     UnitPose(d, m, q, translation);
@@ -28702,7 +28892,6 @@ static void WriteDefKeys(FILE *f, const EnvDef *e, const char *prefix)
         if (strcmp(k->key, "skyLight.region") == 0 && !e->skyLightRegionSet) continue;
         if (strncmp(k->key, "skyLight.", 9) == 0 && !e->skyLightEnabled) continue;   // (only a map that uses it)
         if (strcmp(k->key, "light.fill") == 0 && !(e->lightFill > 0.0f)) continue;
-        if (strncmp(k->key, "rain.", 5) == 0 && *(const float *)((const char *)e + k->off) == 0.0f) continue;
         if (strcmp(k->key, "volumetricFog.fadeNear") == 0) { if (!(e->vfogFadeNear > 0.0f)) continue; }
         else if (strncmp(k->key, "volumetricFog.fade", 18) == 0 && !(e->vfogFadeEnd > 0.0f)) continue;
         WriteKey(f, "", k->key, k->type, (const char *)e + k->off);
@@ -28740,9 +28929,6 @@ bool MS_WriteEnvironment(const MS_Scene *s, FILE *f)
     WriteDefKeys(f, e, "skyLight.");        // only when the map turns it on
     if (e->lightFill > 0.0f) fprintf(f, "# Lamps: the dim fill on what a clipped light doesn't hit directly\n");
     WriteDefKeys(f, e, "light.");           // only when the map sets it
-    if (e->rainStrength > 0.0f || e->rainWetness > 0.0f)
-        fprintf(f, "# Rain: strength of the falling rain, its lean and heading (degrees), how wet open surfaces are\n");
-    WriteDefKeys(f, e, "rain.");            // only when the map sets it
     fprintf(f, "# Quality presets: exposure factor when a preset turns bloom off (keeps the mean brightness)\n");
     WriteDefKeys(f, e, "bloom.");
     fprintf(f, "# Paint: the grid (texels per metre) of materials without paint_grid, 0 none; whether materials without\n"

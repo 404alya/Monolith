@@ -1,0 +1,46 @@
+monolith 4
+# gate.map -- the scene of examples/09_map_code: a yard with a gate, a lift and a signal lamp. What moves
+# and what is drawn on top is in runtime/map.c, the map's own code. Brief: MAP.md.
+
+material "default" albedo 170 165 155 roughness 0.9 metalness 0
+material "stone" albedo 140 132 120 roughness 0.85
+material "gate" albedo 125 82 48 roughness 0.7
+material "lift" albedo 90 120 150 roughness 0.5
+material "crate" albedo 160 130 80 roughness 0.8
+
+env sun.enabled on
+env sun.direction 0.55 -0.78 0.3
+env sun.color 255 238 214
+env sun.energy 2
+env ambient.energy 0.9
+
+variation 1 "busy"
+
+spawn 0 0 7 180
+viewpoint "yard" 0 2.2 7.5 0 1.2 -4
+viewpoint "lift" 6.5 2.6 3.5 3.5 1 -1
+
+group "ground"
+box -10 -0.2 -10 10 0 10
+
+group "wall"
+use "stone"
+box -10 0 -4.2 -1 3 -3.8
+box 1 0 -4.2 10 3 -3.8
+box -1 2.6 -4.2 1 3 -3.8
+
+# The gate: its id is GRP_GATE_... in runtime/gate_ids.h; it turns about its left edge
+id 40 group "gate" pivot -1 0 -4
+use "gate"
+box -1 0 -4.05 1 2.6 -3.95
+box 0.7 1.1 -3.95 0.8 1.3 -3.85
+
+# The lift: one movable line; its id is LINE_LIFT_... there
+group "lift"
+use "lift"
+id 50 box 2.5 0 -2 4.5 0.2 0 movable macro LIFT
+
+group "crates"
+use "crate"
+box -5 0 -2 -4 1 -1
+only "busy" box -3.8 0 -2.2 -2.8 1 -1.2

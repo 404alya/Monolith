@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # The run: three groups in a row with blank lines between them
 group "run a"   # the first of the run
 id 17 box 0 0 32 1 1 33

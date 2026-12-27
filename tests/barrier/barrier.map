@@ -1,4 +1,4 @@
-monolith 3
+monolith 4
 # barrier.map -- the test package of `barrier` lines (invisible walls, docs/map-format.md 2.1, Barriers): an
 # axis-aligned barrier on a ledge, a turned one, a repeat row, one with an id, one in an imported
 # file. Used by the engine verification of barriers: dumps from text and compiled, shots with and

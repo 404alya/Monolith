@@ -95,6 +95,7 @@ The short pages for people, in [docs-simple/](docs-simple/README.md):
 | [map-format.md](docs-simple/map-format.md) | writing or reading a `.map` file and its design brief |
 | [movable-objects.md](docs-simple/movable-objects.md) | doors and other parts that your game turns: pivots, groups, `movable` |
 | [model-library.md](docs-simple/model-library.md) | finding and adding a model; licences |
+| [map-code.md](docs-simple/map-code.md) | C code in a map: things that move, effects such as rain |
 | [export.md](docs-simple/export.md) | using a map in your own raylib + R3D program; compiled maps; [examples/README.md](examples/README.md) |
 | [command-line.md](docs-simple/command-line.md) | the common flags and settings |
 | [troubleshooting.md](docs-simple/troubleshooting.md) | when something doesn't build, start, render or answer |
