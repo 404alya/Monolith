@@ -934,7 +934,7 @@ typedef struct { int *head, *next; unsigned int mask; } GeoIndex;
 
 static unsigned int GeoHash(BoundingBox b)
 {
-    const float *f = (const float *)&b;
+    const float f[6] = { b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z };
     unsigned int h = 2166136261u;
     for (int i = 0; i < 6; i++) {
         float v = f[i] == 0.0f ? 0.0f : f[i];       // -0 and 0 compare equal
@@ -2968,6 +2968,7 @@ int DesignerDrawHud(const Designer *d, int x, int y)
             seen[g] = true;
             if (shown < 5 && n < (int)sizeof(text) - 80) {
                 n += snprintf(text + n, sizeof(text) - n, "%s%s", shown ? ", " : "", scene->groups[g]);
+                if (n > (int)sizeof(text) - 1) n = (int)sizeof(text) - 1;       // (a long name was cut)
                 shown++;
             } else more++;
         }

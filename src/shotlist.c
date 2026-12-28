@@ -113,7 +113,9 @@ static unsigned char ReadCamera(Words *w, ShotCamera *c)
     if (WordsTake(w, "look-at")) {
         c->kind = SHOT_LOOK_AT;
         w->form = "look-at <x> <y> <z> [<w>x<h>]";
-        if (WordsFloats(w, PLACE, 3, &c->point.x) != 0) return 1;
+        float at[3];                    // (an array: a Vector3's fields are not one)
+        if (WordsFloats(w, PLACE, 3, at) != 0) return 1;
+        c->point = (Vector3){ at[0], at[1], at[2] };
     } else if (WordsTake(w, "look-at-line")) {
         c->kind = SHOT_LOOK_AT_LINE;
         w->form = "look-at-line [old:][<file>:]<line> [copy <c>] [<w>x<h>]";
@@ -122,7 +124,9 @@ static unsigned char ReadCamera(Words *w, ShotCamera *c)
         c->kind = SHOT_ORBIT;
         w->form = "orbit <x> <y> <z> <distance> <n> [<w>x<h>]";
         double distance;
-        if (WordsFloats(w, PLACE, 3, &c->point.x) != 0 || WordsNumber(w, "distance", &distance) != 0) return 1;
+        float at[3];
+        if (WordsFloats(w, PLACE, 3, at) != 0 || WordsNumber(w, "distance", &distance) != 0) return 1;
+        c->point = (Vector3){ at[0], at[1], at[2] };
         if (distance < 0.2) return WordsBad(w, "distance: at least 0.2 m");
         c->distance = (float)distance;
         if (WordsWhole(w, "n", WordsNext(w), 1, SHOT_ORBIT_MOST, &c->sides) != 0) return 1;

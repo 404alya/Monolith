@@ -184,10 +184,11 @@ unsigned char ShotCutIds(const ShotCut *cut, int width, int height, ShotIds *px)
         float v = Vector3DotProduct(c, j.f.up), hv = fabsf(Vector3DotProduct(h, j.f.up));
         CutObject one = {
             .obj = o,
-            .x0 = (int)fmaxf(0.0f, floorf(((u - hu) / j.f.width + 0.5f) * (float)width)),
-            .x1 = (int)fminf((float)width - 1.0f, ceilf(((u + hu) / j.f.width + 0.5f) * (float)width)),
-            .y0 = (int)fmaxf(0.0f, floorf((0.5f - (v + hv) / j.f.height) * (float)height)),
-            .y1 = (int)fminf((float)height - 1.0f, ceilf((0.5f - (v - hv) / j.f.height) * (float)height)),
+            // (both ends clamped as floats: an object far off the picture fits no int; x0 > x1 says it is outside)
+            .x0 = (int)fminf((float)width, fmaxf(0.0f, floorf(((u - hu) / j.f.width + 0.5f) * (float)width))),
+            .x1 = (int)fmaxf(-1.0f, fminf((float)width - 1.0f, ceilf(((u + hu) / j.f.width + 0.5f) * (float)width))),
+            .y0 = (int)fminf((float)height, fmaxf(0.0f, floorf((0.5f - (v + hv) / j.f.height) * (float)height))),
+            .y1 = (int)fmaxf(-1.0f, fminf((float)height - 1.0f, ceilf((0.5f - (v - hv) / j.f.height) * (float)height))),
         };
         if (one.x0 > one.x1 || one.y0 > one.y1 || !MS_EntityPresent(scene, e) || SeeThrough(MS_ObjectRef(scene, o)->material)) continue;
         CutObject *slot = MS_PUSH(objects, count, cap);

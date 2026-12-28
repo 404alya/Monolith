@@ -537,9 +537,12 @@ static bool Analyze(Stmt *st, const char *text, int len, const char **why)
         st->numFirst = t + 2;
         st->numCount = nPos + nDir;
         for (int a = 0; a < nPos + nDir; a++) st->numAxis[a] = (signed char)(a < nPos ? a : -1);
+        // (a repeated clip key: the positions' room is for one, the last, which is the one the light gets)
+        int clip = -1;
         for (int k = t + 2 + nPos + nDir; k < st->n; k++)
-            if (TokIs(st, k, "clip"))
-                for (int a = 0; a < 6; a++) { st->posTok[st->posCount] = k + 1 + a; st->posAxis[st->posCount++] = a % 3; }
+            if (TokIs(st, k, "clip")) clip = k;
+        if (clip >= 0)
+            for (int a = 0; a < 6; a++) { st->posTok[st->posCount] = clip + 1 + a; st->posAxis[st->posCount++] = a % 3; }
     } else if (TokIs(st, t, "fogbank") || TokIs(st, t, "probe")) {      // x y z sx sy sz, then keys
         st->kind = TokIs(st, t, "probe") ? ST_PROBE : ST_FOG_BANK;
         for (int a = 0; a < 3; a++) { st->posTok[st->posCount] = t + 1 + a; st->posAxis[st->posCount++] = a; }
@@ -896,7 +899,8 @@ static void PieceText(Rewrite *w, const Stmt *st, const Piece *pc, bool keepHead
 
 typedef struct {
     const EditOp *op;
-    int nextId;             // the next free `id`
+    int nextId;             // the next free `id` (taken with NEXT_ID)
+    bool idsOut;            // an id past the largest int was needed: the patch is refused
     Rewrite rw;
     bool refused;           // a refusal was given (its reason is in MS_LastError())
     int lineEntity;         // an entity of the line being rewritten (a model's relative pivot: LinePivot), -1
@@ -912,6 +916,14 @@ typedef struct {
 // A refusal: the reason goes straight to the last error (MS_SetError) and C->refused is set.
 // Returns false, so a check can `return Refuse(C, ...)`.
 static bool Refuse(Ctx *C, const char *fmt, ...) MSG_PRINTF(2, 3);
+
+// The next free id, taken. Past the largest int there is none: the same id again, and BuildPatch refuses the patch
+static int NextId(Ctx *C)
+{
+    if (C->nextId == INT_MAX) { C->idsOut = true; return INT_MAX; }
+    return C->nextId++;
+}
+
 static bool Refuse(Ctx *C, const char *fmt, ...)
 {
     va_list arg_ptr;
@@ -1760,7 +1772,7 @@ static bool CopyLine(Ctx *C, const Stmt *st, int c, StrBuf *out)
         RwNumber(w, st, st->posTok[k], vals[k], decs[k]);
     }
     RwDropMacro(w, st);
-    RwId(w, st, C->nextId++);
+    RwId(w, st, NextId(C));
     RwBuild(w, st, out);
     return !w->oom;
 }
@@ -1798,8 +1810,8 @@ static bool WholeLine(Ctx *C, const Stmt *st, int *idOut, StrBuf *out)
     if (C->op->kind == EDIT_DUPLICATE) {
         RwDropComment(w, st);
         RwDropMacro(w, st);
-        RwId(w, st, *idOut = C->nextId++);
-    } else if (st->idTok < 0) RwId(w, st, *idOut = C->nextId++);
+        RwId(w, st, *idOut = NextId(C));
+    } else if (st->idTok < 0) RwId(w, st, *idOut = NextId(C));
     else *idOut = st->id;
     RwBuild(w, st, out);
     return !w->oom;
@@ -2298,7 +2310,7 @@ static bool IdLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *st)
         if (!Analyze(st, F->text + ls->start, ls->contentEnd - ls->start, &bad)) return Refuse(C, "%s", bad);
         if (CopyCount(st) != S->copies) { Refuse(C, "line %s%s%d: the copies don't match the loaded map", LINE_AT(S->file, S->line)); return false; }
         int has = st->idTok >= 0 ? st->id : 0;
-        int id = want > 0 ? want : has ? has : C->nextId++;
+        int id = want > 0 ? want : has ? has : NextId(C);
         // The selection keeps the same objects (their line's new key, the same index)
         for (int i = 0; i < S->entityCount; i++)
             if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
@@ -2445,7 +2457,7 @@ static bool PivotLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
             if (op->movable) RwStr(w, st->lastEnd, st->lastEnd, " movable");
             else RwDropTokensBefore(w, st, st->movableTok, st->movableTok + 1);
         }
-        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        int id = st->idTok >= 0 ? st->id : NextId(C);
         if (st->idTok < 0) RwId(w, st, id);
         for (int i = 0; i < S->entityCount; i++)
             if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
@@ -3036,7 +3048,7 @@ static bool PaintAdd(Ctx *C, Patch *P, PaintEdit *pe, MS_ObjRef obj, Stmt *st)
     PFile *F = PatchFile(P, file);
     bool newId = id == 0;
     if (newId) {
-        id = C->nextId++;
+        id = NextId(C);
         PaintOut *o = PaintOutFor(pe, file, line);
         if (!o) return false;
         RwReset(&C->rw);
@@ -3942,7 +3954,7 @@ static bool BarrierAdd(Ctx *C, Patch *P)
         FormatNum(op->ypr[i], 4, v[6 + i], sizeof(v[6 + i]));
     }
     bool rot = op->hasRot && (op->ypr[0] != 0.0 || op->ypr[1] != 0.0 || op->ypr[2] != 0.0);
-    int id = C->nextId++;
+    int id = NextId(C);
 
     char text[10 * NUMBER_MAX + 32], what[6 * NUMBER_MAX + 32];
     int n = snprintf(text, sizeof(text), "id %d barrier %s %s %s %s %s %s", id, v[0], v[1], v[2], v[3], v[4], v[5]);
@@ -3966,7 +3978,7 @@ static bool FogBankAdd(Ctx *C, Patch *P)
         if (!isfinite(x) || fabs(x) > 1e6) return Refuse(C, probe ? "probe place or size out of range" : "fogbank place or size out of range");
         FormatNum(x, 4, v[i], sizeof(v[i]));
     }
-    int id = C->nextId++;
+    int id = NextId(C);
     StrBuf b = { 0 };
     bool keys = op->matKeys && op->matKeys[0];
     SbFmt(&b, "id %d %s %s %s %s %s %s %s%s%s", id, probe ? "probe" : "fogbank", v[0], v[1], v[2], v[3], v[4], v[5], keys ? " " : "", keys ? op->matKeys : "");
@@ -4029,7 +4041,7 @@ static bool FogBankSet(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt *s
             }
         }
         if (w->n == 0) { KeepSelection(P, S); continue; }
-        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        int id = st->idTok >= 0 ? st->id : NextId(C);
         if (st->idTok < 0) RwId(w, st, id);
         for (int i = 0; i < S->entityCount; i++)
             if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
@@ -4069,7 +4081,7 @@ static bool ShapeAdd(Ctx *C, Patch *P)
     if (Written4(op->size[0]) <= 0.0 || Written4(op->size[2]) <= 0.0) return Refuse(C, "a shape needs sizes sx and sz > 0");
     if (plane ? op->size[1] != 0.0 : Written4(op->size[1]) <= 0.0)
         return Refuse(C, plane ? "a plane has no height: sy 0" : "a shape needs a height sy > 0 (only a plane has none)");
-    int id = C->nextId++;
+    int id = NextId(C);
 
     const MS_Ref *r = op->anchor.kind != MS_OBJ_NONE ? MS_ObjectRef(scene, op->anchor) : NULL;
     if (op->anchor.kind != MS_OBJ_NONE && !r) return Refuse(C, "the object to put it after is gone");
@@ -4282,7 +4294,7 @@ static bool NoteOp(Ctx *C, Patch *P, Stmt *st)
         PatchWhat(P, "duplicated the note on line %s%s%d", LINE_AT(n->file, n->line));
     } else if (op->kind == EDIT_NOTE_ID) {
         if (st->idTok >= 0) return Refuse(C, "the note already has id %d", st->id);
-        int id = op->id > 0 ? op->id : C->nextId++;
+        int id = op->id > 0 ? op->id : NextId(C);
         int other = 0;
         if (op->id > 0 && IdLine(P, op->id, &other)) return Refuse(C, "id %d is already used", op->id);
         int at = st->tok[0].s;      // (after the line's indentation)
@@ -4699,8 +4711,8 @@ static bool GroupKeys(Ctx *C, Patch *P, Stmt *st)
             if (other && !(OF && GroupLineOf(OF, other - 1, st, &ol) && GroupLineIs(st, &ol, name)))
                 return Refuse(C, "group-id: id %d is used on line %s%s%d already", op->id, LINE_AT(otherFile, other));
         }
-        id = op->id > 0 ? op->id : op->id == 0 ? C->nextId++ : -1;
-    } else if (op->pivotForm != MS_PIVOT_DEFAULT && G->id == 0) id = C->nextId++;
+        id = op->id > 0 ? op->id : op->id == 0 ? NextId(C) : -1;
+    } else if (op->pivotForm != MS_PIVOT_DEFAULT && G->id == 0) id = NextId(C);
     else if (op->pivotForm == MS_PIVOT_DEFAULT && !G->pivot.written) return Refuse(C, "group-pivot: group \"%s\" has no pivot", name);
 
     // Every statement: the first gets the keys, the others lose them
@@ -4919,7 +4931,7 @@ static bool GroupDuplicate(Ctx *C, Patch *P, Stmt *st)
     // it is: docs/movable-objects.md 8)
     int rec = MS_FindGroup(scene, name);
     SbStr(&body, "\n\n");
-    if (rec >= 0 && scene->groupRecords[rec].id > 0) SbFmt(&body, "id %d ", C->nextId++);
+    if (rec >= 0 && scene->groupRecords[rec].id > 0) SbFmt(&body, "id %d ", NextId(C));
     SbStr(&body, "group \"");
     SbStr(&body, nw);
     SbStr(&body, "\"");
@@ -5431,7 +5443,7 @@ static bool VariantLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt 
             if (b.oom) { Refuse(C, "out of memory"); goto done; }
             if (w->n == 0) { KeepSelection(P, S); continue; }
         }
-        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        int id = st->idTok >= 0 ? st->id : NextId(C);
         if (st->idTok < 0) RwId(w, st, id);
         for (int i = 0; i < S->entityCount; i++)
             if (S->copySel[scene->entitySources[S->firstEntity + i].copy]) SelAdd(P, (unsigned int)id, i);
@@ -5502,7 +5514,7 @@ static bool PresenceLines(Ctx *C, Patch *P, const StmtSel *ss, int ssCount, Stmt
             RwSet(w, s, e, pre.s, pre.len);
         } else if (has) RwDropTokens(w, st, st->presTok, st->presEnd);
         else if (op->presenceKind == 0) { KeepSelection(P, S); continue; }
-        int id = st->idTok >= 0 ? st->id : C->nextId++;
+        int id = st->idTok >= 0 ? st->id : NextId(C);
         StrBuf ins = { 0 };
         if (!has && st->idTok >= 0) {
             SbStr(&ins, " ");
@@ -5875,7 +5887,9 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
     const EditOp *op = C->op;
     for (int f = 0; f < P->fileCount; f++)
         if (!P->files[f].create && !IndexLines(&P->files[f])) { Refuse(C, "out of memory"); return false; }
-    C->nextId = MaxId(P) + 1;
+    int topId = MaxId(P);
+    C->nextId = topId < INT_MAX ? topId + 1 : INT_MAX;
+    C->idsOut = false;
     Stmt st = { 0 };
     bool ok = false;
 
@@ -5944,7 +5958,7 @@ static bool BuildPatch(Ctx *C, Patch *P, const MS_ObjRef *sel, int selCount)
         FormatNum(op->pos[0], 4, x, sizeof(x));
         FormatNum(op->pos[1], 4, y, sizeof(y));
         FormatNum(op->pos[2], 4, z, sizeof(z));
-        int id = C->nextId++;
+        int id = NextId(C);
         SbAdd(&o->text, F->text + ls->start, ls->contentEnd - ls->start);
         if (use[0]) SbStr(&o->text, "\nuse \"default\"");
         SbFmt(&o->text, "\nid %d model \"%s\" %s %s %s origin bottom", id, op->modelPath, x, y, z);
@@ -6095,6 +6109,7 @@ oom:
 done:
     StmtFree(&st);
     if (ok && !P->what) ok = Refuse(C, "out of memory");     // (its text could not be made)
+    if (ok && C->idsOut) ok = Refuse(C, "no free id is left (ids end at 2147483647): give the line with the largest id a smaller one");
     return ok;
 }
 
@@ -7908,7 +7923,7 @@ int MapEditNextId(void)
         F->text = MS_MapText(scene, i, &F->size);
         ok = IndexLines(F);
     }
-    int next = ok ? MaxId(&P) + 1 : 1;
+    int top = ok ? MaxId(&P) : 0, next = top < INT_MAX ? top + 1 : INT_MAX;
     FreePatch(&P);
     return next > 0 ? next : 1;
 }
@@ -8103,13 +8118,16 @@ static bool ScriptPivot(char **w, int from, int n, EditOp *op)
 // One frame's worth of preview: the selection shifted by delta (boxes, models, lights), or
 // transformed by op as the transform modal previews it (op != NULL: MapEditPreviewTransform),
 // from their transforms when the preview began (the script's `preview move / turn / scale`)
-static bool ScriptPreview(const ObjList *sel, const double delta[3], const EditOp *op, bool *begun, MS_Transform **tr)
+static bool ScriptPreview(const ObjList *sel, const double delta[3], const EditOp *op, bool *begun, MS_Transform **tr, int *trCount)
 {
+    // (the selection changed since the preview began: its transforms are those of other objects)
+    if (*begun && sel->n != *trCount) return false;
     if (!*begun) {
         free(*tr);
         *tr = malloc(sizeof(MS_Transform) * (sel->n > 0 ? (size_t)sel->n : 1));
         if (!*tr || !MS_EditPreviewBegin(scene, sel->v, sel->n)) return false;
         for (int i = 0; i < sel->n; i++) (*tr)[i] = scene->entityTransforms[MS_ObjectEntity(scene, sel->v[i])];
+        *trCount = sel->n;
         *begun = true;
     }
     MS_Transform *t = malloc(sizeof(MS_Transform) * (sel->n > 0 ? (size_t)sel->n : 1));
@@ -8171,6 +8189,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
     int lineNo = 0;
     bool previewing = false;
     MS_Transform *previewFrom = NULL;
+    int previewCount = 0;
     int noteSel = -1;           // `select note ...`: the selected note (MS_Scene.notes index; then sel is empty)
     int variation = MS_GetVariation(scene);     // `variation <n|name>`: the variation the ops edit in
     char *save = text;
@@ -8198,7 +8217,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             int file = 0;
             sel.n = 0;
             noteSel = -1;
-            if (n == 3 && ScriptInt(w[2], &a)) noteSel = a < scene->noteCount ? (int)a : -1;
+            if (n == 3 && ScriptInt(w[2], &a)) noteSel = a >= 0 && a < scene->noteCount ? (int)a : -1;
             else if (n == 4 && strcmp(w[2], "line") == 0 && ScriptLine(w[3], &file, &a) && file >= 0) noteSel = MapEditNoteAt(file, (int)a);
             ok = noteSel >= 0;
             if (ok) MsgSetf(&msg, "note %d selected (line %s%s%d)", noteSel, LINE_AT(scene->notes[noteSel].file, scene->notes[noteSel].line));
@@ -8252,7 +8271,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             op.noteText = n >= 5 ? w[1] : "";
             isEdit = n >= 5 && ScriptNum(w[2], &op.pos[0]) && ScriptNum(w[3], &op.pos[1]) && ScriptNum(w[4], &op.pos[2]);
             int k = 5;
-            long v;
+            long v = 0;
             while (isEdit && k < n) {
                 if (strcmp(w[k], "size") == 0 && k + 1 < n && ScriptInt(w[k + 1], &v) && v <= 1000) { op.noteSize = (int)v; k += 2; }
                 else if (strcmp(w[k], "color") == 0 && k + 3 < n) {
@@ -8295,7 +8314,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             bool turn = w[0][0] == 't';
             op.kind = turn ? EDIT_ROTATE : EDIT_SCALE;
             int k = 1, nums = 0;
-            double v[3];
+            double v[3] = { 0 };
             while (k < n && nums < 3 && ScriptNum(w[k], &v[nums])) { k++; nums++; }
             isEdit = nums == 1 || nums == 3;
             if (k < n && strcmp(w[k], "local") == 0) { op.local = true; k++; }
@@ -8639,6 +8658,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
             else if (MapEditUnsaved(E) == 0) {
                 ok = MapEditBegin(E);
                 sel.n = 0;
+                noteSel = -1;           // (the reloaded map may have fewer notes)
                 MsgSetf(&msg, "reloaded %s, no unsaved edits%s", w[1], ok ? "" : " (cannot edit it)");
             } else {
                 MS_EntityId *ids;
@@ -8647,6 +8667,7 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
                 unsigned char r = MapEditRebase(E, &ids, &count, &failed);
                 MsgSetf(&msg, "%s", r >= 2 ? MS_LastError() : MapEditNote(E));     // (2, 3: nothing re-applied)
                 SelectIds(&sel, ids, count);
+                noteSel = -1;
                 free(ids);
                 printf("edits: %s:%d: %s\n", scriptPath, lineNo, MsgText(&msg));
                 for (int i = 0; i < E->failedCount; i++) printf("edits:   failed: %s\n", E->failed[i].what);
@@ -8663,14 +8684,14 @@ static int RunScript(MapEditor *E, const char *scriptPath, bool live)
         } else if (live && strcmp(w[0], "preview") == 0 && n == 5 && strcmp(w[1], "move") == 0) {
             double delta[3];
             ok = ScriptNum(w[2], &delta[0]) && ScriptNum(w[3], &delta[1]) && ScriptNum(w[4], &delta[2]) && sel.n > 0 &&
-                 ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom);
+                 ScriptPreview(&sel, delta, NULL, &previewing, &previewFrom, &previewCount);
             MsgSetf(&msg, ok ? "preview: %d object%s shifted" : "preview move <dx> <dy> <dz> (needs a selection; refused?)",
                     sel.n, sel.n == 1 ? "" : "s");
         } else MsgSetf(&msg, "unknown command '%s' (select also move turn rotation scale size remove duplicate add barrier-add shape-add fogbank-add fogbank-set probe-add probe-set note-add note-text id material-set paint-add paint-set paint-remove move-to-file group-rename group-delete group-new group-move group-duplicate pivot movable group-pivot group-id variation variant presence variation-add variation-rename variation-remove in-env in-swap in-material undo redo print%s)", w[0],
                        live ? " save disk preview" : "");
 
         if (isEdit && previewOp) {
-            ok = sel.n > 0 && ScriptPreview(&sel, NULL, &op, &previewing, &previewFrom);
+            ok = sel.n > 0 && ScriptPreview(&sel, NULL, &op, &previewing, &previewFrom, &previewCount);
             bool turned = op.kind == EDIT_ROTATE || op.kind == EDIT_SET_ROTATION;
             if (ok) MsgSetf(&msg, "preview: %d object%s %s", sel.n, sel.n == 1 ? "" : "s", turned ? "turned" : "scaled");
             else MsgSetf(&msg, "preview %s needs a selection (refused?)", turned ? "turn" : "scale");

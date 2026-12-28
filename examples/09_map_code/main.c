@@ -51,7 +51,12 @@ static int LiftUnit(const MS_Scene *scene)
     return MS_FindMovable(scene, MS_FindEntity(scene, (MS_EntityId){ LINE_LIFT_FD72, 0 }));
 }
 
-static float LiftHeight(const MS_Scene *scene) { return scene->movables[LiftUnit(scene)].translation.y; }
+// (0 on a map without the lift: the check below says so)
+static float LiftHeight(const MS_Scene *scene)
+{
+    int unit = LiftUnit(scene);
+    return unit >= 0 ? scene->movables[unit].translation.y : 0.0f;
+}
 
 static bool ProbeInit(MS_Scene *scene, void **state)
 {

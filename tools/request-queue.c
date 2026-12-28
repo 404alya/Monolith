@@ -164,7 +164,7 @@ static char *StateOf(const char *dir)
     while (i < sb.count && (sb.items[i] == ' ' || sb.items[i] == '\t')) i++;
     size_t start = i;
     while (i < sb.count && sb.items[i] != ' ' && sb.items[i] != '\t' && sb.items[i] != '\n') i++;
-    char *word = strndup(sb.items + start, i - start);
+    char *word = sb.count ? strndup(sb.items + start, i - start) : strdup("");     // (an empty file: no buffer)
     nob_sb_free(sb);
     return word;
 }
@@ -924,7 +924,7 @@ static char *Fingerprint(const char *d)
     if (IsDir(pkg)) {
         Nob_File_Paths files = {0};
         FindFiles(pkg, ".", &files);
-        qsort(files.items, files.count, sizeof files.items[0], CollateCompare);
+        if (files.count > 1) qsort(files.items, files.count, sizeof files.items[0], CollateCompare);
         Nob_String_Builder sums = {0};
         Sha1sumFiles(pkg, &files, &sums);
         for (size_t i = 0; i < sums.count;) {
@@ -1038,8 +1038,8 @@ static int Changed(const char *d, Nob_String_Builder *out)
     Nob_File_Paths sortedBefore = {0}, sortedAfter = {0}, diff = {0};
     nob_da_append_many(&sortedBefore, before.items, before.count);
     nob_da_append_many(&sortedAfter, after.items, after.count);
-    qsort(sortedBefore.items, sortedBefore.count, sizeof sortedBefore.items[0], ByteCompare);
-    qsort(sortedAfter.items, sortedAfter.count, sizeof sortedAfter.items[0], ByteCompare);
+    if (sortedBefore.count > 1) qsort(sortedBefore.items, sortedBefore.count, sizeof sortedBefore.items[0], ByteCompare);
+    if (sortedAfter.count > 1) qsort(sortedAfter.items, sortedAfter.count, sizeof sortedAfter.items[0], ByteCompare);
     for (size_t i = 0; i < before.count; i++) {
         char *line = InSorted(&sortedAfter, before.items[i]) ? NULL : DiffLine('<', before.items[i]);
         if (line) nob_da_append(&diff, line);
@@ -1054,7 +1054,7 @@ static int Changed(const char *d, Nob_String_Builder *out)
     FreeNames(&after);
 
     // sort -u: the locale's order, lines that collate equal kept once
-    qsort(diff.items, diff.count, sizeof diff.items[0], CollateCompare);
+    if (diff.count > 1) qsort(diff.items, diff.count, sizeof diff.items[0], CollateCompare);
     size_t unique = 0;
     for (size_t i = 0; i < diff.count; i++) {
         if (unique > 0 && strcoll(diff.items[unique - 1], diff.items[i]) == 0) {
@@ -1745,10 +1745,11 @@ static time_t ResetFromText(const char *text, time_t at)
         }
         if (!isdigit((unsigned char)*q)) continue;
         int hour = 0, minute = 0;
-        while (isdigit((unsigned char)*q)) hour = hour * 10 + (*q++ - '0');
+        // (every digit is read, none added past 4: a longer number is no hour, and must not overflow)
+        for (; isdigit((unsigned char)*q); q++) hour = hour < 1000 ? hour * 10 + (*q - '0') : hour;
         if (*q == ':' && isdigit((unsigned char)q[1])) {
             q++;
-            while (isdigit((unsigned char)*q)) minute = minute * 10 + (*q++ - '0');
+            for (; isdigit((unsigned char)*q); q++) minute = minute < 1000 ? minute * 10 + (*q - '0') : minute;
         }
         while (*q == ' ') q++;
         bool pm = strncasecmp(q, "pm", 2) == 0, am = strncasecmp(q, "am", 2) == 0;
@@ -2894,7 +2895,7 @@ static void WriteIdHeader(const char *folder, const char *id)
         while (out.count > 0 && isspace((unsigned char)out.items[out.count - 1])) out.count--;
         size_t from = out.count;
         while (from > 0 && out.items[from - 1] != '\n') from--;
-        Log("ids-failed %s: %.*s", id, (int)(out.count - from), out.items + from);
+        Log("ids-failed %s: %.*s", id, (int)(out.count - from), out.items ? out.items + from : "");
     }
     nob_cmd_free(cmd);
     nob_sb_free(out);
@@ -3595,7 +3596,7 @@ static void UnlandedResult(const char *d, const char *to, const char *summary, b
     }
     Nob_File_Paths parts = LandedParts(d);
     const char *heading = "Parts that landed before and stay in the map";
-    if (parts.count && !memmem(text.items, text.count, heading, strlen(heading))) {
+    if (parts.count && !(text.count && memmem(text.items, text.count, heading, strlen(heading)))) {
         nob_sb_appendf(&text, "\n%s (`git revert <sha>` in the package takes one back):\n\n", heading);
         for (size_t i = 0; i < parts.count; i++) nob_sb_appendf(&text, "- %s\n", parts.items[i]);
     }
@@ -4910,10 +4911,12 @@ static void ClaimCommand(const char *id, const char *word)
     printf("%s: queued -> claimed%s\n", id, code ? " (a code request)" : "");
     if (copy) {
         char *work = ClaimValue(d, "work ");
-        printf("%s: work copy %s\n", id, work);
+        printf("%s: work copy %s\n", id, work ? work : "?");
         free(work);
     } else {
         char *kind = ClaimValue(d, "map-repo ");
+        if (!kind) kind = strdup("?");           // (claim.txt could not be read back)
+        if (!kind) ToolDie(1, "out of memory");
         const char *why = strncmp(kind, "tracked", 7) == 0 ? "tracked by another repository"
                           : strncmp(kind, "none: ", 6) == 0 ? kind + 6 : strncmp(kind, "own-uncommitted ", 16) == 0 ? kind + 16 : kind;
         printf("%s: no work copy (%s): one at a time\n", id, why);

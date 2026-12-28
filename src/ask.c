@@ -55,7 +55,9 @@ static unsigned char ReadQuestion(Words *w, AskQuestion *q)
             q->a = lo;
         } else if (Vector3Distance(q->a, q->b) < 0.001f) return WordsBad(w, "the two points are the same");
     } else {
-        if (WordsFloats(w, POINT, 3, &q->a.x) != 0) return 1;
+        float at[3];                    // (an array: a Vector3's fields are not one)
+        if (WordsFloats(w, POINT, 3, at) != 0) return 1;
+        q->a = (Vector3){ at[0], at[1], at[2] };
         double r = 0.0;
         if (q->kind == ASK_NEAR && WordsNumber(w, "radius", &r) != 0) return 1;
         if (q->kind == ASK_NEAR && r <= 0.0) return WordsBad(w, "radius: more than 0");
@@ -164,7 +166,7 @@ static bool Touches(const MS_TurnedBox *a, const MS_TurnedBox *b, float gap)
         float length = Vector3Length(axis);
         if (length < 1e-4f) continue;       // (parallel edges: the faces' axes cover it)
         axis = Vector3Scale(axis, 1.0f / length);
-        const float *sa = &a->size.x, *sb = &b->size.x;
+        const float sa[3] = { a->size.x, a->size.y, a->size.z }, sb[3] = { b->size.x, b->size.y, b->size.z };
         float reach = gap;
         for (int m = 0; m < 3; m++)
             reach += 0.5f * (sa[m] * fabsf(Vector3DotProduct(a->axis[m], axis)) + sb[m] * fabsf(Vector3DotProduct(b->axis[m], axis)));
@@ -185,7 +187,7 @@ static void Begin(void) { printf("ask:   "); }
 // " <x> <y> <z>", up to the millimetre
 static void PrintPoint(Vector3 p)
 {
-    const float *v = &p.x;
+    const float v[3] = { p.x, p.y, p.z };
     for (int k = 0; k < 3; k++) {
         double r = round((double)v[k] * 1000.0) / 1000.0 + 0.0;
         printf(" %.10g", r);

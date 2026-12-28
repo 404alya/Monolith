@@ -199,7 +199,7 @@ static void Case(const char *root, const char *scratch, const char *monolith, co
 
     List got = { 0 }, want = { 0 };
     Walk(pkg, "", true, &got);
-    qsort(got.v, (size_t)got.n, sizeof(char *), CmpStr);
+    if (got.n > 1) qsort(got.v, (size_t)got.n, sizeof(char *), CmpStr);
     if (getenv("MOVE_TO_FILE_WRITE")) {
         for (int i = 0; i < got.n; i++) {
             char a[8192], b[8192];
@@ -216,7 +216,7 @@ static void Case(const char *root, const char *scratch, const char *monolith, co
         return;
     }
     Walk(exp, "", false, &want);
-    qsort(want.v, (size_t)want.n, sizeof(char *), CmpStr);
+    if (want.n > 1) qsort(want.v, (size_t)want.n, sizeof(char *), CmpStr);
     if (want.n == 0) Fail(name, "no expected files (MOVE_TO_FILE_WRITE=1 writes them)");
     bool same = got.n == want.n;
     for (int i = 0; same && i < got.n; i++) same = strcmp(got.v[i], want.v[i]) == 0;

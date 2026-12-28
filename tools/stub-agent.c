@@ -211,10 +211,11 @@ int main(int argc, char **argv)
     // <requests folder>/<id>/landing.md; else a helper's brief (agent-run)
     char *end = session ? NULL : strstr(in.items, "/ (request.md");
     if (!session && !end) end = strstr(in.items, "/landing.md");
-    if (session) gId = strdup(session + strlen("stub-"));
+    if (session) gId = strdup(strncmp(session, "stub-", 5) == 0 ? session + 5 : session);
     else if (end) {
         *end = 0;
-        gId = strdup(strrchr(in.items, '/') + 1);
+        const char *slash = strrchr(in.items, '/');
+        gId = strdup(slash ? slash + 1 : in.items);
         *end = '/';
     } else gId = strdup(nob_temp_sprintf("brief-%ld", (long)getpid()));
     bool brief = strncmp(gId, "brief-", 6) == 0, merge = false;

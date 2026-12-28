@@ -48,3 +48,9 @@
 17476013073787129153 - bug: a slab tilted 60 deg about one axis is walkable MS_ColliderTop takes the most upward of all six faces: at 60 deg the box's end. docs/code/walkroute.md, The player
 5929361763809269558 - bug: more liminal_voxel shots differ between runs Also views 13, 16, 28, 41, 54, 56, 59, 68, 88 and --reload-test, old build too (2026-12-25). See 9751637041892785119
 18257038604686806769 - idea: scene dumps from the same load as the pictures each map request still loads the map ~4 times for dumps; project-history, 'Map requests finish faster'
+6319083472071383846 - task: UB audit of the command guard's source Not read on 2026-12-27 (needs the developer's approval). docs/known-issues.md, Open decisions 9
+16736127994060764857 - task: UB audit leftovers (low risk) Strided &v.x vertex pointers, NaN from API callers, sscanf overflow. docs/known-issues.md, Open decisions 9
+16731327849091688416 - bug: --dump-entities prints a probe's kind as none KIND[o.kind % 7] in src/dumpscene.c, the table has 8 names. docs/known-issues.md, Open decisions 9
+9830853917015621732 - bug: view-only settings panel shows 4 Editor rows EDITOR_ROW_COUNT is 1, the table ends with 5 Editor rows (src/settings.c). docs/known-issues.md, Open decisions 9
+7680984496227006052 - bug: s->colliders stale after MS_MakeGroupMovable A shown variation set gets its own colliders, s->colliders keeps the base's. docs/known-issues.md, Open decisions 9
+5589932226847975569 - bug: neon_district shots differ from run to run Same binary, --view 1: ~140k px differ, also --no-map-code and no probes; liminal_voxel view 2 too (2026-12-27)

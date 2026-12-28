@@ -22,7 +22,10 @@ static Camera3D ViewpointCamera(const MS_Scene *s, int i)
 
 int main(int argc, char **argv)
 {
-    const char *package = argc > 1 ? argv[1] : TextFormat("%sscene", GetApplicationDirectory());
+    // (a copy: TextFormat's buffers are reused, and the name is drawn every frame)
+    char ownScene[1024];
+    snprintf(ownScene, sizeof(ownScene), "%sscene", GetApplicationDirectory());
+    const char *package = argc > 1 ? argv[1] : ownScene;
 
     MS_Scene *peek = MS_Load(package, &(MS_LoadOptions){ .noGpu = true });
     if (!peek) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }

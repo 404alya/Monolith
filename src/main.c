@@ -279,6 +279,8 @@ static void ApplyEnvironment(const EffectState *fx)
 // changed (the map on disk doesn't load: why in MS_LastError()); 2: R3D was closed but the map then
 // failed to load (why in MS_LastError(); the editor has to quit). The caller reports it (its log and
 // the settings panel).
+static char *restartMapPath;        // the map's path as RestartRenderer unloaded it (heap; freed at exit)
+
 static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
 {
     char path[MS_PATH_MAX];
@@ -289,6 +291,8 @@ static unsigned char RestartRenderer(MS_LoadOptions *opt, const MS_Quality *q)
     peekOpt.variationBuild = MS_VARIATIONS_ON_SWITCH;   // (the upload builds the sets)
     MS_Scene *peek = MS_Load(path, &peekOpt);
     if (!peek) return 1;
+    free(restartMapPath);               // (for the exit's rescue of unsaved edits, should the upload fail)
+    restartMapPath = MS_StrDup(path);
     MS_Unload(scene);
     scene = NULL;
     VisionUnload(&vision);      // (its shadow map and shader are R3D's: loaded again below)
@@ -1054,6 +1058,7 @@ int main(int argc, char **argv)
     FreeMainHeap();
     LauncherShutdown();
     ExportShutdown();
+    free(restartMapPath);
     MS_ClearError();        // (the runtime's last error message, if any)
     return status;
 }
@@ -3732,12 +3737,13 @@ static int Run(int argc, char **argv)
                 const bool fromFile = submitFileText != NULL;
                 if (fromFile) LauncherSetFromChat(true);
                 submitFileText = NULL;
-                if (text) DesignerOpenPrompt(&designer, text);
+                const bool haveText = text != NULL;     // (a freed pointer's value may not be read)
+                if (haveText) DesignerOpenPrompt(&designer, text);
                 free(text);
                 // (as ENTER in the prompt box: a request needs the file to be what the scene shows)
                 int unsaved = EditModeUnsaved(&edit);
                 bool ok = false;
-                if (!text) printf("submit: failed: out of memory\n");
+                if (!haveText) printf("submit: failed: out of memory\n");
                 else if (unsaved > 0) printf("submit: failed: %d unsaved edit%s: CTRL+S saves and sends, ESC back\n", unsaved,
                                              unsaved == 1 ? "" : "s");
                 else {
@@ -3812,7 +3818,9 @@ static int Run(int argc, char **argv)
     int unsavedAtExit = EditModeUnsaved(&edit);
     if (unsavedAtExit > 0 && !hidden) {
         char path[1400];
-        bool ok = GfxUnsavedPath(scene->path, path, sizeof(path)) && MapEditWriteWork(&edit.ed, path);
+        // (no scene after a failed renderer restart: the path it had)
+        const char *mapPath = scene ? scene->path : restartMapPath;
+        bool ok = mapPath && GfxUnsavedPath(mapPath, path, sizeof(path)) && MapEditWriteWork(&edit.ed, path);
         // (and each unsaved paint atlas under <map>-<time>/<package path>, docs/painting.md 11.3)
         if (ok && DrawModeUnsavedAtlases(&drawMode) > 0) {
             char dir[1400];

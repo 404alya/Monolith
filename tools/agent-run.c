@@ -326,8 +326,11 @@ static Worker *Running(int id)
     return NULL;
 }
 
+// A list of helper ids (a nob dynamic array)
+typedef struct { int *items; size_t count, capacity; } IdList;
+
 // The helpers' ids, ascending
-static void Ids(struct { int *items; size_t count, capacity; } *ids)
+static void Ids(IdList *ids)
 {
     DIR *d = opendir(gBase);
     for (struct dirent *e; d && (e = readdir(d)); ) {
@@ -531,8 +534,8 @@ static int Supervise(char **argv)
     unsetenv("CODEX_SANDBOX_NETWORK_DISABLED");    // (set in Codex's sandbox; a command let out of it may still have it)
 
     // a helper that says it runs ran under a supervisor that is gone (killed with SIGKILL: its keepers ended it)
-    struct { int *items; size_t count, capacity; } ids = {0};
-    Ids((void *)&ids);
+    IdList ids = {0};
+    Ids(&ids);
     for (size_t i = 0; i < ids.count; i++) {
         char *state = State(ids.items[i]);
         if (strcmp(state, "running") == 0) SetState(ids.items[i], "failed", "its supervisor ended while it ran");
@@ -544,7 +547,7 @@ static int Supervise(char **argv)
             const char *why = gTold ? "agent-run's supervisor was stopped" : "the calling session ended";
             StopAll(why);
             ids.count = 0;
-            Ids((void *)&ids);
+            Ids(&ids);
             for (size_t i = 0; i < ids.count; i++) {
                 char *state = State(ids.items[i]);
                 if (strcmp(state, "queued") == 0) SetState(ids.items[i], "stopped", why);
@@ -554,7 +557,7 @@ static int Supervise(char **argv)
         }
         // stop requests, and what may start
         ids.count = 0;
-        Ids((void *)&ids);
+        Ids(&ids);
         size_t queued = 0;
         for (size_t i = 0; i < ids.count; i++) {
             int id = ids.items[i];
@@ -593,7 +596,7 @@ static int Supervise(char **argv)
             bool more = false;
             Lock(false);
             ids.count = 0;
-            Ids((void *)&ids);
+            Ids(&ids);
             for (size_t i = 0; i < ids.count && !more; i++) {
                 char *state = State(ids.items[i]);
                 more = strcmp(state, "queued") == 0;
@@ -788,8 +791,8 @@ static int Start(int argc, char **argv)
     if (!*model) model = ToolEnv("MONOLITH_MODEL", "");
 
     // a new id: the next number, taken with mkdir so two starts at once get two
-    struct { int *items; size_t count, capacity; } ids = {0};
-    Ids((void *)&ids);
+    IdList ids = {0};
+    Ids(&ids);
     int id = ids.count ? ids.items[ids.count - 1] + 1 : 1;
     nob_da_free(ids);
     for (; ; id++) {
@@ -891,8 +894,8 @@ static int Wait(int argc, char **argv)
 static int List(int argc)
 {
     if (argc != 0) return UsageError("list: %s", "takes no arguments");
-    struct { int *items; size_t count, capacity; } ids = {0};
-    Ids((void *)&ids);
+    IdList ids = {0};
+    Ids(&ids);
     size_t shown = 0;
     for (size_t i = 0; i < ids.count; i++) {
         int id = ids.items[i];
@@ -901,8 +904,8 @@ static int List(int argc)
         char *settingsFile = WorkerFile(id, "settings"), *replyFile = WorkerFile(id, "reply.txt");
         char *settings = Read(settingsFile), *reply = Read(replyFile);
         char *tier = Setting(settings, "tier"), *dir = Setting(settings, "dir"), *started = Setting(settings, "started");
-        long age = (long)(Now() - strtod(started, NULL));
-        if (age < 0) age = 0;
+        double since = Now() - strtod(started, NULL);       // (the file's number may be anything)
+        long age = since > 0 && since < 1e15 ? (long)since : 0;
         reply[strcspn(reply, "\n")] = 0;
         char *line = Clean(reply, false, 100), *cleanDir = Clean(dir, false, 0), *cleanTier = Clean(tier, false, 10);
         char ageText[32];
@@ -984,6 +987,7 @@ int main(int argc, char **argv)
     if (strcmp(command, "--help") == 0 || strcmp(command, "help") == 0) { Usage(stdout); return 0; }
     if (strcmp(command, "supervise") == 0 && argc == 7) {
         gBase = strdup(argv[2]);
+        if (!gBase || !strrchr(gBase, '/')) ToolDie(1, "supervise: %s is no helper folder", argv[2]);
         gRoot = strndup(gBase, (size_t)(strrchr(gBase, '/') - gBase));
         return Supervise(argv + 3);
     }

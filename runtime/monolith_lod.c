@@ -117,20 +117,20 @@ typedef struct {
     bool failed;
 } Lod;
 
-static bool Grow(void **items, int *cap, int need, size_t size)
+static void *Grow(void *items, int *cap, int need, size_t size)
 {
-    if (need <= *cap) return true;
+    if (need <= *cap) return items;
     int n = *cap ? *cap : 64;
     while (n < need) n *= 2;
-    void *p = realloc(*items, (size_t)n*size);
-    if (!p) return false;
-    *items = p;
+    void *p = realloc(items, (size_t)n*size);
+    if (!p) return NULL;
     *cap = n;
-    return true;
+    return p;
 }
 
 #define PUSH(l, array, count, cap, value) \
-    do { if (Grow((void **)&(array), &(cap), (count) + 1, sizeof *(array))) (array)[(count)++] = (value); \
+    do { void *grown_ = Grow((array), &(cap), (count) + 1, sizeof *(array)); \
+         if (grown_) { (array) = grown_; (array)[(count)++] = (value); } \
          else (l)->failed = true; } while (0)
 
 static const float *At(const float *base, int stride, int width, int i)
@@ -572,6 +572,7 @@ static double Measure(Lod *l, int u, int v, int fanCount, int *sampleCount)
     if (!targets || l->failed) return DBL_MAX;
     double worst = l->error*l->error;
     int last = 0;
+    bool over = false;                  // the loop below stopped early: over the budget
     for (int i = 0; i < count; i++) {
         // neighbouring samples usually land on the same triangle: try the last hit first
         double best = SampleError(l, l->samples[i], &l->targets[last], DBL_MAX);
@@ -584,7 +585,7 @@ static double Measure(Lod *l, int u, int v, int fanCount, int *sampleCount)
         last = to;
         PUSH(l, l->sampleTo, toCount, l->sampleToCap, l->targets[to].tri);
         if (best > worst) worst = best;
-        if (worst > l->budget*l->budget) break;
+        if (worst > l->budget*l->budget) { over = true; break; }
     }
     // An open part covers more or less of what is behind it: by its size's share, as if that much of it had
     // been removed. Blades narrower than a pixel show it, though none of their borders moves by a pixel
@@ -597,7 +598,11 @@ static double Measure(Lod *l, int u, int v, int fanCount, int *sampleCount)
         double part = fabs(c->area + l->areaChange - c->inputArea)/c->inputArea*c->size;
         if (part*part > worst) worst = part*part;
     }
-    return sqrt(worst);
+    // (cut short: l->sampleTo is incomplete, so the result must stay above the budget even when the
+    // root of a square one step above budget^2 rounds down to the budget itself)
+    double error = sqrt(worst);
+    if (over && !(error > l->budget)) error = nextafter(l->budget, DBL_MAX);
+    return error;
 }
 
 static void Collapse(Lod *l, int u, int v, int fanCount, int sampleCount, double error)

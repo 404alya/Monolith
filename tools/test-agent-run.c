@@ -261,8 +261,8 @@ static void TestBasics(const char *program, const char *id)
           "%s: --agent: the agent's body, then the brief; the helper knows it is one", program);
     // its line in the log: the reader's arguments (tools: Read, Grep, Glob) and no model (model: sonnet, the default tier, unset)
     char *start = line;
-    while (start > agentLog && start[-1] != '\n') start--;
-    char *row = strndup(start, (size_t)(line - start));
+    while (start && start > agentLog && start[-1] != '\n') start--;
+    char *row = start ? strndup(start, (size_t)(line - start)) : strdup("");
     Check(strstr(row, codex ? "-s read-only" : "--agent readonly") && !strstr(row, "stub/heavy"), "%s: --agent with only reading tools runs read-only on the default tier", program);
     free(row);
     code = Run(&t, "start --tier huge x", &out);

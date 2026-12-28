@@ -191,6 +191,14 @@ void VarViewCloseList(VarView *vv)
 
 bool VarViewCapturesInput(const VarView *vv) { return vv->listOpen || vv->freezeFrames > 0; }
 
+// A reload while the list is open may leave fewer variations than its rows name: the rows are made again
+// whenever the scene was uploaded since they were made
+static void ListFollowScene(VarView *vv)
+{
+    static unsigned int rowsVersion;
+    if (scene && rowsVersion != scene->version) { rowsVersion = scene->version; vv->list.dirty = true; }
+}
+
 unsigned char VarViewListUpdate(VarView *vv, float dt)
 {
     (void)dt;
@@ -200,6 +208,7 @@ unsigned char VarViewListUpdate(VarView *vv, float dt)
     }
     if (IsKeyPressed(KEY_ESCAPE)) { VarViewCloseList(vv); return 0; }
     int n = ItemCount(vv);
+    ListFollowScene(vv);
     if (vv->list.dirty) UiListRefilter(&vv->list, n, MatchItem, vv);
     UiListKeys(&vv->list, vv->visibleRows);
     if (vv->list.dirty) UiListRefilter(&vv->list, n, MatchItem, vv);
@@ -263,6 +272,7 @@ static void DrawListRow(int row_item, Rectangle row, bool selected, void *user)
 void VarViewDrawList(VarView *vv, int screenW, int screenH)
 {
     if (!vv->listOpen) return;
+    ListFollowScene(vv);
     if (vv->list.dirty) UiListRefilter(&vv->list, ItemCount(vv), MatchItem, vv);
     float w = fminf(fmaxf(720.0f, (float)UiHintsWidth(LIST_HINTS, UI_XS) + 40.0f), (float)screenW - 40.0f);
     float rows = (float)ItemCount(vv);

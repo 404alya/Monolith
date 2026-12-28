@@ -489,7 +489,8 @@ typedef struct {
     int variation;
     char *key;
     int type;                           // T_*
-    unsigned char value[sizeof(BoundingBox)];
+    union { unsigned char bytes[sizeof(BoundingBox)]; bool b; int i; float f; Color color; Vector3 v3; Quaternion quat;
+            BoundingBox box; } value;      // (a union: read through a pointer to the field's type)
     char *path;
     int line, file;
 } VarEnv;
@@ -3397,13 +3398,13 @@ static void BoxAxisRange(const SceneData *d, int b, int k, double *lo, double *h
 {
     const MS_TurnedBox *t = TurnedOf(d, b);
     if (!t) {
-        *lo = (double)((const float *)&d->boxes[b].min)[k];
-        *hi = (double)((const float *)&d->boxes[b].max)[k];
+        *lo = (double)Vector3ToFloatV(d->boxes[b].min).v[k];
+        *hi = (double)Vector3ToFloatV(d->boxes[b].max).v[k];
         return;
     }
     Vector3 a = t->axis[k];
     double c = (double)a.x * t->center.x + (double)a.y * t->center.y + (double)a.z * t->center.z;
-    double h = 0.5 * (double)((const float *)&t->size)[k];
+    double h = 0.5 * (double)Vector3ToFloatV(t->size).v[k];
     *lo = c - h;
     *hi = c + h;
 }
@@ -3834,7 +3835,8 @@ static int ShapeTriangles(const MS_Shape *s)
 // Slab test of a ray against box b; false on a miss (tNear < 0: the origin is inside)
 static bool RayAabb(Vector3 o, Vector3 d, BoundingBox b, float *tNear, float *tFar)
 {
-    const float *O = (const float *)&o, *D = (const float *)&d, *mn = (const float *)&b.min, *mx = (const float *)&b.max;
+    const float O[3] = { o.x, o.y, o.z }, D[3] = { d.x, d.y, d.z };
+    const float mn[3] = { b.min.x, b.min.y, b.min.z }, mx[3] = { b.max.x, b.max.y, b.max.z };
     float t0 = -INFINITY, t1 = INFINITY;
     for (int a = 0; a < 3; a++) {
         if (fabsf(D[a]) < 1e-12f) {
@@ -3868,7 +3870,7 @@ static bool ShapeRaycast(const MS_Shape *s, Vector3 origin, Vector3 dir, float l
         // The ray in the piece's unit frame: along the shape's axes, from the piece's origin, over its
         // scale (t stays the world's: the map is affine)
         const ShapePiece *P = &pc[k];
-        const float *sc = (const float *)&P->scale;
+        const float sc[3] = { P->scale.x, P->scale.y, P->scale.z };
         Vector3 rel = Vector3Subtract(origin, P->pos);
         Vector3 O = { Vector3DotProduct(rel, T->axis[0]) / sc[0], Vector3DotProduct(rel, T->axis[1]) / sc[1],
                       Vector3DotProduct(rel, T->axis[2]) / sc[2] };
@@ -4126,7 +4128,7 @@ static void VarEnvApply(EnvDef *e, const VarEnv *x)
     void *dst;
     if (!EnvKeyLocate(e, x->key, &type, &dst, &sky, &amb)) return;
     if (type == T_PATH) snprintf(dst, MS_PATH_MAX, "%s", x->path ? x->path : "");
-    else memcpy(dst, x->value, (size_t)TypeSize(type));
+    else memcpy(dst, &x->value, (size_t)TypeSize(type));
     EnvMarkSet(e, x->key, sky, amb);
 }
 
@@ -4610,7 +4612,7 @@ typedef struct {
 static bool ParsePlacement(Parser *P, Token *tok, int n, int *tIn, Placement *pl)
 {
     memset(pl, 0, sizeof(*pl));
-    long total = 1;
+    long long total = 1;                // (long is 32 bits on Windows: 1e6 * 1e6 before the check)
     int t = 0;
     for (;;) {
         if (t >= n) return Fail(P, "missing primitive after id/repeat", NULL);
@@ -4666,8 +4668,10 @@ static bool ParsePrimitive(Parser *P, const PrimDef *def, Token *args, int argc,
     if (argc > def->argc && strcmp(args[def->argc].s, "rot") == 0) {
         if (def->argc != 6) return Fail(P, "%s can't turn (rot is for box and block lines)", def->name);
         if (argc != def->argc + 4) return Fail(P, "rot takes 3 numbers: rot yawDeg pitchDeg rollDeg", NULL);
+        float rotv[3];
         for (int i = 0; i < 3; i++)
-            if (!NumF(P, args[def->argc + 1 + i], &((float *)&rot)[i])) return false;
+            if (!NumF(P, args[def->argc + 1 + i], &rotv[i])) return false;
+        rot = (Vector3){ rotv[0], rotv[1], rotv[2] };
         argc = def->argc;
     }
     bool turned = rot.x != 0.0f || rot.y != 0.0f || rot.z != 0.0f;     // rot 0 0 0: the box without rot
@@ -4735,8 +4739,10 @@ static bool ParseBarrier(Parser *P, Token *args, int n, const Placement *pl)
     int argc = n;
     if (n > 6 && strcmp(args[6].s, "rot") == 0) {
         if (n != 10) return Fail(P, "rot takes 3 numbers: rot yawDeg pitchDeg rollDeg", NULL);
+        float rotv[3];
         for (int i = 0; i < 3; i++)
-            if (!NumF(P, args[7 + i], &((float *)&rot)[i])) return false;
+            if (!NumF(P, args[7 + i], &rotv[i])) return false;
+        rot = (Vector3){ rotv[0], rotv[1], rotv[2] };
         argc = 6;
     }
     if (argc != 6) return Fail(P, "%s", USAGE);
@@ -4787,8 +4793,10 @@ static bool ParseShape(Parser *P, Token *args, int n, const Placement *pl)
     int argc = n - 1;
     if (argc > 6 && strcmp(args[7].s, "rot") == 0) {
         if (argc != 10) return Fail(P, "rot takes 3 numbers: rot yawDeg pitchDeg rollDeg", NULL);
+        float rotv[3];
         for (int i = 0; i < 3; i++)
-            if (!NumF(P, args[8 + i], &((float *)&rot)[i])) return false;
+            if (!NumF(P, args[8 + i], &rotv[i])) return false;
+        rot = (Vector3){ rotv[0], rotv[1], rotv[2] };
         argc = 6;
     }
     if (argc != 6) return Fail(P, "%s", USAGE);
@@ -5934,8 +5942,9 @@ static bool ObjDeps(Parser *P, const char *modelRel, const char *text, size_t si
         while (a < b && IsBlank(*a)) a++;
         while (b > a && IsBlank(b[-1])) b--;
         if (b <= a) continue;
-        char lib[MS_PATH_MAX];
-        if (!ModelRef(P, modelRel, modelRel, a, (int)(b - a), REF_DEP, lib) || !MtlFileDeps(P, modelRel, lib, true)) return false;
+        char lib[MS_PATH_MAX] = "";            // (stays empty for an embedded reference: no file to read)
+        if (!ModelRef(P, modelRel, modelRel, a, (int)(b - a), REF_DEP, lib)) return false;
+        if (lib[0] && !MtlFileDeps(P, modelRel, lib, true)) return false;
     }
     size_t l = strlen(modelRel);
     char fallback[MS_PATH_MAX], full[MS_PATH_MAX];
@@ -6052,12 +6061,16 @@ static bool ParseModel(Parser *P, Token *args, int n, const Placement *pl)
         int used = nv;
         if (strcmp(k, "rot") == 0) {
             if (nv != 3) return Fail(P, "rot takes 3 numbers: rot yawDeg pitchDeg rollDeg", NULL);
+            float rotv[3];
             for (int i = 0; i < 3; i++)
-                if (!NumF(P, v[i], &((float *)&M.rotationDeg)[i])) return false;
+                if (!NumF(P, v[i], &rotv[i])) return false;
+            M.rotationDeg = (Vector3){ rotv[0], rotv[1], rotv[2] };
         } else if (strcmp(k, "scale") == 0) {
             if (nv != 1 && nv != 3) return Fail(P, "scale takes 1 or 3 numbers: scale s | scale sx sy sz", NULL);
+            float scalev[3];
             for (int i = 0; i < 3; i++)
-                if (!NumF(P, v[nv == 1 ? 0 : i], &((float *)&M.scale)[i])) return false;
+                if (!NumF(P, v[nv == 1 ? 0 : i], &scalev[i])) return false;
+            M.scale = (Vector3){ scalev[0], scalev[1], scalev[2] };
             if (!(M.scale.x > 0.0f && M.scale.y > 0.0f && M.scale.z > 0.0f)) return Fail(P, "scale must be > 0", NULL);
         } else if (strcmp(k, "origin") == 0) {
             static const char *const ORIGINS[] = { "model", "bottom", "center" };
@@ -6851,7 +6864,7 @@ static bool ParseInEnv(Parser *P, int v, Token *tok, int n)
     void *dst;
     if (ok && EnvKeyLocate(&d->env, key, &x.type, &dst, &sky, &amb)) {
         if (x.type == T_PATH) ok = (x.path = MS_StrDup(dst)) != NULL;
-        else memcpy(x.value, dst, (size_t)TypeSize(x.type));
+        else memcpy(&x.value, dst, (size_t)TypeSize(x.type));
         ok = ok && (x.key = MS_StrDup(key)) != NULL;
         VarEnv *slot = ok ? MS_PUSH(V->env, V->envCount, V->envCap) : NULL;
         if (slot) *slot = x;
@@ -9540,7 +9553,7 @@ static bool CmReadVarEnv(CmReader *R)
         void *dst;
         EnvKeyLocate(e, key, &type, &dst, &sky, &amb);
         if (type == T_PATH) ok = (x.path = MS_StrDup(dst)) != NULL;
-        else memcpy(x.value, dst, (size_t)TypeSize(type));
+        else memcpy(&x.value, dst, (size_t)TypeSize(type));
         ok = ok && (x.key = MS_StrDup(key)) != NULL;
         if (!ok) { free(x.path); CmFail(R, "out of memory"); break; }
         V->env[V->envCount++] = x;
@@ -10285,7 +10298,7 @@ static void CmPutVariations(CmWriter *W, const SceneData *d)
     for (int i = 0; i < V->envCount; i++) {
         const VarEnv *x = &V->env[i];
         CmVarEnv c = { .variation = (uint32_t)x->variation, .line = x->line, .file = x->file,
-                       .env = CmEnvOf(W, x->key, x->type, x->type == T_PATH ? (const void *)x->path : (const void *)x->value) };
+                       .env = CmEnvOf(W, x->key, x->type, x->type == T_PATH ? (const void *)x->path : (const void *)&x->value) };
         CmPut(W, CM_VAR_ENV, &c);
     }
     for (int i = 0; i < V->materialCount; i++) {
@@ -10539,18 +10552,20 @@ static BoundingBox ClampRegionTo3DLimit(const SceneData *d, BoundingBox r, float
     if (max3D <= 2) return r;
     float maxSize = (float)(max3D - 1) * voxel;    // ceil(size / voxel) <= max3D with room for rounding
     Vector3 c = Vector3Clamp(PlayCenter(d), r.min, r.max);
+    float3 rlo = Vector3ToFloatV(r.min), rhi = Vector3ToFloatV(r.max);
     for (int a = 0; a < 3; a++) {
-        float *l = &((float *)&r.min)[a], *h = &((float *)&r.max)[a];
+        float *l = &rlo.v[a], *h = &rhi.v[a];
         if (*h - *l <= maxSize) continue;
-        float rmin = *l, rmax = *h, cc = ((const float *)&c)[a];
+        float rmin = *l, rmax = *h, cc = Vector3ToFloatV(c).v[a];
         float lo = cc - maxSize * 0.5f, hi = cc + maxSize * 0.5f;
         if (lo < rmin) { hi += rmin - lo; lo = rmin; }
         if (hi > rmax) { lo -= hi - rmax; hi = rmax; }
-        TraceLog(LOG_WARNING, "monolith_scene: %s: %c extent %.0f m is %d voxels of %.2f m, over the GPU's 3D texture limit %d: "
-                 "only %.0f..%.0f is covered", what, "xyz"[a], rmax - rmin, (int)ceilf((rmax - rmin) / voxel), voxel, max3D, lo, hi);
+        TraceLog(LOG_WARNING, "monolith_scene: %s: %c extent %.0f m is %.0f voxels of %.2f m, over the GPU's 3D texture limit %d: "
+                 "only %.0f..%.0f is covered", what, "xyz"[a], rmax - rmin, (double)ceilf((rmax - rmin) / voxel), voxel, max3D, lo, hi);
         *l = lo;
         *h = hi;
     }
+    r = (BoundingBox){ { rlo.v[0], rlo.v[1], rlo.v[2] }, { rhi.v[0], rhi.v[1], rhi.v[2] } };
     return r;
 }
 
@@ -10567,15 +10582,15 @@ static BoundingBox BudgetRegion(const SceneData *d, float voxel, double budget, 
     if (voxels > budget) {
         float s = (float)cbrt(budget / voxels);
         Vector3 c = Vector3Clamp(PlayCenter(d), r.min, r.max), half = Vector3Scale(size, 0.5f * s);
-        Vector3 lo = Vector3Subtract(c, half), hi = Vector3Add(c, half);
+        float3 lo = Vector3ToFloatV(Vector3Subtract(c, half)), hi = Vector3ToFloatV(Vector3Add(c, half));
         // keep the shrunk box inside the content bounds where it fits
         for (int a = 0; a < 3; a++) {
-            float *l = &((float *)&lo)[a], *h = &((float *)&hi)[a];
-            float rmin = ((const float *)&r.min)[a], rmax = ((const float *)&r.max)[a];
+            float *l = &lo.v[a], *h = &hi.v[a];
+            float rmin = Vector3ToFloatV(r.min).v[a], rmax = Vector3ToFloatV(r.max).v[a];
             if (*l < rmin) { *h += rmin - *l; *l = rmin; }
             if (*h > rmax) { *l -= *h - rmax; *h = rmax; }
         }
-        r = (BoundingBox){ lo, hi };
+        r = (BoundingBox){ { lo.v[0], lo.v[1], lo.v[2] }, { hi.v[0], hi.v[1], hi.v[2] } };
     }
     return r;
 }
@@ -10600,9 +10615,9 @@ static BoundingBox AoLayout(const SceneData *d, float voxel, int dim[3])
     BoundingBox region = BudgetRegion(d, voxel, AO_VOLUME_BUDGET, "occlusion volume");
     int max3D = Max3DTextureSize();
     for (int a = 0; a < 3; a++) {
-        float size = ((const float *)&region.max)[a] - ((const float *)&region.min)[a];
-        dim[a] = (int)ceilf(size / voxel);
-        if (dim[a] < 2) dim[a] = 2;
+        float size = Vector3ToFloatV(region.max).v[a] - Vector3ToFloatV(region.min).v[a];
+        float n = ceilf(size / voxel);          // (checked as a float: an empty or huge region fits no int)
+        dim[a] = !(n >= 2.0f) ? 2 : n > 1e9f ? 1000000000 : (int)n;
         if (max3D > 2 && dim[a] > max3D) dim[a] = max3D;    // (float rounding; the region is cut already)
     }
     return region;
@@ -10615,7 +10630,7 @@ static BoundingBox AoLayout(const SceneData *d, float voxel, int dim[3])
 static void AoSplatBox(const BoundingBox *box, const float *rmin, float voxel, const int wlo[3], const int wdim[3],
                        float *dist, float *axis)
 {
-    const float *bmin = (const float *)&box->min, *bmax = (const float *)&box->max;
+    const float bmin[3] = { box->min.x, box->min.y, box->min.z }, bmax[3] = { box->max.x, box->max.y, box->max.z };
     int lo[3], hi[3];
     float *ax[3] = { axis, axis + wdim[0], axis + wdim[0] + wdim[1] };
     for (int a = 0; a < 3; a++) {
@@ -10659,7 +10674,7 @@ static void AoSplatBox(const BoundingBox *box, const float *rmin, float voxel, c
 static void AoSplatTurned(const MS_TurnedBox *t, const BoundingBox *box, const float *rmin, float voxel, const int wlo[3],
                           const int wdim[3], float *dist)
 {
-    const float *bmin = (const float *)&box->min, *bmax = (const float *)&box->max;
+    const float bmin[3] = { box->min.x, box->min.y, box->min.z }, bmax[3] = { box->max.x, box->max.y, box->max.z };
     const float h[3] = { t->size.x * 0.5f, t->size.y * 0.5f, t->size.z * 0.5f };
     int lo[3], hi[3];
     for (int a = 0; a < 3; a++) {
@@ -10720,7 +10735,8 @@ static unsigned char *AoBake(const SceneData *d, float voxel, BoundingBox *regio
     // dist > 0: distance to the nearest box outside all boxes; <= 0: minus the depth inside
     for (size_t i = 0; i < count; i++) dist[i] = AO_DIST_MAX;
     static const int ZERO[3] = { 0, 0, 0 };
-    for (int b = 0; b < d->boxCount; b++) AoSplat(d, b, (const float *)&region.min, voxel, ZERO, dim, dist, axis);
+    const float rmin[3] = { region.min.x, region.min.y, region.min.z };
+    for (int b = 0; b < d->boxCount; b++) AoSplat(d, b, rmin, voxel, ZERO, dim, dist, axis);
     for (size_t i = 0; i < count; i++) grid[i] = AoByte(dist[i]);
     free(dist); free(axis);
     *regionOut = region;
@@ -10827,7 +10843,7 @@ typedef struct {
 // The grid's cell range [lo, hi] of bounds b, false when it misses the grid
 static bool SkyGridRange(const SkyGrid *g, const BoundingBox *b, int lo[3], int hi[3])
 {
-    const float *mn = (const float *)&b->min, *mx = (const float *)&b->max;
+    const float mn[3] = { b->min.x, b->min.y, b->min.z }, mx[3] = { b->max.x, b->max.y, b->max.z };
     for (int a = 0; a < 3; a++) {
         lo[a] = CellKey((mn[a] - g->gmin[a]) / g->cell);
         hi[a] = CellKey((mx[a] - g->gmin[a]) / g->cell);
@@ -10891,8 +10907,8 @@ static bool SkyGridRays(SkyGrid *g, const SceneData *d, size_t cells)
                 continue;
             }
             for (int a = 0; a < 3; a++) {
-                B->b[a][lane] = ((const float *)&d->boxes[i].min)[a];
-                B->b[a + 3][lane] = ((const float *)&d->boxes[i].max)[a];
+                B->b[a][lane] = Vector3ToFloatV(d->boxes[i].min).v[a];
+                B->b[a + 3][lane] = Vector3ToFloatV(d->boxes[i].max).v[a];
             }
             if (++lane == 4) { lane = 0; B++; }
         }
@@ -10939,8 +10955,8 @@ static bool SkyGridBuild(SkyGrid *g, const SceneData *d, BoundingBox region, flo
     memcpy(g->gmin, &lo, sizeof(g->gmin));
     size_t cells = 1;
     for (int a = 0; a < 3; a++) {
-        g->gdim[a] = (int)ceilf(((const float *)&size)[a] / g->cell);
-        if (g->gdim[a] < 1) g->gdim[a] = 1;
+        float n = ceilf(Vector3ToFloatV(size).v[a] / g->cell);     // (checked as a float: see AoLayout)
+        g->gdim[a] = !(n >= 1.0f) ? 1 : n > 1e9f ? 1000000000 : (int)n;
         cells *= (size_t)g->gdim[a];
     }
     g->start = calloc(cells + 1, sizeof(uint32_t));
@@ -10984,7 +11000,7 @@ static float SkyRayTurned(const MS_TurnedBox *T, Vector3 o, Vector3 dir)
     for (int a = 0; a < 3; a++) {
         float dd = Vector3DotProduct(dir, T->axis[a]), to = Vector3DotProduct(rel, T->axis[a]);
         float inv = fabsf(dd) > 1e-12f ? 1.0f / dd : (dd < 0.0f ? -1e12f : 1e12f);
-        float hi = ((const float *)&T->size)[a] * 0.5f, lo = -hi;
+        float hi = Vector3ToFloatV(T->size).v[a] * 0.5f, lo = -hi;
         float a1 = (lo - to) * inv, a2 = (hi - to) * inv;
         if (a1 > a2) { float t = a1; a1 = a2; a2 = t; }
         b0 = fmaxf(b0, a1);
@@ -11124,7 +11140,8 @@ static unsigned char SkyVoxel(const SkyJob *J, int x, int y, int z, size_t idx)
 // cut the segments between them)
 static bool SkySegmentBox(const SceneData *d, int i, Vector3 o, Vector3 dir, float *t0, float *t1)
 {
-    const float *bmn = (const float *)&d->boxes[i].min, *bmx = (const float *)&d->boxes[i].max;
+    const float3 bmn3 = Vector3ToFloatV(d->boxes[i].min), bmx3 = Vector3ToFloatV(d->boxes[i].max);
+    const float *bmn = bmn3.v, *bmx = bmx3.v;
     float O[3] = { o.x, o.y, o.z }, D[3] = { dir.x, dir.y, dir.z }, lo[3], hi[3];
     const MS_TurnedBox *T = TurnedOf(d, i);
     if (T) {
@@ -11132,7 +11149,7 @@ static bool SkySegmentBox(const SceneData *d, int i, Vector3 o, Vector3 dir, flo
         for (int a = 0; a < 3; a++) {
             O[a] = Vector3DotProduct(rel, T->axis[a]);
             D[a] = Vector3DotProduct(dir, T->axis[a]);
-            hi[a] = ((const float *)&T->size)[a] * 0.5f;
+            hi[a] = Vector3ToFloatV(T->size).v[a] * 0.5f;
             lo[a] = -hi[a];
         }
         bmn = lo;
@@ -11175,8 +11192,9 @@ static uint16_t SkyEdges(const SkyJob *J, int x, int y, int z)
         BoundingBox seg = { { c[0], c[1], c[2] }, { e[0], e[1], e[2] } };
         int lo[3], hi[3];
         if (!SkyGridRange(g, &seg, lo, hi)) continue;
-        Vector3 o = { c[0], c[1], c[2] }, dir = { 0 };
-        ((float *)&dir)[a] = J->voxel;
+        float dirv[3] = { 0 };
+        dirv[a] = J->voxel;
+        Vector3 o = { c[0], c[1], c[2] }, dir = { dirv[0], dirv[1], dirv[2] };
         float first = INFINITY, last = -INFINITY;
         for (int cz = lo[2]; cz <= hi[2]; cz++)
             for (int cy = lo[1]; cy <= hi[1]; cy++)
@@ -11351,9 +11369,9 @@ static BoundingBox SkyLayout(const SceneData *d, float voxel, int dim[3])
     } else r = BudgetRegion(d, voxel, SKY_VOLUME_BUDGET, "sky light volume");
     int max3D = Max3DTextureSize();
     for (int a = 0; a < 3; a++) {
-        float size = ((const float *)&r.max)[a] - ((const float *)&r.min)[a];
-        dim[a] = (int)ceilf(size / voxel);
-        if (dim[a] < 2) dim[a] = 2;
+        float size = Vector3ToFloatV(r.max).v[a] - Vector3ToFloatV(r.min).v[a];
+        float n = ceilf(size / voxel);          // (checked as a float: an empty or huge region fits no int)
+        dim[a] = !(n >= 2.0f) ? 2 : n > 1e9f ? 1000000000 : (int)n;
         if (max3D > 2 && dim[a] > max3D) dim[a] = max3D;
     }
     return r;
@@ -12590,12 +12608,12 @@ static int ColliderBvhSplit(BvhNode *nd, int *order, const BoundingBox *c, int f
     if (count <= 4 || depth >= 60) return 0;
     Vector3 ext = Vector3Subtract(cmx, cmn);
     int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : (ext.y >= ext.z) ? 1 : 2;
-    float split = (((float *)&cmn)[axis] + ((float *)&cmx)[axis]) * 0.5f;
+    float split = (Vector3ToFloatV(cmn).v[axis] + Vector3ToFloatV(cmx).v[axis]) * 0.5f;
     int i = first, j = first + count - 1;
     while (i <= j) {
         const BoundingBox *b = &c[order[i]];
         Vector3 m = Vector3Scale(Vector3Add(b->min, b->max), 0.5f);
-        if (((float *)&m)[axis] < split) i++;
+        if (Vector3ToFloatV(m).v[axis] < split) i++;
         else {
             int s = order[i];
             order[i] = order[j];
@@ -12734,6 +12752,9 @@ static bool BuildColliderBvh(SceneData *d)
     int k = 0;
     for (int i = 0; i < n; i++)
         if (!ColliderGone(d, i)) d->colliderOrder[k++] = i;
+    for (int i = k; i < n; i++) d->colliderOrder[i] = -1;       // (the rest is compared too, when sets share)
+    // (no collider left: no nodes; an empty root would send a ray on to node -1)
+    if (k == 0) { d->colliderNodeCount = 0; return true; }
     if (k < BVH_THREADED_MIN || !ColliderBvhThreaded(d, c, k)) {
         d->colliderNodeCount = 1;
         ColliderBvhBuild(d->colliderNodes, &d->colliderNodeCount, d->colliderOrder, c, 0, 0, k, 0);
@@ -13096,11 +13117,11 @@ static void BvhBuild(ModelPick *mp, int ni, int first, int count, int depth)
     if (count <= 4 || depth >= 60) return;
     Vector3 ext = Vector3Subtract(cmx, cmn);
     int axis = (ext.x >= ext.y && ext.x >= ext.z) ? 0 : (ext.y >= ext.z) ? 1 : 2;
-    float split = (((float *)&cmn)[axis] + ((float *)&cmx)[axis]) * 0.5f;
+    float split = (Vector3ToFloatV(cmn).v[axis] + Vector3ToFloatV(cmx).v[axis]) * 0.5f;
     int i = first, j = first + count - 1;
     while (i <= j) {
         Vector3 c = TriCentroid(mp, i);
-        if (((float *)&c)[axis] < split) i++;
+        if (Vector3ToFloatV(c).v[axis] < split) i++;
         else {
             for (int k = 0; k < 3; k++) {
                 unsigned int s = mp->tri[3 * i + k];
@@ -13580,8 +13601,10 @@ static CellItem MakeCellItem(int group, int index, BoundingBox b, float cell)
     CellItem it = { .group = group, .index = index, .bounds = b };
     it.big = b.max.x - b.min.x > cell || b.max.z - b.min.z > cell;
     if (!it.big) {
-        it.cx = (int)floorf((b.min.x + b.max.x) * 0.5f / cell);
-        it.cz = (int)floorf((b.min.z + b.max.z) * 0.5f / cell);
+        // (clamped as floats: a far-off box's cell fits no int)
+        float cx = floorf((b.min.x + b.max.x) * 0.5f / cell), cz = floorf((b.min.z + b.max.z) * 0.5f / cell);
+        it.cx = cx < -1e9f ? -1000000000 : cx > 1e9f ? 1000000000 : (int)cx;
+        it.cz = cz < -1e9f ? -1000000000 : cz > 1e9f ? 1000000000 : (int)cz;
     }
     return it;
 }
@@ -13830,7 +13853,7 @@ static bool BuildModelGroups(SceneData *d)
         int g = 0;
         for (; g < d->modelGroupCount; g++) {
             const ModelGroup *G = &d->modelGroups[g];
-            if (G->file == M->file && G->castShadow == M->castShadow && memcmp(G->slotMat, tmp, sizeof(int) * slots) == 0) break;
+            if (G->file == M->file && G->castShadow == M->castShadow && G->slotMat && memcmp(G->slotMat, tmp, sizeof(int) * slots) == 0) break;
         }
         if (g == d->modelGroupCount) {
             ModelGroup *G = &d->modelGroups[d->modelGroupCount++];
@@ -15803,7 +15826,7 @@ void MS_StreamSettle(MS_Scene *s)
 static bool HasWord(const char *s, const char *end, const char *word)
 {
     size_t n = strlen(word);
-    for (const char *p = s; p + n <= end; p++) {
+    for (const char *p = s; (size_t)(end - p) >= n; p++) {
         if (memcmp(p, word, n) != 0) continue;
         if ((p > s && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) || (p + n < end && (isalnum((unsigned char)p[n]) || p[n] == '_'))) continue;
         return true;
@@ -16001,9 +16024,10 @@ static bool UnwrapCopy(Unwrap *dst, const Unwrap *src)
         D->uv = malloc(sizeof(unsigned short) * 2 * (S->vertexCount > 0 ? (size_t)S->vertexCount : 1));
         D->indices = malloc(sizeof(unsigned int) * (S->indexCount > 0 ? (size_t)S->indexCount : 1));
         if (!D->source || !D->uv || !D->indices) { UnwrapFree(dst); return false; }
-        memcpy(D->source, S->source, sizeof(unsigned int) * (size_t)S->vertexCount);
-        memcpy(D->uv, S->uv, sizeof(unsigned short) * 2 * (size_t)S->vertexCount);
-        memcpy(D->indices, S->indices, sizeof(unsigned int) * (size_t)S->indexCount);
+        // (an empty mesh may come with no arrays)
+        if (S->vertexCount > 0) memcpy(D->source, S->source, sizeof(unsigned int) * (size_t)S->vertexCount);
+        if (S->vertexCount > 0) memcpy(D->uv, S->uv, sizeof(unsigned short) * 2 * (size_t)S->vertexCount);
+        if (S->indexCount > 0) memcpy(D->indices, S->indices, sizeof(unsigned int) * (size_t)S->indexCount);
     }
     return true;
 }
@@ -16843,7 +16867,8 @@ static int *OmniShadowSizes(const SceneData *d)
         }
         // A cube face spans 90 degrees: 2 * reach metres across at the distance reach
         float want = 2.0f * reach / OMNI_SHADOW_TEXEL;
-        sizes[i] = OmniTierSize(full, want >= (float)full ? full : (int)want);
+        // (a negative or NaN range converts to no int: 0, the full size like every want <= 0)
+        sizes[i] = OmniTierSize(full, want >= (float)full ? full : want > 0.0f ? (int)want : 0);
         total += OmniCubeBytes(sizes[i]);
     }
     while (total > OMNI_SHADOW_BUDGET) {        // halve the largest cube (the first of them)
@@ -17439,7 +17464,8 @@ static bool VarComputeVaries(SceneData *d)
     const VarData *V = &d->var;
     int count = V->count;
     free(d->stmtVaries);
-    d->stmtVaries = calloc((size_t)(d->stmtCount > 0 ? d->stmtCount : 1) * (size_t)count, 1);
+    // (calloc checks the product: it doesn't fit a 32-bit size_t for every count a file may give)
+    d->stmtVaries = calloc((size_t)(d->stmtCount > 0 ? d->stmtCount : 1), (size_t)count);
     if (!d->stmtVaries) return false;
     for (int kind = VR_BOX; kind < VR_PIVOT; kind++) {
         int n = VarKindCount(d, kind);
@@ -19163,7 +19189,7 @@ static bool DrawOutTake(SceneData *d, const int *boxes, int count, const unsigne
         cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
         o->hiddenOrig = malloc((size_t)d->boxCount);
         ok = o->hiddenOrig && cube.vertexCount == 24;
-        if (ok) memcpy(o->hiddenOrig, d->hidden, (size_t)d->boxCount);
+        if (o->hiddenOrig) memcpy(o->hiddenOrig, d->hidden, (size_t)d->boxCount);     // (the undo copies it back)
         for (int b = 0; ok && b < d->boxCount; b++) {
             int m = d->boxRefs[b].material;
             if (skip[b] || m < 0 || m >= d->materialCount || !d->matDefs[m].merge) continue;
@@ -19820,7 +19846,8 @@ static void ModelInstanceWrite(SceneData *d, int i)
         d->units->dirty = true;
         return;
     }
-    if (!d->modelSlotOf || !d->modelRangeOf) return;
+    // (a model the shown variation leaves out is in no range)
+    if (!d->modelSlotOf || !d->modelRangeOf || d->modelRangeOf[i] < 0) return;
     const MS_ModelInstance *M = &d->models[i];
     DrawRange *R = &d->modelRanges[d->modelRangeOf[i]];
     ModelGroup *G = &d->modelGroups[R->group];
@@ -19981,12 +20008,16 @@ static void UnitPose(SceneData *d, int m, Quaternion q, Vector3 t)
                     M->rotation = QuaternionNormalize(QuaternionMultiply(q, R->model.rotation));
                     M->rotationDeg = YprOf(M->rotation);
                     // the linear part turned: rq * the rest's (column-major, m[col * 4 + row])
-                    const float *a = (const float *)&rq, *b = (const float *)&R->model.transform;
-                    float *c = (float *)&M->transform;
+                    // (through copies in the struct's own layout: a Matrix is not an array)
+                    float a[16], b[16], c[16];
+                    memcpy(a, &rq, sizeof(a));
+                    memcpy(b, &R->model.transform, sizeof(b));
+                    memcpy(c, &M->transform, sizeof(c));
                     for (int col = 0; col < 3; col++)
                         for (int row = 0; row < 3; row++)
                             c[col * 4 + row] = a[0 * 4 + row] * b[col * 4 + 0] + a[1 * 4 + row] * b[col * 4 + 1] +
                                                a[2 * 4 + row] * b[col * 4 + 2];
+                    memcpy(&M->transform, c, sizeof(c));
                 }
                 M->transform.m12 = M->translation.x;
                 M->transform.m13 = M->translation.y;
@@ -20764,7 +20795,8 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
 // The voxels within AO_DIST_MAX of box b (AoSplatBox's range), clipped to the volume; false if none
 static bool AoWindow(const MS_Private *p, BoundingBox b, int lo[3], int hi[3])
 {
-    const float *rmin = (const float *)&p->aoRegion.min, *bmin = (const float *)&b.min, *bmax = (const float *)&b.max;
+    const float rmin[3] = { p->aoRegion.min.x, p->aoRegion.min.y, p->aoRegion.min.z };
+    const float bmin[3] = { b.min.x, b.min.y, b.min.z }, bmax[3] = { b.max.x, b.max.y, b.max.z };
     for (int a = 0; a < 3; a++) {
         lo[a] = CellKey((bmin[a] - AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f);
         hi[a] = -CellKey(-((bmax[a] + AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f));
@@ -20802,8 +20834,9 @@ static bool AoUpdate(MS_Private *p, const SceneData *d, int count)
         float *dist = malloc(vol * sizeof(float)), *axis = malloc(sizeof(float) * (wdim[0] + wdim[1] + wdim[2]));
         if (!dist || !axis) { free(dist); free(axis); return false; }
         for (size_t i = 0; i < vol; i++) dist[i] = AO_DIST_MAX;
+        const float rmin[3] = { p->aoRegion.min.x, p->aoRegion.min.y, p->aoRegion.min.z };
         for (int b = 0; b < d->boxCount; b++)
-            AoSplat(d, b, (const float *)&p->aoRegion.min, p->aoVoxel, lo, wdim, dist, axis);
+            AoSplat(d, b, rmin, p->aoVoxel, lo, wdim, dist, axis);
         for (int z = 0; z < wdim[2]; z++)
             for (int y = 0; y < wdim[1]; y++) {
                 unsigned char *row = p->aoGrid + ((size_t)(z + lo[2]) * p->aoDim[1] + (y + lo[1])) * p->aoDim[0] + lo[0];
@@ -20964,7 +20997,7 @@ static void SurfaceOfBox(const SceneData *d, MS_SurfaceHit *out)
         Vector3 rel = Vector3Subtract(out->hit.point, T->center);
         float l[3], n[3];
         for (int a = 0; a < 3; a++) {
-            float size = ((const float *)&T->size)[a];
+            float size = Vector3ToFloatV(T->size).v[a];
             l[a] = size > 0.0f ? Vector3DotProduct(rel, T->axis[a]) / size : 0.0f;
             n[a] = Vector3DotProduct(out->hit.normal, T->axis[a]);
         }
@@ -22491,10 +22524,10 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
     snprintf(full, sizeof(full), "%s%s", d->root, rel);
 
     // The rectangle in whole texels, inside the image
-    int x0 = (int)floorf(rect.x), y0 = (int)floorf(rect.y);
-    int x1 = (int)ceilf(rect.x + rect.width), y1 = (int)ceilf(rect.y + rect.height);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
+    float fx0 = floorf(rect.x), fy0 = floorf(rect.y), fx1 = ceilf(rect.x + rect.width), fy1 = ceilf(rect.y + rect.height);
+    // (clamped as floats: a rectangle far outside fits no int)
+    int x0 = !(fx0 > 0.0f) ? 0 : fx0 > 1e9f ? 1000000000 : (int)fx0, y0 = !(fy0 > 0.0f) ? 0 : fy0 > 1e9f ? 1000000000 : (int)fy0;
+    int x1 = !(fx1 > 0.0f) ? 0 : fx1 > 1e9f ? 1000000000 : (int)fx1, y1 = !(fy1 > 0.0f) ? 0 : fy1 > 1e9f ? 1000000000 : (int)fy1;
     if (x1 > img->width) x1 = img->width;
     if (y1 > img->height) y1 = img->height;
 
@@ -22534,7 +22567,7 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
     for (int i = 0; i < p->providedCount; i++) {
         Image *P = &p->provided[i].img;
         if (strcmp(p->provided[i].rel, rel) != 0 || P->width != img->width || P->height != img->height) continue;
-        for (int y = y0; y < y1; y++)
+        for (int y = y0; x1 > x0 && y < y1; y++)
             memcpy((unsigned char *)P->data + ((size_t)y * (size_t)P->width + (size_t)x0) * 4,
                    (const unsigned char *)img->data + ((size_t)y * (size_t)img->width + (size_t)x0) * 4, (size_t)(x1 - x0) * 4);
     }
@@ -22942,7 +22975,7 @@ static bool CodeMayRun(MS_Scene *s, unsigned char driver)
     if (c->driver == driver) return true;
     if (!c->warnedDriver)
         TraceLog(LOG_WARNING, "monolith_scene: map code %s: its steps are driven by %s: the other way does nothing",
-                 c->code->name, c->driver == CODE_RUNTIME_DRIVES ? "MS_UpdateMapCode" : "MS_StepMapCode / MS_FrameMapCode");
+                 c->code->name ? c->code->name : "(unknown)", c->driver == CODE_RUNTIME_DRIVES ? "MS_UpdateMapCode" : "MS_StepMapCode / MS_FrameMapCode");
     c->warnedDriver = true;
     return false;
 }
@@ -23064,9 +23097,9 @@ static void CodeDraw(MS_Scene *s)
         else if (!c->warnedCalls) {
             c->warnedCalls = true;
             if (!c->updated && (c->code->fixed_update || c->code->update))
-                TraceLog(LOG_WARNING, "monolith_scene: map code %s: the program never calls MS_UpdateMapCode: nothing moves", c->code->name);
+                TraceLog(LOG_WARNING, "monolith_scene: map code %s: the program never calls MS_UpdateMapCode: nothing moves", c->code->name ? c->code->name : "(unknown)");
             if (!c->texted && c->code->draw2d)
-                TraceLog(LOG_WARNING, "monolith_scene: map code %s: the program never calls MS_DrawMapCode2D: its text isn't drawn", c->code->name);
+                TraceLog(LOG_WARNING, "monolith_scene: map code %s: the program never calls MS_DrawMapCode2D: its text isn't drawn", c->code->name ? c->code->name : "(unknown)");
         }
 #endif
     }
@@ -26848,10 +26881,14 @@ bool MS_SetGroupVariation(MS_Scene *s, int group, int v)
     for (int k = 0; ok && k < was.entityCount; k++) ok = VarSetEntityChoice(&next, was.entities[k].id, was.entities[k].v);
     if (!ok) { VarAssignFree(&next); return ErrSet("%s: out of memory", s->path); }
     p->assign = next;
+    // (the name is the shown set's: VarShow may free that set, so the log line below reads a copy)
+    char *nameCopy = MS_StrDup(name);
+    name = nameCopy ? nameCopy : "?";
     bool built;
     if (!VarShow(s, &built)) {
         VarAssignFree(&p->assign);
         p->assign = was;
+        free(nameCopy);
         return false;
     }
     VarAssignFree(&was);
@@ -26860,6 +26897,7 @@ bool MS_SetGroupVariation(MS_Scene *s, int group, int v)
     if (what) snprintf(what, len, "group \"%s\" in variation \"%s\"", name, v >= 0 ? s->variations[v].name : "(follows the map)");
     VarLogSwitch(s, what ? what : "group variation", (GetTime() - t0) * 1000.0, built);
     free(what);
+    free(nameCopy);
     ErrClear();
     return true;
 }
@@ -27147,7 +27185,7 @@ MS_Hit MS_Raycast(const MS_Scene *s, Vector3 origin, Vector3 dir, float maxDist)
                 for (int a = 0; a < 3; a++) {
                     to[a] = Vector3DotProduct(rel, T->axis[a]);
                     td[a] = Vector3DotProduct(dir, T->axis[a]);
-                    mx[a] = ((const float *)&T->size)[a] * 0.5f;
+                    mx[a] = Vector3ToFloatV(T->size).v[a] * 0.5f;
                     mn[a] = -mx[a];
                 }
                 O = to;
@@ -27221,10 +27259,10 @@ MS_Hit MS_RaycastBarriers(const MS_Scene *s, Vector3 origin, Vector3 dir, float 
             float O[3], D[3], mn[3], mx[3];
             Vector3 rel = Vector3Subtract(origin, T->center);
             for (int a = 0; a < 3; a++) {
-                O[a] = B->turned ? Vector3DotProduct(rel, T->axis[a]) : ((const float *)&origin)[a];
-                D[a] = B->turned ? Vector3DotProduct(dir, T->axis[a]) : ((const float *)&dir)[a];
-                mn[a] = B->turned ? -((const float *)&T->size)[a] * 0.5f : ((const float *)&B->box.min)[a];
-                mx[a] = B->turned ? ((const float *)&T->size)[a] * 0.5f : ((const float *)&B->box.max)[a];
+                O[a] = B->turned ? Vector3DotProduct(rel, T->axis[a]) : Vector3ToFloatV(origin).v[a];
+                D[a] = B->turned ? Vector3DotProduct(dir, T->axis[a]) : Vector3ToFloatV(dir).v[a];
+                mn[a] = B->turned ? -Vector3ToFloatV(T->size).v[a] * 0.5f : Vector3ToFloatV(B->box.min).v[a];
+                mx[a] = B->turned ? Vector3ToFloatV(T->size).v[a] * 0.5f : Vector3ToFloatV(B->box.max).v[a];
             }
             float tNear = -INFINITY, tFar = INFINITY;
             int axis = -1;
@@ -27313,7 +27351,7 @@ static bool RaycastModelTri(const MS_Scene *s, int mi, Vector3 origin, Vector3 d
         // No triangles (noGpu scene, or a file without any): its bounds, like a box
         if (axis < 0 || tn < 0.0f) return false;
         float n[3] = { 0, 0, 0 };
-        n[axis] = ((const float *)&dir)[axis] > 0.0f ? -1.0f : 1.0f;
+        n[axis] = Vector3ToFloatV(dir).v[axis] > 0.0f ? -1.0f : 1.0f;
         *hit = (MS_Hit){ { MS_OBJ_MODEL, mi }, Vector3Add(origin, Vector3Scale(dir, tn)), { n[0], n[1], n[2] }, tn };
         return true;
     }
@@ -27458,7 +27496,7 @@ static bool TurnedSpanY(const MS_TurnedBox *t, float x0, float x1, float z0, flo
         Vector3 r = { (e & 1 ? x1 : x0) - t->center.x, -t->center.y, (e & 2 ? z1 : z0) - t->center.z };
         float ylo = -INFINITY, yhi = INFINITY;
         for (int k = 0; k < 3 && ylo <= yhi; k++) {
-            float q0 = Vector3DotProduct(r, t->axis[k]), ay = t->axis[k].y, hk = ((const float *)&h)[k];
+            float q0 = Vector3DotProduct(r, t->axis[k]), ay = t->axis[k].y, hk = Vector3ToFloatV(h).v[k];
             if (fabsf(ay) < 1e-12f) {
                 if (fabsf(q0) > hk) ylo = INFINITY;
                 continue;
@@ -27628,6 +27666,8 @@ void MS_GetGroupPose(const MS_Scene *s, int group, Quaternion *rotation, Vector3
 #define PAINT_PACK_BORDER   2           // transparent texels around a region
 
 static int PaintClampI(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+// A float as an int, for values a caller gives: out of an int's range (or NaN) it is the nearest end, +-1e9
+static int PaintFloatToInt(float v) { return !(v > -1e9f) ? -1000000000 : v > 1e9f ? 1000000000 : (int)v; }
 
 // The paint grid (docs/painting.md 17): the region "Small helpers: the paint layer" computes it
 float MS_PaintGridOf(const MS_Scene *s, int material)
@@ -27712,8 +27752,8 @@ static void PaintBoxRect(const SceneData *d, int b, unsigned char faces, float r
     }
     float su = 0.0f, sv = 0.0f;
     if (best >= 0) PaintFaceDims(d, b, best, &su, &sv);
-    *w = PaintClampI((int)ceilf(rho * su - 1e-4f), MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
-    *h = PaintClampI((int)ceilf(rho * sv - 1e-4f), MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
+    *w = PaintClampI(PaintFloatToInt(ceilf(rho * su - 1e-4f)), MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
+    *h = PaintClampI(PaintFloatToInt(ceilf(rho * sv - 1e-4f)), MS_PAINT_RECT_MIN, MS_PAINT_RECT_MAX);
 }
 
 void MS_PaintBoxRectSize(const MS_Scene *s, int box, unsigned char faces, float rho, int *w, int *h)
@@ -27935,6 +27975,8 @@ static bool PaintPackFind(const int *rects, int n, int W, int H, int w, int h, i
         for (int i = 0; i < n; i++) {
             const int *r = &rects[4 * i];
             int cx0 = r[0] / CELL, cy0 = r[1] / CELL;
+            if (cx0 < 0) cx0 = 0;                   // (a caller's rectangle left of or above the atlas)
+            if (cy0 < 0) cy0 = 0;
             int cx1 = (r[0] + r[2] + 2 * BORDER + CELL - 1) / CELL, cy1 = (r[1] + r[3] + 2 * BORDER + CELL - 1) / CELL;
             for (int cy = cy0; cy < cy1 && cy < gh; cy++)
                 for (int cx = cx0; cx < cx1 && cx < gw; cx++) occ[(size_t)cy * gw + cx] = 1;
@@ -28132,7 +28174,7 @@ static void RtDirty(struct RtPaint *rt, RtAtlas *A, int x0, int y0, int x1, int 
             y0 = r[1] < y0 ? r[1] : y0;
             x1 = r[2] > x1 ? r[2] : x1;
             y1 = r[3] > y1 ? r[3] : y1;
-            memcpy(r, A->dirty[--A->dirtyCount], sizeof(A->dirty[0]));
+            memmove(r, A->dirty[--A->dirtyCount], sizeof(A->dirty[0]));     // (r may be the last one itself)
             again = 1;
             break;
         }
@@ -28961,8 +29003,9 @@ static bool RtStamp(MS_Private *p, RtAtlas *A, const RtSurface *S, const MS_Pain
     // The texels the footprint can reach (its turned bounds through the inverse), inside the clip
     float reach = 0.5f * sqrtf(1.0f + B.aspect * B.aspect);
     float eu = reach * (fabsf(inv[0][0]) + fabsf(inv[0][1])), ev = reach * (fabsf(inv[1][0]) + fabsf(inv[1][1]));
-    int bx0 = (int)floorf(B.cu - eu) - 1, bx1 = (int)ceilf(B.cu + eu) + 1;
-    int by0 = (int)floorf(B.cv - ev) - 1, by1 = (int)ceilf(B.cv + ev) + 1;
+    // (a huge brush: clamped as floats, the clip cuts it below)
+    int bx0 = PaintFloatToInt(floorf(B.cu - eu)) - 1, bx1 = PaintFloatToInt(ceilf(B.cu + eu)) + 1;
+    int by0 = PaintFloatToInt(floorf(B.cv - ev)) - 1, by1 = PaintFloatToInt(ceilf(B.cv + ev)) + 1;
     if (bx0 < S->clip[0]) bx0 = S->clip[0];
     if (by0 < S->clip[1]) by0 = S->clip[1];
     if (bx1 > S->clip[2]) bx1 = S->clip[2];
@@ -29202,6 +29245,9 @@ static bool RtMipsUpdate(struct RtPaint *rt, RtAtlas *A, const int *r)
         x0 >>= 1; y0 >>= 1;
         x1 = (x1 + 1) >> 1; y1 = (y1 + 1) >> 1;
         int w = RtLevelSize(A->w, l), h = RtLevelSize(A->h, l);
+        // (a side that is no power of two: the level's size is rounded down, the rectangle's start may reach it)
+        if (x0 > w - 1) x0 = w - 1;
+        if (y0 > h - 1) y0 = h - 1;
         if (x1 > w) x1 = w;
         if (y1 > h) y1 = h;
         if (x1 <= x0) x1 = x0 + 1;
@@ -29531,7 +29577,7 @@ bool MS_DumpVariations(const MS_Scene *s, FILE *f, bool diff)
         const VarEnv *x = &V->env[i];
         char value[MS_PATH_MAX + 64];
         if (x->type == T_PATH) snprintf(value, sizeof(value), "\"%s\"", x->path ? x->path : "");
-        else FormatValue(value, (int)sizeof(value), x->type, x->value);
+        else FormatValue(value, (int)sizeof(value), x->type, &x->value);
         fprintf(f, "varenv \"%s\" %s %s", V->vars[x->variation].name, x->key, value);
         DumpVarLine(f, d, diff, x->file, x->line);
         fprintf(f, "\n");

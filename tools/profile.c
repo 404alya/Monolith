@@ -119,7 +119,7 @@ static bool IsFile(const char *path)
 static void MakeDirs(const char *path)
 {
     char *p = Dup(path);
-    for (char *s = p + 1; ; s++) {
+    for (char *s = *p ? p + 1 : p; ; s++) {     // (an empty path has no second character)
         if (*s == '/' || *s == '\0') {
             char c = *s;
             *s = '\0';
@@ -482,7 +482,7 @@ static void CpuTable(FILE *out, const char *perfTxt, const char *finishSite, boo
     free(finishSym);
 
     // Sum per function: sort by name, add up each run of equal names into its first charge
-    qsort(charges, nCharges, sizeof(*charges), ByName);
+    if (nCharges > 1) qsort(charges, nCharges, sizeof(*charges), ByName);
     size_t nFunctions = 0;
     long long work = 0;
     for (size_t i = 0; i < nCharges; i++) {
@@ -846,7 +846,7 @@ static bool WriteStats(const char *perfData, const char *statsPath, long long pe
         lines[nLines++] = line;
     }
     regfree(&counts);
-    qsort(lines, nLines, sizeof(*lines), CompareStrings);
+    if (nLines > 1) qsort(lines, nLines, sizeof(*lines), CompareStrings);
 
     FILE *f = fopen(statsPath, "w");
     if (!f) Fail("can't write %s: %s", statsPath, strerror(errno));

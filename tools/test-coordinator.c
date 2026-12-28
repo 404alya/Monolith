@@ -1071,6 +1071,7 @@ static Runner StartRunner(void)
     const char *runner = ToolProgram("request-runner");
     fflush(stdout);
     r.pid = fork();
+    if (r.pid < 0) ToolDie(1, "fork: %s", strerror(errno));   // (never a kill(-1) later)
     if (r.pid == 0) {
         int out = open(r.out, O_WRONLY | O_CREAT | O_APPEND, 0666);
         setpgid(0, 0);
@@ -1902,6 +1903,7 @@ static pid_t QueueBg(const char *out, const char *first, ...)
     nob_cmd_append(&cmd, NULL);
     fflush(stdout);
     pid_t pid = fork();
+    if (pid < 0) ToolDie(1, "fork: %s", strerror(errno));     // (never a kill(-1) below)
     if (pid == 0) {
         int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         dup2(fd, STDOUT_FILENO);
@@ -2723,7 +2725,7 @@ static void PartPatches(const char *id, const char *pkg, int want)
 {
     char *patch = strdup(nob_temp_sprintf("%s/%s/map.patch", gR, id)), *text = Slurp(patch);
     int n = 0;
-    for (const char *p = text; p; p = strstr(p + 1, "\nFrom ")) n += strncmp(p, p == text ? "From " : "\nFrom ", p == text ? 5 : 6) == 0;
+    for (const char *p = text; p; p = *p ? strstr(p + 1, "\nFrom ") : NULL) n += strncmp(p, p == text ? "From " : "\nFrom ", p == text ? 5 : 6) == 0;
     char *own = NULL;
     GitT(&own, pkg, "log", "--format=%h", nob_temp_sprintf("--grep=^Request: %s$", id), NULL);
     int commits = *own != 0;
@@ -2753,6 +2755,7 @@ static pid_t WaitingShot(const char *pkg, int n)
     const char *out = nob_temp_sprintf("%s/waiting-%d.out", gT, n), *png = nob_temp_sprintf("%s/waiting-%d.png", gT, n);
     fflush(stdout);
     pid_t pid = fork();
+    if (pid < 0) ToolDie(1, "fork: %s", strerror(errno));     // (never a kill(-1) below)
     if (pid == 0) {
         int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         dup2(fd, STDOUT_FILENO);

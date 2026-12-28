@@ -456,8 +456,10 @@ int main(int argc, char **argv)
                 BrowserLine(&run, text.items + start, i - start);
                 start = i + 1;
             }
-            memmove(text.items, text.items + start, text.count - start);
-            text.count -= start;
+            if (start > 0) {                    // (no output yet: no buffer either)
+                memmove(text.items, text.items + start, text.count - start);
+                text.count -= start;
+            }
         }
         exited = waitpid(pid, NULL, WNOHANG) == pid;
         clock_gettime(CLOCK_MONOTONIC, &t);

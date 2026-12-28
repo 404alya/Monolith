@@ -72,7 +72,7 @@ char *ShotObjectLabel(MS_ObjRef obj)
 static ShotPlace PlaceAt(Vector3 eye, Vector3 aim)
 {
     ShotPlace s;
-    const float *e = &eye.x;
+    const float e[3] = { eye.x, eye.y, eye.z };
     for (int k = 0; k < 3; k++) s.eye[k] = round((double)e[k] * 100.0) / 100.0 + 0.0;     // (+ 0.0: no "-0")
     Vector3 from = { (float)s.eye[0], (float)s.eye[1], (float)s.eye[2] };
     float yaw, pitch;

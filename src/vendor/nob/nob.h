@@ -385,7 +385,8 @@ NOBDEF void nob_dir_entry_close(Nob_Dir_Entry dir);
 #define nob_da_append_many(da, new_items, new_items_count)                                      \
     do {                                                                                        \
         nob_da_reserve((da), (da)->count + (new_items_count));                                  \
-        memcpy((da)->items + (da)->count, (new_items), (new_items_count)*sizeof(*(da)->items)); \
+        if ((new_items_count) > 0)                                                              \
+            memcpy((da)->items + (da)->count, (new_items), (new_items_count)*sizeof(*(da)->items)); \
         (da)->count += (new_items_count);                                                       \
     } while (0)
 

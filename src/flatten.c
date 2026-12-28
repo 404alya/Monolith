@@ -375,7 +375,10 @@ static int KeyValues(const Tok *t, int k, int n)
 }
 
 // A key with its values in a line being rebuilt
+// (t NULL: its tokens are `own`; never a pointer to own, which a grown or shifted list would leave behind)
 typedef struct { const Tok *t; int n; Tok own[2]; } Part;
+
+static const Tok *PartToks(const Part *x) { return x->t ? x->t : x->own; }
 
 typedef struct {
     Part *p;
@@ -384,7 +387,7 @@ typedef struct {
 
 static int PartFind(const Parts *P, const char *key)
 {
-    for (int i = 0; i < P->n; i++) if (strcmp(P->p[i].t[0].s, key) == 0) return i;
+    for (int i = 0; i < P->n; i++) if (strcmp(PartToks(&P->p[i])[0].s, key) == 0) return i;
     return -1;
 }
 
@@ -398,11 +401,11 @@ static bool PartSet(Parts *P, const char *key, const char *value, bool quoted)
         at = P->n++;
     } else
         for (int i = P->n - 1; i > at; i--)
-            if (strcmp(P->p[i].t[0].s, key) == 0) { memmove(&P->p[i], &P->p[i + 1], sizeof(Part) * (size_t)(P->n - i - 1)); P->n--; }
+            if (strcmp(PartToks(&P->p[i])[0].s, key) == 0) { memmove(&P->p[i], &P->p[i + 1], sizeof(Part) * (size_t)(P->n - i - 1)); P->n--; }
     Part *x = &P->p[at];
     x->own[0] = (Tok){ key, false };
     x->own[1] = (Tok){ value, quoted };
-    x->t = x->own;
+    x->t = NULL;
     x->n = 2;
     return true;
 }
@@ -411,7 +414,7 @@ static bool PartSet(Parts *P, const char *key, const char *value, bool quoted)
 static const char *PartValue(const Parts *P, const char *key)
 {
     int at = PartFind(P, key);
-    return at >= 0 && P->p[at].n > 1 ? P->p[at].t[1].s : NULL;
+    return at >= 0 && P->p[at].n > 1 ? PartToks(&P->p[at])[1].s : NULL;
 }
 
 // The material swap of `m` for an object of group g (NULL: none): the nearest variation of the chain
@@ -592,7 +595,7 @@ static bool ObjectLine(Flat *F, Out *o, const char *raw, int rawLen, Tok *t, int
                     } else {
                         int at = -1, w = 0;
                         for (int r = 0; r < P.n; r++) {
-                            if (strcmp(P.p[r].t[0].s, key->s) == 0) { if (at < 0) at = w; continue; }
+                            if (strcmp(PartToks(&P.p[r])[0].s, key->s) == 0) { if (at < 0) at = w; continue; }
                             P.p[w++] = P.p[r];
                         }
                         P.n = w;
@@ -630,14 +633,14 @@ static bool ObjectLine(Flat *F, Out *o, const char *raw, int rawLen, Tok *t, int
         const char *m = MixName(F, Swap(F, group, gm ? gm : over));
         if (m && (!over || strcmp(m, over) != 0)) { ok = PartSet(&P, "material", m, true); changed = true; }
         for (int r = 0; ok && r < P.n; r++) {
-            if (strncmp(P.p[r].t[0].s, "material.", 9) != 0 || P.p[r].n < 2) continue;
-            const char *sm = MixName(F, Swap(F, group, P.p[r].t[1].s));
+            if (strncmp(PartToks(&P.p[r])[0].s, "material.", 9) != 0 || P.p[r].n < 2) continue;
+            const char *sm = MixName(F, Swap(F, group, PartToks(&P.p[r])[1].s));
             if (!sm) { ok = false; break; }
-            if (strcmp(sm, P.p[r].t[1].s) == 0) continue;
+            if (strcmp(sm, PartToks(&P.p[r])[1].s) == 0) continue;
             Part *x = &P.p[r];
-            x->own[0] = x->t[0];
+            x->own[0] = PartToks(x)[0];
             x->own[1] = (Tok){ sm, true };
-            x->t = x->own;
+            x->t = NULL;
             x->n = 2;
             changed = true;
         }
@@ -656,7 +659,7 @@ static bool ObjectLine(Flat *F, Out *o, const char *raw, int rawLen, Tok *t, int
         ok = PutToks(o, pre, np) && (np == 0 || PutS(o, " ")) && PutToks(o, &t[kw], 1);
         if (ok && hasHead) ok = PutS(o, " ") && PutToks(o, &head, 1);
         if (ok && nn) ok = PutS(o, " ") && PutToks(o, nums, nn);
-        for (int r = 0; ok && r < P.n; r++) ok = PutS(o, " ") && PutToks(o, P.p[r].t, P.p[r].n);
+        for (int r = 0; ok && r < P.n; r++) ok = PutS(o, " ") && PutToks(o, PartToks(&P.p[r]), P.p[r].n);
     }
     free(pre);
     free(P.p);
@@ -712,7 +715,7 @@ static bool WriteFile(Flat *F, int file, const char *path)
 {
     int size;
     const char *text = MS_MapText(F->s, file, &size);
-    Lines L;
+    Lines L = { 0 };
     int bom;
     Out o = { 0 };
     char *group = NULL, *use = MS_StrDup("default");

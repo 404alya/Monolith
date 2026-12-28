@@ -926,7 +926,8 @@ reload then rebases). Deviations from §5:
 - `--edit-script` with `--shot` runs **after 10 frames** (every cache drawn once), so the shots test
   what the partial invalidation makes of a warm cache; with a `--dump-*` flag it runs right after
   the (hidden-window) load. Without `--shot` or a dump it is refused (it would need the window).
-  The hidden test commands are `preview move dx dy dz` and `preview end`.
+  The hidden test commands are `preview move dx dy dz` and `preview end`. A preview is of the selection it began
+  with: after `select` / `also` changed the number of selected objects, `preview …` is refused until `preview end`.
 - Closing with unsaved edits writes `unsaved/` only in interactive runs (automated runs log that
   the edits were dropped, so tests never write into the settings folder).
 - The **Editor** group of the F2 panel holds one row, *Save edits* (`edit_save`, `GfxSettings.editSave`);

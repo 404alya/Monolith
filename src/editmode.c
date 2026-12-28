@@ -332,8 +332,8 @@ EditModeResult EditModeDuplicateGroups(EditMode *m, Designer *d, int key, const 
             in = strcmp(scene->groups[r->group], names[k]) == 0;
         if (!in) continue;
         BoundingBox b = MS_ObjectBounds(scene, o);
-        lo = fminf(lo, ((const float *)&b.min)[a]);
-        hi = fmaxf(hi, ((const float *)&b.max)[a]);
+        lo = fminf(lo, Vector3ToFloatV(b.min).v[a]);
+        hi = fmaxf(hi, Vector3ToFloatV(b.max).v[a]);
     }
     double s = DesignerSnap(d), width = lo <= hi ? ceil(fmax(hi - lo, 0.0) / s - 1e-6) * s : s;
     EditOp op = { .kind = EDIT_GROUP_DUPLICATE };
@@ -443,8 +443,8 @@ static EditModeResult Duplicate(EditMode *m, Designer *d, int key)
     float lo = INFINITY, hi = -INFINITY;
     for (int i = 0; i < d->selectedCount; i++) {
         BoundingBox b = MS_ObjectBounds(scene, d->selected[i]);
-        lo = fminf(lo, ((const float *)&b.min)[a]);
-        hi = fmaxf(hi, ((const float *)&b.max)[a]);
+        lo = fminf(lo, Vector3ToFloatV(b.min).v[a]);
+        hi = fmaxf(hi, Vector3ToFloatV(b.max).v[a]);
     }
     double s = DesignerSnap(d), width = ceil(fmax(hi - lo, 0.0) / s - 1e-6) * s;
     EditOp op = { .kind = EDIT_DUPLICATE };
@@ -574,7 +574,7 @@ static void NearestSnap(Camera3D cam, Vector2 cursor, Vector3 c, const Vector3 a
     for (int s = 0; s < 27; s++) {
         int sg[3] = { s % 3 - 1, (s / 3) % 3 - 1, s / 9 - 1 };
         Vector3 p = c;
-        for (int a = 0; a < 3; a++) p = Vector3Add(p, Vector3Scale(ax[a], 0.5f * (float)sg[a] * ((const float *)&size)[a]));
+        for (int a = 0; a < 3; a++) p = Vector3Add(p, Vector3Scale(ax[a], 0.5f * (float)sg[a] * Vector3ToFloatV(size).v[a]));
         if (Vector3DotProduct(Vector3Subtract(p, cam.position), fwd) <= 0.0f) continue;     // (behind the camera)
         float dist = Vector2Distance(GetWorldToScreenEx(p, cam, GetScreenWidth(), GetScreenHeight()), cursor);
         if (dist >= *best) continue;
@@ -1061,7 +1061,7 @@ static EditModeResult NoteMoveStep(EditMode *m, Designer *d, int key, Vector3 di
 {
     int a = AxisOf(dir);
     double sign = dir.x + dir.y + dir.z, s = DesignerSnap(d);
-    double from = ((const float *)&scene->notes[d->noteSelected].point)[a], target = from + sign * s;
+    double from = Vector3ToFloatV(scene->notes[d->noteSelected].point).v[a], target = from + sign * s;
     if (!Ctrl()) {
         target = round(target / s) * s;
         if ((target - from) * sign < 1e-6) target += sign * s;
@@ -1102,12 +1102,14 @@ static EditModeResult NoteGrabUpdate(EditMode *m, Designer *d, Camera3D cam)
         if (IsKeyPressed(AXES[a])) m->noteGrabAxis = m->noteGrabAxis == a ? -1 : a;
     Vector3 now, delta = { 0 };
     if (CursorOnPlane(cam, m->noteGrabStart, &now)) delta = Vector3Subtract(now, m->noteGrabFrom);
-    float *dv = (float *)&delta;
+    float3 dv3 = Vector3ToFloatV(delta);
+    float *dv = dv3.v;
     for (int a = 0; a < 3; a++) {
         if (m->noteGrabAxis >= 0 && a != m->noteGrabAxis) dv[a] = 0.0f;
         double s = DesignerSnap(d);
         dv[a] = Ctrl() ? (float)(round(dv[a] / s) * s) : (float)(round(dv[a] * 1e4) / 1e4);
     }
+    delta = (Vector3){ dv[0], dv[1], dv[2] };
     d->notePreview = true;
     d->notePreviewPoint = Vector3Add(m->noteGrabStart, delta);
     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) {

@@ -5088,7 +5088,8 @@ static bool ScriptNum(const char *s, float *out)
 {
     char *end;
     double v = strtod(s, &end);
-    if (end == s || *end || !isfinite(v)) return false;
+    // (+-1e6 at most: the numbers are texels, faces and counts, and are converted to int)
+    if (end == s || *end || !isfinite(v) || fabs(v) > 1e6) return false;
     *out = (float)v;
     return true;
 }
@@ -5101,7 +5102,7 @@ static void UvSegment(DrawMode *dm, MS_ObjRef obj, int fs, Vector2 a, Vector2 b)
     DrawGeom g;
     Resolve(dm, &ha, &g);       // (the surface's texels: its rectangle, a box face on a grid its cells)
     float du = (b.x - a.x) * (g.u1 > g.u0 ? g.u1 - g.u0 : 1.0f), dv = (b.y - a.y) * (g.v1 > g.v0 ? g.v1 - g.v0 : 1.0f);
-    int steps = ClampI((int)ceilf(hypotf(du, dv) / Spacing(dm)), 1, 100000);
+    int steps = ClampI((int)fminf(ceilf(hypotf(du, dv) / Spacing(dm)), 100000.0f), 1, 100000);
     for (int i = 1; i <= steps && dm->stroking; i++) {
         float t = (float)i / steps;
         MS_SurfaceHit h;

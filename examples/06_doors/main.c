@@ -147,6 +147,7 @@ static void CheckGroupPose(const MS_Scene *scene, int group, const Snapshot *res
 // The door's turned box: its corners on the hinge side (own -x -z, both ends) lie on the hinge
 static void CheckHinge(const MS_Scene *scene, int door)
 {
+    if (scene->entityObjects[door].kind != MS_OBJ_BOX) { Check(false, "the door is a box"); return; }
     int box = scene->entityObjects[door].index;
     Vector3 hinge = scene->entityPivots[door].point;
     if (!scene->boxTurned || scene->boxTurned[box] < 0) {
@@ -159,7 +160,7 @@ static void CheckHinge(const MS_Scene *scene, int door)
     for (int y = -1; y <= 1; y += 2) {
         Vector3 c = t->center;
         float s[3] = { -0.5f, 0.5f * (float)y, -0.5f };
-        for (int a = 0; a < 3; a++) c = Vector3Add(c, Vector3Scale(t->axis[a], s[a] * ((const float *)&t->size)[a]));
+        for (int a = 0; a < 3; a++) c = Vector3Add(c, Vector3Scale(t->axis[a], s[a] * Vector3ToFloatV(t->size).v[a]));
         bool ok = fabsf(c.x - hinge.x) < TOLERANCE && fabsf(c.z - hinge.z) < TOLERANCE;
         Check(ok, TextFormat("door's turned corner (-x %sy -z) %.5f %.5f %.5f on the hinge line x %.5f z %.5f", y < 0 ? "-" : "+",
                              c.x, c.y, c.z, hinge.x, hinge.z));
@@ -169,6 +170,7 @@ static void CheckHinge(const MS_Scene *scene, int door)
 // A ray through the doorway (at the hinge's height, 0.3 m from the hinge side) and a small box in it
 static void CheckDoorway(const MS_Scene *scene, int door, bool open, const char *what)
 {
+    if (scene->entityObjects[door].kind != MS_OBJ_BOX) { Check(false, "the door is a box"); return; }
     int box = scene->entityObjects[door].index;
     Vector3 hinge = scene->entityPivots[door].point;
     Vector3 origin = { hinge.x + 0.8f, hinge.y, hinge.z + 6.0f };

@@ -1097,6 +1097,8 @@ static void TestSignal(const char *bin, int sig, const char *name)
     char *argv[] = {(char *)bin, "-c", "sleep 30", NULL};
     int in, out, err;
     pid_t pid = Start(argv, gRoot, &in, &out, &err);
+    // (not started: no pid to signal, kill(-1) would reach every process of the user)
+    if (pid <= 0) { Expect(false, "%s: can't start %s", name, bin); return; }
     close(in);
     struct timespec pause = {0, 300 * 1000 * 1000};
     nanosleep(&pause, NULL);
@@ -1183,6 +1185,7 @@ static void TestBenchLock(void)
     char *argv1[] = {(char *)gPlain, "-c", first, NULL};
     int in, out, err;
     pid_t pid = Start(argv1, gRoot, &in, &out, &err);
+    if (pid <= 0) { Expect(false, "bench lock: can't start %s", gPlain); return; }
     close(in);
     nanosleep(&(struct timespec){0, 500 * 1000 * 1000}, NULL);
     // a second one meanwhile is refused (with either build)

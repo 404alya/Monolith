@@ -393,8 +393,9 @@ EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spect
         int cur = MS_GetGroupVariation(scene, rec);     // (MS_VARIATION_FOLLOW = -1: the first of n + 1 states)
         bool back = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
         int next = ((cur + 1 + (back ? -1 : 1)) % (n + 1) + (n + 1)) % (n + 1) - 1;
-        if (VarViewSetGroup(vv, rec, next) == 0)
-            SpectatorMessagef(spec, "group \"%s\": %s", it->name, next < 0 ? "follows the map's variation"
+        // (the switch may free the set whose name the row points to: the message reads the scene's record)
+        if (VarViewSetGroup(vv, rec, next) == 0 && rec < scene->groupRecordCount)
+            SpectatorMessagef(spec, "group \"%s\": %s", scene->groupRecords[rec].name, next < 0 ? "follows the map's variation"
                               : TextFormat("variation %d (%s)", next, MsgNameOr(MS_VariationName(scene, next))));
         return EDITMODE_NONE;
     }
@@ -405,8 +406,13 @@ EditModeResult GroupsPanelUpdate(GroupsPanel *p, EditMode *m, Designer *d, Spect
     }
     if (into) {
         if (it->header) { DesignerMessageStatic(d, true, "CTRL+G puts the selection into a group: choose one of the area's rows"); return EDITMODE_NONE; }
-        EditOp op = { .kind = EDIT_GROUP_MOVE, .groupName = it->name };
-        return EditModeApplyTo(m, d, KEY_G, d->selected, d->selectedCount, &op);
+        // (a copy: the edit goes live, which frees the scene's names, and the op is read after that)
+        char *name = MS_StrDup(it->name);
+        if (!name) return EDITMODE_NONE;
+        EditOp op = { .kind = EDIT_GROUP_MOVE, .groupName = name };
+        int result = EditModeApplyTo(m, d, KEY_G, d->selected, d->selectedCount, &op);
+        free(name);
+        return result;
     }
     if (dup) {
         int n = RowNames(p, it);

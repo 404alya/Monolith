@@ -299,6 +299,7 @@ static double ExactMean(const double *values, size_t n)
         double frac = frexp(fabs(x), &e);
         uint64_t m = (uint64_t)ldexp(frac, 53);
         int shift = e - 53 + 1074;
+        if (shift < 0) { m >>= -shift; shift = 0; }     // (a subnormal: its low bits are zero, exact)
         uint32_t add[LIMBS] = {0};
         int limb = shift / 32, bit = shift % 32;
         unsigned __int128 wide = (unsigned __int128)m << bit;

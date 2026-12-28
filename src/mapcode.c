@@ -588,7 +588,10 @@ static bool LoadLibraryFile(MS_Scene *s, const char *path, const char *key)
     }
     char *entry = MonoStrf("MS_MapCode_%s", L.ident);
     const MS_MapCode *(*get)(void) = NULL;
-    if (entry) *(void **)&get = dlsym(lib, entry);
+    // (dlsym gives an object pointer: copied into the function pointer, not stored through a void **)
+    void *sym = entry ? dlsym(lib, entry) : NULL;
+    _Static_assert(sizeof(get) == sizeof(sym), "function and object pointers of one size");
+    memcpy(&get, &sym, sizeof(get));
     free(entry);
     if (!get) {
         char *text = MonoStrf("runtime/map.c has no MS_MAP_CODE(%s, ...)", L.ident);

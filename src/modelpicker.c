@@ -54,7 +54,7 @@ static char *LicenceOf(const char *assets, const char *path)
         if (p < end && *p == '|') {
             p++;
             while (p < end && *p == ' ') p++;
-            if (p + n + 2 <= end && p[0] == '`' && !strncmp(p + 1, path, n) && p[n + 1] == '`') {
+            if ((size_t)(end - p) >= n + 2 && p[0] == '`' && !strncmp(p + 1, path, n) && p[n + 1] == '`') {
                 // cells 2, 3 (source, author), then the licence
                 const char *c = p;
                 for (int k = 0; k < 3 && c; k++) {
@@ -67,7 +67,7 @@ static char *LicenceOf(const char *assets, const char *path)
                 while (c < ce && *c == ' ') c++;
                 const char *cut = ce;
                 for (const char *q = c; q < ce; q++)
-                    if ((q + 6 <= ce && !strncmp(q, ", http", 6)) || (q + 2 <= ce && !strncmp(q, " (", 2))) { cut = q; break; }
+                    if ((ce - q >= 6 && !strncmp(q, ", http", 6)) || (ce - q >= 2 && !strncmp(q, " (", 2))) { cut = q; break; }
                 while (cut > c && cut[-1] == ' ') cut--;
                 size_t len = (size_t)(cut - c);
                 char *s = malloc(len + 1);

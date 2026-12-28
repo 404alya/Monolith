@@ -147,8 +147,9 @@ static void CheckScene(MS_Scene *scene, const Things *t, int start)
 {
     printf("check: lookups\n");
     Check(MS_VariationCount(scene) == 4, TextFormat("MS_VariationCount: %d", MS_VariationCount(scene)));
-    Check(MS_FindVariation(scene, "thaw") == 2 && scene->variations[2].parent == 1,
-          TextFormat("\"thaw\" is variation %d, inside %d", MS_FindVariation(scene, "thaw"), scene->variations[2].parent));
+    int thawParent = MS_VariationCount(scene) > 2 ? scene->variations[2].parent : -1;      // (another map may have fewer)
+    Check(MS_FindVariation(scene, "thaw") == 2 && thawParent == 1,
+          TextFormat("\"thaw\" is variation %d, inside %d", MS_FindVariation(scene, "thaw"), thawParent));
     Check(t->camp >= 0 && t->tent >= 0 && t->rock >= 0 && t->stool >= 0 && t->drift >= 0 && t->lamp >= 0,
           TextFormat("found: group camp %d, tent %d, rock %d, stool %d, drift %d, lamp %d", t->camp, t->tent, t->rock,
                      t->stool, t->drift, t->lamp));

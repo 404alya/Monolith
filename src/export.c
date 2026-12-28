@@ -245,7 +245,9 @@ static void AddModelParts(Plan *P, const char *root, const char *name, const cha
                 if (*w && SafeRelative(w)) {
                     JoinRel(rel, w, joined, sizeof(joined));
                     AddPkg(P, root, name, joined, NULL);
-                    if (obj) AddModelParts(P, root, name, joined);
+                    // (a library that is an .obj again would be followed without end)
+                    const char *ext = strrchr(joined, '.');
+                    if (obj && !(ext && strcmp(ext, ".obj") == 0)) AddModelParts(P, root, name, joined);
                 } else if (*w) { fprintf(stderr, "monolith: export: %s refers to %s outside its folder\n", rel, w); P->errors++; }
             }
             line = next;

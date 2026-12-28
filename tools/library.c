@@ -2075,7 +2075,7 @@ static char *FetchCommand(const Row *r)
 {
     const char *source = Text(r, C_SOURCE);
     const char *id = Text(r, C_ID);
-    const char *rest = id + strlen(source) + (strlen(id) > strlen(source) ? 1 : 0);  // the id after "<source>-"
+    const char *rest = strlen(id) > strlen(source) ? id + strlen(source) + 1 : "";   // the id after "<source>-"
     Nob_String_Builder sb = {0};
     nob_sb_appendf(&sb, "python3 -I tools/fetch_asset.py %s get ", source);
     // Kenney takes the whole row id (kenney-<pack>/<name>), the others the source's own id

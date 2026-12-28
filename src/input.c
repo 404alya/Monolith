@@ -117,6 +117,7 @@ bool InputScriptLoad(const char *path, int startFrame, int screenW, int screenH)
             bad = *end != '\0';
             st.y = strtof(w[2], &end);
             bad = bad || *end;
+            bad = bad || !(fabsf(st.x) <= 1e6f) || !(fabsf(st.y) <= 1e6f);      // (pixels: converted to int; no NaN)
             if (n == 4) {
                 st.frames = (int)strtol(w[3], &end, 10);
                 bad = bad || *end || st.frames < 1 || st.frames > 100000;

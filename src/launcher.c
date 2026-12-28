@@ -700,10 +700,11 @@ static time_t ParseReset(const char *text, time_t at)
         }
         if (!isdigit((unsigned char)*q)) continue;
         int hour = 0, minute = 0;
-        while (isdigit((unsigned char)*q)) hour = hour * 10 + (*q++ - '0');
+        // (every digit is read, none added past 4: a longer number is no hour, and must not overflow)
+        for (; isdigit((unsigned char)*q); q++) hour = hour < 1000 ? hour * 10 + (*q - '0') : hour;
         if (*q == ':' && isdigit((unsigned char)q[1])) {
             q++;
-            while (isdigit((unsigned char)*q)) minute = minute * 10 + (*q++ - '0');
+            for (; isdigit((unsigned char)*q); q++) minute = minute < 1000 ? minute * 10 + (*q - '0') : minute;
         }
         while (*q == ' ') q++;
         bool pm = strncasecmp(q, "pm", 2) == 0, am = strncasecmp(q, "am", 2) == 0;
@@ -1082,9 +1083,10 @@ static unsigned char ClassifierProgram(const AiProgram *ai, int account, char *o
     if (AgentShell()) { *why = "classifier off (an AI agent's shell: set MONOLITH_CLASSIFIER)"; return 1; }
     if (ai->runner) {
         char *path = AiFind(ai);
-        if (path) snprintf(out, outSize, "%s", path);
+        const bool found = path != NULL;        // (a freed pointer's value may not be read)
+        if (found) snprintf(out, outSize, "%s", path);
         free(path);
-        if (path) return 0;
+        if (found) return 0;
         *why = "AI classifier failed (the AI program was not found or doesn't run: see MONOLITH_AI_PROGRAM)";
         return 2;
     }

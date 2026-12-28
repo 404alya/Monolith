@@ -19,7 +19,7 @@ One step per line; `#` starts a comment. A step takes one frame unless it says h
 | Step | Meaning |
 |---|---|
 | `wait <n>` | n frames without new input |
-| `at <x> <y>` | the cursor jumps to (x, y) (window pixels; the delta is the jump) |
+| `at <x> <y>` | the cursor jumps to (x, y) (window pixels; the delta is the jump). `at` and `move` take numbers up to ±1 000 000; larger ones and `nan` are a script error |
 | `move <dx> <dy> [n]` | the mouse moves by (dx, dy) px, spread evenly over n frames (default 1) |
 | `press <key>` | key down this frame, up the next one (a printable key types its char) |
 | `down <key>` / `up <key>` | hold / release a key (SHIFT, CTRL, ALT, ...) |

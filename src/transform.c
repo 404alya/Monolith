@@ -252,7 +252,7 @@ static void GrabValue(TransformModal *t, Camera3D cam, float snap, bool ctrl)
         Vector3 dir = Vector3Normalize(Vector3CrossProduct(fwd, (Vector3){ 0, 1, 0 }));
         for (int a = 0; a < 3 && n > 0; a++)
             if (t->axisMask & (1 << a)) { dir = LockDir(t, a); break; }
-        for (int a = 0; a < 3; a++) t->value[a] = round(((const float *)&dir)[a] * v * 1e6) / 1e6;
+        for (int a = 0; a < 3; a++) t->value[a] = round(Vector3ToFloatV(dir).v[a] * v * 1e6) / 1e6;
         return;
     }
     Ray r0 = CursorRay(t->mouseStart, cam), r1 = CursorRay(Cursor(t), cam);
@@ -265,16 +265,16 @@ static void GrabValue(TransformModal *t, Camera3D cam, float snap, bool ctrl)
             if (neg) s = -s;
             if (ctrl) {
                 if (local) s = Round(s, snap);
-                else s = Round(((const float *)&P)[a] + s, snap) - ((const float *)&P)[a];
+                else s = Round(Vector3ToFloatV(P).v[a] + s, snap) - Vector3ToFloatV(P).v[a];
             } else s = Round(s, 1e-3);
-            for (int k = 0; k < 3; k++) delta[k] = ((const float *)&A)[k] * s;
+            for (int k = 0; k < 3; k++) delta[k] = Vector3ToFloatV(A).v[k] * s;
         }
     } else {
         Vector3 N = n == 2 ? LockDir(t, LockedAxis(t)) : fwd, h0, h1;
         if (RayPlane(r0, P, N, &h0) && RayPlane(r1, P, N, &h1)) {
             Vector3 d = Vector3Subtract(h1, h0);
             if (neg) d = Vector3Negate(d);
-            for (int k = 0; k < 3; k++) delta[k] = Round(((const float *)&d)[k], 1e-3);
+            for (int k = 0; k < 3; k++) delta[k] = Round(Vector3ToFloatV(d).v[k], 1e-3);
             if (ctrl && n == 2 && local) {
                 // the amounts along the two local axes, each snapped
                 Vector3 sum = { 0 };
@@ -283,13 +283,13 @@ static void GrabValue(TransformModal *t, Camera3D cam, float snap, bool ctrl)
                         Vector3 A = t->localAxes[a];
                         sum = Vector3Add(sum, Vector3Scale(A, (float)Round(Vector3DotProduct(d, A), snap)));
                     }
-                for (int k = 0; k < 3; k++) delta[k] = ((const float *)&sum)[k];
+                for (int k = 0; k < 3; k++) delta[k] = Vector3ToFloatV(sum).v[k];
             } else if (ctrl) {
                 // the pivot onto the grid along the axes the motion lies in
                 for (int k = 0; k < 3; k++) {
-                    bool in = n == 2 ? (t->axisMask & (1 << k)) != 0 : fabsf(((const float *)&N)[k]) < 0.99f;
-                    float pk = ((const float *)&P)[k];
-                    delta[k] = in ? Round(pk + ((const float *)&d)[k], snap) - pk : 0.0;
+                    bool in = n == 2 ? (t->axisMask & (1 << k)) != 0 : fabsf(Vector3ToFloatV(N).v[k]) < 0.99f;
+                    float pk = Vector3ToFloatV(P).v[k];
+                    delta[k] = in ? Round(pk + Vector3ToFloatV(d).v[k], snap) - pk : 0.0;
                 }
             }
         }
@@ -1046,6 +1046,7 @@ unsigned char TransformGizmoScripted(TransformModal *t, Designer *d, Camera3D ca
     double a = strtod(words[1], &end1), b = strtod(words[2], &end2);
     if (part == GIZMO_NONE || (ring && (*end2 || !isfinite(b))) || (ball && (*end1 || *end2 || !isfinite(a) || !isfinite(b))))
         return 3;
+    if (fabs(b) > 1e6 || (ball && fabs(a) > 1e6)) return 3;     // (pixels or degrees: drawn at int positions)
     unsigned char r = TransformBegin(t, d, TRANSFORM_ROTATE);
     if (r != 0) return r;       // (nothing selected / out of memory)
     for (int k = 3; k < n; k++) {

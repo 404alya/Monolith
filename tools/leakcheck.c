@@ -183,7 +183,6 @@ static bool gWalkFound;
 // folder (find's -not -path '*/build/*'). Stops the walk at the first hit (find's -print -quit).
 static int WalkEntry(const char *path, const struct stat *st, int type, struct FTW *ftw)
 {
-    (void)type;
     if (gWalkFiltered) {
         static const char *patterns[] = {"*.c", "*.cpp", "*.h", "*.sh", "*.glsl", "*.vert", "*.frag"};
         const char *base = path + ftw->base;
@@ -191,6 +190,7 @@ static int WalkEntry(const char *path, const struct stat *st, int type, struct F
         for (size_t i = 0; i < NOB_ARRAY_LEN(patterns) && !named; i++) named = fnmatch(patterns[i], base, 0) == 0;
         if (!named || strstr(path, "/build/")) return FTW_CONTINUE;
     }
+    if (type == FTW_NS) return FTW_CONTINUE;    // (gone during the walk: no stat to read)
     struct stat ref;
     if (stat(gWalkRef, &ref) != 0) {
         gWalkFound = true;
