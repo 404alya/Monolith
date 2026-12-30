@@ -291,7 +291,7 @@ R3DAPI void R3D_ClearWorldOcclusion(void);
  * of the way. With it the read leaves out the voxels that geometry separates from the point it
  * reads (a wall or a ceiling thinner than a voxel blends no light from its other side); without it
  * the read is the plain trilinear one.
- * VRAM: one byte per voxel, three with 'edges'. The volume stays until the next call or
+ * VRAM: one byte per voxel, four with 'edges'. The volume stays until the next call or
  * R3D_ClearSkyVisibility().
  */
 R3DAPI void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short *edges, int w, int h, int d,

@@ -34,6 +34,40 @@ typedef struct {
     bool firefox;
 } Options;
 
+// Runs in every served page before anything of its own: WebGL 2 as the weakest GPU has it, 16 textures in a
+// fragment shader (WebGL 2 guarantees no more, and Macs have no more; the GPUs here take 32). The page is told
+// 16, so R3D picks the programs it picks there, and a program that uses more is an error: there it would not
+// link, and nothing would be drawn. Only samplers the fragment shader names count (the vertex shader has 16 of
+// its own). 0x8872: MAX_TEXTURE_IMAGE_UNITS.
+static const char TEXTURE_LIMIT[] =
+    "(() => {\n"
+    "  if (!window.WebGL2RenderingContext) return;\n"
+    "  const G = WebGL2RenderingContext.prototype, limit = 16;\n"
+    "  const {getParameter, linkProgram} = G;\n"
+    "  const samplers = new Set(['SAMPLER_2D', 'SAMPLER_3D', 'SAMPLER_CUBE', 'SAMPLER_2D_SHADOW', 'SAMPLER_2D_ARRAY',\n"
+    "    'SAMPLER_2D_ARRAY_SHADOW', 'SAMPLER_CUBE_SHADOW', 'INT_SAMPLER_2D', 'INT_SAMPLER_3D', 'INT_SAMPLER_CUBE',\n"
+    "    'INT_SAMPLER_2D_ARRAY', 'UNSIGNED_INT_SAMPLER_2D', 'UNSIGNED_INT_SAMPLER_3D', 'UNSIGNED_INT_SAMPLER_CUBE',\n"
+    "    'UNSIGNED_INT_SAMPLER_2D_ARRAY'].map((name) => G[name]));\n"
+    "  G.getParameter = function (name) {\n"
+    "    return name === 0x8872 ? limit : getParameter.call(this, name);\n"
+    "  };\n"
+    "  G.linkProgram = function (program) {\n"
+    "    const source = (this.getAttachedShaders(program) || [])\n"
+    "      .filter((s) => this.getShaderParameter(s, this.SHADER_TYPE) === this.FRAGMENT_SHADER)\n"
+    "      .map((s) => this.getShaderSource(s)).join('\\n');\n"
+    "    linkProgram.call(this, program);\n"
+    "    if (!this.getProgramParameter(program, this.LINK_STATUS)) return;\n"
+    "    const used = [];\n"
+    "    for (let i = this.getProgramParameter(program, this.ACTIVE_UNIFORMS) - 1; i >= 0; i--) {\n"
+    "      const {name, type, size} = this.getActiveUniform(program, i), plain = name.replace(/\\[0\\]$/, '');\n"
+    "      if (samplers.has(type) && new RegExp('\\\\b' + plain + '\\\\b').test(source))\n"
+    "        for (let k = 0; k < size; k++) used.push(plain);\n"
+    "    }\n"
+    "    if (used.length > limit) fetch('_shot/error', {method: 'POST', body: `a fragment shader uses ${used.length} `\n"
+    "      + `textures, WebGL 2 guarantees ${limit} (Macs have no more): ${used.sort().join(' ')}`});\n"
+    "  };\n"
+    "})();\n";
+
 // The run's outcome, filled while the page talks to the server
 typedef struct {
     FILE *log;
@@ -132,11 +166,16 @@ static void ServeFile(int fd, const Options *o, const char *path)
     size_t root = strlen(o->dir);
     bool ok = real && strncmp(real, o->dir, root) == 0 && real[root] == '/';
     free(real);
-    if (ok && o->script && strcmp(path, "/index.html") == 0) {
-        // (read for every request, so that it runs before anything of the page: <script> is valid up here)
+    if (ok && strcmp(path, "/index.html") == 0) {
+        // (before anything of the page: <script> is valid up here. The --script is read for every request)
         nob_sb_append_cstr(&sb, "<!doctype html><script>");
-        ok = nob_read_entire_file(o->script, &sb);
+        nob_sb_append_cstr(&sb, TEXTURE_LIMIT);
         nob_sb_append_cstr(&sb, "</script>\n");
+        if (o->script) {
+            nob_sb_append_cstr(&sb, "<script>");
+            ok = nob_read_entire_file(o->script, &sb);
+            nob_sb_append_cstr(&sb, "</script>\n");
+        }
     }
     if (ok && stat(file, &st) == 0 && S_ISREG(st.st_mode) && nob_read_entire_file(file, &sb))
         Reply(fd, "200 OK", ContentType(file), sb.items, sb.count);

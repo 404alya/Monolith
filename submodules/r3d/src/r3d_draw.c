@@ -731,7 +731,7 @@ void R3D_ClearWorldOcclusion(void)
 // Local patch 52: baked sky-visibility volume, see R3D_SetSkyVisibility()
 static struct {
     GLuint texture;
-    GLuint edges;           //< local patch 53: R16UI, 0 = none
+    bool edges;             //< local patch 53: the texture has the edge words too (RGBA8, else R8)
     Vector3 min, invExtent;
     Vector3 params;         //< offset along the normal (m), floor, 1 / full
 } skyVis;
@@ -751,7 +751,26 @@ void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short 
     glBindTexture(GL_TEXTURE_3D, skyVis.texture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     r3d_driver_clear_errors();
-    glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, w, h, d, 0, GL_RED, GL_UNSIGNED_BYTE, visibility);
+    if (edges)
+    {
+        // Local patch 66: visibility and edge word (low byte, high byte) in one texture, filled slice by slice
+        glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, w, h, d, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        size_t count = (size_t)w * (size_t)h;
+        unsigned char *slice = r3d_zalloc(count * 4);
+        for (int z = 0; z < d; z++)
+        {
+            for (size_t i = 0; i < count; i++)
+            {
+                size_t voxel = (size_t)z * count + i;
+                slice[4 * i + 0] = visibility[voxel];
+                slice[4 * i + 1] = (unsigned char)(edges[voxel] & 0xFF);
+                slice[4 * i + 2] = (unsigned char)(edges[voxel] >> 8);
+            }
+            glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, z, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, slice);
+        }
+        MemFree(slice);
+    }
+    else glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, w, h, d, 0, GL_RED, GL_UNSIGNED_BYTE, visibility);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     if (r3d_driver_check_error("Sky visibility -> texture upload"))
     {
@@ -766,36 +785,7 @@ void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short 
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
     glBindTexture(GL_TEXTURE_3D, 0);
 
-    // Local patch 53: the edge words (integer texture: read with texelFetch only)
-    if (edges)
-    {
-        if (skyVis.edges == 0) glGenTextures(1, &skyVis.edges);
-        glBindTexture(GL_TEXTURE_3D, skyVis.edges);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-        r3d_driver_clear_errors();
-        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, w, h, d, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, edges);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-        if (r3d_driver_check_error("Sky visibility edges -> texture upload"))
-        {
-            glDeleteTextures(1, &skyVis.edges);
-            skyVis.edges = 0;
-        }
-        else
-        {
-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
-        }
-        glBindTexture(GL_TEXTURE_3D, 0);
-    }
-    else if (skyVis.edges != 0)
-    {
-        glDeleteTextures(1, &skyVis.edges);
-        skyVis.edges = 0;
-    }
-
+    skyVis.edges = edges != NULL;
     skyVis.min = min;
     skyVis.invExtent = (Vector3){ 1.0f / (voxelSize * w), 1.0f / (voxelSize * h), 1.0f / (voxelSize * d) };
     skyVis.params = (Vector3){ voxelSize, floor < 0.0f ? 0.0f : floor > 1.0f ? 1.0f : floor, 1.0f / full };
@@ -812,7 +802,6 @@ void R3D_SetSunNormalOffset(float metres)
 void R3D_ClearSkyVisibility(void)
 {
     if (skyVis.texture != 0) glDeleteTextures(1, &skyVis.texture);
-    if (skyVis.edges != 0) glDeleteTextures(1, &skyVis.edges);     // local patch 53
     memset(&skyVis, 0, sizeof(skyVis));
 }
 
@@ -3274,8 +3263,7 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
         R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisInvExtent, skyVis.invExtent);
         R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisParams, skyVis.params);
         // Local patch 53: the read that doesn't cross walls
-        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
-        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSkyEdgeTex, skyVis.edges);
+        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyEdgeEnabled, skyVis.edges ? 1 : 0);
     }
 
     // Local patch 25: the sun, see deferred_sun()

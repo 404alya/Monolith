@@ -16,7 +16,7 @@ An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscript
 - **`shaders/generic/es_prelude.glsl`** replaces the line `#version 330 core` of every shader, at the one place R3D compiles shaders (`compile_shader`): version, precisions, `noperspective` defined to nothing (it is used only on full-screen triangles, where it changes nothing). Map surface shaders and the runtime's built-in shader strings go through the same place.
 - **`shaders/include/lib/cube_array.glsl`**: cube map arrays (§3).
 
-`check_r3d_shaders.py --es` compiles every shader and variant this way with `glslangValidator`.
+`check_r3d_shaders.py --es` compiles every shader and variant this way with `glslangValidator`, and fails one that uses more than 16 samplers (§2).
 
 ## 2. What WebGL 2 lacks, and the answer
 
@@ -25,7 +25,7 @@ An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscript
 | GLSL 3.30 against ES 3.00 | The prelude; explicit int-to-float conversions in 6 shaders (the desktop image stays identical) |
 | Map surface shaders, the runtime's shader strings | No shader of a map in `maps/`, the tests or the examples needed a change. `check_surface_shader.py --es` checks them; one that fails anyway ends in the page's message |
 | Cube map arrays | 2D arrays, six layers per cube, edges filtered in the shader (§3) |
-| 32 texture units, 16 per fragment shader | A fixed table gives each sampler a unit from 1 to 31 (`WEB_SAMPLER_UNITS`); samplers no program uses together share one. Most in one fragment shader: 15 (`ambient.frag`), 13 plus the material's own in `forward.frag` (§6) |
+| 32 texture units, 16 per fragment shader | A fixed table gives each sampler a unit from 1 to 31 (`WEB_SAMPLER_UNITS`); samplers no program uses together share one. Most in one fragment shader: 16 (`ambient.frag`, none to spare), 13 (15 with fog banks) plus the material's own in `forward.frag` (§6). One more and the program doesn't link on a Mac, so nothing is drawn there (R3D patch 66); GPUs that take 32 don't notice, so `check_r3d_shaders.py --es` and `web-shot` count them |
 | `GL_RGB16F` can't be rendered to | `GL_RGBA16F`; the alpha is never read |
 | Render targets that build their own smaller levels | `glTexStorage2D`: ES accepts a level of a `glTexImage2D` texture only inside the sampled range. A resize makes new textures and framebuffers |
 | No base vertex | The mesh's vertex offset is added to its indices at upload. No cost per draw |

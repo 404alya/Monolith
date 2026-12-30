@@ -10770,3 +10770,234 @@ index 43def40..8494d6a 100644
  
          upload_light_block(light);   // (local patch 25: shared helper)
 ```
+
+## Patch 66: the ambient pass read 17 textures, and a Mac allows 16 (2026-12-29)
+
+**Symptom.** A game's web build with this R3D drew nothing on a Mac (Chrome); a map's web export fails at the same shader when the browser is held to a Mac's limit: `R3D: Shader program linking failed: FRAGMENT shader texture image units count exceeds MAX_TEXTURE_IMAGE_UNITS(16)`, `Failed to load shader 'ambient'`. 16 is also all that WebGL 2 guarantees, so phones with no more fail the same way. The GPUs maps are made on take 32 and show nothing.
+
+**Cause.** `ambient.frag` had 15 samplers with patch 38; patches 52 and 53 added two volumes, `uSkyVisTex` (R8) and `uSkyEdgeTex` (R16UI): 17 in use. (`uShadowSpotTex` and `uShadowOmniTex` are declared but unused, so the compiler drops them.)
+
+**Fix.** The two volumes always have the same size and are read at the same voxels, so they are one RGBA8 texture now: r the visibility, g and b the low and high byte of the edge word. Every byte comes back exactly (`value * 255 + 0.5`), so the picture is the same. 16 samplers, no feature left out, on the desktop and the web alike.
+- `R3D_SetSkyVisibility` fills it slice by slice (one slice of scratch memory). Without `edges` it stays an R8 texture, read trilinearly as before. VRAM with `edges`: 4 bytes per voxel instead of 3.
+- `uSkyEdgeTex`, `R3D_SHADER_SAMPLER_SKY_EDGE` (9 is free again) and the ES prelude's `usampler3D` precision are gone.
+- There is no sampler to spare in this pass. A material with samplers of its own is a different program (`forward.frag`, patches 38 and 62), which already counts them.
+
+**Guard** (outside R3D): `check_r3d_shaders.py --es` counts the samplers each fragment shader uses and fails above 16 (less where a material adds its own); `build/tools/web-shot` tells the page that there are 16 and fails on a program that uses more.
+
+**Verification.** `check_r3d_shaders.py`, plain and `--es`, and it fails on the shader from before (17). A browser made to refuse programs with more than 16 textures: before, neon_district and `tests/skylight` ended in "Failed to load shader 'ambient'"; after, neon_district, voxel-test, hysteria, hysteria-whitespace, pine_forest and `tests/` probes, fogbanks, skylight, models draw without an error. Before against after, without that limit, web and desktop, `high` (baked occlusion) and `ultra` (SSAO, SSIL), SSR on and off, SSGI on: 0 pixels different (maps with animated surfaces with the clock stopped). Not tried on a real Mac or phone.
+
+Files: `include/r3d/r3d_draw.h`, `shaders/deferred/ambient.frag`, `shaders/generic/es_prelude.glsl`, `src/modules/r3d_shader.c`, `src/modules/r3d_shader.h`, `src/r3d_draw.c`.
+
+```diff
+diff --git a/include/r3d/r3d_draw.h b/include/r3d/r3d_draw.h
+index a14d5dd..c67d946 100644
+--- a/include/r3d/r3d_draw.h
++++ b/include/r3d/r3d_draw.h
+@@ -291,7 +291,7 @@ R3DAPI void R3D_ClearWorldOcclusion(void);
+  * of the way. With it the read leaves out the voxels that geometry separates from the point it
+  * reads (a wall or a ceiling thinner than a voxel blends no light from its other side); without it
+  * the read is the plain trilinear one.
+- * VRAM: one byte per voxel, three with 'edges'. The volume stays until the next call or
++ * VRAM: one byte per voxel, four with 'edges'. The volume stays until the next call or
+  * R3D_ClearSkyVisibility().
+  */
+ R3DAPI void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short *edges, int w, int h, int d,
+diff --git a/shaders/deferred/ambient.frag b/shaders/deferred/ambient.frag
+index 6fb0470..fb1e17d 100644
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -65,14 +65,16 @@ uniform vec2 uWorldAoDecode;        //< distance (m) = value * x + y
+ uniform float uWorldAoIntensity;
+ 
+ // Local patch 52: baked sky visibility (R3D_SetSkyVisibility)
+-uniform sampler3D uSkyVisTex;       //< how much sky a voxel sees, 0 (none) to 1 (open sky)
++uniform sampler3D uSkyVisTex;       //< r: how much sky a voxel sees, 0 (none) to 1 (open sky)
++                                    //  g, b: the low and high byte of its edge word (uSkyEdgeEnabled)
+ uniform bool uSkyVisEnabled;
+ uniform vec3 uSkyVisMin;            //< volume corner (world)
+ uniform vec3 uSkyVisInvExtent;      //< 1 / volume size
+ uniform vec3 uSkyVisParams;         //< offset along the normal (m: one voxel), floor, 1 / full
+-uniform usampler3D uSkyEdgeTex;     //< local patch 53: per voxel where geometry cuts the segments to its
+-                                    //  +x, +y, +z neighbours' centres (5 bits each, 0 = not cut)
+-uniform bool uSkyEdgeEnabled;
++uniform bool uSkyEdgeEnabled;       //< local patch 53: the edge words are there: per voxel where geometry cuts the
++                                    //  segments to its +x, +y, +z neighbours' centres (5 bits each, 0 = not cut).
++                                    //  Local patch 66: in uSkyVisTex, not in a texture of their own (this pass
++                                    //  has 16 samplers, the most a web browser on a Mac allows)
+ 
+ // Local patch 25: the sun (the first visible directional light, in uLight) is lit here, not
+ // in the lights pass, which saves its G-buffer read and its blend into both targets
+@@ -162,8 +164,10 @@ float SkyVisRead(vec3 uvw)
+     for (int k = 0; k < 8; k++)
+     {
+         ivec3 c = clamp(i0 + ivec3(k & 1, (k >> 1) & 1, k >> 2), ivec3(0), top);
+-        val[k] = texelFetch(uSkyVisTex, c, 0).r;
+-        code[k] = (k == 7) ? 0u : texelFetch(uSkyEdgeTex, c, 0).r;   // (voxel 7 owns none of the 12 edges)
++        vec3 voxel = texelFetch(uSkyVisTex, c, 0).rgb;
++        val[k] = voxel.r;
++        uvec2 bytes = uvec2(voxel.gb * 255.0 + 0.5);
++        code[k] = (k == 7) ? 0u : (bytes.x | (bytes.y << 8u));   // (voxel 7 owns none of the 12 edges)
+     }
+ 
+     // shutLo[a] / shutHi[a]: how much of the low / high side along axis a the cuts hide from the point
+diff --git a/shaders/generic/es_prelude.glsl b/shaders/generic/es_prelude.glsl
+index a5a19a5..999be63 100644
+--- a/shaders/generic/es_prelude.glsl
++++ b/shaders/generic/es_prelude.glsl
+@@ -17,7 +17,6 @@ precision highp int;
+ precision highp sampler2D;
+ precision highp usampler2D;
+ precision highp sampler3D;
+-precision highp usampler3D;     // (local patch 53: the sky visibility's edge words)
+ precision highp samplerCube;
+ precision highp sampler2DArray;
+ precision highp sampler2DArrayShadow;
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index b345469..46696de 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -1684,7 +1684,6 @@ static bool load_deferred_ambient(int boxes)
+ 
+     SET_SAMPLER(ambient, uWorldAoTex, R3D_SHADER_SAMPLER_WORLD_AO);
+     SET_SAMPLER(ambient, uSkyVisTex, R3D_SHADER_SAMPLER_SKY_VIS);    // local patch 52
+-    SET_SAMPLER(ambient, uSkyEdgeTex, R3D_SHADER_SAMPLER_SKY_EDGE);  // local patch 53
+ 
+     // Local patch 25: the sun
+     SET_SAMPLER(ambient, uShadowDirTex, R3D_SHADER_SAMPLER_SHADOW_DIR);
+@@ -2459,8 +2458,6 @@ static const uint8_t WEB_SAMPLER_UNITS[R3D_SHADER_SAMPLER_COUNT] = {
+     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = 1,
+     [R3D_SHADER_SAMPLER_WORLD_AO] = 2,
+     [R3D_SHADER_SAMPLER_SKY_VIS] = 4,      // (local patch 52: unit 4 is a material's ORM map, not in the ambient pass)
+-    [R3D_SHADER_SAMPLER_SKY_EDGE] = 3,     // (local patch 53: unit 3 is a material's normal map and the cube capture's source,
+-                                           //  neither in the ambient pass)
+     [R3D_SHADER_SAMPLER_SOURCE_CUBE_0] = 3,
+ };
+ 
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index b5b4661..d96a3c0 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -311,7 +311,6 @@ typedef enum {
+ 
+   // Baked sky-visibility volume (local patch 52, see patches.md)
+   R3D_SHADER_SAMPLER_SKY_VIS = 8,
+-  R3D_SHADER_SAMPLER_SKY_EDGE = 9,     //< local patch 53: its edge words (R16UI)
+ 
+   // Shadow maps
+   R3D_SHADER_SAMPLER_SHADOW_DIR = 10,
+@@ -415,7 +414,6 @@ static const GLenum R3D_MOD_SHADER_SAMPLER_TYPES[R3D_SHADER_SAMPLER_COUNT] = {
+     [R3D_SHADER_SAMPLER_FOG_SUNVOL] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_WORLD_AO] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_SKY_VIS] = GL_TEXTURE_3D,
+-    [R3D_SHADER_SAMPLER_SKY_EDGE] = GL_TEXTURE_3D,
+     [R3D_SHADER_SAMPLER_BUFFER_SCENE] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_BUFFER_ALBEDO] = GL_TEXTURE_2D,
+     [R3D_SHADER_SAMPLER_BUFFER_NORMAL] = GL_TEXTURE_2D,
+@@ -1232,8 +1230,7 @@ typedef struct {
+   r3d_shader_uniform_vec3_t uSkyVisMin;
+   r3d_shader_uniform_vec3_t uSkyVisInvExtent;
+   r3d_shader_uniform_vec3_t uSkyVisParams;
+-  r3d_shader_uniform_sampler_t uSkyEdgeTex; //< local patch 53
+-  r3d_shader_uniform_int_t uSkyEdgeEnabled;
++  r3d_shader_uniform_int_t uSkyEdgeEnabled; //< local patch 53
+   r3d_shader_uniform_sampler_t uShadowDirTex; //< local patch 25: the sun
+   r3d_shader_uniform_sampler_t uShadowSpotTex;
+   r3d_shader_uniform_sampler_t uShadowOmniTex;
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index 8494d6a..c9841da 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -731,7 +731,7 @@ void R3D_ClearWorldOcclusion(void)
+ // Local patch 52: baked sky-visibility volume, see R3D_SetSkyVisibility()
+ static struct {
+     GLuint texture;
+-    GLuint edges;           //< local patch 53: R16UI, 0 = none
++    bool edges;             //< local patch 53: the texture has the edge words too (RGBA8, else R8)
+     Vector3 min, invExtent;
+     Vector3 params;         //< offset along the normal (m), floor, 1 / full
+ } skyVis;
+@@ -751,7 +751,26 @@ void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short
+     glBindTexture(GL_TEXTURE_3D, skyVis.texture);
+     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+     r3d_driver_clear_errors();
+-    glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, w, h, d, 0, GL_RED, GL_UNSIGNED_BYTE, visibility);
++    if (edges)
++    {
++        // Local patch 66: visibility and edge word (low byte, high byte) in one texture, filled slice by slice
++        glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, w, h, d, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++        size_t count = (size_t)w * (size_t)h;
++        unsigned char *slice = r3d_zalloc(count * 4);
++        for (int z = 0; z < d; z++)
++        {
++            for (size_t i = 0; i < count; i++)
++            {
++                size_t voxel = (size_t)z * count + i;
++                slice[4 * i + 0] = visibility[voxel];
++                slice[4 * i + 1] = (unsigned char)(edges[voxel] & 0xFF);
++                slice[4 * i + 2] = (unsigned char)(edges[voxel] >> 8);
++            }
++            glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, z, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, slice);
++        }
++        MemFree(slice);
++    }
++    else glTexImage3D(GL_TEXTURE_3D, 0, GL_R8, w, h, d, 0, GL_RED, GL_UNSIGNED_BYTE, visibility);
+     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+     if (r3d_driver_check_error("Sky visibility -> texture upload"))
+     {
+@@ -766,36 +785,7 @@ void R3D_SetSkyVisibility(const unsigned char *visibility, const unsigned short
+     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+     glBindTexture(GL_TEXTURE_3D, 0);
+ 
+-    // Local patch 53: the edge words (integer texture: read with texelFetch only)
+-    if (edges)
+-    {
+-        if (skyVis.edges == 0) glGenTextures(1, &skyVis.edges);
+-        glBindTexture(GL_TEXTURE_3D, skyVis.edges);
+-        glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+-        r3d_driver_clear_errors();
+-        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, w, h, d, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, edges);
+-        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+-        if (r3d_driver_check_error("Sky visibility edges -> texture upload"))
+-        {
+-            glDeleteTextures(1, &skyVis.edges);
+-            skyVis.edges = 0;
+-        }
+-        else
+-        {
+-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-            glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+-        }
+-        glBindTexture(GL_TEXTURE_3D, 0);
+-    }
+-    else if (skyVis.edges != 0)
+-    {
+-        glDeleteTextures(1, &skyVis.edges);
+-        skyVis.edges = 0;
+-    }
+-
++    skyVis.edges = edges != NULL;
+     skyVis.min = min;
+     skyVis.invExtent = (Vector3){ 1.0f / (voxelSize * w), 1.0f / (voxelSize * h), 1.0f / (voxelSize * d) };
+     skyVis.params = (Vector3){ voxelSize, floor < 0.0f ? 0.0f : floor > 1.0f ? 1.0f : floor, 1.0f / full };
+@@ -812,7 +802,6 @@ void R3D_SetSunNormalOffset(float metres)
+ void R3D_ClearSkyVisibility(void)
+ {
+     if (skyVis.texture != 0) glDeleteTextures(1, &skyVis.texture);
+-    if (skyVis.edges != 0) glDeleteTextures(1, &skyVis.edges);     // local patch 53
+     memset(&skyVis, 0, sizeof(skyVis));
+ }
+ 
+@@ -3274,8 +3263,7 @@ void pass_deferred_ambient(r3d_target_t ssaoSource, r3d_target_t ssilSource, r3d
+         R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisInvExtent, skyVis.invExtent);
+         R3D_SHADER_SET_VEC3(deferred.ambient[boxes], uSkyVisParams, skyVis.params);
+         // Local patch 53: the read that doesn't cross walls
+-        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyEdgeEnabled, skyVis.edges != 0 ? 1 : 0);
+-        if (skyVis.edges != 0) R3D_SHADER_BIND_SAMPLER(deferred.ambient[boxes], uSkyEdgeTex, skyVis.edges);
++        R3D_SHADER_SET_INT(deferred.ambient[boxes], uSkyEdgeEnabled, skyVis.edges ? 1 : 0);
+     }
+ 
+     // Local patch 25: the sun, see deferred_sun()
+```

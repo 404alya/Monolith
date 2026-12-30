@@ -39,6 +39,8 @@ build/tools/web-shot <export>/build/web --all [--out <folder>]
 4. WebGL's own messages about rejected calls reach only the browser's console; they are read from its output and fail the run too. Firefox's advice (pipeline stalls, lazy initialization, depth filtering) is only logged.
 5. The run ends at `_shot/done` (the page also sends it after its plain message), when the browser ends, at the timeout, or after 10 s of silence that follow an error. Then the browser's process group is stopped and the profile removed.
 
+**16 textures.** Before anything of the page (and before a `--script`) runs a script of web-shot's own: the page is told that a fragment shader may read 16 textures, what WebGL 2 guarantees and all a Mac has, whatever the GPU here takes. So R3D picks the programs it picks there ([web-export.md](../web-export.md) §6), and a program whose fragment shader uses more is an error that names its textures and fails the run: on a Mac nothing would be drawn.
+
 The line `renderer: …` names the GPU. For a software renderer (SwiftShader, llvmpipe ...) a warning follows the log: its pictures and times say little about a real GPU.
 
 ## Comparing pictures
@@ -50,5 +52,5 @@ Two runs of one build give identical pictures. Brave changes about 500 pixels of
 | Code | Meaning |
 |---|---|
 | 0 | every picture arrived, no error in the log |
-| 1 | an error in the page, a rejected WebGL call, a shader error, a timeout, no browser, no picture |
+| 1 | an error in the page, a rejected WebGL call, a shader error, a fragment shader with more than 16 textures, a timeout, no browser, no picture |
 | 2 | usage |

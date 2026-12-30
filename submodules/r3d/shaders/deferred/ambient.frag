@@ -65,14 +65,16 @@ uniform vec2 uWorldAoDecode;        //< distance (m) = value * x + y
 uniform float uWorldAoIntensity;
 
 // Local patch 52: baked sky visibility (R3D_SetSkyVisibility)
-uniform sampler3D uSkyVisTex;       //< how much sky a voxel sees, 0 (none) to 1 (open sky)
+uniform sampler3D uSkyVisTex;       //< r: how much sky a voxel sees, 0 (none) to 1 (open sky)
+                                    //  g, b: the low and high byte of its edge word (uSkyEdgeEnabled)
 uniform bool uSkyVisEnabled;
 uniform vec3 uSkyVisMin;            //< volume corner (world)
 uniform vec3 uSkyVisInvExtent;      //< 1 / volume size
 uniform vec3 uSkyVisParams;         //< offset along the normal (m: one voxel), floor, 1 / full
-uniform usampler3D uSkyEdgeTex;     //< local patch 53: per voxel where geometry cuts the segments to its
-                                    //  +x, +y, +z neighbours' centres (5 bits each, 0 = not cut)
-uniform bool uSkyEdgeEnabled;
+uniform bool uSkyEdgeEnabled;       //< local patch 53: the edge words are there: per voxel where geometry cuts the
+                                    //  segments to its +x, +y, +z neighbours' centres (5 bits each, 0 = not cut).
+                                    //  Local patch 66: in uSkyVisTex, not in a texture of their own (this pass
+                                    //  has 16 samplers, the most a web browser on a Mac allows)
 
 // Local patch 25: the sun (the first visible directional light, in uLight) is lit here, not
 // in the lights pass, which saves its G-buffer read and its blend into both targets
@@ -162,8 +164,10 @@ float SkyVisRead(vec3 uvw)
     for (int k = 0; k < 8; k++)
     {
         ivec3 c = clamp(i0 + ivec3(k & 1, (k >> 1) & 1, k >> 2), ivec3(0), top);
-        val[k] = texelFetch(uSkyVisTex, c, 0).r;
-        code[k] = (k == 7) ? 0u : texelFetch(uSkyEdgeTex, c, 0).r;   // (voxel 7 owns none of the 12 edges)
+        vec3 voxel = texelFetch(uSkyVisTex, c, 0).rgb;
+        val[k] = voxel.r;
+        uvec2 bytes = uvec2(voxel.gb * 255.0 + 0.5);
+        code[k] = (k == 7) ? 0u : (bytes.x | (bytes.y << 8u));   // (voxel 7 owns none of the 12 edges)
     }
 
     // shutLo[a] / shutHi[a]: how much of the low / high side along axis a the cuts hide from the point

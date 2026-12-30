@@ -11,7 +11,10 @@ Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [--wide-tap
        which light.glsl reads as 32. Check all three after a change to the sun's shadow lookup.
        (no path: every .vert / .frag; exit 1 if any fails)
        --es: as a web build compiles them, GLSL ES 3.00 (R3D patch 38): the "#version 330 core"
-       line replaced by shaders/generic/es_prelude.glsl, with and without the optional WebGL extensions
+       line replaced by shaders/generic/es_prelude.glsl, with and without the optional WebGL extensions.
+       It also counts each fragment shader's samplers (those it uses, as a driver counts them): more
+       than WebGL 2 guarantees (MAX_SAMPLERS) fails, since Macs and many phones have no more (R3D
+       patch 66) and desktop GPUs here take 32, so nothing else on this machine would tell
 
 R3D embeds its shaders at build time (CMake embed_shaders + scripts/glsl_processor.py, which
 resolves #include <...> from shaders/include) and adds `#define` lines after `#version` when it
@@ -61,6 +64,36 @@ VARIANTS = {
     'deferred/ambient.frag': [[], ['NO_PROBE_BOXES']],   # local patch 64: with box probes + without
     'deferred/lighting.frag': [[], ['LIGHT_DISCARD']],   # local patch 31: plain + discard variant
 }
+
+# Samplers in one fragment shader: what WebGL 2 guarantees, all a Mac has (R3D patch 66)
+MAX_SAMPLERS = 16
+MATERIAL_SAMPLERS = 4   # a surface or screen shader's own (R3D_MAX_SHADER_SAMPLERS), not in the templates
+SAMPLER_TYPES = {       # the GL types in glslang's reflection that are samplers in GLSL ES 3.00
+    0x8B5E, 0x8B5F, 0x8B60, 0x8B62, 0x8DC1, 0x8DC4, 0x8DC5, 0x8DCA, 0x8DCB, 0x8DCC, 0x8DCF, 0x8DD2, 0x8DD3, 0x8DD4, 0x8DD7}
+
+
+def sampler_limit(rel, defines, user_code):
+    """How many samplers a variant may use: MAX_SAMPLERS, less the room a template keeps for a material's own.
+    forward.frag has none to spare: r3d_shader.c counts on these numbers (forward_brdf_define,
+    forward_banks_fit) to leave out the BRDF table or the fog banks. A sampler more there changes both."""
+    if rel == 'scene/forward.frag':
+        return 15 if 'FOG_BANKS' in defines else 12 if 'R3D_NO_BRDF_LUT' in defines else 13
+    if rel.startswith('scene/') or (rel == 'post/screen.frag' and not user_code):
+        return MAX_SAMPLERS - MATERIAL_SAMPLERS
+    return MAX_SAMPLERS
+
+
+def used_samplers(path):
+    """The samplers a fragment shader that compiles really uses, from glslang's reflection. None: it gave none"""
+    out = subprocess.run(['glslangValidator', '-l', '-q', path], capture_output=True, text=True).stdout
+    if 'Uniform reflection:' not in out:
+        return None
+    names = []
+    for line in out.split('Uniform reflection:')[1].split('Uniform block reflection:')[0].splitlines():
+        m = re.match(r'(\S+): offset -?\d+, type ([0-9a-f]+), size (\d+)', line)
+        if m and int(m.group(2), 16) in SAMPLER_TYPES:
+            names += [m.group(1)] * int(m.group(3))
+    return names
 
 
 def processed(rel):
@@ -127,6 +160,7 @@ def main(args):
                 continue
             ext = rel.rsplit('.', 1)[1]
             errors = []
+            most = 0
             for defines, prelude in [(d, p) for d in VARIANTS.get(rel, [[]]) for p in preludes]:
                 body = re.sub(r'(#version[^\n]*\n)',
                               lambda m: (prelude or m.group(1)) + ''.join('#define %s\n' % (lights if d == 'LIGHTS' else d)
@@ -140,13 +174,22 @@ def main(args):
                              if l.startswith('ERROR') and 'compilation' not in l]
                     errors += ['[%s] %s' % (' '.join(defines) or 'no defines', e)
                                for e in found or ['exit %d: %s' % (r.returncode, (r.stdout + r.stderr).strip())]]
+                elif es and ext == 'frag':
+                    names, limit = used_samplers(out), sampler_limit(rel, defines, screen is not None)
+                    if names is None:
+                        errors.append('[%s] glslangValidator -l -q gave no reflection: samplers not counted' % ' '.join(defines))
+                    elif len(names) > limit:
+                        errors.append('[%s] %d samplers, %d allowed (sampler_limit): %s'
+                                      % (' '.join(defines) or 'no defines', len(names), limit, ' '.join(sorted(names))))
+                    most = max(most, len(names or []))
             if errors:
                 status = 1
                 print('FAIL  ' + rel)
                 for e in errors[:6]:
                     print('      ' + e)
             else:
-                print('ok    %s (%d variant%s)' % (rel, len(VARIANTS.get(rel, [[]])), '' if len(VARIANTS.get(rel, [[]])) == 1 else 's'))
+                print('ok    %s (%d variant%s%s)' % (rel, len(VARIANTS.get(rel, [[]])), '' if len(VARIANTS.get(rel, [[]])) == 1 else 's',
+                                                     ', %d sampler%s' % (most, '' if most == 1 else 's') if es and ext == 'frag' else ''))
     return status
 
 
