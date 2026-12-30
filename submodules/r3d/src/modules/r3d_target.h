@@ -233,6 +233,12 @@ void r3d_target_bind_clear(const r3d_target_t* targets, int count, int level, bo
 void r3d_target_bind_load(const r3d_target_t* targets, int count, int level, bool depth);
 
 /*
+ * Local patch 67: how many targets can be drawn to at once. Desktop GL has at least 8, WebGL 2
+ * promises 4 and many phones have no more. A clear may name more than that, a load may not.
+ */
+int r3d_target_max_count(void);
+
+/*
  * Sets the viewport according to the specified level.
  */
 void r3d_target_set_viewport(int level);

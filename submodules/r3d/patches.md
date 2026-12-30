@@ -11001,3 +11001,424 @@ index 8494d6a..c9841da 100644
  
      // Local patch 25: the sun, see deferred_sun()
 ```
+
+## Patch 67: web exports on Android phones (2026-12-30)
+
+**Symptom.** A web build with this R3D stopped at the start on an Android phone (Realme RMX3710, Mali-G52, Brave): the G-buffer's framebuffer is refused, and several shaders don't compile (S0032). Found with games made with this R3D, not with a map's export.
+
+**Cause.** (1) The G-buffer has six targets. WebGL 2 promises four, and this phone has no more; GPUs with eight show nothing. (2) `const float X[4] = float[4](...)` is refused by the Mali compiler. (3) Not a failure but slow there: `glGetError` around every instance upload waits for the GPU, and raylib writes its one 2D batch buffer again while a draw still uses it.
+
+**Change.** On the desktop only the constants of (2) are written differently.
+- `r3d_target_max_count()`: how many targets fit at once. Below six the shaders get `R3D_FOUR_TARGETS`, and `pass_scene_geometry` runs twice: albedo, normal, geometry normal and ORM with the depth, then linear depth and radiance for the fragments whose depth is equal. The same program does both (`uSecondPart`), so the depths match. `r3d_target_bind_clear` clears more targets than fit in groups.
+- `ssao.frag`, `denoiser_atrous.frag`, `ambient.frag`, `cube_array.glsl`: no float arrays.
+- `r3d_instance.c`: web builds don't ask for errors after an upload. The checks at setup stay.
+- raylib, web only: 64 batch buffers of 1024 elements (`cmake/ParseConfigHeader.cmake`; that file reads `config.h` without its `#if` lines, so a condition there would change the desktop too).
+
+**Tried and left out.** Clamping the depth in `scene.vert` instead of writing `gl_FragDepth` in `depth.frag` (for a browser without `EXT_depth_clamp`): much faster on the phone, but pine_forest lost shadows (up to 264 711 pixels of 921 600 off by more than 2/255), because a triangle across a cascade's near plane bends. Lighting simple scenes without the G-buffer: every quality preset has baked occlusion or SSAO, so no export would use it.
+
+**Limit.** With four targets, of two surfaces in exactly the same place the first round keeps one and the second round may keep the other: voxel-test differs in up to 732 pixels by more than 2/255.
+
+**Verification.** `check_r3d_shaders.py`, plain and `--es` (now also with `R3D_FOUR_TARGETS`). Before against after: desktop, 66 shots of 11 maps and test packages at `ultra`, `high` and `low`, and 4 box lists identical (neon_district is left out: two shots of one build already differ); web, 1280 x 720, 51 pictures as written and 51 at `low` identical. In a browser that reports four targets and counts a fifth as an error: the version before fails, now shapes, models, probes, pine_forest, voxel-test, fogbanks and skylight draw. The exports themselves were not tried on a phone.
+
+Files: `external/raylib/cmake/ParseConfigHeader.cmake`, `shaders/deferred/ambient.frag`, `shaders/include/lib/cube_array.glsl`, `shaders/prepare/denoiser_atrous.frag`, `shaders/prepare/ssao.frag`, `shaders/scene/geometry.frag`, `src/modules/r3d_shader.c`, `src/modules/r3d_shader.h`, `src/modules/r3d_target.c`, `src/modules/r3d_target.h`, `src/r3d_draw.c`, `src/r3d_instance.c`.
+
+```diff
+diff --git a/external/raylib/cmake/ParseConfigHeader.cmake b/external/raylib/cmake/ParseConfigHeader.cmake
+index 797eea3..ebba26b 100644
+--- a/external/raylib/cmake/ParseConfigHeader.cmake
++++ b/external/raylib/cmake/ParseConfigHeader.cmake
+@@ -15,3 +15,11 @@ list(TRANSFORM CONFIG_HEADER_FLAGS REPLACE ${MACRO_REGEX} [[\2=ON]])
+ set(CONFIG_HEADER_VALUES ${MACRO_LIST})
+ list(FILTER CONFIG_HEADER_VALUES EXCLUDE REGEX "(^.+SUPPORT_)|(^//)")
+ list(TRANSFORM CONFIG_HEADER_VALUES REPLACE ${MACRO_REGEX} [[\2=\3]])
++
++# Local patch 67 (R3D's patches.md), for the web only: many small batch buffers instead of one big one. Phones wait
++# or copy when a buffer is written again while a draw still uses it: once per texture, shader or blend change of the
++# 2D drawing. Here and not in config.h, whose #if lines this file doesn't look at.
++if("${PLATFORM}" MATCHES "Web")
++    list(TRANSFORM CONFIG_HEADER_VALUES REPLACE "^RL_DEFAULT_BATCH_BUFFERS=.*$" "RL_DEFAULT_BATCH_BUFFERS=64")
++    list(APPEND CONFIG_HEADER_VALUES "RL_DEFAULT_BATCH_BUFFER_ELEMENTS=1024")
++endif()
+diff --git a/shaders/deferred/ambient.frag b/shaders/deferred/ambient.frag
+index fb1e17d..f1ca0e7 100644
+--- a/shaders/deferred/ambient.frag
++++ b/shaders/deferred/ambient.frag
+@@ -120,7 +120,7 @@ uniform bool uCompose;
+ // changes when the camera turns, and it sees occluders that are off screen.
+ float WorldOcclusion(vec3 P, vec3 N)
+ {
+-    const float H[5] = float[5](0.15, 0.4, 0.9, 1.8, 3.2);
++    const vec4 H = vec4(0.15, 0.4, 0.9, 1.8);     // and 3.2 (local patch 67: not a float array, see lib/cube_array.glsl)
+ 
+     vec3 uvw = (P - uWorldAoMin) * uWorldAoInvExtent;
+     vec3 edge = min(uvw, 1.0 - uvw);
+@@ -130,9 +130,10 @@ float WorldOcclusion(vec3 P, vec3 N)
+     float occ = 0.0, wsum = 0.0, w = 1.0;
+     for (int i = 0; i < 5; i++)
+     {
+-        vec3 q = (P + N * H[i] - uWorldAoMin) * uWorldAoInvExtent;
++        float h = (i < 4) ? H[i] : 3.2;
++        vec3 q = (P + N * h - uWorldAoMin) * uWorldAoInvExtent;
+         float d = texture(uWorldAoTex, q).r * uWorldAoDecode.x + uWorldAoDecode.y;
+-        occ += w * clamp((H[i] - d) / H[i], 0.0, 1.0);
++        occ += w * clamp((h - d) / h, 0.0, 1.0);
+         wsum += w;
+         w *= 0.75;
+     }
+diff --git a/shaders/include/lib/cube_array.glsl b/shaders/include/lib/cube_array.glsl
+index 1395eb0..7435c89 100644
+--- a/shaders/include/lib/cube_array.glsl
++++ b/shaders/include/lib/cube_array.glsl
+@@ -90,7 +90,8 @@ vec4 CubeArray_Level(highp sampler2DArray tex, int face, vec2 uv, int cube, int
+     bvec2 high = greaterThanEqual(p1, ivec2(size));
+ 
+     ivec2 c[4] = ivec2[4](p0, ivec2(p1.x, p0.y), ivec2(p0.x, p1.y), p1);
+-    float w[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
++    // Local patch 67: not a float array, which the compiler of some Mali phones refuses (S0032)
++    vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+ 
+     // At a corner of the cube only three faces meet: the missing fourth texel is their average
+     vec4 sum = vec4(0.0), three = vec4(0.0);
+diff --git a/shaders/prepare/denoiser_atrous.frag b/shaders/prepare/denoiser_atrous.frag
+index ea7d368..e4d71ca 100644
+--- a/shaders/prepare/denoiser_atrous.frag
++++ b/shaders/prepare/denoiser_atrous.frag
+@@ -52,11 +52,13 @@ const ivec2 OFFSETS[8] = ivec2[8](
+     ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1)
+ );
+ 
+-const float WEIGHTS[8] = float[8](
+-    0.0625, 0.125, 0.0625,
+-    0.125,         0.125,
+-    0.0625, 0.125, 0.0625
+-);
++// Local patch 67: not a float array, which the compiler of some Mali phones refuses (S0032)
++// 0.0625 for the corners, 0.125 for the sides
++float Weight(int i)
++{
++    ivec2 o = abs(OFFSETS[i]);
++    return (o.x + o.y == 2) ? 0.0625 : 0.125;
++}
+ 
+ // ================================
+ // Helper Macros
+@@ -92,7 +94,7 @@ void main()
+         float planeDist = dot(sp - cp, cn);
+         float nDiff = dot(cn - sn, cn - sn) * uInvStepWidth2;
+ 
+-        float w = WEIGHTS[i] * exp(
++        float w = Weight(i) * exp(
+             -nDiff * uNormalSharpness
+             -planeDist * planeDist * uDepthSharpness
+         );
+diff --git a/shaders/prepare/ssao.frag b/shaders/prepare/ssao.frag
+index 31220b1..12279fa 100644
+--- a/shaders/prepare/ssao.frag
++++ b/shaders/prepare/ssao.frag
+@@ -26,7 +26,8 @@
+ // The 2x2 quad shares one stratified pattern: each pixel takes a quarter of the radii, and the
+ // four +- pairs of a ring point in 8 even directions. The 3x3 blur averages the quad exactly.
+ const int   PHASE_2X2[4]  = int[4](0, 2, 3, 1);
+-const float PHASE_SPIN[4] = float[4](0.0, 0.5 * M_PI, 0.25 * M_PI, 0.75 * M_PI);
++// Local patch 67: not a float array, which the compiler of some Mali phones refuses (S0032)
++const vec4  PHASE_SPIN    = vec4(0.0, 0.5 * M_PI, 0.25 * M_PI, 0.75 * M_PI);
+ 
+ // Rotation by PI / golden ratio: decorrelates direction from radius between rings
+ const mat2 GOLDEN_ROT = mat2(-0.3623748, 0.9320324, -0.9320324, -0.3623748);
+diff --git a/shaders/scene/geometry.frag b/shaders/scene/geometry.frag
+index 6f8fb04..5731cc6 100644
+--- a/shaders/scene/geometry.frag
++++ b/shaders/scene/geometry.frag
+@@ -34,12 +34,22 @@ smooth in float vLinearDepth;
+ // Out - Fragments
+ // ================================
+ 
++// Local patch 67: WebGL 2 promises only 4 targets, and many Android phones have no more. There the
++// G-buffer is filled in two rounds by the same program, so that both have the same depths.
++#if defined(R3D_FOUR_TARGETS)
++layout(location = 0) out vec4 FragPart0;
++layout(location = 1) out vec4 FragPart1;
++layout(location = 2) out vec4 FragPart2;
++layout(location = 3) out vec4 FragPart3;
++uniform bool uSecondPart;
++#else
+ layout(location = 0) out vec3  FragAlbedo;
+ layout(location = 1) out vec2  FragNormal;
+ layout(location = 2) out vec2  FragGeomNormal;
+ layout(location = 3) out vec4  FragORM;
+ layout(location = 4) out float FragDepth;
+ layout(location = 5) out vec3  FragRadiance;
++#endif
+ 
+ // ================================
+ // Samplers & Uniforms
+@@ -104,10 +114,24 @@ void main()
+     // Flip for back facing triangles with double sided meshes
+     if (!gl_FrontFacing) N = -N, gN = -gN;
+ 
++#if defined(R3D_FOUR_TARGETS)
++    if (uSecondPart)
++    {
++        FragPart0 = vec4(vLinearDepth, 0.0, 0.0, 1.0);
++        FragPart1 = vec4(EMISSION, 1.0);
++        FragPart2 = FragPart3 = vec4(0.0);
++        return;
++    }
++    FragPart0 = vec4(ALBEDO, 1.0);
++    FragPart1 = vec4(M_EncodeOctahedral(N), 0.0, 1.0);
++    FragPart2 = vec4(M_EncodeOctahedral(gN), 0.0, 1.0);
++    FragPart3 = vec4(OCCLUSION, ROUGHNESS, METALNESS, SPECULAR);
++#else
+     FragAlbedo     = ALBEDO;
+     FragNormal     = M_EncodeOctahedral(N);
+     FragGeomNormal = M_EncodeOctahedral(gN);
+     FragORM        = vec4(OCCLUSION, ROUGHNESS, METALNESS, SPECULAR);
+     FragDepth      = vLinearDepth;
+     FragRadiance   = EMISSION;
++#endif
+ }
+diff --git a/src/modules/r3d_shader.c b/src/modules/r3d_shader.c
+index 46696de..c8dcb44 100644
+--- a/src/modules/r3d_shader.c
++++ b/src/modules/r3d_shader.c
+@@ -15,6 +15,7 @@
+ #include "../common/r3d_helper.h"
+ #include "../r3d_core_state.h"
+ #include "./r3d_driver.h"   // r3d_driver_check_ext (local patch 38)
++#include "./r3d_target.h"   // r3d_target_max_count (local patch 67)
+ 
+ // ========================================
+ // SHADER CODE INCLUDES
+@@ -249,14 +250,15 @@ static GLuint compile_shader(const char* source, GLenum shaderType)
+     // Local patch 38: the shaders are written for "#version 330 core"; WebGL gets the ES
+     // prelude (shaders/generic/es_prelude.glsl) in place of that line
+     const char* body = strchr(source, '\n');
+-    const char* sources[5] = {
++    const char* sources[6] = {
+         ES_PRELUDE_GLSL,
+         r3d_driver_check_ext("GL_EXT_depth_clamp") ? "" : "\n#define R3D_NO_DEPTH_CLAMP",
+         r3d_driver_check_ext("GL_WEBGL_blend_func_extended") ? "\n#define R3D_DUAL_SOURCE" : "",
+         hint_defines(),     // (local patch 44)
++        r3d_target_max_count() < 6 ? "\n#define R3D_FOUR_TARGETS" : "",    // (local patch 67)
+         body ? body : ""
+     };
+-    glShaderSource(shader, 5, sources, NULL);
++    glShaderSource(shader, 6, sources, NULL);
+ #else
+     // Local patch 44: the hint defines go right after the #version line (it must come first).
+     // Local patch 47: so does the fine-derivative extension (the sun shadow's quad mean needs
+@@ -1052,6 +1054,7 @@ static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass, bool
+     GET_LOCATION(geometry, uMetalness);
+     GET_LOCATION(geometry, uSpecular);
+     GET_LOCATION(geometry, uDepthOnly);
++    GET_LOCATION(geometry, uSecondPart);
+     GET_LOCATION(geometry, uFade);
+ 
+     USE_SHADER(geometry);
+diff --git a/src/modules/r3d_shader.h b/src/modules/r3d_shader.h
+index d96a3c0..419707b 100644
+--- a/src/modules/r3d_shader.h
++++ b/src/modules/r3d_shader.h
+@@ -1008,6 +1008,7 @@ typedef struct {
+   r3d_shader_uniform_float_t uMetalness;
+   r3d_shader_uniform_float_t uSpecular;
+   r3d_shader_uniform_int_t uDepthOnly;
++  r3d_shader_uniform_int_t uSecondPart;     //< (local patch 67: four targets)
+   r3d_shader_uniform_vec2_t uFade;
+ } r3d_shader_scene_geometry_t;
+ 
+diff --git a/src/modules/r3d_target.c b/src/modules/r3d_target.c
+index ab26c6b..0614700 100644
+--- a/src/modules/r3d_target.c
++++ b/src/modules/r3d_target.c
+@@ -431,6 +431,13 @@ r3d_target_t r3d_target_swap_scene(r3d_target_t scene)
+ 
+ void r3d_target_bind_clear(const r3d_target_t* targets, int count, int level, bool depth)
+ {
++    // Local patch 67: more targets than fit at once are cleared in groups
++    int most = r3d_target_max_count();
++    for (; count > most; targets += most, count -= most, depth = false)
++    {
++        r3d_target_bind_clear(targets, most, level, depth);
++    }
++
+     r3d_target_bind_load(targets, count, level, depth);
+ 
+     for (int i = 0; i < count; i++)
+@@ -447,6 +454,23 @@ void r3d_target_bind_clear(const r3d_target_t* targets, int count, int level, bo
+     }
+ }
+ 
++int r3d_target_max_count(void)
++{
++    static GLint most = 0;
++#ifdef R3D_WEB
++    if (most == 0)
++    {
++        GLint buffers = 0, attachments = 0;
++        glGetIntegerv(GL_MAX_DRAW_BUFFERS, &buffers);
++        glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &attachments);
++        most = R3D_MAX(4, R3D_MIN(R3D_MIN(buffers, attachments), R3D_TARGET_MAX_ATTACHMENTS));
++    }
++#else
++    most = R3D_TARGET_MAX_ATTACHMENTS;
++#endif
++    return most;
++}
++
+ void r3d_target_bind_load(const r3d_target_t* targets, int count, int level, bool depth)
+ {
+     R3D_ASSERT(count > 0 || depth);
+diff --git a/src/modules/r3d_target.h b/src/modules/r3d_target.h
+index 775723e..f64b524 100644
+--- a/src/modules/r3d_target.h
++++ b/src/modules/r3d_target.h
+@@ -232,6 +232,12 @@ void r3d_target_bind_clear(const r3d_target_t* targets, int count, int level, bo
+  */
+ void r3d_target_bind_load(const r3d_target_t* targets, int count, int level, bool depth);
+ 
++/*
++ * Local patch 67: how many targets can be drawn to at once. Desktop GL has at least 8, WebGL 2
++ * promises 4 and many phones have no more. A clear may name more than that, a load may not.
++ */
++int r3d_target_max_count(void);
++
+ /*
+  * Sets the viewport according to the specified level.
+  */
+diff --git a/src/r3d_draw.c b/src/r3d_draw.c
+index c9841da..373fda8 100644
+--- a/src/r3d_draw.c
++++ b/src/r3d_draw.c
+@@ -1877,6 +1877,9 @@ bool geometry_call_prepassable(const r3d_render_call_t* call)
+         && (stencil.ref & GEOMETRY_PREPASS_STENCIL_BIT) == 0;
+ }
+ 
++// Local patch 67: true during the second round of the geometry pass, on devices with few targets
++static bool geometrySecondPart;
++
+ void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode)
+ {
+     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
+@@ -2019,6 +2022,18 @@ void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode)
+         r3d_driver_set_depth_mask(GL_TRUE);
+     }
+ 
++    /* --- Second round: only the fragments that the first one left visible (local patch 67) --- */
++
++    R3D_SHADER__SET_INT_IMPL(program, uSecondPart, geometrySecondPart);
++    if (geometrySecondPart)
++    {
++        r3d_driver_set_stencil_func(GL_ALWAYS, 0, 0xFF);
++        r3d_driver_set_stencil_op(GL_KEEP, GL_KEEP, GL_KEEP);
++        r3d_driver_set_stencil_mask(0x00);
++        r3d_driver_set_depth_func(GL_EQUAL);
++        r3d_driver_set_depth_mask(GL_FALSE);
++    }
++
+     /* --- Rendering the object corresponding to the draw call --- */
+ 
+     if (r3d_render_has_instances(group))
+@@ -2629,7 +2644,10 @@ void pass_scene_geometry(void)
+     r3d_driver_set_depth_mask(GL_TRUE);
+     r3d_driver_set_stencil_mask(0xFF);
+ 
+-    R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_GBUFFER);
++    // Local patch 67: with few targets the first round fills these four, a second one the other two
++    bool twoParts = r3d_target_max_count() < 6;
++    if (twoParts) R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_ALBEDO, R3D_TARGET_NORMAL, R3D_TARGET_GEOM_NORMAL, R3D_TARGET_ORM);
++    else R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_GBUFFER);
+ 
+     #define COND (IS_MESH_VISIBLE_CAMERA(call->mesh.instance) && (!call->mesh.material.unlit))
+ 
+@@ -2656,6 +2674,19 @@ void pass_scene_geometry(void)
+         anyPrepassed |= prepassed;
+     }
+     geometry_flush();
++
++    if (twoParts)
++    {
++        geometrySecondPart = true;
++        R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_DEPTH, R3D_TARGET_RADIANCE);
++        R3D_RENDER_FOR_EACH(call, COND, &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
++        {
++            bool prepassed = R3D.depthPrepass && geometry_call_prepassable(call);
++            geometry_draw(call, prepassed ? GEOMETRY_RASTER_EQUAL : GEOMETRY_RASTER_FULL);
++        }
++        geometry_flush();
++        geometrySecondPart = false;
++    }
+     #undef COND
+ 
+     if (anyPrepassed)
+diff --git a/src/r3d_instance.c b/src/r3d_instance.c
+index b2ac8ef..87f0d7d 100644
+--- a/src/r3d_instance.c
++++ b/src/r3d_instance.c
+@@ -17,6 +17,16 @@
+ #include "./modules/r3d_driver.h"
+ #include "./common/r3d_helper.h"
+ 
++// Local patch 67: uploads happen every frame, and in a browser glGetError waits for the GPU (more than half of
++// a phone's frame). The browser writes GL errors to its console anyway
++#ifdef R3D_WEB
++#define UPLOAD_CLEAR_ERRORS() ((void)0)
++#define UPLOAD_CHECK_ERROR(msg) false
++#else
++#define UPLOAD_CLEAR_ERRORS() r3d_driver_clear_errors()
++#define UPLOAD_CHECK_ERROR(msg) r3d_driver_check_error(msg)
++#endif
++
+ #ifdef R3D_WEB
+ 
+ #include <webgl/webgl2.h>   // glGetBufferSubData
+@@ -417,10 +427,10 @@ void R3D_UploadInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
+         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)totalSize, NULL, GL_DYNAMIC_DRAW);
+     }
+ 
+-    r3d_driver_clear_errors();
++    UPLOAD_CLEAR_ERRORS();
+     glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)offsetBytes, (GLsizeiptr)uploadSize, data);
+ 
+-    if (r3d_driver_check_error("UploadInstances -> glBufferSubData failed"))
++    if (UPLOAD_CHECK_ERROR("UploadInstances -> glBufferSubData failed"))
+     {
+         R3D_TRACELOG(LOG_WARNING, "UploadInstances -> failed to upload attribute data (%.2f MiB)", (double)uploadSize / (1024.0 * 1024.0));
+     }
+@@ -476,7 +486,7 @@ void* R3D_MapInstancesEx(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
+ 
+     glBindBuffer(GL_ARRAY_BUFFER, buffer.buffers[index]);
+ 
+-    r3d_driver_clear_errors();
++    UPLOAD_CLEAR_ERRORS();
+ #ifdef R3D_WEB
+     void* ptr = web_map_buffer(buffer.buffers[index], offsetBytes, rangeSize, discard);
+     R3D_UNUSED(mapFlags);
+@@ -484,7 +494,7 @@ void* R3D_MapInstancesEx(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
+     void* ptr = glMapBufferRange(GL_ARRAY_BUFFER, offsetBytes, rangeSize, mapFlags);
+ #endif
+ 
+-    if (r3d_driver_check_error("MapInstancesEx -> glMapBufferRange failed") || ptr == NULL)
++    if (UPLOAD_CHECK_ERROR("MapInstancesEx -> glMapBufferRange failed") || ptr == NULL)
+     {
+         R3D_TRACELOG(LOG_WARNING, "MapInstancesEx -> failed to map GPU buffer (flag=0x%04x)", flag);
+         ptr = NULL;
+@@ -520,7 +530,7 @@ void R3D_UnmapInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flags)
+ 
+         glBindBuffer(GL_ARRAY_BUFFER, buffer.buffers[i]);
+ 
+-        r3d_driver_clear_errors();
++        UPLOAD_CLEAR_ERRORS();
+ #ifdef R3D_WEB
+         if (!web_unmap_buffer(buffer.buffers[i]))
+ #else
+@@ -530,7 +540,7 @@ void R3D_UnmapInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flags)
+             R3D_TRACELOG(LOG_WARNING, "UnmapInstances -> GPU data may be corrupted (flag=0x%04x)", flag);
+         }
+ 
+-        r3d_driver_check_error("UnmapInstances -> glUnmapBuffer failed");
++        (void)UPLOAD_CHECK_ERROR("UnmapInstances -> glUnmapBuffer failed");
+     }
+ 
+     glBindBuffer(GL_ARRAY_BUFFER, 0);
+```

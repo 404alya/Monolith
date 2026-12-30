@@ -26,7 +26,8 @@
 // The 2x2 quad shares one stratified pattern: each pixel takes a quarter of the radii, and the
 // four +- pairs of a ring point in 8 even directions. The 3x3 blur averages the quad exactly.
 const int   PHASE_2X2[4]  = int[4](0, 2, 3, 1);
-const float PHASE_SPIN[4] = float[4](0.0, 0.5 * M_PI, 0.25 * M_PI, 0.75 * M_PI);
+// Local patch 67: not a float array, which the compiler of some Mali phones refuses (S0032)
+const vec4  PHASE_SPIN    = vec4(0.0, 0.5 * M_PI, 0.25 * M_PI, 0.75 * M_PI);
 
 // Rotation by PI / golden ratio: decorrelates direction from radius between rings
 const mat2 GOLDEN_ROT = mat2(-0.3623748, 0.9320324, -0.9320324, -0.3623748);

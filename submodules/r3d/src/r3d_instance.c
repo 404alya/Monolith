@@ -17,6 +17,16 @@
 #include "./modules/r3d_driver.h"
 #include "./common/r3d_helper.h"
 
+// Local patch 67: uploads happen every frame, and in a browser glGetError waits for the GPU (more than half of
+// a phone's frame). The browser writes GL errors to its console anyway
+#ifdef R3D_WEB
+#define UPLOAD_CLEAR_ERRORS() ((void)0)
+#define UPLOAD_CHECK_ERROR(msg) false
+#else
+#define UPLOAD_CLEAR_ERRORS() r3d_driver_clear_errors()
+#define UPLOAD_CHECK_ERROR(msg) r3d_driver_check_error(msg)
+#endif
+
 #ifdef R3D_WEB
 
 #include <webgl/webgl2.h>   // glGetBufferSubData
@@ -417,10 +427,10 @@ void R3D_UploadInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
         glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)totalSize, NULL, GL_DYNAMIC_DRAW);
     }
 
-    r3d_driver_clear_errors();
+    UPLOAD_CLEAR_ERRORS();
     glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)offsetBytes, (GLsizeiptr)uploadSize, data);
 
-    if (r3d_driver_check_error("UploadInstances -> glBufferSubData failed"))
+    if (UPLOAD_CHECK_ERROR("UploadInstances -> glBufferSubData failed"))
     {
         R3D_TRACELOG(LOG_WARNING, "UploadInstances -> failed to upload attribute data (%.2f MiB)", (double)uploadSize / (1024.0 * 1024.0));
     }
@@ -476,7 +486,7 @@ void* R3D_MapInstancesEx(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
 
     glBindBuffer(GL_ARRAY_BUFFER, buffer.buffers[index]);
 
-    r3d_driver_clear_errors();
+    UPLOAD_CLEAR_ERRORS();
 #ifdef R3D_WEB
     void* ptr = web_map_buffer(buffer.buffers[index], offsetBytes, rangeSize, discard);
     R3D_UNUSED(mapFlags);
@@ -484,7 +494,7 @@ void* R3D_MapInstancesEx(R3D_InstanceBuffer buffer, R3D_InstanceFlags flag,
     void* ptr = glMapBufferRange(GL_ARRAY_BUFFER, offsetBytes, rangeSize, mapFlags);
 #endif
 
-    if (r3d_driver_check_error("MapInstancesEx -> glMapBufferRange failed") || ptr == NULL)
+    if (UPLOAD_CHECK_ERROR("MapInstancesEx -> glMapBufferRange failed") || ptr == NULL)
     {
         R3D_TRACELOG(LOG_WARNING, "MapInstancesEx -> failed to map GPU buffer (flag=0x%04x)", flag);
         ptr = NULL;
@@ -520,7 +530,7 @@ void R3D_UnmapInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flags)
 
         glBindBuffer(GL_ARRAY_BUFFER, buffer.buffers[i]);
 
-        r3d_driver_clear_errors();
+        UPLOAD_CLEAR_ERRORS();
 #ifdef R3D_WEB
         if (!web_unmap_buffer(buffer.buffers[i]))
 #else
@@ -530,7 +540,7 @@ void R3D_UnmapInstances(R3D_InstanceBuffer buffer, R3D_InstanceFlags flags)
             R3D_TRACELOG(LOG_WARNING, "UnmapInstances -> GPU data may be corrupted (flag=0x%04x)", flag);
         }
 
-        r3d_driver_check_error("UnmapInstances -> glUnmapBuffer failed");
+        (void)UPLOAD_CHECK_ERROR("UnmapInstances -> glUnmapBuffer failed");
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, 0);

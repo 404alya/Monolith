@@ -144,7 +144,7 @@ def main(args):
     preludes = [None]
     if es:
         prelude = processed('generic/es_prelude.glsl')[0].rstrip('\n') + '\n'
-        preludes = [prelude + '#define R3D_DUAL_SOURCE\n', prelude + '#define R3D_NO_DEPTH_CLAMP\n']
+        preludes = [prelude + '#define R3D_DUAL_SOURCE\n', prelude + '#define R3D_NO_DEPTH_CLAMP\n', prelude + '#define R3D_FOUR_TARGETS\n']
     status = 0
     with tempfile.TemporaryDirectory() as tmp:
         for rel in rels:

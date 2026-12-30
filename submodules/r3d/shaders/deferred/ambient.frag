@@ -120,7 +120,7 @@ uniform bool uCompose;
 // changes when the camera turns, and it sees occluders that are off screen.
 float WorldOcclusion(vec3 P, vec3 N)
 {
-    const float H[5] = float[5](0.15, 0.4, 0.9, 1.8, 3.2);
+    const vec4 H = vec4(0.15, 0.4, 0.9, 1.8);     // and 3.2 (local patch 67: not a float array, see lib/cube_array.glsl)
 
     vec3 uvw = (P - uWorldAoMin) * uWorldAoInvExtent;
     vec3 edge = min(uvw, 1.0 - uvw);
@@ -130,9 +130,10 @@ float WorldOcclusion(vec3 P, vec3 N)
     float occ = 0.0, wsum = 0.0, w = 1.0;
     for (int i = 0; i < 5; i++)
     {
-        vec3 q = (P + N * H[i] - uWorldAoMin) * uWorldAoInvExtent;
+        float h = (i < 4) ? H[i] : 3.2;
+        vec3 q = (P + N * h - uWorldAoMin) * uWorldAoInvExtent;
         float d = texture(uWorldAoTex, q).r * uWorldAoDecode.x + uWorldAoDecode.y;
-        occ += w * clamp((H[i] - d) / H[i], 0.0, 1.0);
+        occ += w * clamp((h - d) / h, 0.0, 1.0);
         wsum += w;
         w *= 0.75;
     }

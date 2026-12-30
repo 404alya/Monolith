@@ -1877,6 +1877,9 @@ bool geometry_call_prepassable(const r3d_render_call_t* call)
         && (stencil.ref & GEOMETRY_PREPASS_STENCIL_BIT) == 0;
 }
 
+// Local patch 67: true during the second round of the geometry pass, on devices with few targets
+static bool geometrySecondPart;
+
 void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode)
 {
     R3D_ASSERT(call->type == R3D_RENDER_CALL_MESH); //< Paranoid assert, should be fine
@@ -2017,6 +2020,18 @@ void raster_geometry(const r3d_render_call_t* call, geometry_raster_mode_t mode)
     {
         r3d_driver_set_stencil_mask(0xFF);
         r3d_driver_set_depth_mask(GL_TRUE);
+    }
+
+    /* --- Second round: only the fragments that the first one left visible (local patch 67) --- */
+
+    R3D_SHADER__SET_INT_IMPL(program, uSecondPart, geometrySecondPart);
+    if (geometrySecondPart)
+    {
+        r3d_driver_set_stencil_func(GL_ALWAYS, 0, 0xFF);
+        r3d_driver_set_stencil_op(GL_KEEP, GL_KEEP, GL_KEEP);
+        r3d_driver_set_stencil_mask(0x00);
+        r3d_driver_set_depth_func(GL_EQUAL);
+        r3d_driver_set_depth_mask(GL_FALSE);
     }
 
     /* --- Rendering the object corresponding to the draw call --- */
@@ -2629,7 +2644,10 @@ void pass_scene_geometry(void)
     r3d_driver_set_depth_mask(GL_TRUE);
     r3d_driver_set_stencil_mask(0xFF);
 
-    R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_GBUFFER);
+    // Local patch 67: with few targets the first round fills these four, a second one the other two
+    bool twoParts = r3d_target_max_count() < 6;
+    if (twoParts) R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_ALBEDO, R3D_TARGET_NORMAL, R3D_TARGET_GEOM_NORMAL, R3D_TARGET_ORM);
+    else R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_GBUFFER);
 
     #define COND (IS_MESH_VISIBLE_CAMERA(call->mesh.instance) && (!call->mesh.material.unlit))
 
@@ -2656,6 +2674,19 @@ void pass_scene_geometry(void)
         anyPrepassed |= prepassed;
     }
     geometry_flush();
+
+    if (twoParts)
+    {
+        geometrySecondPart = true;
+        R3D_TARGET_BIND_LOAD(0, true, R3D_TARGET_DEPTH, R3D_TARGET_RADIANCE);
+        R3D_RENDER_FOR_EACH(call, COND, &R3D.viewState.frustum, R3D_RENDER_LIST_OPAQUE_INST, R3D_RENDER_LIST_OPAQUE)
+        {
+            bool prepassed = R3D.depthPrepass && geometry_call_prepassable(call);
+            geometry_draw(call, prepassed ? GEOMETRY_RASTER_EQUAL : GEOMETRY_RASTER_FULL);
+        }
+        geometry_flush();
+        geometrySecondPart = false;
+    }
     #undef COND
 
     if (anyPrepassed)

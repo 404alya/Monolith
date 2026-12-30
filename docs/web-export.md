@@ -26,6 +26,9 @@ An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscript
 | Map surface shaders, the runtime's shader strings | No shader of a map in `maps/`, the tests or the examples needed a change. `check_surface_shader.py --es` checks them; one that fails anyway ends in the page's message |
 | Cube map arrays | 2D arrays, six layers per cube, edges filtered in the shader (§3) |
 | 32 texture units, 16 per fragment shader | A fixed table gives each sampler a unit from 1 to 31 (`WEB_SAMPLER_UNITS`); samplers no program uses together share one. Most in one fragment shader: 16 (`ambient.frag`, none to spare), 13 (15 with fog banks) plus the material's own in `forward.frag` (§6). One more and the program doesn't link on a Mac, so nothing is drawn there (R3D patch 66); GPUs that take 32 don't notice, so `check_r3d_shaders.py --es` and `web-shot` count them |
+| Six render targets at once in the G-buffer; WebGL 2 promises four, and many Android phones have no more | There the G-buffer is filled in two rounds: four targets, then the other two for the fragments the first round left visible (R3D patch 67). A GPU with six or more does it in one, as the desktop |
+| `const float X[n] = float[n](...)` doesn't compile on some Mali phones | `vec4` instead (patch 67) |
+| `glGetError` waits for the GPU | Not asked after an instance upload; the browser's console has the errors |
 | `GL_RGB16F` can't be rendered to | `GL_RGBA16F`; the alpha is never read |
 | Render targets that build their own smaller levels | `glTexStorage2D`: ES accepts a level of a `glTexImage2D` texture only inside the sampled range. A resize makes new textures and framebuffers |
 | No base vertex | The mesh's vertex offset is added to its indices at upload. No cost per draw |
@@ -41,7 +44,7 @@ An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscript
 | No threads | The texture importer loads the images itself when no thread starts; the hidden-face pass already did |
 | C++ exceptions (assimp) | `-fwasm-exceptions` (§5) |
 
-raylib is built with `PLATFORM=Web` and `OPENGL_VERSION="ES 3.0"`, as gnu11. One local change (R3D patch 39, `rlgl.h`): its default vertex shader computes in `highp`. With raylib's `mediump`, which some GPUs run in 16 bits, lines and shapes drawn with raylib away from the map's origin were bent or vanished.
+raylib is built with `PLATFORM=Web` and `OPENGL_VERSION="ES 3.0"`, as gnu11. One local change (R3D patch 39, `rlgl.h`): its default vertex shader computes in `highp`. With raylib's `mediump`, which some GPUs run in 16 bits, lines and shapes drawn with raylib away from the map's origin were bent or vanished. And 64 small batch buffers instead of one (patch 67, `cmake/ParseConfigHeader.cmake`): phones wait when a buffer is written again while a draw still uses it.
 
 ## 3. Cube map arrays: 2D arrays with seamless edges
 
@@ -89,7 +92,8 @@ Link with `em++` (assimp is C++). A game with its own `main` uses the same list.
 
 - A **blended** material with 4 samplers of its own needs 17 in one fragment shader; WebGL 2 guarantees 16. Where the browser offers no more, that material's variant computes the small BRDF table instead of reading it (at most 13/255 on a test material). No map in `maps/` has one.
 - A canvas is never drawn smaller than 64 × 64 (R3D's image levels).
-- Tested on one machine (§8). Windows, macOS, other GPUs, Safari and phones are not.
+- Tested on one machine (§8). Windows, macOS, other GPUs, Safari and phones are not; the limits of a Mac (16 textures) and of a phone (4 render targets) were imitated in the browser here.
+- On a phone without `EXT_depth_clamp` the shadow pass writes `gl_FragDepth`, which is slow on its GPU. Moving the corners in the vertex shader instead is fast and wrong: large casters across a cascade's near plane lose their shadow (R3D patch 67).
 - The sun's shadow map size is limited by the GPU's texture size (WebGL 2 guarantees only 2048; desktop GPUs have 16384 or more).
 
 ## 7. The page's shot mode and `web-shot`

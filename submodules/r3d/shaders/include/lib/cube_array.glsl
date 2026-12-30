@@ -90,7 +90,8 @@ vec4 CubeArray_Level(highp sampler2DArray tex, int face, vec2 uv, int cube, int 
     bvec2 high = greaterThanEqual(p1, ivec2(size));
 
     ivec2 c[4] = ivec2[4](p0, ivec2(p1.x, p0.y), ivec2(p0.x, p1.y), p1);
-    float w[4] = float[4]((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    // Local patch 67: not a float array, which the compiler of some Mali phones refuses (S0032)
+    vec4 w = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
 
     // At a corner of the cube only three faces meet: the missing fourth texel is their average
     vec4 sum = vec4(0.0), three = vec4(0.0);

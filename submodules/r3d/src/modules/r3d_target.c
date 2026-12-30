@@ -431,6 +431,13 @@ r3d_target_t r3d_target_swap_scene(r3d_target_t scene)
 
 void r3d_target_bind_clear(const r3d_target_t* targets, int count, int level, bool depth)
 {
+    // Local patch 67: more targets than fit at once are cleared in groups
+    int most = r3d_target_max_count();
+    for (; count > most; targets += most, count -= most, depth = false)
+    {
+        r3d_target_bind_clear(targets, most, level, depth);
+    }
+
     r3d_target_bind_load(targets, count, level, depth);
 
     for (int i = 0; i < count; i++)
@@ -445,6 +452,23 @@ void r3d_target_bind_clear(const r3d_target_t* targets, int count, int level, bo
     {
         glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
     }
+}
+
+int r3d_target_max_count(void)
+{
+    static GLint most = 0;
+#ifdef R3D_WEB
+    if (most == 0)
+    {
+        GLint buffers = 0, attachments = 0;
+        glGetIntegerv(GL_MAX_DRAW_BUFFERS, &buffers);
+        glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &attachments);
+        most = R3D_MAX(4, R3D_MIN(R3D_MIN(buffers, attachments), R3D_TARGET_MAX_ATTACHMENTS));
+    }
+#else
+    most = R3D_TARGET_MAX_ATTACHMENTS;
+#endif
+    return most;
 }
 
 void r3d_target_bind_load(const r3d_target_t* targets, int count, int level, bool depth)

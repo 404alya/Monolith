@@ -15,6 +15,7 @@
 #include "../common/r3d_helper.h"
 #include "../r3d_core_state.h"
 #include "./r3d_driver.h"   // r3d_driver_check_ext (local patch 38)
+#include "./r3d_target.h"   // r3d_target_max_count (local patch 67)
 
 // ========================================
 // SHADER CODE INCLUDES
@@ -249,14 +250,15 @@ static GLuint compile_shader(const char* source, GLenum shaderType)
     // Local patch 38: the shaders are written for "#version 330 core"; WebGL gets the ES
     // prelude (shaders/generic/es_prelude.glsl) in place of that line
     const char* body = strchr(source, '\n');
-    const char* sources[5] = {
+    const char* sources[6] = {
         ES_PRELUDE_GLSL,
         r3d_driver_check_ext("GL_EXT_depth_clamp") ? "" : "\n#define R3D_NO_DEPTH_CLAMP",
         r3d_driver_check_ext("GL_WEBGL_blend_func_extended") ? "\n#define R3D_DUAL_SOURCE" : "",
         hint_defines(),     // (local patch 44)
+        r3d_target_max_count() < 6 ? "\n#define R3D_FOUR_TARGETS" : "",    // (local patch 67)
         body ? body : ""
     };
-    glShaderSource(shader, 5, sources, NULL);
+    glShaderSource(shader, 6, sources, NULL);
 #else
     // Local patch 44: the hint defines go right after the #version line (it must come first).
     // Local patch 47: so does the fine-derivative extension (the sun shadow's quad mean needs
@@ -1052,6 +1054,7 @@ static bool load_scene_geometry(r3d_shader_custom_t* custom, bool prepass, bool 
     GET_LOCATION(geometry, uMetalness);
     GET_LOCATION(geometry, uSpecular);
     GET_LOCATION(geometry, uDepthOnly);
+    GET_LOCATION(geometry, uSecondPart);
     GET_LOCATION(geometry, uFade);
 
     USE_SHADER(geometry);

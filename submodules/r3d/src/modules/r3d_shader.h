@@ -1008,6 +1008,7 @@ typedef struct {
   r3d_shader_uniform_float_t uMetalness;
   r3d_shader_uniform_float_t uSpecular;
   r3d_shader_uniform_int_t uDepthOnly;
+  r3d_shader_uniform_int_t uSecondPart;     //< (local patch 67: four targets)
   r3d_shader_uniform_vec2_t uFade;
 } r3d_shader_scene_geometry_t;
 
