@@ -5,7 +5,7 @@ description: Write or change a surface shader in a map package (maps/<name>/shad
 
 # Surface shaders
 
-A material's `shader "shaders/x.glsl"` is an R3D surface shader: `vertex()` and `fragment()` functions that R3D compiles into its geometry, pre-pass, shadow and forward programs. The format (built-ins such as `POSITION`, `NORMAL`, `ALBEDO`, `ROUGHNESS`, `MATRIX_INV_VIEW`, `#pragma usage`, varyings) is in `submodules/r3d/docs/shaders/surface_shader.md`; the material keys (`uniform`, `sampler`, `alpha_cutoff`, `instanced`) in `docs/map-format.md`. Shader edits are map edits: the `map-editing` skill's verification applies, and the editor hot-reloads a changed shader.
+A material's `shader "shaders/x.glsl"` is an R3D surface shader: `vertex()` and `fragment()` functions that R3D compiles into its geometry, pre-pass, shadow and forward programs. The format (built-ins such as `POSITION`, `NORMAL`, `ALBEDO`, `ROUGHNESS`, `MATRIX_INV_VIEW`, `#pragma usage`, varyings) is in `submodules/mr3d/docs/shaders/surface_shader.md`; the material keys (`uniform`, `sampler`, `alpha_cutoff`, `instanced`) in `docs/map-format.md`. Shader edits are map edits: the `map-editing` skill's verification applies, and the editor hot-reloads a changed shader.
 
 ## 1. Correctness
 

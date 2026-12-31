@@ -17,10 +17,8 @@ requests/
 compile_commands.json
 .cache/
 
-# Vendored R3D: parts not used by the monolith build (examples/tests are OFF)
-submodules/r3d/examples/
-submodules/r3d/external/assimp/test/
-submodules/r3d/external/raylib/examples/
+# The builds left in R3D's old folder (it is submodules/mr3d now): safe to trash
+submodules/r3d/
 
 # Map exports written by F9 (src/export.c); examples/build/ is covered by build/ above
 export/

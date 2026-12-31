@@ -5,7 +5,7 @@ description: Why monolith is built the way it is — the development rounds, the
 
 # Project history
 
-The reasons behind the project's shape, from the task prompts of the development rounds, the design notes and the QA pass (the originals are in git history). **This is background, not instructions:** where anything here describes an older way of working (terminals per request, `AI-MAP-TOOL.md`, `docs/knowledge/`), the current skills and `AGENTS.md` win. Measurements: the `benchmarking` skill's `measurements.md`; R3D changes: `submodules/r3d/patches.md`.
+The reasons behind the project's shape, from the task prompts of the development rounds, the design notes and the QA pass (the originals are in git history). **This is background, not instructions:** where anything here describes an older way of working (terminals per request, `AI-MAP-TOOL.md`, `docs/knowledge/`), the current skills and `AGENTS.md` win. Measurements: the `benchmarking` skill's `measurements.md`; R3D changes: the commits of `submodules/mr3d`; older notes number them as patches, [r3d-patch-numbers.md](r3d-patch-numbers.md) has the commit of each.
 
 ## Starting point
 

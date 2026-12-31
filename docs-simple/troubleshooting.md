@@ -4,7 +4,7 @@ What you are most likely to hit, each as symptom, then what to do.
 
 ## Building
 
-**The first `./build.sh` fails in R3D, raylib or assimp.** The log is `submodules/r3d/build-linux/monolith-build.log` (Windows: `build-mingw/`). Usually a package is missing: see the install lines in the [README](../README.md), install it and run `./build.sh` again. To force a fresh configure, move `submodules/r3d/build-linux` away.
+**The first `./build.sh` fails in R3D, raylib or assimp.** The log is `submodules/mr3d/build-linux/monolith-build.log` (Windows: `build-mingw/`). Usually a package is missing: see the install lines in the [README](../README.md), install it and run `./build.sh` again. To force a fresh configure, move `submodules/mr3d/build-linux` away.
 
 **`./build.sh` fails before any `[INFO] CMD:` line.** It first compiles its build program with `clang`; the message says why. With no clang, install it or run `CC=gcc ./build.sh`.
 

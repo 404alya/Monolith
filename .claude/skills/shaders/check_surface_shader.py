@@ -5,7 +5,7 @@ Usage: python3 -I .claude/skills/shaders/check_surface_shader.py [--es] <shader.
        --es: as a web export compiles it (GLSL ES 3.00): R3D's es_prelude.glsl in place of the
        "#version 330 core" line. Run both: a shader must pass the plain mode too
 
-A surface shader isn't a complete GLSL file. R3D's parser (submodules/r3d/src/common/r3d_rshade.h)
+A surface shader isn't a complete GLSL file. R3D's parser (submodules/mr3d/src/common/r3d_rshade.h)
 moves its uniforms into a block, turns `varying` into `out` (vertex) / `in` (fragment), and builds
 each stage from the shared code plus only that stage's entry point, inside the templates
 shaders/include/user/scene.vert / scene.frag. The checker does the same with stub declarations of
@@ -32,7 +32,7 @@ int FRAME_INDEX; float TIME;
 out vec4 stubOut;
 """
 ES_PRELUDE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          '../../../submodules/r3d/shaders/generic/es_prelude.glsl')
+                          '../../../submodules/mr3d/shaders/generic/es_prelude.glsl')
 VARYING = re.compile(r'^(\s*)((?:flat|smooth|noperspective)\s+)?varying\b')
 
 

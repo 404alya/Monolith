@@ -1,4 +1,4 @@
-// Test of R3D's custom shader free (submodules/r3d patches.md, local patch 37): unloading a surface, sky
+// Test of R3D's custom shader free (submodules/mr3d): unloading a surface, sky
 // or screen shader deletes exactly the GL programs it made, each once. No map uses a sky or screen
 // shader, so this is the only check of their free path. Built and run under ASan + UBSan by
 // ./build.sh test r3d_shader_free, in a hidden window (R3D needs a GL context):

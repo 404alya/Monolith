@@ -108,7 +108,7 @@ Bundles go to its own requests folder (`MONOLITH_REQUESTS_DIR=<tmp>/requests`), 
 | Variable | Use |
 |---|---|
 | `CC` | The compiler of the sanitizer builds made here (profile, `run-sh.o`, the tools, the paint unwrap test); default `clang`. `./build.sh` reads it too. |
-| `R3D_DIR` | Another R3D tree (default `submodules/r3d`): its sources count for "a source is newer", and the paint unwrap test links its libraries from `$R3D_DIR/build-linux`. |
+| `R3D_DIR` | Another R3D tree (default `submodules/mr3d`): its sources count for "a source is newer", and the paint unwrap test links its libraries from `$R3D_DIR/build-linux`. |
 
 Set for the runs (and put back after each):
 

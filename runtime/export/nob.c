@@ -793,7 +793,7 @@ int main(int argc, char **argv)
     }
 
     // R3D with its vendored raylib and assimp, as static libraries (the CMake options of a source build).
-    // MS_PATCHED_R3D (below) tells the scene runtime that this is the patched R3D (r3d/patches.md).
+    // MS_PATCHED_R3D (below) tells the scene runtime that this is MR3D, monolith's modified R3D.
     Nob_Cmd cmakeArgs = {0};
     nob_cmd_append(&cmakeArgs, "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DR3D_RAYLIB_VENDORED=ON",
                    "-DR3D_ASSIMP_VENDORED=ON", "-DASSIMP_BUILD_ZLIB=ON", "-DR3D_BUILD_EXAMPLES=OFF",

@@ -16,7 +16,7 @@ The `migrate-map` skill uses it to build a map format's last reader (the `last-r
 - **Reuse.** If `<scratch>/monolith-old-<hash12>-<n>/` holds `.old-monolith-done` with the full hash and its `build/linux/monolith` exists, that binary is printed without building (the lowest such `n` wins).
 - **Otherwise, a fresh build:**
   1. A fresh worktree `<scratch>/monolith-old-<hash12>-<n>/` (the first `n` with nothing of that name, nor a `<n>.log`), made with `git worktree add --detach`.
-  2. `submodules/r3d` initialised at the commit's gitlink from the main checkout's objects, when the commit has it as a submodule (no network; commits that vendor R3D as a plain tree need nothing).
+  2. R3D (`submodules/mr3d`, or `submodules/r3d` in older commits) initialised at the commit's gitlink from the main checkout's objects, when the commit has it as a submodule (no network; commits that vendor R3D as a plain tree need nothing).
   3. The commit's own `./build.sh`, with `R3D_DIR` unset (the commit's own R3D) and `PATH` led by the folder `<worktree>/.old-monolith-shim`, whose `rm`, `rmdir` and `unlink` are symlinks to this program (see [The delete stand-in](#the-delete-stand-in)).
   4. On success it writes `.old-monolith-done`.
 

@@ -33,9 +33,9 @@ Reference maps: `maps/pine_forest/` (the default, opened without `--map`: stylis
 | Platform | Editor: Linux (X11/GLFW) with the i3 window manager (sway through the same commands); nothing else is supported. Exports, the runtime and the examples: Linux and Windows x86_64 (cross-compiled with MinGW-w64), other platforms untested; an export also builds as a web page (WebGL 2, Emscripten: [web-export.md](web-export.md)). Elsewhere the editor is a view-only build (`MONOLITH_EDITING` 0 in `src/common.h`, keyed on `__linux__`; today `build/win/monolith.exe`, on Windows or under wine): benchmark, view, debug; the editing and request keys and flags are refused at their entry points (`src/main.c` header, "View-only build"), and `launcher.c` / `import.c` are left out of that build (`nob.c`; stubs in their headers) |
 | Tested on | Linux (CachyOS) with an NVIDIA RTX 4050 Laptop GPU (driver 615.71) and a GTX 1660 Ti desktop; strict-GLSL problems were found on an AMD RX 9060 XT (§6). Any OpenGL 3.3 GPU should work; performance numbers in this repo always name their machine |
 
-**R3D** is vendored as a plain copy in **`submodules/r3d`** (with raylib and assimp). Headers `include/r3d/`, shader docs `docs/shaders/*.md`, examples `examples/`. When in doubt, its source is the reference. Paths like `shaders/deferred/…` or `src/modules/…` in this file are relative to `submodules/r3d`.
+**R3D** is **MR3D** (https://github.com/404alya/MR3D), our modified version of R3D, in the git submodule **`submodules/mr3d`** (raylib and assimp are in its `external/`). `./build.sh` checks it out when its folder is empty. Headers `include/r3d/`, shader docs `docs/shaders/*.md`, R3D's own examples `examples/` (not kept up to date). When in doubt, its source is the reference. Paths like `shaders/deferred/…` or `src/modules/…` in this file are relative to `submodules/mr3d`.
 
-> **R3D changes are patches.** Work around R3D from the app side where reasonable. When R3D itself must change, change it minimally and **record every change in `submodules/r3d/patches.md`** (symptom, cause, files, diff). Other R3D checkouts and other projects are never modified from here.
+> **R3D is ours to change.** A change goes into MR3D as a normal commit on `master`, whose message says what was wrong, the cause, what changed, how it was checked; monolith then records the submodule's new commit. `git -C submodules/mr3d log` is the history. Other R3D checkouts and other projects are never modified from here.
 
 ## 3. Layout
 
@@ -131,7 +131,7 @@ monolith/
 │   ├── glibc_compat.c           # Linux only: old glibc symbol versions (build and run)
 │   └── vendor/                  # third-party code: xatlas/ (unmodified C++, MIT; the paint unwrap), nob/ (nob.h, only its `va_list` names changed; the build program's and the tools' library, and in monolith `classifier.c`'s process start; MIT / public domain);
 │                                #   sqlite/ (amalgamation, public domain), sqlite-vec/ (MIT / Apache 2.0), llama.cpp/ (libllama + ggml CPU backend, MIT): unmodified, only build/tools/library links them
-├── submodules/r3d/              # vendored R3D; local fixes in patches.md
+├── submodules/mr3d/             # git submodule: MR3D, our modified R3D, with raylib and assimp
 └── submodules/simple-todo/      # git submodule: Simple-Todo, the task lists' CLI (prebuilt todo.o, x86-64 Linux; not part of the build or an export)
 ```
 
@@ -257,7 +257,7 @@ A separately compilable C11 module depending only on raylib (raymath, rlgl) and 
 
 ### 4.2 Surface shaders in map packages
 
-A material's `shader "shaders/x.glsl"` is an R3D **surface shader** (`#pragma usage opaque shadow`, `void fragment()`), compiled once per file on every load (so an edited file recompiles on hot reload), each material drawing with its own alias of it; `uniform` / `sampler` keys set its uniforms. Built-ins: `submodules/r3d/docs/shaders/surface_shader.md` (`ALBEDO`, `ROUGHNESS`, `METALNESS`, `SPECULAR`, `EMISSION`, `NORMAL_MAP`, `POSITION`, `NORMAL`, …). Boxes have per-face 0–1 UVs, so a pattern that should look the same on every box size uses world-space `POSITION` / `NORMAL` (like `concrete.glsl`). Opaque shaders that never discard want `alpha_cutoff 0` (pre-pass). Shaders that read `INSTANCE_*` or `POSITION` in `vertex()` need `instanced on` on their material (R3D pitfall 4). Check every shader with `glslangValidator` (R3D pitfall 4).
+A material's `shader "shaders/x.glsl"` is an R3D **surface shader** (`#pragma usage opaque shadow`, `void fragment()`), compiled once per file on every load (so an edited file recompiles on hot reload), each material drawing with its own alias of it; `uniform` / `sampler` keys set its uniforms. Built-ins: `submodules/mr3d/docs/shaders/surface_shader.md` (`ALBEDO`, `ROUGHNESS`, `METALNESS`, `SPECULAR`, `EMISSION`, `NORMAL_MAP`, `POSITION`, `NORMAL`, …). Boxes have per-face 0–1 UVs, so a pattern that should look the same on every box size uses world-space `POSITION` / `NORMAL` (like `concrete.glsl`). Opaque shaders that never discard want `alpha_cutoff 0` (pre-pass). Shaders that read `INSTANCE_*` or `POSITION` in `vertex()` need `instanced on` on their material (R3D pitfall 4). Check every shader with `glslangValidator` (R3D pitfall 4).
 
 ### 4.3 Export, examples
 

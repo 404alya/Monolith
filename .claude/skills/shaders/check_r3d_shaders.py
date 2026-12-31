@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate R3D's own shaders (submodules/r3d/shaders) with glslangValidator.
+"""Validate R3D's own shaders (submodules/mr3d/shaders) with glslangValidator.
 
 Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [--wide-taps 0|16|32] [shader path relative to shaders/ ...]
        python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] --screen <file.glsl | file.c:ARRAY>
@@ -27,7 +27,7 @@ package: check_surface_shader.py. If r3d_shader.c gains a define or a variant, u
 import os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-R3D = os.path.normpath(os.path.join(ROOT, '../../../submodules/r3d'))
+R3D = os.path.normpath(os.path.join(ROOT, '../../../submodules/mr3d'))
 SHADERS = os.path.join(R3D, 'shaders')
 
 

@@ -42,7 +42,7 @@ examples/build/linux-test/01_minimal/minimal --bench report.md <package>
 
 ## How the examples are built
 
-- They build against monolith's R3D copy (`submodules/r3d`, with `-DMS_PATCHED_R3D`) and its static libraries, which the repo's `./build.sh` builds: run it once first (or `./build.sh --win` for `--win`).
+- They build against monolith's R3D copy (`submodules/mr3d`, with `-DMS_PATCHED_R3D`) and its static libraries, which the repo's `./build.sh` builds: run it once first (or `./build.sh --win` for `--win`).
 - The same compiler flags as the monolith binary (zero warnings), the same static linking and the same glibc compatibility shim (`src/glibc_compat.c`) on Linux.
 - The runtime is built like an exported game (no `-DMONOLITH_EDITOR`), except for `03_live_editing` (`MS_Poll`).
 - A game build reads only compiled maps, so the game-style examples get their scene compiled next to the copied text (`<name>.mapb`, through `build/linux/monolith --compile`, also for `--win`). `03_live_editing` loads the text.
@@ -51,7 +51,7 @@ examples/build/linux-test/01_minimal/minimal --bench report.md <package>
 
 | Variable | Meaning |
 |---|---|
-| `R3D_DIR` | Another R3D tree (default: `submodules/r3d`). Its `build-linux/` (or `build-mingw/` for `--win`) must hold the static libraries, `include/` and raylib's headers. |
+| `R3D_DIR` | Another R3D tree (default: `submodules/mr3d`). Its `build-linux/` (or `build-mingw/` for `--win`) must hold the static libraries, `include/` and raylib's headers. |
 | `CC` | The Linux compiler (default clang). `--win` always uses `x86_64-w64-mingw32-gcc`. |
 | `JOBS` | How many compile (and link) commands run at once (a positive number); default `nproc`. |
 

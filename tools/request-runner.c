@@ -776,24 +776,38 @@ static const char *CodeRepo(void)
 
 // The compiler only warns about what it compiles, and the session has usually built its change already: the
 // changed sources get a new time, so the check's build compiles them again
-static void TouchChangedCode(const Request *r)
+static void TouchChanged(const Request *r, const char *repo, const char *key, const char *const *paths, size_t count)
 {
-    char *claim = Text(InBundle(r, "claim.txt")), *base = strstr(claim, "\nbase-code ");
-    if (base) base[11 + strcspn(base + 11, "\n")] = 0;
+    char *claim = Text(InBundle(r, "claim.txt")), *base = strstr(claim, key);
+    if (base) {
+        base += strlen(key);
+        base[strcspn(base, "\n")] = 0;
+    }
     for (int pass = base ? 0 : 1; pass < 2; pass++) {
         Nob_Cmd cmd = {0};
         Nob_String_Builder out = {0};
-        nob_cmd_append(&cmd, "git", "-C", CodeRepo());
-        if (pass == 0) nob_cmd_append(&cmd, "diff", "--name-only", "-z", base + 11, "--", "src", "runtime", "submodules/r3d");
-        else nob_cmd_append(&cmd, "ls-files", "-o", "--exclude-standard", "-z", "--", "src", "runtime", "submodules/r3d");
+        nob_cmd_append(&cmd, "git", "-C", repo);
+        if (pass == 0) nob_cmd_append(&cmd, "diff", "--name-only", "-z", base, "--");
+        else nob_cmd_append(&cmd, "ls-files", "-o", "--exclude-standard", "-z", "--");
+        nob_da_append_many(&cmd, paths, count);
         ToolCapture(&cmd, &out, (ToolIo){.err = "/dev/null"});
         nob_cmd_free(cmd);
         nob_sb_append_null(&out);
         for (char *name = out.items; name < out.items + out.count - 1; name += strlen(name) + 1)
-            utime(nob_temp_sprintf("%s/%s", CodeRepo(), name), NULL);
+            utime(nob_temp_sprintf("%s/%s", repo, name), NULL);
         nob_sb_free(out);
     }
     free(claim);
+}
+
+static void TouchChangedCode(const Request *r)
+{
+    static const char *const OURS[] = {"src", "runtime"}, *const ALL[] = {"."};
+    TouchChanged(r, CodeRepo(), "\nbase-code ", OURS, NOB_ARRAY_LEN(OURS));
+    // MR3D is a submodule: its changes are in its own repository (the tests' code repositories have none)
+    const char *r3d = nob_temp_sprintf("%s/submodules/mr3d", CodeRepo());
+    struct stat st;
+    if (stat(nob_temp_sprintf("%s/.git", r3d), &st) == 0) TouchChanged(r, r3d, "\nbase-r3d ", ALL, NOB_ARRAY_LEN(ALL));
 }
 
 static void CheckMap(Request *r)

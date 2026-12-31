@@ -183,7 +183,7 @@ game build stays as it is:
 - **Fog sun visibility** (`fogCacheVoxel > 0`): rebaked when a dirty box overlaps the bake's
   light-space box (`SunShadowBoxMatrix` of the fog region). R3D's bake is whole-region; phase 1
   measures it, and only if a rebake on the largest map costs more than ~20 ms does a minimal
-  R3D patch add a sub-region bake (`patches.md`).
+  change in MR3D add a sub-region bake.
 - **AO volume** (`aoVolumeVoxel > 0`): the voxels within `AO_DIST_MAX` of a dirty box are
   recomputed on the CPU from every box near them (collider BVH query; the same per-voxel
   minimum as the full bake, so identical bytes); the editor build keeps the byte grid for that.

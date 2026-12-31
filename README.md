@@ -14,14 +14,14 @@ Monolith is the editor and the viewer. It is written in plain C11 on [raylib](ht
 
 ## Build (Linux + i3wm Only)
 
-Clone with the submodules (the bug and task lists' tool, `submodules/simple-todo`; [CONTRIBUTING.md](CONTRIBUTING.md#bugs-and-tasks)):
+Clone with the submodules (the renderer, `submodules/mr3d`, and the bug and task lists' tool, `submodules/simple-todo`; [CONTRIBUTING.md](CONTRIBUTING.md#bugs-and-tasks)):
 
 ```bash
 git clone --recurse-submodules git@github.com:404alya/Monolith.git
-git submodule update --init submodules/simple-todo   # in a checkout cloned without them
+git submodule update --init submodules/mr3d submodules/simple-todo   # in a checkout cloned without them, and after a pull that changed them
 ```
 
-Install the tools and libraries first. R3D, raylib and assimp come with the repo (`submodules/r3d`) and are built on the first run, which takes a few minutes. `glib2` / `libglib2.0-bin` provides `gio`: nothing in the repo deletes a file outright; the tools, the tests and the request sessions move what they remove to the desktop trash with `gio trash`, so you can restore it, and they stop with a message when `gio` is missing.
+Install the tools and libraries first. R3D (our own version, [MR3D](https://github.com/404alya/MR3D)), raylib and assimp come with the submodule `submodules/mr3d` and are built on the first run, which takes a few minutes. `glib2` / `libglib2.0-bin` provides `gio`: nothing in the repo deletes a file outright; the tools, the tests and the request sessions move what they remove to the desktop trash with `gio trash`, so you can restore it, and they stop with a message when `gio` is missing.
 
 ```bash
 # Arch / CachyOS
@@ -113,4 +113,4 @@ The rules for changing monolith: [CONTRIBUTING.md](CONTRIBUTING.md). The complet
 
 ## Licence
 
-monolith is released under the [MIT licence](LICENSE). R3D, raylib and assimp keep their own licences (`submodules/r3d/`), as does xatlas (MIT, the editor's paint unwrap: `src/vendor/xatlas/`), and every external asset in a map package has its source and licence recorded in the package's `ASSETS.md`. Local changes to R3D are recorded in `submodules/r3d/patches.md`.
+monolith is released under the [MIT licence](LICENSE). R3D, raylib and assimp keep their own licences (`submodules/mr3d/`), as does xatlas (MIT, the editor's paint unwrap: `src/vendor/xatlas/`), and every external asset in a map package has its source and licence recorded in the package's `ASSETS.md`. Local changes to R3D are recorded in `submodules/mr3d/patches.md`.

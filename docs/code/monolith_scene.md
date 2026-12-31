@@ -12,7 +12,7 @@ monolith draws its maps with this same module, so a scene looks the same there a
 
 A program reads a map's **compiled form**, `<name>.mapb`: the map's text compiled by monolith into fixed-size records ([compiled-map.md](../compiled-map.md); the region "Compiled maps" of `monolith_scene.c`). The runtime checks the records completely before it uses them. monolith writes the compiled form from the map's text ([map-format.md](../map-format.md)).
 
-**Patched or upstream R3D.** Compile with `-DMS_PATCHED_R3D` when building against monolith's patched R3D (see its [patches.md](../../submodules/r3d/patches.md)). Without it the runtime uses upstream R3D APIs only: a camera-fitted sun shadow, no depth pre-pass toggle and no fog cache.
+**MR3D or upstream R3D.** Compile with `-DMS_PATCHED_R3D` when building against MR3D, monolith's modified R3D (https://github.com/404alya/MR3D). Without it the runtime uses upstream R3D APIs only: a camera-fitted sun shadow, no depth pre-pass toggle and no fog cache.
 
 ### Editor builds
 

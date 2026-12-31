@@ -1039,7 +1039,7 @@ int main(int argc, char **argv)
     bool win = strcmp(mode, "--win") == 0;
     bool lsan = strcmp(mode, "lsan") == 0;
     gTest = lsan || strcmp(mode, "test") == 0;
-    const char *r3d = Env("R3D_DIR", nob_temp_sprintf("%s/submodules/r3d", gRoot));
+    const char *r3d = Env("R3D_DIR", nob_temp_sprintf("%s/submodules/mr3d", gRoot));
 
     // Compile flags: monolith's (C11, every warning, -O2); lsan: -g -O1 with frame pointers and
     // LeakSanitizer, so the leak check's stacks are readable

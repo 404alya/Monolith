@@ -273,7 +273,7 @@ static bool IsModelFile(const char *rel)
 // Top-level entries of the R3D tree that a build uses (CMakeLists.txt and what it includes,
 // the embedded shaders and lookup tables with their scripts, the vendored dependencies)
 static const char *const R3D_KEEP[] = {
-    "CMakeLists.txt", "LICENSE", "README.md", "patches.md",
+    "CMakeLists.txt", "LICENSE", "README.md",
     "cmake", "include", "src", "shaders", "assets", "scripts", "external",
 };
 // Below those: what the configured build never reads (tests, samples, tools, docs; draco
@@ -325,7 +325,7 @@ static void R3DFile(const char *path, const char *rel, void *user)
     free(to);
     r->files++;
     // Sources of the prebuilt libraries (docs and licences don't count)
-    if (strcmp(rel, "README.md") == 0 || strcmp(rel, "patches.md") == 0 || strcmp(rel, "LICENSE") == 0) return;
+    if (strcmp(rel, "README.md") == 0 || strcmp(rel, "LICENSE") == 0) return;
     int group = strncmp(rel, "external/raylib/", 16) == 0 ? LIB_RAYLIB : strncmp(rel, "external/assimp/", 16) == 0 ? LIB_ASSIMP : LIB_R3D;
     long m = GetFileModTime(path);
     if (m > r->newest[group]) r->newest[group] = m;
@@ -656,7 +656,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "the browser). |\n"
         "| `nob.c`, `nob.h` | The build itself: `build.sh` compiles `nob.c` (a C program written on the single-header "
         "library `nob.h`) into `build/nob` and runs it. |\n"
-        "| `r3d/` | The R3D renderer monolith uses, with its local patches (`r3d/patches.md`) and the raylib and "
+        "| `r3d/` | The renderer monolith uses, MR3D (a modified R3D, https://github.com/404alya/MR3D), with the raylib and "
         "assimp it is built with (`r3d/external/`). Only what a build needs. |\n"
         "| `prebuilt/` | R3D, raylib and assimp as static libraries, built by monolith from `r3d/` "
         "(`prebuilt/<linux|win|web>/lib/`; the targets are listed under \"Build and run\"). |\n"
@@ -882,8 +882,8 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
 
     fprintf(f,
         "## Patched vs. upstream R3D\n\n"
-        "The R3D in `r3d/` carries monolith's local patches (`r3d/patches.md`: symptom, cause, diff and verification of "
-        "each). The runtime compiles against both:\n\n"
+        "The R3D in `r3d/` is MR3D, monolith's modified R3D (https://github.com/404alya/MR3D: its commits say what "
+        "changed and why). The runtime compiles against both:\n\n"
         "| | `-DMS_PATCHED_R3D` (`r3d/`) | upstream R3D |\n|---|---|---|\n"
         "| Sun shadow | static world-fixed shadow tiles, one pair per cascade (`env shadow.cascades`, default 4), drawn once per map load (`R3D_PushLightFixedShadow`, patches 7, 41) | "
         "R3D's camera-fitted map, re-rendered when it no longer covers the view (`R3D_PushLightEx`) |\n"
@@ -1934,10 +1934,10 @@ static unsigned char Export(const MS_Scene *s, const ExportTarget *targets, int 
     if (needsRepo) {
         snprintf(rt, sizeof(rt), "%s", PROJECT_PATH);
         if (R3D_SOURCE_PATH[0]) snprintf(r3d, sizeof(r3d), "%s", R3D_SOURCE_PATH);
-        else snprintf(r3d, sizeof(r3d), "%ssubmodules/r3d/", PROJECT_PATH);
+        else snprintf(r3d, sizeof(r3d), "%ssubmodules/mr3d/", PROJECT_PATH);
         if (!rt[0] || !FileExistsf("%sruntime/monolith_scene.c", rt) || !FileExistsf("%sCMakeLists.txt", r3d)) {
             MS_SetError("export: needs the monolith repo (runtime/, cmake/ and the R3D source %s): run it from "
-                        "the repo's build (nothing written)", r3d[0] ? r3d : "submodules/r3d/");
+                        "the repo's build (nothing written)", r3d[0] ? r3d : "submodules/mr3d/");
             goto done;
         }
     }

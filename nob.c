@@ -1146,7 +1146,7 @@ static bool WriteCompileCommands(const char *root, const char *r3dDir, const cha
 // #region Build steps
 
 static const char *gRoot;    // the repo root (absolute, as `cd "$(dirname build.sh)" && pwd` names it)
-static const char *gR3dDir;  // $R3D_DIR, default <root>/submodules/r3d, used as given (not normalised)
+static const char *gR3dDir;  // $R3D_DIR, default <root>/submodules/mr3d, used as given (not normalised)
 
 // The small programs that replaced the repo's shell scripts (docs/architecture.md, "Tools"). Each is one
 // file, tools/<name>.c, written on nob.h with the shared tools/tool.h, and is built into build/tools/<name>,
@@ -1318,7 +1318,7 @@ static const UnitTest UNIT_TESTS[] = {
         .prepare = PreparePaintunwrap,
     },
     {
-        // R3D's custom shader free (tests/unit/r3d_shader_free_test.c; submodules/r3d/patches.md, patch 37):
+        // R3D's custom shader free (tests/unit/r3d_shader_free_test.c):
         // unloading a surface, sky or screen shader deletes exactly its own GL programs, each once, and an
         // alias's unload deletes none. Only R3D's public API and GL, in a hidden window; no map uses a sky
         // or screen shader, so this is their free path's only check. The driver's own allocations at
@@ -1498,12 +1498,36 @@ static const UnitTest UNIT_TESTS[] = {
     },
 };
 
+// FetchR3D: checks out the submodule submodules/mr3d when its folder is empty: a clone made without submodules,
+// a pull that brought it, a fresh git worktree (git never fills submodules there). A worktree takes the objects
+// from the main checkout's copy (--reference), so only a first clone downloads them.
+static void FetchR3D(void)
+{
+    if (IsRegularFile(nob_temp_sprintf("%s/CMakeLists.txt", gR3dDir))) return;
+    if (strcmp(gR3dDir, nob_temp_sprintf("%s/submodules/mr3d", gRoot)) != 0) {
+        SayErr("no R3D source in R3D_DIR (%s)", gR3dDir);
+        Fail(1);
+    }
+    Say("submodules/mr3d is empty: checking it out ...");
+    Nob_Cmd cmd = {0};
+    // <main checkout>/.git/modules/submodules/mr3d, where git keeps the submodule's objects
+    nob_cmd_append(&cmd, "sh", "-c", "cd \"$1\" && ref=$(git rev-parse --path-format=absolute --git-common-dir)/modules/submodules/mr3d && "
+                   "if [ -d \"$ref/objects\" ]; then exec git submodule update --init --reference \"$ref\" submodules/mr3d; "
+                   "else exec git submodule update --init submodules/mr3d; fi", "sh", gRoot);
+    if (!RunTimed(&cmd, "check out submodules/mr3d", (Output){0})) {
+        SayErr("could not check it out: git submodule update --init submodules/mr3d");
+        Fail(1);
+    }
+    nob_cmd_free(cmd);
+}
+
 // BuildR3D: configures R3D in <dir> once, then runs an incremental build; the output goes to
 // <dir>/monolith-build.log. The configure args are remembered in <dir>/monolith-configure.args (one per
 // line); when they differ (or a dir from before that file existed is found), cmake is re-run on the existing
 // dir, which rebuilds what the new options affect (all of it for a new build type).
 static void BuildR3D(const char *dir, const char *what, Nob_Cmd *configureArgs)
 {
+    FetchR3D();
     const char *log = nob_temp_sprintf("%s/monolith-build.log", dir);
     const char *argsFile = nob_temp_sprintf("%s/monolith-configure.args", dir);
     Nob_String_Builder args = {0};
@@ -1876,9 +1900,9 @@ static int BuildWindows(int argc, char **argv)
     // R3D, raylib and assimp as static libraries (BUILD_SHARED_LIBS=OFF), so the .exe needs no DLLs besides
     // the ones every Windows system has. The toolchain file selects the MinGW-w64 cross compilers. Release
     // always (R3D_BUILD_TYPE is Linux only). R3D_RAYLIB_VENDORED / R3D_ASSIMP_VENDORED: build the copies inside
-    // submodules/r3d, never system packages; ASSIMP_BUILD_ZLIB: assimp's bundled zlib, linked in too;
+    // submodules/mr3d, never system packages; ASSIMP_BUILD_ZLIB: assimp's bundled zlib, linked in too;
     // R3D_BUILD_EXAMPLES=OFF: R3D's own examples aren't needed; R3D_GPU_PROFILER: per-pass GPU timer queries,
-    // off at runtime unless --bench or the F2 panel turns them on (submodules/r3d/patches.md).
+    // off at runtime unless --bench or the F2 panel turns them on.
     // CUSTOMIZE_BUILD=ON (R3D's CMakeLists forces it too): raylib takes SUPPORT_* options from the command line,
     // every other one keeps its default from raylib's config.h; SUPPORT_SCREEN_CAPTURE=OFF: raylib no longer
     // saves its own screenshot000.png on F12 or records a GIF on Ctrl+F12 (monolith's F12 writes to screenshots/).
@@ -2102,12 +2126,12 @@ static int BuildLinux(int argc, char **argv)
     // desktop Linux has (glibc, libm, libGL from the GPU driver). Release since 2026-10-10; before that there
     // was no CMAKE_BUILD_TYPE (R3D unoptimised, like the original ../r3d/build), so frame times in older
     // benchmark reports aren't comparable (R3D_BUILD_TYPE=None rebuilds that: an empty CMAKE_BUILD_TYPE).
-    // R3D_RAYLIB_VENDORED / R3D_ASSIMP_VENDORED: the copies inside submodules/r3d, never system packages.
+    // R3D_RAYLIB_VENDORED / R3D_ASSIMP_VENDORED: the copies inside submodules/mr3d, never system packages.
     // ASSIMP_BUILD_ZLIB: bundled zlib, linked in too. ASSIMP_BUILD_MINIZIP: use assimp's bundled unzip; a system
     // minizip (Arch: /usr/include/minizip/) is found by pkg-config but its headers aren't where assimp's
     // #include <unzip.h> looks, so the build fails. R3D_BUILD_EXAMPLES=OFF: R3D's own examples aren't needed.
-    // R3D_GPU_PROFILER: per-pass GPU timer queries, off at runtime unless --bench or the F2 panel turns them on
-    // (see submodules/r3d/patches.md). CMAKE_EXPORT_COMPILE_COMMANDS: R3D's and raylib's entries for our
+    // R3D_GPU_PROFILER: per-pass GPU timer queries, off at runtime unless --bench or the F2 panel turns
+    // them on. CMAKE_EXPORT_COMPILE_COMMANDS: R3D's and raylib's entries for our
     // compile_commands.json (no change to how anything compiles). CUSTOMIZE_BUILD=ON (R3D's CMakeLists forces it
     // too): raylib takes SUPPORT_* options from the command line, every other one keeps its default from raylib's
     // config.h; SUPPORT_SCREEN_CAPTURE=OFF: raylib no longer saves its own screenshot000.png on F12 or records a
@@ -3119,7 +3143,7 @@ int main(int argc, char **argv)
     nob__go_rebuild_urself(argc, argv, nob_temp_sprintf("%s/nob.c", gRoot),
                            nob_temp_sprintf("%s/src/vendor/nob/nob.h", gRoot), NULL);
 
-    gR3dDir = Env("R3D_DIR", nob_temp_sprintf("%s/submodules/r3d", gRoot));
+    gR3dDir = Env("R3D_DIR", nob_temp_sprintf("%s/submodules/mr3d", gRoot));
     nob_shift(argv, argc);  // the program name
     if (argc > 0 && strcmp(argv[0], "--win") == 0) {
         nob_shift(argv, argc);

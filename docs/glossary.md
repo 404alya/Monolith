@@ -74,11 +74,13 @@ Terms used across these pages, in alphabetical order.
 
 **Paint atlas:** the image a material's paint lives in (`textures/paint/<material>.png`; a model part's own material: `textures/paint/<file>_s<N>.png`): each painted box face or model part has a rectangle there, named by a `paint` line of the map; drawn over the material by its paint stage ([painting.md](painting.md)).
 
-**Patch N:** a numbered local change to R3D. Each is described, with the reason and the diff, in `submodules/r3d/patches.md`; features marked "patch N" don't work with an unpatched R3D.
+**MR3D:** monolith's own version of R3D (https://github.com/404alya/MR3D, the git submodule `submodules/mr3d`).
+
+**Patch N, R3D patch N:** what older notes call a change of ours to R3D, from when they were numbered. Each is a commit of MR3D now: [the table](../.claude/skills/project-history/r3d-patch-numbers.md). Features marked so don't work with upstream R3D.
 
 **Pivot:** the point an object or a group turns about, written in the map as a world point (`pivot x y z`) or a point of the object's own box (`pivot edge -x -z`: a door's hinge edge, which follows the door when it is resized, moved or turned); without one, the object's centre (a model: its position) or the group's bounds centre ([map-format.md](map-format.md) §2.2).
 
-**R3D:** the renderer monolith uses, a deferred PBR renderer on top of raylib, vendored in `submodules/r3d`.
+**R3D:** the renderer monolith uses, a deferred PBR renderer on top of raylib; monolith builds with its own version, MR3D.
 
 **R3D pitfall N:** a numbered R3D behaviour found by debugging (fog in shadow turning black, clipped shadow casters, …), in `.claude/skills/lighting-fog-shadows/r3d-pitfalls.md`. Read it before changing lighting, fog or shadows.
 

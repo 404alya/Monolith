@@ -2260,7 +2260,7 @@ and unpainted) meet pine_forest's ground, and after four live strokes one monoli
 shader's creation serial (patch 17; 0 without a shader) before textures, and the first draw wins at
 equal depth. A material without a shader that draws with the paint version of the empty shader moved
 behind every material without one; a live edit that makes an alias again gave it a later serial than
-a fresh load. Fix: **R3D patch 27** (`R3D_SetSurfaceShaderSortKey`, `submodules/r3d/patches.md`) and
+a fresh load. Fix: **R3D patch 27** (`R3D_SetSurfaceShaderSortKey`) and
 `ShaderSortKey` in the runtime: every scene material's alias gets the key `material index + 1`, the
 paint alias of a material without a shader (and of a model slot's own material) the key 0, so the draw
 order is the unpainted load's whatever is painted and however the aliases were made. With the patched

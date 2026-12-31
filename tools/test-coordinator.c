@@ -4464,6 +4464,13 @@ history:
         } else {
             Bad("--new-map inside another work tree (see newmap-tracked.out)");
         }
+        // MR3D, a repository inside it (as the submodule is)
+        const char *mr3d = strdup(nob_temp_sprintf("%s/submodules/mr3d", code));
+        ToolMkdirP(mr3d);
+        GitT(NULL, mr3d, "init", "-q", NULL);
+        AppendLine(nob_temp_sprintf("%s/light.c", mr3d), "int light;");
+        GitT(NULL, mr3d, "add", "-A", NULL);
+        GitT(NULL, mr3d, "commit", "-q", "-m", "mr3d", NULL);
         GitT(NULL, code, "add", "-A", NULL);
         GitT(NULL, code, "commit", "-q", "-m", "code", NULL);
         SavedEnv cr = SetEnvFor("MONOLITH_CODE_REPO", code);
@@ -4486,6 +4493,7 @@ history:
         }
         AppendLine(nob_temp_sprintf("%s/engine.c", code), "// changed by the code request");
         AppendLine(nob_temp_sprintf("%s/new.c", code), "int added;");
+        AppendLine(nob_temp_sprintf("%s/light.c", mr3d), "// changed by the code request");
         AppendLine(nob_temp_sprintf("%s/%s/result.md", gR, H1), "Changed the engine and the map");
         QueueT("finish", H1, "done", NULL);
         CheckHistory(H1, D, "done", true, true);
@@ -4495,8 +4503,9 @@ history:
         GitT(&head2, code, "rev-parse", "HEAD", NULL);
         GitT(&index2, code, "ls-files", "-s", NULL);
         if (GitT(NULL, code, "apply", "-R", "--check", codePatchPath, NULL) == 0 && FileHas(codePatchPath, Contains, "+++ b/new.c") &&
+            FileHas(codePatchPath, Contains, "+++ b/submodules/mr3d/light.c") &&
             !FileHas(codePatchPath, Contains, "maps/")) {
-            Ok("code.patch: the engine change and the new file, repo-relative, reverts (apply -R --check)");
+            Ok("code.patch: the engine change, the new file and the change in MR3D, repo-relative, reverts (apply -R --check)");
         } else {
             Bad("code.patch (see %s)", codePatchPath);
         }

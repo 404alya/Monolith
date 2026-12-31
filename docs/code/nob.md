@@ -27,7 +27,7 @@ Any other first argument builds like the plain Linux build but writes no `compil
 
 | Variable | Meaning |
 |---|---|
-| `R3D_DIR` | Another R3D tree. Default: `submodules/r3d`, with local fixes (its `patches.md`). |
+| `R3D_DIR` | Another R3D tree. Default: `submodules/mr3d` (MR3D), checked out first when its folder is empty (`FetchR3D`: a clone without submodules, a fresh worktree, which takes the objects from the main checkout). |
 | `CC`, `CXX` | The Linux compilers. Default clang; `CXX` follows `CC` (clang → clang++, gcc → g++, otherwise c++). `--win` always uses `x86_64-w64-mingw32-gcc` / `g++`. |
 | `R3D_BUILD_TYPE` | Linux only: the CMake build type of R3D / raylib / assimp, default Release. `R3D_BUILD_TYPE=None ./build.sh` gives the old unoptimised build (no `CMAKE_BUILD_TYPE`), only for comparisons with benchmark reports from before 2026-10-10. `profile` ignores it (always RelWithDebInfo, in its own build folder). |
 | `JOBS` | How many of monolith's compile commands run at once (a positive number). Default: the CPUs the build may use (`nproc`: the affinity mask, `OMP_NUM_THREADS` / `OMP_THREAD_LIMIT`), the same count R3D's `cmake --build -j` gets; `JOBS` doesn't change that `-j`. `JOBS=1` compiles one file at a time. The examples' build reads it too. |

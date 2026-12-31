@@ -22,7 +22,7 @@
 #define LOD_HEIGHT      1080.0f
 #define LOD_FOVY        60.0f
 
-// The post-processing R3D's importer always applies (submodules/r3d/src/r3d_importer.c), so
+// The post-processing R3D's importer always applies (submodules/mr3d/src/r3d_importer.c), so
 // triangle counts match
 #define R3D_POSTPROCESS (aiProcess_CalcTangentSpace | aiProcess_JoinIdenticalVertices | aiProcess_Triangulate | \
                          aiProcess_GenUVCoords | aiProcess_SortByPType | aiProcess_FlipUVs | \

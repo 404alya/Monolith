@@ -1,6 +1,6 @@
 # Check: sun shadow cost per preset on machine C (R3D patch 44)
 
-Patch 44 (`submodules/r3d/patches.md`) makes the quality presets scale the sun's cascades and wide-edge PCF taps: ultra the map's cascades / 32 taps, high 3 / 16, medium 2 / 16, low 2 / 8. Before it, every preset ran the map's 4 cascades with 32 taps. On machine B (GTX 1660 Ti) GPU total fell 13–16 % on low / medium / high and ultra stayed the same (`measurements.md`, "Sun shadow per preset"). This check repeats it on machine C (`measurements.md` machine table: the Intel HD Graphics 5500 laptop, Mesa), where the per-pixel cost weighs more and the shader path is Mesa's. Rules: the `benchmarking` skill (one bench at a time, `--bench --headless`, `__GL_SYNC_TO_VBLANK=0`, `--note`, plugged in, interleaved pairs).
+R3D patch 44 (MR3D `9f334cbd`) makes the quality presets scale the sun's cascades and wide-edge PCF taps: ultra the map's cascades / 32 taps, high 3 / 16, medium 2 / 16, low 2 / 8. Before it, every preset ran the map's 4 cascades with 32 taps. On machine B (GTX 1660 Ti) GPU total fell 13–16 % on low / medium / high and ultra stayed the same (`measurements.md`, "Sun shadow per preset"). This check repeats it on machine C (`measurements.md` machine table: the Intel HD Graphics 5500 laptop, Mesa), where the per-pixel cost weighs more and the shader path is Mesa's. Rules: the `benchmarking` skill (one bench at a time, `--bench --headless`, `__GL_SYNC_TO_VBLANK=0`, `--note`, plugged in, interleaved pairs).
 
 Base = commit `2e8452f` (the cascades with 32 taps, before patch 44); new = the commit that adds this file or later.
 
@@ -35,4 +35,4 @@ Optional, if time allows: medium with `--shadow-taps 8` against medium (16 taps)
 
 - A section in `measurements.md` ("Sun shadow per preset on machine C", the bench report's *Setup* table, relative changes per preset, the look result).
 - `build/tools/ai-todo list`: remove the entry `task: check sun shadow presets on machine C` (`build/tools/ai-todo rm <id>`).
-- Anything wrong (ultra not identical, a shader error, a preset slower): a note in `submodules/r3d/patches.md` under patch 44 and a report to the developer; don't change the presets without the developer's approval.
+- Anything wrong (ultra not identical, a shader error, a preset slower): a report to the developer; don't change the presets without the developer's approval.

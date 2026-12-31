@@ -1,6 +1,6 @@
 ---
 name: shaders
-description: Any GLSL in monolith — which kinds of shader exist (R3D's engine shaders in submodules/r3d/shaders, map surface shaders, the editor's raylib shader), how each is built, injected with defines and compiled, how to validate them with glslangValidator (check_surface_shader.py, check_r3d_shaders.py), compile cost and variants, uniform/UBO rules, and how to verify a shader change (pixel-identical shots, per-pass GPU cost). Use before changing or adding any shader, when a shader fails to compile on some GPU, or when a shader's cost or look is in question.
+description: Any GLSL in monolith — which kinds of shader exist (R3D's engine shaders in submodules/mr3d/shaders, map surface shaders, the editor's raylib shader), how each is built, injected with defines and compiled, how to validate them with glslangValidator (check_surface_shader.py, check_r3d_shaders.py), compile cost and variants, uniform/UBO rules, and how to verify a shader change (pixel-identical shots, per-pass GPU cost). Use before changing or adding any shader, when a shader fails to compile on some GPU, or when a shader's cost or look is in question.
 ---
 
 # Shaders
@@ -9,7 +9,7 @@ description: Any GLSL in monolith — which kinds of shader exist (R3D's engine 
 
 | Kind | Where | Built and compiled | Rules |
 |---|---|---|---|
-| **R3D engine shaders** (G-buffer, lights, SSAO/SSIL, fog, post) | `submodules/r3d/shaders/` (`scene/`, `deferred/`, `prepare/`, `post/`, `blit/`, `generic/`; shared code in `include/`) | Embedded at build time (CMake `embed_shaders`; `scripts/glsl_processor.py` resolves `#include <…>` from `include/` and minifies). `src/modules/r3d_shader.c` adds `#define` lines after `#version` per program and variant, and compiles them at init or on first use. **A change needs a rebuild** (`./build.sh`), not a hot reload | the `engine-code` skill; every change is an R3D patch recorded in `submodules/r3d/patches.md`; pixel-identical or a trade-off the developer approves |
+| **R3D engine shaders** (G-buffer, lights, SSAO/SSIL, fog, post) | `submodules/mr3d/shaders/` (`scene/`, `deferred/`, `prepare/`, `post/`, `blit/`, `generic/`; shared code in `include/`) | Embedded at build time (CMake `embed_shaders`; `scripts/glsl_processor.py` resolves `#include <…>` from `include/` and minifies). `src/modules/r3d_shader.c` adds `#define` lines after `#version` per program and variant, and compiles them at init or on first use. **A change needs a rebuild** (`./build.sh`), not a hot reload | the `engine-code` skill; every change is a normal change in MR3D; pixel-identical or a trade-off the developer approves |
 | **Surface shaders** (a material's `shader` key) | `maps/<name>/shaders/*.glsl`, also `tests/models/shaders/`, `examples/*/scene/shaders/` | R3D's parser (`src/common/r3d_rshade.h`) moves the uniforms into a block, turns `varying` into `out`/`in`, and puts the shared code plus `vertex()` / `fragment()` into the templates `include/user/scene.vert` / `scene.frag` of each program (geometry, pre-pass, shadow, forward, probe). The runtime compiles each file once and gives every material an alias of it. Hot-reloaded | the `surface-shaders` skill (rules and the per-pixel cost budget) |
 | **Editor shader** | `COMPOSITE_FS` in `src/main.c` (frame reuse: the cached colour and depth composited under the HUD) | a C string loaded with raylib's `LoadShaderFromMemory` | the `engine-code` skill |
 
@@ -32,7 +32,7 @@ python3 -I .claude/skills/shaders/check_r3d_shaders.py --screen src/vision.c:NV_
 - **Pitfall:** `glslangValidator -D…` only works together with `-l` (linking). Without it the tool prints a usage error that isn't an `ERROR:` line. The checkers put `#define` lines into the source instead, as R3D does, and treat any non-zero exit as a failure.
 - **Portability rules:** no names of GLSL built-ins (`noise1`–`noise4`, `length`, `distance`, …) for functions, variables or block members (R3D patch 1 renamed a `length` member). Details: `.claude/skills/lighting-fog-shadows/r3d-pitfalls.md` §4.
 
-- **After an edit in `submodules/r3d/shaders/include/`** touch the `.frag` / `.vert` files that use it: the build only follows the shader file itself and would keep the old text.
+- **After an edit in `submodules/mr3d/shaders/include/`** touch the `.frag` / `.vert` files that use it: the build only follows the shader file itself and would keep the old text.
 
 ## 3. Uniforms, blocks and variants
 

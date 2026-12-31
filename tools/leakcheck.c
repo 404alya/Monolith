@@ -452,7 +452,7 @@ int main(int argc, char **argv)
     const char *exDir = strdup(nob_temp_sprintf("%s/examples/build/linux-lsan", root));
     const char *M = strdup(nob_temp_sprintf("%s/monolith", binDir));
     const char *san = lsan ? "leak" : "address,undefined";
-    const char *r3d = strdup(ToolEnv("R3D_DIR", nob_temp_sprintf("%s/submodules/r3d", root)));
+    const char *r3d = strdup(ToolEnv("R3D_DIR", nob_temp_sprintf("%s/submodules/mr3d", root)));
     const char *toolDir = strdup(nob_temp_sprintf("%s/tools", binDir));
 
     // ---------------------------------------------------------------------------------------------------------

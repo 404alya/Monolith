@@ -870,25 +870,25 @@ static int CollateCompare(const void *a, const void *b)
 }
 
 static const char *CodeRepo(void);
+static const char *R3dRepo(void);
 static char *ClaimValue(const char *d, const char *key);
 static int ChangedCopy(const char *d, const char *copy, Nob_String_Builder *out);
 
 // The hash of the code state (the fingerprint's `code` line): the sha1 of `git status --porcelain -uall`,
 // `git diff HEAD` and sha1sum of every untracked file, all outside maps/ and requests/. Heap string.
-static char *CodeHash(void)
+// The same three of MR3D's own repository follow (a submodule: the main repo's git sees only its commit).
+static void AddCodeState(const char *repo, Nob_String_Builder *stream)
 {
-    // the code state, in the repo root, the three outputs in the script's order into one stream
-    Nob_String_Builder stream = {0};
     Nob_Cmd cmd = {0};
     ToolIo quiet = {.err = "/dev/null"};  // git's own errors went to /dev/null
     nob_cmd_append(&cmd, "git", "status", "--porcelain", "-uall", "--", ".", ":(exclude)maps", ":(exclude)requests");
-    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
+    CaptureIn(repo, &cmd, stream, quiet);
     nob_cmd_append(&cmd, "git", "diff", "HEAD", "--", ".", ":(exclude)maps", ":(exclude)requests");
-    CaptureIn(CodeRepo(), &cmd, &stream, quiet);
+    CaptureIn(repo, &cmd, stream, quiet);
     Nob_String_Builder untracked = {0};
     nob_cmd_append(&cmd, "git", "ls-files", "-o", "--exclude-standard", "-z", "--", ".", ":(exclude)maps",
                    ":(exclude)requests");
-    CaptureIn(CodeRepo(), &cmd, &untracked, quiet);
+    CaptureIn(repo, &cmd, &untracked, quiet);
     nob_cmd_free(cmd);
     // ... | xargs -0 -r sha1sum: the NUL-separated names, each hashed in the repo root
     Nob_File_Paths names = {0};
@@ -898,9 +898,16 @@ static char *CodeHash(void)
         if (end > i) nob_da_append(&names, strndup(untracked.items + i, end - i));
         i = end + 1;
     }
-    Sha1sumFiles(CodeRepo(), &names, &stream);
+    Sha1sumFiles(repo, &names, stream);
     FreeNames(&names);
     nob_sb_free(untracked);
+}
+
+static char *CodeHash(void)
+{
+    Nob_String_Builder stream = {0};
+    AddCodeState(CodeRepo(), &stream);
+    if (R3dRepo()) AddCodeState(R3dRepo(), &stream);
     char hex[41];
     Sha1Hex(stream.items ? stream.items : "", stream.count, hex);
     nob_sb_free(stream);
@@ -1224,11 +1231,32 @@ static const char *CodeRepo(void)
     return ToolEnv("MONOLITH_CODE_REPO", gToolRoot);
 }
 
-// The main repo's code as a tree (docs/request-queue.md section 4a): everything outside maps/, requests/ and
-// .slop/, in the bundle's private patch-index. Heap string, or NULL.
+// MR3D's folder in the code repository, a git submodule with a repository of its own; NULL when it isn't
+// checked out (the tests' scratch code repositories have none).
+static const char *R3dRepo(void)
+{
+    const char *dir = nob_temp_sprintf("%s/submodules/mr3d", CodeRepo());
+    struct stat st;
+    return stat(nob_temp_sprintf("%s/.git", dir), &st) == 0 ? dir : NULL;
+}
+
+// MR3D's code as a tree of its own repository, in the bundle's private patch-index-r3d. Heap string, or NULL.
+static char *R3dTree(const char *bundleAbs)
+{
+    static const char *const PATHS[] = {"."};
+    if (!R3dRepo()) return NULL;
+    char *index = PrivateIndex(bundleAbs, "patch-index-r3d");
+    char *tree = IndexTree(R3dRepo(), index, PATHS, NOB_ARRAY_LEN(PATHS));
+    free(index);
+    return tree;
+}
+
+// The main repo's code as a tree (docs/request-queue.md section 4a): everything outside maps/, requests/,
+// .slop/ and MR3D (R3dTree), in the bundle's private patch-index. Heap string, or NULL.
 static char *CodeTree(const char *bundleAbs)
 {
-    static const char *const PATHS[] = {".", ":(exclude)maps", ":(exclude)requests", ":(exclude).slop"};
+    static const char *const PATHS[] = {".", ":(exclude)maps", ":(exclude)requests", ":(exclude).slop",
+                                        ":(exclude)submodules/mr3d"};
     char *index = PrivateIndex(bundleAbs, "patch-index");
     char *tree = IndexTree(CodeRepo(), index, PATHS, NOB_ARRAY_LEN(PATHS));
     free(index);
@@ -1452,6 +1480,9 @@ static char *ClaimHistory(const char *d, const char *id, bool *copyFailed)
     char *code = ToolInPath("git") ? CodeTree(bundleAbs) : NULL;
     if (code) nob_sb_appendf(&lines, "base-code %s\n", code);
     free(code);
+    char *r3d = ToolInPath("git") ? R3dTree(bundleAbs) : NULL;
+    if (r3d) nob_sb_appendf(&lines, "base-r3d %s\n", r3d);
+    free(r3d);
 
     free(mapIndex);
     free(pkg);
@@ -1488,23 +1519,30 @@ static char *WriteCommitMessage(const char *bundleAbs, const char *id, const cha
     return path;
 }
 
-// code.patch: the code's difference from the claim's tree (baseCode, NULL: not known). False when there is none.
-static bool WriteCodePatch(const char *bundleAbs, const char *baseCode)
+// code.patch: the code's difference from the claim's trees (baseCode, and MR3D's baseR3d; NULL: not known), all
+// paths from the main repo's root. False when there is none.
+static bool WriteCodePatch(const char *bundleAbs, const char *baseCode, const char *baseR3d)
 {
-    char *code = baseCode ? CodeTree(bundleAbs) : NULL;
-    bool wrote = false;
+    char *code = baseCode ? CodeTree(bundleAbs) : NULL, *r3d = baseR3d ? R3dTree(bundleAbs) : NULL;
+    Nob_Cmd args = {0};
+    Nob_String_Builder patch = {0};
+    bool ok = true;
     if (code && strcmp(code, baseCode) != 0) {
-        Nob_Cmd args = {0};
-        Nob_String_Builder patch = {0};
         nob_cmd_append(&args, "diff-tree", "-p", "--binary", baseCode, code);
-        if (GitRun(CodeRepo(), NULL, &args, &patch) == 0 && patch.count > 0) {
-            WriteByRename(nob_temp_sprintf("%s/code.patch", bundleAbs), patch.items, patch.count);
-            wrote = true;
-        }
-        nob_sb_free(patch);
-        nob_cmd_free(args);
+        ok = GitRun(CodeRepo(), NULL, &args, &patch) == 0;
     }
+    if (r3d && strcmp(r3d, baseR3d) != 0) {
+        args.count = 0;
+        nob_cmd_append(&args, "diff-tree", "-p", "--binary", "--src-prefix=a/submodules/mr3d/",
+                       "--dst-prefix=b/submodules/mr3d/", baseR3d, r3d);
+        ok = GitRun(R3dRepo(), NULL, &args, &patch) == 0 && ok;
+    }
+    bool wrote = ok && patch.count > 0;
+    if (wrote) WriteByRename(nob_temp_sprintf("%s/code.patch", bundleAbs), patch.items, patch.count);
+    nob_sb_free(patch);
+    nob_cmd_free(args);
     free(code);
+    free(r3d);
     return wrote;
 }
 
@@ -1527,6 +1565,7 @@ static void FinishHistory(const char *d, const char *id, const char *state, bool
     char *baseMap = ClaimValue(d, "base-map ");
     char *baseTree = ClaimValue(d, "base-map-tree ");
     char *baseCode = ClaimValue(d, "base-code ");
+    char *baseR3d = ClaimValue(d, "base-r3d ");
     char *mapIndex = PrivateIndex(bundleAbs, "map-index");
     const char *mapPatch = nob_temp_sprintf("%s/map.patch", bundleAbs);
     char *mapPatchPath = strdup(mapPatch);
@@ -1615,7 +1654,7 @@ static void FinishHistory(const char *d, const char *id, const char *state, bool
     }
 
     // code.patch: only when the code tree changed
-    patchCode = WriteCodePatch(bundleAbs, baseCode);
+    patchCode = WriteCodePatch(bundleAbs, baseCode, baseR3d);
 
     // commit.txt and the line: failed only when a commit was due and didn't happen (patch-only kinds and
     // "none" say commit=none with their reason)
@@ -1638,6 +1677,7 @@ static void FinishHistory(const char *d, const char *id, const char *state, bool
     free(mapPatchPath);
     free(mapIndex);
     free(baseCode);
+    free(baseR3d);
     free(baseTree);
     free(baseMap);
     free(pkg);
@@ -3542,8 +3582,9 @@ static void CopyHistory(const char *d, const char *id, const char *pkg, const ch
         free(sha);
     }
     if (ok) WriteByRename(nob_temp_sprintf("%s/map.patch", bundle), patch.count ? patch.items : "no changes\n", patch.count ? patch.count : 11);
-    char *baseCode = ClaimValue(d, "base-code ");
-    bool code = WriteCodePatch(bundle, baseCode);
+    char *baseCode = ClaimValue(d, "base-code "), *baseR3d = ClaimValue(d, "base-r3d ");
+    bool code = WriteCodePatch(bundle, baseCode, baseR3d);
+    free(baseR3d);
     const char *word = ok ? (code ? "map+code" : "map") : (code ? "code" : "none");
     char *sha = commit ? GitLine(pkg, NULL, "rev-parse", "--short", commit, NULL) : strdup("none");
     Nob_String_Builder text = {0};

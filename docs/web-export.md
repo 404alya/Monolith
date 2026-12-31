@@ -1,6 +1,6 @@
 # Web export
 
-How an exported map runs in a browser: the design, its limits and what was measured (2026-12-12). How to build and host the page: [export.md](export.md). The test tool: [code/web-shot.md](code/web-shot.md). R3D's side: patch 38 in `submodules/r3d/patches.md`.
+How an exported map runs in a browser: the design, its limits and what was measured (2026-12-12). How to build and host the page: [export.md](export.md). The test tool: [code/web-shot.md](code/web-shot.md). R3D's side: the MR3D commit "Run on WebGL 2".
 
 An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscripten): `./build.sh --web` in the export writes `build/web/` (`index.html`, `.js`, `.wasm`, `.data`), which any static web server can serve without special headers.
 

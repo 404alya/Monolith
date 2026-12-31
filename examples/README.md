@@ -17,7 +17,7 @@ own project. Each one has its own README.
 ## Build
 
 ```sh
-./build.sh                  # once, in the repo root: builds R3D (submodules/r3d) and monolith
+./build.sh                  # once, in the repo root: builds R3D (submodules/mr3d) and monolith
 ./build.sh examples           # -> examples/build/linux/<example>/
 ./build.sh examples --win     # -> examples/build/win/<example>/ (MinGW-w64; run ./build.sh --win first)
 ./build.sh examples test      # -> examples/build/linux-test/<example>/ (test build: --shot, no window)

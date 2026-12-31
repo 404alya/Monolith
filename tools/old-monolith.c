@@ -319,15 +319,22 @@ int main(int argc, char **argv)
     nob_da_append(&gCreated, wt);
     nob_da_append(&gCreated, nob_temp_sprintf("worktree record %s/worktrees/%s", common, strrchr(wt, '/') + 1));
 
-    // R3D: initialised from local objects when the commit has submodules/r3d as a submodule
-    char *r3dSha = Gitlink(mainRepo, full, "submodules/r3d");
+    // R3D: initialised from local objects when the commit has it as a submodule (submodules/mr3d; submodules/r3d
+    // in older commits)
+    const char *r3dPath = "submodules/mr3d";
+    char *r3dSha = Gitlink(mainRepo, full, r3dPath);
+    if (!*r3dSha) {
+        free(r3dSha);
+        r3dPath = "submodules/r3d";
+        r3dSha = Gitlink(mainRepo, full, r3dPath);
+    }
     if (*r3dSha) {
-        ToolErr("submodules/r3d is a submodule at %s: initialising it from local objects", r3dSha);
-        const char *dst = nob_temp_sprintf("%s/submodules/r3d", wt);
-        const char *sources[] = {nob_temp_sprintf("%s/modules/submodules/r3d", common),
-                                 nob_temp_sprintf("%s/submodules/r3d", mainRepo), NULL};
+        ToolErr("%s is a submodule at %s: initialising it from local objects", r3dPath, r3dSha);
+        const char *dst = nob_temp_sprintf("%s/%s", wt, r3dPath);
+        const char *sources[] = {nob_temp_sprintf("%s/modules/%s", common, r3dPath),
+                                 nob_temp_sprintf("%s/%s", mainRepo, r3dPath), NULL};
         char *r3dSrc = InitGitlink(dst, r3dSha, sources);
-        if (!r3dSrc) Fail(3, "no local repository has submodules/r3d at %s (no network is used)", r3dSha);
+        if (!r3dSrc) Fail(3, "no local repository has %s at %s (no network is used)", r3dPath, r3dSha);
 
         // R3D's own submodules (raylib, assimp, ... when they are submodules at that commit): every 160000 entry
         // of `git ls-tree -r HEAD` in the new clone
@@ -359,10 +366,10 @@ int main(int argc, char **argv)
             if (count == 3 && strcmp(words[0], "160000") == 0) {
                 const char *subSources[] = {nob_temp_sprintf("%s/modules/%s", r3dSrc, path),
                                             nob_temp_sprintf("%s/modules/%s", r3dGitDir, path),
-                                            nob_temp_sprintf("%s/submodules/r3d/%s", mainRepo, path), NULL};
+                                            nob_temp_sprintf("%s/%s/%s", mainRepo, r3dPath, path), NULL};
                 char *used = InitGitlink(nob_temp_sprintf("%s/%s", dst, path), words[2], subSources);
                 if (!used) {
-                    Fail(3, "no local repository has submodules/r3d/%s at %s (no network is used)", path, words[2]);
+                    Fail(3, "no local repository has %s/%s at %s (no network is used)", r3dPath, path, words[2]);
                 }
                 free(used);
             }

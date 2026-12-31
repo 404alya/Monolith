@@ -11,7 +11,7 @@ Read `AGENTS.md` and the sources the task touches first, so the prompt names rea
 
 **Always store the draft in a file** as well: write it (Markdown, exactly the text shown) to `~/tmp-work/monolith-task-prompts/<YYYY-MM-DD>_<short-slug>.md` (create the folder when missing; a revised draft of the same task updates that same file in place, never a new `…-v2.md`; never delete one) and give the developer the full path. The file is a hand-off copy outside the repo, not an instruction file.
 
-**A simple task** is one session's work in one place: one agent, no phases, no shared interfaces, no change to how a map looks, no change under `submodules/r3d`, no performance claim. If reading the sources shows the task is larger than that, say which of these it breaks and that `/task-prompt` is the command for it; draft nothing until the developer decides.
+**A simple task** is one session's work in one place: one agent, no phases, no shared interfaces, no change to how a map looks, no change under `submodules/mr3d`, no performance claim. If reading the sources shows the task is larger than that, say which of these it breaks and that `/task-prompt` is the command for it; draft nothing until the developer decides.
 
 The prompt is short (about half a page) and has only what is new; `AGENTS.md`, the skills and `docs/` are already the agent's knowledge, so don't repeat them. It has:
 
