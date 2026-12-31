@@ -331,6 +331,31 @@ static void AddTouch(Viewer *v, Input *in)
     in->variations += c.variations;
 }
 
+// A Game Loop test: every viewpoint of every variation on the screen for a few seconds, then the end. An error
+// that the log gets on the way crashes the app, and so fails the test (android.c)
+#define TOUR_SECONDS 3.0
+static void Frame(void *user);
+static void TestTour(Viewer *v)
+{
+    int variations = MS_VariationCount(v->scene) > 1 ? MS_VariationCount(v->scene) : 1;
+    for (int i = 0; i < variations; i++) {
+        if (i > 0) ShowVariation(v, (MS_GetVariation(v->scene) + 1) % variations);
+        for (v->view = 0; v->view < v->scene->viewpointCount; v->view++) {
+            v->cam = FromViewpoint(&v->scene->viewpoints[v->view]);
+            int frames = 0;
+            for (double end = GetTime() + TOUR_SECONDS; GetTime() < end; frames++) {
+                if (WindowShouldClose() || IsKeyPressed(KEY_BACK)) return;
+                Frame(v);
+            }
+            MS_LogGLErrors(LOG_ERROR, "in the test loop");
+            TraceLog(LOG_INFO, "viewer: test loop: variation %d, viewpoint %d: %d frames in %.0f s", MS_GetVariation(v->scene),
+                     v->view + 1, frames, TOUR_SECONDS);
+        }
+        v->view = 0;
+    }
+    TraceLog(LOG_INFO, "viewer: test loop done");
+}
+
 static int CompareTimes(const void *a, const void *b)
 {
     double d = *(const double *)a - *(const double *)b;
@@ -685,7 +710,8 @@ int main(int argc, char **argv)
     LayOut(v);
     TouchReset(&v->touch);
     AndroidTouch(&v->touch);
-    while (!WindowShouldClose() && !IsKeyPressed(KEY_BACK)) Frame(v);
+    if (AndroidTestLoop()) TestTour(v);
+    else while (!WindowShouldClose() && !IsKeyPressed(KEY_BACK)) Frame(v);
     AndroidEnd(0);              // the process ends with it: nothing to free, and nothing left for the next start
 #else
     while (!WindowShouldClose()) Frame(v);

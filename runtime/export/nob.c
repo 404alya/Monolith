@@ -928,6 +928,9 @@ static bool WriteManifest(const char *work, bool debuggable)
         "        android:configChanges=\"orientation|keyboardHidden|keyboard|navigation|screenSize|screenLayout|smallestScreenSize|density|uiMode|fontScale|layoutDirection|locale\">\n"
         "      <meta-data android:name=\"android.app.lib_name\" android:value=\"viewer\"/>\n"
         "      <intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter>\n"
+        // (a Game Loop test of Firebase Test Lab: android.h, AndroidTestLoop)
+        "      <intent-filter><action android:name=\"com.google.intent.action.TEST_LOOP\"/><category android:name=\"android.intent.category.DEFAULT\"/>"
+        "<data android:mimeType=\"application/javascript\"/></intent-filter>\n"
         "    </activity>\n"
         "  </application>\n"
         "</manifest>\n",

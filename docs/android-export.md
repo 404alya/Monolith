@@ -233,6 +233,10 @@ The app's log is read with `adb logcat` (tags `viewer` and `raylib`). What stops
 
 A wrong `--quality` or an unknown switch is found before the window opens: the app ends, and only the log says why.
 
+**In Firebase Test Lab** (the system setting `firebase.test.lab` is `true`) every message of this table, and any error logged after the load, ends the app with a crash that carries the text. Test Lab fails a run only for a crash: with the message on the screen it would call the run passed.
+
+Use the **Game Loop** test there, not Robo: Robo finds no buttons to press and ends after some 15 seconds, possibly before a slow phone has loaded the map, and still says "Passed". Started as a Game Loop, the app shows every viewpoint of every variation for 3 seconds, logs `viewer: test loop done` and ends. A picture that is wrong without an error passes either way: look at the video.
+
 A log line `viewer: the last start ended while the map was loading: too little memory?` means the system stopped the app during a load.
 
 ## 11. A program of your own
@@ -295,6 +299,8 @@ About half of all pixels differ by 1: the phone rounds differently. Two runs of 
 **The three in bold** have one cause, and it is in the maps: a light's `clip` box ends exactly in the plane of a wall or a floor. Whether a pixel of that surface lies inside the box is then decided by the last bit of its position, and the desktop decides it by chance too: the ragged dark wedges on the walls of `voxel-test`'s rooms are there as well, in another shape. With the boxes a little larger (2 cm; 10 cm below the floor in `tests/variations`) the same pictures differ in 42, 21 and 0 pixels by more than 16. **Let a clip box end inside the wall, not on its surface.**
 
 What is left are single pixels: the edges of leaves, reflections in wet ground (SSR marches through the depth buffer), and places where two surfaces lie in the same plane (R3D patch 67).
+
+**A Qualcomm phone** (Pixel 5, Adreno 620, OpenGL ES 3.2, Android 11, in Firebase Test Lab, 2026-12-31) draws all 18 views of `tests/phone` without an error, and they look like the Realme's in the video; its pixels were not compared. Its driver needs three things done another way (`submodules/mr3d/external/gles/glad.h`, `shaders/include/ubo/light.glsl`). At `low` it drew 6 to 22 frames a second while the video was recorded.
 
 ## 14. Speed and memory
 

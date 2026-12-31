@@ -4,7 +4,7 @@
 Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [--wide-taps 0|16|32] [shader path relative to shaders/ ...]
        python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] --screen <file.glsl | file.c:ARRAY>
        --screen: a screen shader's user code (R3D_LoadScreenShader*), compiled inside post/screen.frag
-       where R3D puts it (its "#define fragment()" line); from a .glsl file, or from a C string array
+       where R3D puts it (its "#define R3D_NO_USER_FRAGMENT" line); from a .glsl file, or from a C string array
        (`static const char ARRAY[] = "..." "...";`, as src/vision.c embeds night vision's)
        --wide-taps: R3D_SUN_WIDE_TAPS, the define R3D puts into every shader from the hint
        R3D_HINT_SHADOW_DIR_WIDE_TAPS (R3D patch 44; 0 = the 8-tap filter); not given: undefined,
@@ -106,6 +106,31 @@ def processed(rel):
     return pre.stdout, (pre.stdout + pre.stderr).strip()[:300] if bad else None
 
 
+# A function-like macro without parameters
+NO_PARAMETERS = re.compile(r'^[ \t]*#[ \t]*define[ \t]+\w+\([ \t]*\)', re.M)
+
+
+def adreno_errors(code):
+    """Valid GLSL that Qualcomm's compiler refuses (Adreno 620, a Pixel 5 with Android 11) and glslang takes"""
+    found = ['%s: Qualcomm refuses a macro without parameters: use a function, or no "()"' % m.group(0).strip()
+             for m in NO_PARAMETERS.finditer(code)]
+    if re.search(r'=\s*uLights?(\[\w+\])?;', code) or re.search(r'[(,]\s*uLights?(\[\w+\])?\s*[,)]', code):
+        found.append('a whole light out of its uniform block: Qualcomm reads its members from the wrong places, or fails '
+                     'to link; use LIGHT_PARAM / LIGHT_ARG (ubo/light.glsl), or copy its members')
+    struct = re.search(r'struct Light\s*\{(.*?)\};', code, re.S)
+    if struct and 'uLights[i].' in code:
+        missing = [m for m in re.findall(r'(\w+)(?:\[\d+\])?;', struct.group(1))
+                   if not re.search(r'light\.%s(\[\d\])?=uLights\[i\]\.%s\b' % (m, m), code)]
+        if missing:
+            found.append('the copy of uLights[i] leaves out: ' + ' '.join(missing))
+    if not code.endswith('\n'):
+        found.append('the text has no line end: Qualcomm refuses an #endif there')
+    if 'blend_func_extended' in code:
+        found.append('GL_EXT_blend_func_extended: compile_shader() turns it on, only for the shader that needs it '
+                     '(Qualcomm then refuses outputs above location 0)')
+    return found
+
+
 def screen_user_code(spec):
     """A screen shader's source: a .glsl file, or `file.c:ARRAY` (the concatenated string literals of
     `ARRAY[] = ... ;` in a C file, escapes \\n \\" \\\\ resolved)"""
@@ -145,7 +170,8 @@ def main(args):
     preludes = [None]
     if es:
         prelude = processed('generic/es_prelude.glsl')[0].rstrip('\n') + '\n'
-        preludes = [prelude + '#define R3D_DUAL_SOURCE\n', prelude + '#define R3D_NO_DEPTH_CLAMP\n', prelude + '#define R3D_FOUR_TARGETS\n',
+        dual = prelude.replace('#version 300 es\n', '#version 300 es\n#extension GL_EXT_blend_func_extended : enable\n#define R3D_DUAL_SOURCE\n', 1)
+        preludes = [dual, prelude + '#define R3D_NO_DEPTH_CLAMP\n', prelude + '#define R3D_FOUR_TARGETS\n',
                     # an Android phone with OpenGL ES 3.2 (R3D patch 68)
                     prelude.replace('#version 300 es', '#version 320 es', 1)
                     + 'precision highp samplerCubeArray;\nprecision highp samplerCubeArrayShadow;\n#define R3D_NO_SUN_MINMAX\n#define R3D_FOUR_TARGETS\n']
@@ -154,18 +180,20 @@ def main(args):
         for rel in rels:
             code, error = processed(rel)
             if screen is not None and not error:
-                if '#define fragment()' not in code:
-                    error = 'no "#define fragment()" marker in post/screen.frag'
+                if '#define R3D_NO_USER_FRAGMENT' not in code:
+                    error = 'no "#define R3D_NO_USER_FRAGMENT" marker in post/screen.frag'
                 else:
-                    code = code.replace('#define fragment()', screen, 1)
+                    code = code.replace('#define R3D_NO_USER_FRAGMENT', screen, 1)
             if error:
                 print('FAIL  %s\n      includes: %s' % (rel, error))
                 status = 1
                 continue
             ext = rel.rsplit('.', 1)[1]
-            errors = []
+            errors = adreno_errors(code)
             most = 0
             for defines, prelude in [(d, p) for d in VARIANTS.get(rel, [[]]) for p in preludes]:
+                if es and prelude is preludes[0] and 'R3D_DUAL_SOURCE' not in code:
+                    prelude = preludes[0].replace('#extension GL_EXT_blend_func_extended : enable\n#define R3D_DUAL_SOURCE\n', '')   # as compile_shader()
                 body = re.sub(r'(#version[^\n]*\n)',
                               lambda m: (prelude or m.group(1)) + ''.join('#define %s\n' % (lights if d == 'LIGHTS' else d)
                                                              for d in limits + hint + defines), code, count=1)

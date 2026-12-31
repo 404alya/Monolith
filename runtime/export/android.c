@@ -25,6 +25,7 @@ extern struct android_app *GetAndroidApp(void);     // raylib's Android platform
 static struct {
     bool loading;               // AndroidBegin to AndroidLoaded: log lines answer the system's messages
     bool pumping;
+    bool testLab;               // a test in Firebase Test Lab: an error is a crash (InTestLab, AndroidTestLoop)
     pthread_t thread;           // the program's own (libraries log from others too)
     char *error, *logged;       // AndroidError, AndroidLoggedError
     char *marker;               // the file that says a load is under way (AndroidLoadBegins)
@@ -133,6 +134,44 @@ int AndroidArguments(char ***argv)
     return count;
 }
 
+// Firebase Test Lab sets the system setting "firebase.test.lab" on its phones
+static bool InTestLab(void)
+{
+    bool yes = false;
+    JNIEnv *env = Env();
+    if ((*env)->PushLocalFrame(env, 16) != 0) { Failed(env); return false; }
+    jobject resolver = CallObject(env, GetAndroidApp()->activity->clazz, "getContentResolver", "()Landroid/content/ContentResolver;");
+    jclass c = (*env)->FindClass(env, "android/provider/Settings$System");
+    jmethodID m = Failed(env) || !c ? NULL
+        : (*env)->GetStaticMethodID(env, c, "getString", "(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;");
+    jstring value = !Failed(env) && m && resolver
+        ? (*env)->CallStaticObjectMethod(env, c, m, resolver, (*env)->NewStringUTF(env, "firebase.test.lab")) : NULL;
+    if (Failed(env)) value = NULL;
+    const char *chars = value ? (*env)->GetStringUTFChars(env, value, NULL) : NULL;
+    if (chars) {
+        yes = strcmp(chars, "true") == 0;
+        (*env)->ReleaseStringUTFChars(env, value, chars);
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return yes;
+}
+
+bool AndroidTestLoop(void)
+{
+    bool yes = false;
+    JNIEnv *env = Env();
+    if ((*env)->PushLocalFrame(env, 16) != 0) { Failed(env); return false; }
+    jobject intent = CallObject(env, GetAndroidApp()->activity->clazz, "getIntent", "()Landroid/content/Intent;");
+    jstring action = CallObject(env, intent, "getAction", "()Ljava/lang/String;");
+    const char *chars = action ? (*env)->GetStringUTFChars(env, action, NULL) : NULL;
+    if (chars) {
+        yes = strcmp(chars, "com.google.intent.action.TEST_LOOP") == 0;
+        (*env)->ReleaseStringUTFChars(env, action, chars);
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    return yes;
+}
+
 TouchInsets AndroidInsets(void)
 {
     TouchInsets in = { 0 };
@@ -211,6 +250,9 @@ static void OnLog(int level, const char *format, va_list args)
         va_end(again);
     }
     __android_log_vprint(priority, LOG_TAG, format, args);
+    // An error after the load stops nothing, so Test Lab would call the run passed (during it: AndroidLoggedError)
+    if (A.testLab && !A.loading && level >= LOG_ERROR && level != LOG_NONE)
+        __android_log_assert(NULL, LOG_TAG, "an error while running: %s", A.logged ? A.logged : "see the log above");
     if (A.loading && level != LOG_NONE) Pump();
 }
 
@@ -218,6 +260,7 @@ void AndroidBegin(void)
 {
     A.thread = pthread_self();
     A.loading = true;
+    A.testLab = InTestLab() || AndroidTestLoop();
     SetTraceLogCallback(OnLog);
     ANativeActivity *activity = GetAndroidApp()->activity;
     A.glueFocus = activity->callbacks->onWindowFocusChanged;
@@ -509,6 +552,8 @@ int AndroidFail(const char *text)
     __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "viewer: failed: %s", text);
     A.loading = false;
     if (A.marker) remove(A.marker);
+    // Test Lab fails a run only for a crash; the message below would pass, since nobody there reads it
+    if (A.testLab) __android_log_assert(NULL, LOG_TAG, "%s", text);
     float unit = AndroidUnit();
     int size = TouchTextSize(unit, 18.0f), small = TouchTextSize(unit, 14.0f);
     while (IsWindowReady() && !WindowShouldClose() && !IsKeyPressed(KEY_BACK) && !IsKeyPressed(KEY_ESCAPE)) {

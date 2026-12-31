@@ -95,7 +95,8 @@ def main(args):
     with tempfile.TemporaryDirectory() as tmp:
         for path in paths:
             src = open(path, encoding='utf-8').read()
-            errors = []
+            errors = ['%s: a macro without parameters: Qualcomm\'s compiler (many Android phones) refuses it; use a function, or no "()"' % m.group(0).strip()
+                      for m in re.finditer(r'^[ \t]*#[ \t]*define[ \t]+\w+\([ \t]*\)', src, re.M)]
             for stage, ext, defines in (('vertex', 'vert', ()), ('fragment', 'frag', ()), ('fragment', 'frag', ('DEPTH',))):
                 out = os.path.join(tmp, 'stub.' + ext)
                 with open(out, 'w') as f:
