@@ -466,7 +466,7 @@ The developer wanted a level that opens from a link. The design and the numbers 
 
 The developer wanted exported maps as apps, without a browser. (The web export runs in the phone's browser too.) Design and numbers: `docs/android-export.md`, R3D patch 68, `measurements.md` "Android".
 - **OpenGL ES 3, the web's path, not Vulkan:** the split of `R3D_WEB` into `R3D_GLES` and `R3D_WEB` was enough. A Vulkan renderer would be a second backend.
-- **No Java, no Gradle:** `NativeActivity` and four command-line tools make the APK, so the build stays one C program without downloads.
+- **No Java of its own, no Gradle:** `NativeActivity` and a few command-line tools make the APK (one empty class is in it since 2026-12-31: Firebase Test Lab refuses an APK without a `classes.dex`), so the build stays one C program without downloads.
 - **Presets for phones under the same names** (`MS_QualityPresetMobile`): the developer's decision, because phones are less capable than computers. On the desktop presets never lower the resolution (2026-11-15); on a phone they do, since its GPU is bound by pixels. The app starts with `low`.
 - **60 frames a second was the wish and is not reached:** about 22 at `low` on the test phone. R3D's full-screen passes alone take longer than such a frame even with a flat colour for the light; R3D's own forward shader for everything was slower still. It takes a second, simpler renderer for phones: the developer chose to finish this round without it.
 - **The process ends with the app:** Android keeps a process and calls into the same library again, with the old static data. Ending it is simpler than making every module start twice.

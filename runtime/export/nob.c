@@ -799,7 +799,7 @@ static const char *NewestFolder(const char *parent, const char *file, int least)
 typedef struct {
     const char *ndk, *ndkVersion;   // the C compiler's kit
     const char *tools, *platform;   // the SDK's build-tools/<version> and platforms/android-<n>/android.jar
-    const char *java;               // the folder with jar and keytool, "" for PATH
+    const char *java;               // the folder with jar, javac and keytool, "" for PATH
 } AndroidTools;
 
 static const char *EnvPath(const char *name)
@@ -841,14 +841,16 @@ static bool FindAndroidTools(AndroidTools *t)
         ok = false;
     } else t->platform = nob_temp_sprintf("%s/android.jar", platform);
     t->java = java ? nob_temp_sprintf("%s/bin/", java) : "";
-    bool jdk = java && access(nob_temp_sprintf("%s/bin/jar", java), X_OK) == 0 && access(nob_temp_sprintf("%s/bin/keytool", java), X_OK) == 0;
+    bool jdk = java && access(nob_temp_sprintf("%s/bin/jar", java), X_OK) == 0 &&
+               access(nob_temp_sprintf("%s/bin/javac", java), X_OK) == 0 && access(nob_temp_sprintf("%s/bin/keytool", java), X_OK) == 0;
     if (!java) {
         const char *path = getenv("PATH");
         for (const char *p = path; p && *p && !jdk; p += strcspn(p, ":"), p += *p == ':')
-            jdk = access(nob_temp_sprintf("%.*s/jar", (int)strcspn(p, ":"), p), X_OK) == 0;
+            jdk = access(nob_temp_sprintf("%.*s/jar", (int)strcspn(p, ":"), p), X_OK) == 0 &&
+                  access(nob_temp_sprintf("%.*s/javac", (int)strcspn(p, ":"), p), X_OK) == 0;
     }
     if (!jdk) {
-        SayErr("--android needs a Java development kit, 17 or newer (%s).", java ? nob_temp_sprintf("$JAVA_HOME, %s, has no bin/jar and bin/keytool", java) : "$JAVA_HOME is not set and PATH has no jar");
+        SayErr("--android needs a Java development kit, 17 or newer (%s).", java ? nob_temp_sprintf("$JAVA_HOME, %s, has no bin/jar, bin/javac and bin/keytool", java) : "$JAVA_HOME is not set and PATH has no jar and javac");
         ok = false;
     }
     if (!ok) {
@@ -918,7 +920,7 @@ static bool WriteManifest(const char *work, bool debuggable)
         "  <uses-sdk android:minSdkVersion=\"" ANDROID_API "\" android:targetSdkVersion=\"" ANDROID_TARGET_API "\"/>\n"
         "  <uses-feature android:glEsVersion=\"0x00030000\" android:required=\"true\"/>\n"
         "  <uses-feature android:name=\"android.hardware.touchscreen\" android:required=\"false\"/>\n"
-        "  <application android:label=\"%s\" android:icon=\"@mipmap/icon\" android:hasCode=\"false\" android:debuggable=\"%s\"\n"
+        "  <application android:label=\"%s\" android:icon=\"@mipmap/icon\" android:hasCode=\"true\" android:debuggable=\"%s\"\n"
         "      android:allowBackup=\"false\" android:extractNativeLibs=\"false\" android:isGame=\"true\" android:appCategory=\"game\"\n"
         "      android:theme=\"@style/app\">\n"
         "    <activity android:name=\"android.app.NativeActivity\" android:exported=\"true\" android:launchMode=\"singleTask\"\n"
@@ -1148,17 +1150,29 @@ static int BuildAndroid(bool fromSource)
     }
     if (!WriteManifest(work, !EnvPath("ANDROID_KEYSTORE")) || !PackAssets(work, licences)) return 1;
 
-    // The APK is a zip: aapt2 starts it with the manifest and the icon, jar adds the files (compressed) and the
-    // program (not: Android maps it into memory as it is), zipalign puts each where that works, on 16 KB pages too
+    // The app is C alone, but Firebase Test Lab refuses an APK without Java code ("One of your APKs that should
+    // contain code has none"): one empty class, compiled by javac and made Android's by d8. Nothing uses it.
+    Nob_Cmd cmd = {0};
+    const char *source = nob_temp_sprintf("%s/java/monolith/Empty.java", work);
+    if (!WriteText(source, "package monolith;\n\npublic final class Empty { private Empty() {} }\n") ||
+        !MkdirP(nob_temp_sprintf("%s/dex", work))) return 1;
+    nob_cmd_append(&cmd, nob_temp_sprintf("%sjavac", t.java), "--release", "11", "-d", nob_temp_sprintf("%s/java", work), source);
+    if (!Run(&cmd, NULL)) return 1;
+    nob_cmd_append(&cmd, nob_temp_sprintf("%s/d8", t.tools), "--release", "--min-api", ANDROID_API, "--lib", t.platform,
+                   "--output", nob_temp_sprintf("%s/dex", work), nob_temp_sprintf("%s/java/monolith/Empty.class", work));
+    if (!Run(&cmd, NULL)) return 1;
+
+    // The APK is a zip: aapt2 starts it with the manifest and the icon, jar adds the class, the files (compressed) and
+    // the program (not: Android maps it into memory as it is), zipalign puts each where that works, on 16 KB pages too
     const char *raw = nob_temp_sprintf("%s/raw.apk", work), *aligned = nob_temp_sprintf("%s/aligned.apk", work);
     const char *apk = nob_temp_sprintf("%s/%s.apk", out, MAP_NAME);
-    Nob_Cmd cmd = {0};
     nob_cmd_append(&cmd, nob_temp_sprintf("%s/aapt2", t.tools), "compile", "--dir", nob_temp_sprintf("%s/res", work), "-o", nob_temp_sprintf("%s/res.zip", work));
     if (!Run(&cmd, NULL)) return 1;
     nob_cmd_append(&cmd, nob_temp_sprintf("%s/aapt2", t.tools), "link", "-o", raw, "-I", t.platform, "--manifest",
                    nob_temp_sprintf("%s/AndroidManifest.xml", work), nob_temp_sprintf("%s/res.zip", work));
     if (!Run(&cmd, NULL)) return 1;
-    nob_cmd_append(&cmd, nob_temp_sprintf("%sjar", t.java), "-u", "-f", raw, "-M", "-C", work, "assets");
+    nob_cmd_append(&cmd, nob_temp_sprintf("%sjar", t.java), "-u", "-f", raw, "-M", "-C", nob_temp_sprintf("%s/dex", work), "classes.dex",
+                   "-C", work, "assets");
     if (!Run(&cmd, NULL)) return 1;
     nob_cmd_append(&cmd, nob_temp_sprintf("%sjar", t.java), "-u", "-f", raw, "-0", "-M", "-C", work, "lib");
     if (!Run(&cmd, NULL)) return 1;

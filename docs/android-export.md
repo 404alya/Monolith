@@ -8,7 +8,7 @@ How an exported map runs as an Android app: the design, the build and its limits
 
 | To | Needs |
 |---|---|
-| Build | the Android NDK, r27 or newer; the Android SDK's build tools, 35 or newer; the SDK's platform 35 or newer; a Java development kit (17 or newer) with `jar` and `keytool` |
+| Build | the Android NDK, r27 or newer; the Android SDK's build tools, 35 or newer; the SDK's platform 35 or newer; a Java development kit (17 or newer) with `jar`, `javac` and `keytool` |
 | Build from source (`--from-source`, or no usable prebuilt libraries) | also cmake (3.22 or newer) and python3 |
 | Run | a phone or tablet with a 64-bit ARM processor (`arm64-v8a`), Android 8.0 or newer, OpenGL ES 3.0 and `EXT_color_buffer_float` |
 
@@ -18,7 +18,7 @@ The export's build finds the tools through the environment:
 |---|---|
 | `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) | the SDK's folder. The newest build tools and platform in it are taken |
 | `ANDROID_NDK_HOME` | the NDK's folder. Without it: the newest one in `$ANDROID_HOME/ndk` |
-| `JAVA_HOME` | the JDK. Without it `jar` and `keytool` are taken from `PATH` |
+| `JAVA_HOME` | the JDK. Without it `jar`, `javac` and `keytool` are taken from `PATH` |
 
 A missing tool stops the build with a message that names it. Android Studio installs them all (Settings, Android SDK: a platform, the build tools, "NDK (Side by side)"); it brings a JDK in its `jbr/` folder. The JDK's version isn't checked by the build.
 
@@ -72,7 +72,7 @@ raylib is built with `PLATFORM=Android` and `OPENGL_VERSION="ES 3.0"`, with chan
 5. **Licences.** The export's `LICENSES/`, the NDK's notice (`android-ndk.txt`), the glue's (`native_app_glue.txt`) and the map's go to `build/android/LICENSES/`, and into the APK.
 6. **Manifest and icon** are written into the work folder (§4).
 7. **Assets.** The map's files are copied to `assets/files/`, with their list `assets/files.txt` (§7).
-8. **The APK.** `aapt2` makes it from the manifest and the resources, `jar` adds the assets (compressed) and the library (stored as it is), `zipalign` aligns it (`-P 16`).
+8. **The APK.** `aapt2` makes it from the manifest and the resources, `javac` and the build tools' `d8` make `classes.dex` from one empty class (§4, `hasCode`), `jar` adds it, the assets (compressed) and the library (stored as it is), `zipalign` aligns it (`-P 16`).
 9. **Sign** with `apksigner` (§6).
 
 Then `adb install -r build/android/<map>.apk` installs it on a phone with USB debugging on.
@@ -85,7 +85,7 @@ Then `adb install -r build/android/<map>.apk` installs it on a phone with USB de
 | `targetSdkVersion` | **35** | what Google Play asks of new apps |
 | `uses-feature` | OpenGL ES 3.0 required; a touchscreen not required | |
 | Permissions | **none** | the app uses no network and no files but its own |
-| `hasCode` | `false` | **no Java code**: Android's `NativeActivity` loads `libviewer.so`. The few things that only Java has (the window's bars, the camera hole, the start arguments) are called from C through JNI |
+| `hasCode` | `true` | The app is **C alone**; its `classes.dex` holds one empty class that nothing uses, because Firebase Test Lab refuses an APK without one ("One of your APKs that should contain code has none"). Android's `NativeActivity` loads `libviewer.so`. The few things that only Java has (the window's bars, the camera hole, the start arguments) are called from C through JNI |
 | `extractNativeLibs` | `false` | the library is mapped into memory straight from the APK |
 | `debuggable` | `true` with the debug key, `false` with a key of your own | |
 | `allowBackup` | `false` | |
