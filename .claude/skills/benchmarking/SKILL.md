@@ -114,6 +114,14 @@ Proof it works (GTX 1660 Ti, i5-10400F, driver 620.85.02, caravan-game, 60 frame
 
 The image is pixel-identical with `--limit-gpu 4 --limit-vram 1500` (two views) and under weakpc.
 
+## Android phones
+
+`build/tools/phone-shot <apk> --view 1 --quality <preset> --size 2400 1080 --frames 4 --time 5` (`docs/code/phone-shot.md`): `n` frames, each until `glFinish`, on the developer's connected and unlocked phone.
+- **Trust only the frame times.** A GPU that draws in tiles works on several passes at once: the profiler's numbers per pass overlap and add up to more than the frame. To see what a pass costs, build one app with it and one without.
+- **Heat:** note the battery's temperature (`dumpsys battery`), let the phone cool below about 35 °C between runs, alternate A and B.
+- **Mind what a switch overrides:** `--render-scale` replaces the preset's own resolution, `desktop-<preset>` is the computer's preset.
+- Rebuild the Android libraries (`./build.sh --android`) and export again before you time a change: an old library in `prebuilt/` gives the same number for every variant.
+
 ## 3. Reporting
 
 The machine (GPU, driver, CPU, and laptop or desktop), before/after tables from full runs with the relative change, the number of interleaved pairs and their paired differences, the bench report paths, and the look: every change is either pixel-identical (prove it with `--shot` diffs) or presented as a trade-off with before/after images (`AGENTS.md`).

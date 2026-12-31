@@ -3,6 +3,7 @@ build-linux/
 build-linux-profile/
 build-mingw/
 build-web/
+build-android/
 screenshots/
 
 # Benchmark reports written by --bench (local results)

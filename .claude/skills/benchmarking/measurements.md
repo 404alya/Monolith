@@ -11,6 +11,7 @@ Measurement history and the reasoning behind the engine's caches and trade-off k
 | **A** | Laptop: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71, AMD Ryzen 7 7435HS (CPU recorded 2026-10-24, same GPU and driver), CachyOS (Linux), picom compositor | everything up to 2026-10-13, editor UI font, CPU profile (2026-10-25), nsys geometry pass (2026-10-27), paint layer (2026-11-04) |
 | **B** | NVIDIA GeForce GTX 1660 Ti, Intel i5-10400F (desktop) | box culling, collider BVH (2026-10-20), hysteria first test (2026-11-27), levels of detail and streaming (2026-12-24) |
 | **C** | Laptop (plugged in): Intel HD Graphics 5500 (Broadwell GT2, integrated, unified memory), Mesa 25.0.7 (25.2.8 from 2026-11-05), Intel i5-5300U, Ubuntu 24.04 (Linux 6.8), 1366 × 768 display | integrated-GPU diagnosis (2026-10-26), GPU per program (2026-10-27), native resolution and volumetric fog (2026-11-05), voxel-test at low (2026-11-14) |
+| **D** | Phone: realme RMX3710, Mali-G52 MC2 (draws in tiles), OpenGL ES 3.2, Android 15, 2400 x 1080 | Android export (2026-12-30) |
 
 When you add a section, start it with the machine: the bench report's *Setup* table (GPU, driver, CPU, system, resolution), or a new row in this table.
 
@@ -973,3 +974,33 @@ After the smaller box covers the larger and SSR shows only what is near the surf
 ## The potato preset (2026-12-27, machine A)
 
 Screened on top of low, neon_district, per pass (the frame times jumped between two clock states): volumetric fog off saves 1.1 ms (*vfog radiance* 0.95, *compose* 0.14), a march step of x3 0.2 ms, `lod_pixels` 4 instead of 2 0.05 ms, no FXAA 0.1 ms (kept: every edge flickers without it), one 1024 px sun map about 50 MB and no time. Full runs, 3 interleaved pairs, neon_district with nine probes, low -> potato: 4.74 -> 3.30, 5.17 -> 3.31, 4.84 -> 3.23 ms (-31 to -36 %).
+
+## Android export (2026-12-30, machine D)
+
+`tests/phone`, viewpoint 1, 2400 x 1080, `phone-shot`, mean ms a frame (each until `glFinish`), the desktop's presets at full resolution:
+
+| | potato | low | medium | high | ultra |
+|---|---:|---:|---:|---:|---:|
+| first build that drew | 371 | 443 | 565 | 632 | 889 |
+| native cube map arrays | 224 | | 462 | | |
+| and no sun min/max test | 160 | 246 | 282 | 318 | 579 |
+| and clears where the target is drawn, ambient programs | 121 | | | | |
+
+The phone's own presets (`MS_QualityPresetMobile`), the same way, two rounds:
+
+| | potato | low | medium | high | ultra |
+|---|---:|---:|---:|---:|---:|
+| `tests/phone` | 29.2, 27.8 | 39.6, 38.8 | 59.2, 59.4 | 113, 110 | 290, 260 |
+| pine_forest | 40.3, 45.1 | 52.6, 50.4 | 72.3, 73.0 | 137, 132 | 285, 293 |
+| monolith | 57.5, 58.4 | 73.9, 73.8 | 95.9, 95.4 | 168, 176 | 355, 352 |
+
+Frames a second of the running app: `docs/android-export.md` §14. The two methods don't agree frame for frame (the GPU's clock follows the load), so compare only within one.
+
+**Towards 60 frames a second** (running app, `tests/phone`, viewpoint 1):
+
+- The window itself with fewer pixels, scaled by the display's hardware, in place of the upscaling pass (single runs before, then after): potato 26.1 -> 29.0, low 20.6 -> 21.8, medium 13.7 -> 15.8 frames a second. Kept.
+- Potato at a scale of 0.4 / 0.3 / 0.25 (viewpoint 1 is the default): 27.5 / 37.2 / 41.9. Not enough even at 600 x 270.
+- Everything through R3D's forward shader in place of the deferred passes (all materials set to blend, potato, `phone-shot`): 1200 x 540 45.7 -> 79.3 ms, 960 x 432 28.2 -> 59.9 ms. Rejected; blending also turns off the depth writes, so a forward path made for it would do better than this.
+- Not tried: a simpler renderer for phones (one forward pass with few lights, a simple shadow, fog in the same pass).
+
+**The desktop is unchanged** (machine A, driver 615.71.09, pine_forest, ultra, full runs, 3 interleaved pairs, before -> after): 3.951 -> 3.978, 4.289 -> 4.147, 4.592 -> 4.664 ms (+0.7, -3.3, +1.6 %; both sides slowed down over the session).

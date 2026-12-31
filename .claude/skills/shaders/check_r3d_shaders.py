@@ -11,7 +11,8 @@ Usage: python3 -I .claude/skills/shaders/check_r3d_shaders.py [--es] [--wide-tap
        which light.glsl reads as 32. Check all three after a change to the sun's shadow lookup.
        (no path: every .vert / .frag; exit 1 if any fails)
        --es: as a web build compiles them, GLSL ES 3.00 (R3D patch 38): the "#version 330 core"
-       line replaced by shaders/generic/es_prelude.glsl, with and without the optional WebGL extensions.
+       line replaced by shaders/generic/es_prelude.glsl, with and without the optional WebGL extensions,
+       and as OpenGL ES 3.2 on a phone (GLSL ES 3.20).
        It also counts each fragment shader's samplers (those it uses, as a driver counts them): more
        than WebGL 2 guarantees (MAX_SAMPLERS) fails, since Macs and many phones have no more (R3D
        patch 66) and desktop GPUs here take 32, so nothing else on this machine would tell
@@ -61,7 +62,7 @@ VARIANTS = {
     'scene/depth_cube.frag': [['STAGE_FRAG', 'DEPTH_CUBE']],
     'scene/decal.frag': [['STAGE_FRAG', 'DECAL']],
     'prepare/ssr.frag': [[], ['PROBE_BOXES']],   # local patch 64: without box probes + with
-    'deferred/ambient.frag': [[], ['NO_PROBE_BOXES']],   # local patch 64: with box probes + without
+    'deferred/ambient.frag': [b + p for b in ([], ['NO_PROBE_BOXES']) for p in ([], ['AMBIENT_PLAIN'], ['NO_AO_VOLUME'], ['AMBIENT_PLAIN', 'NO_AO_VOLUME'])],   # local patches 64 (box probes) and 68
     'deferred/lighting.frag': [[], ['LIGHT_DISCARD']],   # local patch 31: plain + discard variant
 }
 
@@ -144,7 +145,10 @@ def main(args):
     preludes = [None]
     if es:
         prelude = processed('generic/es_prelude.glsl')[0].rstrip('\n') + '\n'
-        preludes = [prelude + '#define R3D_DUAL_SOURCE\n', prelude + '#define R3D_NO_DEPTH_CLAMP\n', prelude + '#define R3D_FOUR_TARGETS\n']
+        preludes = [prelude + '#define R3D_DUAL_SOURCE\n', prelude + '#define R3D_NO_DEPTH_CLAMP\n', prelude + '#define R3D_FOUR_TARGETS\n',
+                    # an Android phone with OpenGL ES 3.2 (R3D patch 68)
+                    prelude.replace('#version 300 es', '#version 320 es', 1)
+                    + 'precision highp samplerCubeArray;\nprecision highp samplerCubeArrayShadow;\n#define R3D_NO_SUN_MINMAX\n#define R3D_FOUR_TARGETS\n']
     status = 0
     with tempfile.TemporaryDirectory() as tmp:
         for rel in rels:

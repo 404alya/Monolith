@@ -4,12 +4,14 @@ How an exported map runs in a browser: the design, its limits and what was measu
 
 An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscripten): `./build.sh --web` in the export writes `build/web/` (`index.html`, `.js`, `.wasm`, `.data`), which any static web server can serve without special headers.
 
-## 1. One set of sources, one switch
+## 1. One set of sources, two switches
 
 | Where | Switch | Why this one |
 |---|---|---|
-| C in R3D | `R3D_WEB`, defined by `external/gles/glad.h` | That header replaces desktop `glad.h` in an Emscripten build, so every file that uses OpenGL has it. No flag to pass, nothing to mismatch |
-| C in the runtime, the viewer | `__EMSCRIPTEN__` | The compiler defines it |
+| C in R3D, what OpenGL ES 3.0 lacks | `R3D_GLES`, defined by `external/gles/glad.h` | That header replaces desktop `glad.h` in an Emscripten or Android build, so every file that uses OpenGL has it. No flag to pass, nothing to mismatch. The Android app takes the same path ([android-export.md](android-export.md)) |
+| C in R3D, what only a browser adds | `R3D_WEB`, defined by the same header under Emscripten | Its own header and the names of its extensions |
+| C in the runtime, what OpenGL ES 3.0 lacks | `MS_GLES` | Set by `__EMSCRIPTEN__` or `__ANDROID__` |
+| C in the runtime and the viewer, what belongs to the page | `__EMSCRIPTEN__` | The compiler defines it |
 | GLSL | `GL_ES` | GLSL ES defines it |
 
 - **`external/gles/glad.h`** includes `<GLES3/gl3.h>` and adds what shared code names beyond it: unused enums, and 1D textures and cube map arrays mapped to 2D textures and 2D arrays inside the GL calls. A desktop call without an equivalent is left out, so using one is a compile error.
@@ -92,7 +94,7 @@ Link with `em++` (assimp is C++). A game with its own `main` uses the same list.
 
 - A **blended** material with 4 samplers of its own needs 17 in one fragment shader; WebGL 2 guarantees 16. Where the browser offers no more, that material's variant computes the small BRDF table instead of reading it (at most 13/255 on a test material). No map in `maps/` has one.
 - A canvas is never drawn smaller than 64 × 64 (R3D's image levels).
-- Tested on one machine (§8). Windows, macOS, other GPUs, Safari and phones are not; the limits of a Mac (16 textures) and of a phone (4 render targets) were imitated in the browser here.
+- Tested on one machine (§8), and `tests/phone` once on an Android phone (Mali-G52, Brave 159, 2026-12-30: no error, the picture the app of [android-export.md](android-export.md) draws). Windows, macOS, other GPUs and Safari are not tested; the limits of a Mac (16 textures) and of a phone (4 render targets) were imitated in the browser here.
 - On a phone without `EXT_depth_clamp` the shadow pass writes `gl_FragDepth`, which is slow on its GPU. Moving the corners in the vertex shader instead is fast and wrong: large casters across a cascade's near plane lose their shadow (R3D patch 67).
 - The sun's shadow map size is limited by the GPU's texture size (WebGL 2 guarantees only 2048; desktop GPUs have 16384 or more).
 

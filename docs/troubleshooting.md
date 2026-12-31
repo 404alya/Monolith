@@ -48,6 +48,20 @@ Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubl
 
 **A material is missing or black in the browser only.** Its shader doesn't compile for the web; the browser's console (F12) names it. Check it with `python3 -I .claude/skills/shaders/check_surface_shader.py --es <shader>`: usually a number needs a decimal point (`2.0 * x`).
 
+## Android export
+
+**`./build.sh --android` says that the NDK, the build tools, the platform or a Java development kit is missing.** Install them (Android Studio: Settings, Android SDK: a platform 35 or newer, the build tools 35 or newer, "NDK (Side by side)" r27 or newer), then set `ANDROID_HOME` to the SDK's folder and `JAVA_HOME` to a JDK (Android Studio has one in `jbr/`).
+
+**The phone doesn't take the app.** `adb devices` must show it as `device` (USB debugging on, this computer allowed on its screen); some phones also ask before each install. An app signed with another key can't replace an installed one: uninstall it first (`adb uninstall <package>`; its unpacked files go with it). The app needs a 64-bit ARM processor and Android 8.0 or newer.
+
+**The app shows a message and doesn't start.** The message says why; BACK closes it. `adb logcat -s viewer raylib` has the whole log ([android-export.md](android-export.md) §10).
+
+**The app closes while the map loads.** Most likely the system stopped it for want of memory. The next start logs `the last start ended while the map was loading`. Try a lower preset: `adb shell am start -n <package>/android.app.NativeActivity --es args '--quality|low'` (close the app first).
+
+**It runs slowly.** The app starts with `low`. Build it with `./build.sh --android --quality potato`, or start it once with `--quality|potato` as above. How fast a phone can be: [android-export.md](android-export.md) §14.
+
+**`phone-shot` exits 3.** The phone's screen is off or it is locked. Switch it on and unlock it.
+
 ## Requests
 
 **`coordinator: not started: claude not found …`.** Install Claude Code and log in once (`claude` in a terminal). The editor looks in `PATH` and `~/.local/bin`, or set `MONOLITH_CLAUDE` to the program. Queued requests start with the next submit.

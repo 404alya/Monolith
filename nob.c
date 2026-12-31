@@ -1,7 +1,7 @@
 // nob.c: monolith's build program. ./build.sh compiles it into build/nob and runs it with its arguments;
 // everything the build does is here, written on nob.h (src/vendor/nob/nob.h, vendored unmodified).
 //
-// Modes: plain Linux build, run, debug, lsan, profile, --win, --web, --tools, examples, test. Every command runs
+// Modes: plain Linux build, run, debug, lsan, profile, --win, --web, --android, --tools, examples, test. Every command runs
 // through RunTimed() (alone) or RunPool() (monolith's per-file compiles, in parallel, each timed with wait4);
 // never nob_cmd_run directly or .async. monolith compiles one object per C file into <build folder>-obj/,
 // only what is out of date (CompileObjects), and links only when an input changed (LinkIfStale).
@@ -1177,6 +1177,7 @@ static const char *TOOLS[] = {
     "test-agent-run",    // agent-run's helpers on stub-agent: start, wait, resume, stop, limits, the session's end
     "ai-prompt",         // prints an AI program's own prompt (prompts/<program>/), for its start hook
     "web-shot",          // a web export's viewpoint in a headless browser, as a PNG with the page's log
+    "phone-shot",        // an Android app's viewpoint on a phone connected by USB, as a PNG with the app's log
     "weakpc",            // a monolith bench or shot run under CPU / RAM / GPU / VRAM limits
     "library",           // the model catalog library/library.db: ingest, embed, search (docs/model-library.md).
                          // The only program that links vendored libraries (SQLite, sqlite-vec, llama.cpp):
@@ -2003,7 +2004,7 @@ static int BuildWindows(int argc, char **argv)
 }
 
 // Emscripten's folder (the one holding emcc): from PATH, else from $EMSDK; NULL when neither has it.
-// (runtime/export/nob.c finds it the same way.)
+// (runtime/export/nob.c looks in the same places.)
 static const char *EmscriptenDir(void)
 {
     const char *path = getenv("PATH");
@@ -2077,6 +2078,92 @@ static int BuildWeb(int argc)
     BuildR3D(dir, nob_temp_sprintf("the web (Emscripten %s)", version), &cfg);
     if (!WriteLine(versionFile, version)) Fail(1);
     Say("built: %s/lib (--export ships it as prebuilt/web/lib)", RelativeToRoot(dir));
+    PrintSummary();
+    return 0;
+}
+
+// The lowest Android version the libraries run on: Android 8.0. Kept in step with runtime/export/nob.c, whose
+// comment says why.
+#define ANDROID_API "26"
+
+// The Android NDK's folder: $ANDROID_NDK_HOME, else the newest one in $ANDROID_HOME/ndk; NULL when there is
+// none. (runtime/export/nob.c looks in the same places.)
+static const char *AndroidNdkDir(void)
+{
+    const char *ndk = Env("ANDROID_NDK_HOME", "");
+    if (*ndk) return IsRegularFile(nob_temp_sprintf("%s/source.properties", ndk)) ? ndk : NULL;
+    const char *sdk = Env("ANDROID_HOME", "");
+    if (!*sdk) return NULL;
+    glob_t found;
+    const char *newest = NULL;
+    int best = -1;
+    if (glob(nob_temp_sprintf("%s/ndk/*/source.properties", sdk), 0, NULL, &found) == 0) {
+        for (size_t i = 0; i < found.gl_pathc; i++) {
+            const char *dir = nob_temp_dir_name(found.gl_pathv[i]);
+            int major = atoi(nob_path_name(dir));
+            if (major > best) {
+                best = major;
+                newest = nob_temp_strdup(dir);
+            }
+        }
+        globfree(&found);
+    }
+    return newest;
+}
+
+// The NDK's version ("27.2.12479018"), from its source.properties; NULL when it can't be read.
+static const char *AndroidNdkVersion(const char *ndk)
+{
+    const char *text = ReadTrimmed(nob_temp_sprintf("%s/source.properties", ndk));
+    const char *at = text ? strstr(text, "Pkg.Revision = ") : NULL;
+    if (!at) return NULL;
+    at += strlen("Pkg.Revision = ");
+    return nob_temp_sprintf("%.*s", (int)strcspn(at, " \r\n"), at);
+}
+
+// ./build.sh --android: only R3D, raylib and assimp as static libraries for 64-bit ARM Android, in
+// $R3D_DIR/build-android/lib, for --export to ship (prebuilt/android/lib/). The editor has no Android build.
+static int BuildAndroid(int argc)
+{
+    if (argc > 0) {
+        SayErr("build.sh: --android takes no arguments (it builds the Android libraries an export ships).");
+        return 1;
+    }
+    const char *ndk = AndroidNdkDir();
+    const char *version = ndk ? AndroidNdkVersion(ndk) : NULL;
+    if (!version) {
+        SayErr("build.sh: --android needs the Android NDK (r27 or newer): set ANDROID_NDK_HOME to its folder%s.",
+               *Env("ANDROID_NDK_HOME", "") ? " (the one it names has no source.properties)" : "");
+        SayErr("          Install it with Android Studio's SDK manager (\"NDK (Side by side)\") or from");
+        SayErr("          https://developer.android.com/ndk/downloads");
+        return 1;
+    }
+
+    // As for the web: another NDK version starts the folder afresh, and the version goes next to the libraries
+    // (their C++ library's code is the NDK's; the export's build compares).
+    const char *dir = nob_temp_sprintf("%s/build-android", gR3dDir);
+    const char *versionFile = nob_temp_sprintf("%s/lib/ndk-version.txt", dir);
+    const char *cache = nob_temp_sprintf("%s/CMakeCache.txt", dir);
+    const char *built = IsRegularFile(versionFile) ? ReadTrimmed(versionFile) : NULL;
+    if (IsRegularFile(cache) && (!built || strcmp(built, version) != 0)) {
+        Say("%s was %s: building it afresh", dir,
+            built ? nob_temp_sprintf("built with NDK %s, this is %s", built, version) : "not finished");
+        if (!RemoveTree(dir)) Fail(1);
+    }
+
+    // The NDK's CMake toolchain file; raylib's Android platform on OpenGL ES 3.0 (the web build's path). The GPU
+    // profiler compiled in, as on the desktop: off until a program turns it on (the app's --time)
+    Nob_Cmd cfg = {0};
+    nob_cmd_append(&cfg, nob_temp_sprintf("-DCMAKE_TOOLCHAIN_FILE=%s/build/cmake/android.toolchain.cmake", ndk),
+                   "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-" ANDROID_API, "-DANDROID_STL=c++_static",
+                   "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
+                   "-DPLATFORM=Android", "-DOPENGL_VERSION=ES 3.0",
+                   "-DR3D_RAYLIB_VENDORED=ON", "-DR3D_ASSIMP_VENDORED=ON", "-DASSIMP_BUILD_ZLIB=ON",
+                   "-DASSIMP_BUILD_MINIZIP=ON", "-DR3D_BUILD_EXAMPLES=OFF", "-DR3D_GPU_PROFILER=ON",
+                   "-DCUSTOMIZE_BUILD=ON", "-DSUPPORT_SCREEN_CAPTURE=OFF");
+    BuildR3D(dir, nob_temp_sprintf("Android (arm64, NDK %s)", version), &cfg);
+    if (!WriteLine(versionFile, version)) Fail(1);
+    Say("built: %s/lib (--export ships it as prebuilt/android/lib)", RelativeToRoot(dir));
     PrintSummary();
     return 0;
 }
@@ -3152,6 +3239,10 @@ int main(int argc, char **argv)
     if (argc > 0 && strcmp(argv[0], "--web") == 0) {
         nob_shift(argv, argc);
         return BuildWeb(argc);
+    }
+    if (argc > 0 && strcmp(argv[0], "--android") == 0) {
+        nob_shift(argv, argc);
+        return BuildAndroid(argc);
     }
     if (argc > 0 && strcmp(argv[0], "--tools") == 0) {
         nob_shift(argv, argc);

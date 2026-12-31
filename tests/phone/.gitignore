@@ -1,0 +1,4 @@
+# Not map content (docs/map-format.md section 1): the compiled map (monolith --compile)
+# and the draw mode's UI state, which the editor rewrites
+*.mapb
+draw.ini

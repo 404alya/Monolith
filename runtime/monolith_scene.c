@@ -279,7 +279,11 @@ typedef struct {
 static double LoadClock(void)
 {
     struct timespec t;
+#ifdef __ANDROID__
+    clock_gettime(CLOCK_REALTIME, &t);      // (Android has C11's timespec_get only from version 10 on)
+#else
     timespec_get(&t, TIME_UTC);
+#endif
     return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
 }
 
@@ -18679,11 +18683,16 @@ extern void glDisable(unsigned int cap);
 extern unsigned int glGetError(void);
 extern void glGetIntegerv(unsigned int pname, int *data);
 
-#ifdef __EMSCRIPTEN__
+// OpenGL ES 3.0 instead of desktop OpenGL: in a browser (WebGL 2) and on Android
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+#define MS_GLES
+#endif
+
+#ifdef MS_GLES
 extern const unsigned char *glGetStringi(unsigned int name, unsigned int index);
 
-// Whether the browser has a WebGL extension (listed with the prefix "GL_")
-static bool WebExtension(const char *name)
+// Whether the driver has an OpenGL ES extension (a browser lists WebGL's with the prefix "GL_" too)
+static bool EsExtension(const char *name)
 {
     int count = 0;
     glGetIntegerv(0x821D, &count);      // GL_NUM_EXTENSIONS
@@ -18697,9 +18706,9 @@ static bool WebExtension(const char *name)
 
 void MS_InitRenderer(void)
 {
-#ifdef __EMSCRIPTEN__
-    // Without it R3D's shadow shader moves the vertices onto the near plane itself (R3D patch 38)
-    if (WebExtension("GL_EXT_depth_clamp"))
+#ifdef MS_GLES
+    // Without it R3D's shadow shader writes the clamped depth itself (R3D patch 38)
+    if (EsExtension("GL_EXT_depth_clamp"))
 #endif
     glEnable(MS_GL_DEPTH_CLAMP);
     // What the window's framebuffer is (a multisampled one is resolved by the driver at the
@@ -18855,6 +18864,9 @@ unsigned char MS_BeginGLDebugOutput(void *(*getProc)(const char *name))
     if (khr) {
         callback = (MS_GLDebugCallbackFn)getProc("glDebugMessageCallback");
         control = (MS_GLDebugControlFn)getProc("glDebugMessageControl");
+        // (OpenGL ES before 3.2 has them only with the extension's suffix)
+        if (!callback) callback = (MS_GLDebugCallbackFn)getProc("glDebugMessageCallbackKHR");
+        if (!control) control = (MS_GLDebugControlFn)getProc("glDebugMessageControlKHR");
     } else if (arb) {
         callback = (MS_GLDebugCallbackFn)getProc("glDebugMessageCallbackARB");
         control = (MS_GLDebugControlFn)getProc("glDebugMessageControlARB");
@@ -23496,6 +23508,28 @@ MS_Quality MS_QualityPreset(MS_QualityLevel level)
         break;
     default: break;     // ultra, custom
     }
+    return q;
+}
+
+// Phones: the computer's presets one or two steps further down, plus the render scale, which helps most there: a
+// frame's time follows the pixels it fills (a Mali-G52 at 2400 x 1080: 121 ms at potato, 47 ms at half the size;
+// measured 2026-12-30)
+MS_Quality MS_QualityPresetMobile(MS_QualityLevel level)
+{
+    static const struct { MS_QualityLevel base; float renderScale; } STEPS[] = {
+        [MS_QUALITY_POTATO] = { MS_QUALITY_POTATO, 0.4f },
+        [MS_QUALITY_LOW]    = { MS_QUALITY_POTATO, 0.5f },
+        [MS_QUALITY_MEDIUM] = { MS_QUALITY_LOW,    0.5f },     // (the volumetric fog, reflection probes)
+        [MS_QUALITY_HIGH]   = { MS_QUALITY_MEDIUM, 0.67f },
+        [MS_QUALITY_ULTRA]  = { MS_QUALITY_HIGH,   1.0f },
+        [MS_QUALITY_CUSTOM] = { MS_QUALITY_HIGH,   1.0f },
+    };
+    assert(level >= MS_QUALITY_POTATO && level <= MS_QUALITY_CUSTOM);
+    MS_Quality q = MS_QualityPreset(STEPS[level].base);
+    q.renderScale = STEPS[level].renderScale;
+    // (bicubic would take a fifth of the two lowest presets' frame, for a difference hard to see on a small screen)
+    if (level <= MS_QUALITY_MEDIUM) q.upscale = R3D_UPSCALE_LINEAR;
+    if (level < MS_QUALITY_ULTRA) q.ssr = -1;      // (a third of medium's frame)
     return q;
 }
 

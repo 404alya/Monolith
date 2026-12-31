@@ -37,7 +37,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 |---|---|
 | [monolith_lod.md](monolith_lod.md) | `runtime/monolith_lod.c` and `.h`: automatic mesh levels of detail (quadric edge collapse onto existing vertices), its API and limits |
 | [monolith_scene.md](monolith_scene.md) | `runtime/monolith_scene.c` and `.h`: overview, minimal use, and the complete `.map` format reference (authoritative) |
-| [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export (Linux, Windows, web) |
+| [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export (Linux, Windows, web, Android) |
 | [nob.md](nob.md) | `nob.c` (repo root): monolith's build program: every `./build.sh` mode, its environment, timing and output |
 | [nob-examples.md](nob-examples.md) | `examples/nob.c`: the examples' build program and its modes |
 
@@ -74,6 +74,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [shotids.md](shotids.md) | `src/shotids.c`: a colour per object |
 | [shotsheet.md](shotsheet.md) | `src/shotsheet.c`: the sheet, and the difference of two pictures |
 | [web-shot.md](web-shot.md) | `tools/web-shot.c`: pictures of a web export from a headless browser |
+| [phone-shot.md](phone-shot.md) | `tools/phone-shot.c`: pictures of an Android export from a phone connected by USB |
 | [weakpc.md](weakpc.md) | `tools/weakpc.c`: a bench or shot run under CPU, memory, GPU and VRAM limits |
 | [old-monolith.md](old-monolith.md) | `tools/old-monolith.c`: build an older monolith |
 | [todo.md](todo.md) | `tools/todo.c`: the developer's task list |

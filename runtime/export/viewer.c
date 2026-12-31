@@ -7,7 +7,11 @@
 //     --view <n>         start at the map's viewpoint n (1-based; default 1)
 //     --variation <v>    start in the map's variation v: its number (0 is the map as written)
 //                        or its name. Only for a map with `variation` lines
-//     --quality <q>      potato, low, medium, high or ultra (default: the map as written)
+//     --quality <q>      potato, low, medium, high or ultra (default: the map as written).
+//                        On Android these are presets of their own, lighter ones (default there:
+//                        low); desktop-<q> is the computer's, map the map as written
+//     --render-scale <f> draw at this fraction of the window's size, 0.25 to 1, and scale up (default 1):
+//                        what helps most where the GPU is too slow for its screen
 //
 //   The window is single-sampled: a 4x multisampled window is presented black on some drivers
 //   (Intel HD Graphics Gen11 on Windows, 2026-11-21), and R3D anti-aliases its own image (FXAA),
@@ -27,11 +31,17 @@
 //   LEFT / RIGHT                previous / next viewpoint of the map
 //   V                           the map's next variation (a map with variations: its name
 //                               is shown at the top)
+//   gamepad                     sticks move and look, triggers down / up, shoulders for the
+//                               viewpoints, the upper face button for the variation
 //
 // In a browser (./build.sh --web) the same file draws into the page page.html: the page turns its URL's
 // parameters into the switches of the same names (?view=2&variation=1&quality=medium), and the browser calls
 // Frame() for every frame. What only the page knows (its size, whether it stopped the viewer) comes through the
 // Page functions below. The window switches don't exist there.
+//
+// On Android (./build.sh --android) it is an app: android.c gives it its files, its screen and its start
+// arguments, touch.c the controls (left thumb moves, right one looks, buttons for the rest). A keyboard
+// or a gamepad works there too. BACK leaves it.
 //
 // The scene runtime (monolith_scene.h/.c) owns everything about the map: loading, the
 // environment, lights, shadows and drawing. Everything else here (window, camera, input)
@@ -41,12 +51,20 @@
 #include <raymath.h>
 #include <rlgl.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#elif defined(__ANDROID__)
+#include "android.h"
+#include <r3d/r3d_profiler.h>
+#include <GLES3/gl3.h>
+#ifndef ANDROID_QUALITY
+#define ANDROID_QUALITY "low"       // the preset an app starts with (./build.sh --android --quality <preset>)
+#endif
 #else
 // Declared by hand rather than via <GL/gl.h> / <windows.h> (which clash with raylib): glFinish
 // is in every GL library, glfwGetProcAddress in raylib's window library (GLFW, desktop builds)
@@ -80,25 +98,58 @@ static FlyCamera FromViewpoint(const MS_Viewpoint *v)
     return (FlyCamera){ v->eye, atan2f(d.x, d.z), asinf(Clamp(d.y, -1.0f, 1.0f)) };
 }
 
-// dt: seconds since the last frame; look: radians per pixel of mouse movement
-static void Fly(FlyCamera *c, float dt, float look)
+// What the player asks for in a frame, whatever it came from
+typedef struct {
+    Vector2 look;       // radians, right and down
+    Vector3 move;       // x right, y up, z forward; at most 1 long
+    bool fast;
+    int step;           // viewpoints forward (negative: back)
+    int variations;     // variations forward
+} Input;
+
+// The keyboard and the mouse; look: radians per pixel of mouse movement
+static Input ReadKeys(float look)
 {
-    if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
-        Vector2 md = GetMouseDelta();
-        c->yaw -= md.x * look;
-        c->pitch = Clamp(c->pitch - md.y * look, -1.55f, 1.55f);
-    }
+    Input in = { .fast = IsKeyDown(KEY_LEFT_SHIFT), .step = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT),
+                 .variations = IsKeyPressed(KEY_V) };
+    if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) in.look = Vector2Scale(GetMouseDelta(), look);
+    in.move = (Vector3){ (float)(IsKeyDown(KEY_D) - IsKeyDown(KEY_A)), (float)(IsKeyDown(KEY_E) - IsKeyDown(KEY_Q)),
+                         (float)(IsKeyDown(KEY_W) - IsKeyDown(KEY_S)) };
+    return in;
+}
+
+// A stick's way from its middle, nothing for the little that a resting one gives
+static float Axis(int axis)
+{
+    float a = GetGamepadAxisMovement(0, axis);
+    return fabsf(a) < 0.15f ? 0.0f : (a - copysignf(0.15f, a)) / 0.85f;
+}
+
+// The first gamepad, on top of the keys
+static void AddGamepad(Input *in, float dt)
+{
+    if (!IsGamepadAvailable(0)) return;
+    in->look.x += Axis(GAMEPAD_AXIS_RIGHT_X) * 2.5f * dt;       // radians per second at the edge
+    in->look.y += Axis(GAMEPAD_AXIS_RIGHT_Y) * 2.0f * dt;
+    in->move.x += Axis(GAMEPAD_AXIS_LEFT_X);
+    in->move.z -= Axis(GAMEPAD_AXIS_LEFT_Y);
+    in->move.y += (float)(IsGamepadButtonDown(0, GAMEPAD_BUTTON_RIGHT_TRIGGER_2) - IsGamepadButtonDown(0, GAMEPAD_BUTTON_LEFT_TRIGGER_2));
+    in->fast |= IsGamepadButtonDown(0, GAMEPAD_BUTTON_LEFT_THUMB);
+    in->step += IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_TRIGGER_1) - IsGamepadButtonPressed(0, GAMEPAD_BUTTON_LEFT_TRIGGER_1);
+    in->variations += IsGamepadButtonPressed(0, GAMEPAD_BUTTON_RIGHT_FACE_UP);
+}
+
+// dt: seconds since the last frame
+static void Fly(FlyCamera *c, const Input *in, float dt)
+{
+    c->yaw -= in->look.x;
+    c->pitch = Clamp(c->pitch - in->look.y, -1.55f, 1.55f);
     Vector3 forward = { cosf(c->pitch) * sinf(c->yaw), sinf(c->pitch), cosf(c->pitch) * cosf(c->yaw) };
     Vector3 right = { -cosf(c->yaw), 0.0f, sinf(c->yaw) };
-    Vector3 move = { 0 };
-    if (IsKeyDown(KEY_W)) move = Vector3Add(move, forward);
-    if (IsKeyDown(KEY_S)) move = Vector3Subtract(move, forward);
-    if (IsKeyDown(KEY_D)) move = Vector3Add(move, right);
-    if (IsKeyDown(KEY_A)) move = Vector3Subtract(move, right);
-    if (IsKeyDown(KEY_E)) move.y += 1.0f;
-    if (IsKeyDown(KEY_Q)) move.y -= 1.0f;
-    float speed = IsKeyDown(KEY_LEFT_SHIFT) ? 24.0f : 6.0f;     // m/s
-    if (Vector3Length(move) > 0.0f) c->eye = Vector3Add(c->eye, Vector3Scale(Vector3Normalize(move), speed * dt));
+    Vector3 move = Vector3Add(Vector3Scale(forward, in->move.z), Vector3Scale(right, in->move.x));
+    move.y += in->move.y;
+    if (Vector3Length(move) > 1.0f) move = Vector3Normalize(move);
+    c->eye = Vector3Add(c->eye, Vector3Scale(move, (in->fast ? 24.0f : 6.0f) * dt));     // m/s
 }
 
 // The window's settings, from the command line
@@ -121,6 +172,16 @@ typedef struct {
     int wantWidth, wantHeight;  // the page's size, when the canvas doesn't have it yet
     double resizeAt;            // when the canvas takes it, if it stays the same until then
     bool drawn;                 // the first frame is on the page
+#endif
+#ifdef __ANDROID__
+    TouchControls touch;
+    float unit;                 // screen pixels per dp
+    double effectTime;          // shot mode: the clock of the map's own effects
+    int shotWidth, shotHeight;  // ... the picture's size
+    double layoutAt;            // when to look again for what the camera hole takes away
+    int timeFrames;             // --time: frames to time after the pictures' ones (0: none)
+#endif
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     int shotFrames;             // shot mode: frames to draw before a picture is sent (0: no shot mode)
     int shotFrame;              // ... and how many of them are drawn
     bool allViews, allVariations;   // ... view=all, variation=all: one picture after the other
@@ -133,6 +194,22 @@ typedef struct {
 #else
 #define SWITCH(name) "--" name " "
 #endif
+
+// Says why the program can't go on, on stderr (an app shows it on its screen, when it has its window); returns its exit code
+static int Fail(const char *format, ...)
+{
+    char text[2048];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+#ifdef __ANDROID__
+    return AndroidFail(text);
+#else
+    fprintf(stderr, "%s\n", text);
+    return 1;
+#endif
+}
 
 // The variation --variation names in the package (read without the GPU): its number, or -1 with a
 // message when the map has no such variation
@@ -233,6 +310,112 @@ static void NextShot(Viewer *v)
 #endif
 // #endregion
 
+// #region The app (only on Android)
+#ifdef __ANDROID__
+
+// Where everything on the screen goes; again when the screen changes
+static void LayOut(Viewer *v)
+{
+    v->unit = AndroidUnit();
+    v->layoutAt = GetTime() + 1.0;
+    TouchLayout(&v->touch, GetScreenWidth(), GetScreenHeight(), v->unit, AndroidInsets(), MS_VariationCount(v->scene) > 1);
+}
+
+static void AddTouch(Viewer *v, Input *in)
+{
+    TouchCommands c = TouchTake(&v->touch);
+    in->look = Vector2Add(in->look, Vector2Scale(c.look, 0.006f / v->unit));    // radians per dp
+    in->move = Vector3Add(in->move, (Vector3){ c.move.x, c.rise, c.move.y });
+    in->fast |= c.fast;
+    in->step += c.step;
+    in->variations += c.variations;
+}
+
+static int CompareTimes(const void *a, const void *b)
+{
+    double d = *(const double *)a - *(const double *)b;
+    return (d > 0.0) - (d < 0.0);
+}
+
+// --time: the same view again and again into the picture, each frame until the GPU is done
+static void TimeFrames(Viewer *v, RenderTexture target)
+{
+    double *ms = malloc((size_t)v->timeFrames * sizeof(double)), sum = 0.0;
+    if (!ms) return;
+    for (int i = 0; i < v->timeFrames; i++) {
+        double start = GetTime();
+        MS_Draw(v->scene, ToCamera3D(v->cam), target);
+        glFinish();
+        ms[i] = (GetTime() - start) * 1000.0;
+        sum += ms[i];
+        PollInputEvents();      // (the system's messages)
+    }
+    qsort(ms, (size_t)v->timeFrames, sizeof(double), CompareTimes);
+    TraceLog(LOG_INFO, "viewer: time: variation %d view %d: mean %.2f median %.2f best %.2f worst %.2f ms, %d frames",
+             MS_GetVariation(v->scene), v->view + 1, sum / v->timeFrames, ms[v->timeFrames / 2], ms[0], ms[v->timeFrames - 1], v->timeFrames);
+    free(ms);
+
+    // What each pass takes on the GPU, as its driver counts it, in frames of their own (counting costs time)
+    double pass[R3D_PROFILER_PASS_COUNT] = { 0 }, total = 0.0;
+    int frames = 0;
+    R3D_ProfilerFrame f;
+    R3D_SetProfilerEnabled(true);
+    for (int i = 0; i < 5; i++) MS_Draw(v->scene, ToCamera3D(v->cam), target);
+    R3D_FlushProfiler();
+    for (; R3D_PopProfilerFrame(&f); frames++) {
+        total += f.totalMs;
+        for (int p = 0; p < R3D_PROFILER_PASS_COUNT; p++) pass[p] += f.passMs[p];
+    }
+    R3D_SetProfilerEnabled(false);
+    for (int p = 0; p < R3D_PROFILER_PASS_COUNT && frames > 0; p++)
+        if (pass[p] > 0.0) TraceLog(LOG_INFO, "viewer: pass: %-20s %8.2f ms", R3D_GetProfilerPassName((R3D_ProfilerPass)p), pass[p] / frames);
+    if (frames > 0) TraceLog(LOG_INFO, "viewer: pass: %-20s %8.2f ms, %d frames", "whole frame", total / frames, frames);
+}
+
+// Shot mode: every picture asked for into AndroidPictureFolder(), as the desktop's are made: at a fixed size, the
+// map's own code standing still
+static int TakeShots(Viewer *v)
+{
+    const char *folder = AndroidPictureFolder();
+    RenderTexture target = LoadRenderTexture(v->shotWidth, v->shotHeight);
+    if (!folder || !target.id) return Fail("There is nowhere to put the pictures.");
+    MS_ApplyRenderResolution(v->scene, v->shotWidth, v->shotHeight);
+    MS_SetEffectTime(v->scene, v->effectTime);
+    for (;;) {
+        v->cam = FromViewpoint(&v->scene->viewpoints[v->view]);
+        for (int i = 0; i < v->shotFrames; i++) {
+            MS_Draw(v->scene, ToCamera3D(v->cam), target);
+            BeginTextureMode(target);
+            MS_DrawMapCode2D(v->scene);
+            EndTextureMode();
+            glFinish();
+            PollInputEvents();
+            if (WindowShouldClose()) AndroidEnd(1);
+        }
+        int variation = MS_GetVariation(v->scene);
+        MS_LogGLErrors(LOG_ERROR, "in the frames of this shot");
+        Image image = LoadImageFromTexture(target.texture);
+        ImageFlipVertical(&image);
+        ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
+        if (!ExportImage(image, TextFormat("%s/variation-%d-view-%d.png", folder, variation, v->view + 1)))
+            TraceLog(LOG_ERROR, "viewer: the picture could not be written");
+        UnloadImage(image);
+        TraceLog(LOG_INFO, "viewer: shot: variation-%d-view-%d.png", variation, v->view + 1);
+        if (v->timeFrames > 0) TimeFrames(v, target);
+        if (v->allViews && v->view + 1 < v->scene->viewpointCount) v->view++;
+        else if (v->allVariations && variation + 1 < MS_VariationCount(v->scene)) {
+            if (v->allViews) v->view = 0;
+            ShowVariation(v, variation + 1);
+            MS_ApplyRenderResolution(v->scene, v->shotWidth, v->shotHeight);
+        } else break;
+    }
+    TraceLog(LOG_INFO, "viewer: shots done");
+    return 0;
+}
+
+#endif
+// #endregion
+
 // One frame: the input, then the picture. Called by the loop in main(), in a page by the browser
 static void Frame(void *user)
 {
@@ -247,16 +430,28 @@ static void Frame(void *user)
     look /= (float)PagePixelRatio();
     text = (int)fmaxf(roundf((float)PagePixelRatio()), 1.0f);
 #else
-    if (IsWindowResized()) MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
+    if (IsWindowResized()) {
+        MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
+#ifdef __ANDROID__
+        LayOut(v);
 #endif
-    int step = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT);
-    if (step) {
-        v->view = (v->view + step + scene->viewpointCount) % scene->viewpointCount;
+    }
+#endif
+    Input in = ReadKeys(look);
+    AddGamepad(&in, dt);
+#ifdef __ANDROID__
+    dt = fminf(dt, 0.1f);       // (an app in the background gets no frames either)
+    if (GetTime() >= v->layoutAt) LayOut(v);    // (turned upside down the size is the same, the hole on the other side)
+    AddTouch(v, &in);
+#endif
+    if (in.step) {
+        int n = scene->viewpointCount;
+        v->view = ((v->view + in.step) % n + n) % n;
         v->cam = FromViewpoint(&scene->viewpoints[v->view]);
     }
-    Fly(&v->cam, dt, look);
-    if (IsKeyPressed(KEY_V) && MS_VariationCount(scene) > 1)
-        ShowVariation(v, (MS_GetVariation(scene) + 1) % MS_VariationCount(scene));
+    Fly(&v->cam, &in, dt);
+    if (in.variations && MS_VariationCount(scene) > 1)
+        ShowVariation(v, (MS_GetVariation(scene) + in.variations) % MS_VariationCount(scene));
 
     bool showText = true;
 #ifdef __EMSCRIPTEN__
@@ -268,6 +463,11 @@ static void Frame(void *user)
         ClearBackground(BLACK);
         MS_Draw(scene, ToCamera3D(v->cam), (RenderTexture){ 0 });   // one whole R3D frame
         MS_DrawMapCode2D(scene);
+#ifdef __ANDROID__
+        showText = false;
+        TouchDraw(&v->touch, scene->viewpoints[v->view].name, MS_VariationName(scene, MS_GetVariation(scene)));
+        (void)text;
+#endif
         if (showText) {
             DrawText(TextFormat("viewpoint %d/%d: %s", v->view + 1, scene->viewpointCount, scene->viewpoints[v->view].name),
                      12 * text, 10 * text, 20 * text, RAYWHITE);
@@ -302,10 +502,15 @@ static void Frame(void *user)
 
 int main(int argc, char **argv)
 {
+#ifdef __ANDROID__
+    AndroidBegin();
+    argc = AndroidArguments(&argv);
+#endif
     static Viewer viewer;               // (static: in a page the frames go on after main() has returned)
     Viewer *v = &viewer;
     v->opt = (WindowOptions){ .msaa = false, .fps = 144 };  // single-sampled: see the top comment
     const char *packageArg = NULL, *variationArg = NULL, *viewArg = "1", *qualityArg = NULL;
+    float renderScale = 0;              // --render-scale; 0: not given
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--msaa") == 0) v->opt.msaa = true;
         else if (strcmp(argv[i], "--no-msaa") == 0) v->opt.msaa = false;
@@ -316,34 +521,85 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--view") == 0 && i + 1 < argc) viewArg = argv[++i];
         else if (strcmp(argv[i], "--variation") == 0 && i + 1 < argc) variationArg = argv[++i];
         else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) qualityArg = argv[++i];
-        else if (argv[i][0] == '-' || packageArg) {
-            fprintf(stderr, "usage: %s [package] [--view <n>] [--variation <n|name>] [--quality potato|low|medium|high|ultra] "
-                    "[--msaa | --no-msaa] [--vsync] [--fps <n>] [--finish] [--gl-debug]\n", argv[0]);
-            return 1;
+        else if (strcmp(argv[i], "--render-scale") == 0 && i + 1 < argc) {
+            renderScale = strtof(argv[++i], NULL);
+            if (!(renderScale >= 0.25f && renderScale <= 1.0f)) return Fail(SWITCH("render-scale") "%s: 0.25 to 1", argv[i]);
         }
+#ifdef __ANDROID__
+        // Shot mode: pictures of <frames> frames each into a folder instead of the flight (--view all, --variation all)
+        else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) v->shotFrames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--size") == 0 && i + 2 < argc) { v->shotWidth = atoi(argv[++i]); v->shotHeight = atoi(argv[++i]); }
+        else if (strcmp(argv[i], "--effect-time") == 0 && i + 1 < argc) v->effectTime = atof(argv[++i]);
+        else if (strcmp(argv[i], "--time") == 0 && i + 1 < argc) v->timeFrames = atoi(argv[++i]);
+#endif
+        else if (argv[i][0] == '-' || packageArg)
+            return Fail("usage: %s [package] [--view <n>] [--variation <n|name>] [--quality potato|low|medium|high|ultra] [--render-scale <0.25..1>] "
+                        "[--msaa | --no-msaa] [--vsync] [--fps <n>] [--finish] [--gl-debug]"
+#ifdef __ANDROID__
+                        " [--shot <frames> [--size <w> <h>] [--effect-time <s>] [--time <n>]]"
+#endif
+                        , argv[0]);
         else packageArg = argv[i];
     }
 #ifdef __EMSCRIPTEN__
     v->shotFrames = PageShotFrames();
+#endif
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     if (v->shotFrames && strcmp(viewArg, "all") == 0) { v->allViews = true; viewArg = "1"; }
     if (v->shotFrames && variationArg && strcmp(variationArg, "all") == 0) { v->allVariations = true; variationArg = "0"; }
+#endif
+#ifdef __ANDROID__
+    // A phone's own presets, and one of them from the start: a map as written is made for a computer's GPU
+    bool mobile = true;
+    if (!qualityArg) qualityArg = ANDROID_QUALITY;
+    if (strncmp(qualityArg, "desktop-", 8) == 0) { mobile = false; qualityArg += 8; }
+    else if (strcmp(qualityArg, "map") == 0) qualityArg = NULL;
+#else
+    const bool mobile = false;
 #endif
     if (qualityArg) {
         MS_QualityLevel level;
         if (!MS_QualityFromName(qualityArg, &level) || level == MS_QUALITY_CUSTOM) {
-            fprintf(stderr, SWITCH("quality") "%s: the presets are potato, low, medium, high and ultra\n", qualityArg);
-            return 1;
+            return Fail(SWITCH("quality") "%s: the presets are potato, low, medium, high and ultra", qualityArg);
         }
         v->hasQuality = true;
-        v->quality = MS_QualityPreset(level);
+        v->quality = mobile ? MS_QualityPresetMobile(level) : MS_QualityPreset(level);
     }
+    if (renderScale > 0) {
+        if (!v->hasQuality) v->quality = MS_QualityPreset(MS_QUALITY_ULTRA);
+        v->hasQuality = true;
+        v->quality.renderScale = renderScale;
+    }
+
+#ifdef __ANDROID__
+    // An app opens its window first: that shows how the unpacking goes, and what went wrong
+    if (v->shotWidth < 64 || v->shotHeight < 64) { v->shotWidth = 1600; v->shotHeight = 900; }
+    // A picture that is only stretched linearly: the window itself gets fewer pixels, and the display stretches it
+    int windowWidth = 0, windowHeight = 0;
+    if (!v->shotFrames && v->hasQuality && v->quality.renderScale < 1.0f && v->quality.upscale == R3D_UPSCALE_LINEAR) {
+        AndroidWindowSize(v->quality.renderScale, &windowWidth, &windowHeight);
+        if (windowWidth > 0) v->quality.renderScale = 1.0f;
+    }
+    InitWindow(windowWidth, windowHeight, MAP_NAME);
+    if (!IsWindowReady()) return Fail("This phone's graphics driver has no OpenGL ES 3.0, which this app needs.");
+    AndroidKeepAwake();
+    if (!AndroidHasFloatTargets()) return Fail("This phone's graphics driver can't draw into the image formats this app needs "
+                                               "(EXT_color_buffer_float is missing).");
+    if (!AndroidUnpack()) return Fail("%s", AndroidError());
+    if (!AndroidLoadBegins()) TraceLog(LOG_WARNING, "viewer: the last start ended while the map was loading: too little memory?");
+    AndroidShowLoading("Loading ...");
+#endif
 
     char package[1024];
     if (packageArg) snprintf(package, sizeof(package), "%s", packageArg);
+#ifdef __ANDROID__
+    else snprintf(package, sizeof(package), "%s", MAP_NAME);        // (in the working folder: AndroidUnpack)
+#else
     else {
         snprintf(package, sizeof(package), "%s%s", GetApplicationDirectory(), MAP_NAME);
         if (!DirectoryExists(package)) snprintf(package, sizeof(package), "%s", MAP_NAME);
     }
+#endif
 
     // Read the package without the GPU: errors show before a window opens, and the sun's shadow map
     // size, cascades and taps (R3D init hints) are set before R3D_Init. MS_Upload below goes on from here.
@@ -353,16 +609,23 @@ int main(int argc, char **argv)
     MS_LoadOptions load = { .noGpu = true, .variationBuild = MS_VARIATIONS_ON_SWITCH };
     MS_QualityLoadOptions(&v->quality, &load);
     v->scene = MS_Load(package, &load);
-    if (!v->scene) { fprintf(stderr, "%s\n", MS_LastError()); MS_ClearError(); return 1; }
+    if (!v->scene) { int code = Fail("%s", MS_LastError()); MS_ClearError(); return code; }
     load.variation = variationArg ? ResolveVariation(v->scene, variationArg) : 0;
     v->view = ResolveView(v->scene, viewArg);
-    if (v->view < 0 || load.variation < 0) { MS_Unload(v->scene); MS_ClearError(); return 1; }
+    if (v->view < 0 || load.variation < 0) {
+        MS_Unload(v->scene);
+        MS_ClearError();
+#ifdef __ANDROID__
+        return Fail("The map has no viewpoint \"%s\" or no variation \"%s\".", viewArg, variationArg ? variationArg : "0");
+#endif
+        return 1;
+    }
 
 #ifdef __EMSCRIPTEN__
     // Not resizable for raylib: it would take the page's size in CSS pixels at every step of a drag (FollowPage
     // does it instead). The browser sets the pace: no frame cap.
     InitWindow(PageWidth(), PageHeight(), MAP_NAME);
-#else
+#elif !defined(__ANDROID__)
     SetConfigFlags((v->opt.msaa ? FLAG_MSAA_4X_HINT : 0) | (v->opt.vsync ? FLAG_VSYNC_HINT : 0) | FLAG_WINDOW_RESIZABLE);
     InitWindow(1600, 900, MAP_NAME);
     SetTargetFPS(v->opt.fps > 0 ? v->opt.fps : 0);
@@ -371,12 +634,14 @@ int main(int argc, char **argv)
              v->opt.finish ? "on" : "off", v->opt.glDebug ? "on" : "off");
 #endif
     MS_LogGLErrors(LOG_INFO, "after InitWindow");
-#ifndef __EMSCRIPTEN__
+#if defined(__ANDROID__)
+    if (v->opt.glDebug) MS_BeginGLDebugOutput(AndroidGLProc);
+#elif !defined(__EMSCRIPTEN__)
     if (v->opt.glDebug) MS_BeginGLDebugOutput(glfwGetProcAddress);
 #endif
     MS_SetInitHints(v->scene);
     if (!R3D_Init(GetScreenWidth(), GetScreenHeight())) {
-        fprintf(stderr, "the renderer could not start on this graphics driver (the reason is in the log above)\n");
+        Fail("the renderer could not start on this graphics driver (the reason is in the log above)");
         MS_Unload(v->scene);
         CloseWindow();
         return 1;
@@ -386,7 +651,7 @@ int main(int argc, char **argv)
 
     // The rest of the load: the scene that was read gets its models, textures and meshes
     if (!MS_Upload(v->scene, &load)) {
-        fprintf(stderr, "%s\n", MS_LastError());
+        Fail("%s", MS_LastError());
         MS_Unload(v->scene);
         MS_ClearError();
         MS_EndGLDebugOutput();
@@ -407,6 +672,21 @@ int main(int argc, char **argv)
 #ifdef __EMSCRIPTEN__
     // The browser calls Frame from now on; nothing is freed, the browser drops a closed page whole
     emscripten_set_main_loop_arg(Frame, v, 0, false);
+#elif defined(__ANDROID__)
+    // Two frames compile the shaders that the map draws with: still loading, and what the driver refuses shows here
+    for (int i = 0; i < 2 && !v->shotFrames; i++) MS_Draw(v->scene, ToCamera3D(v->cam), (RenderTexture){ 0 });
+    if (v->shotFrames) {
+        int code = TakeShots(v);
+        AndroidLoaded();
+        AndroidEnd(code);
+    }
+    AndroidLoaded();
+    if (AndroidLoggedError()) return Fail("This phone can't draw the map:\n%s", AndroidLoggedError());
+    LayOut(v);
+    TouchReset(&v->touch);
+    AndroidTouch(&v->touch);
+    while (!WindowShouldClose() && !IsKeyPressed(KEY_BACK)) Frame(v);
+    AndroidEnd(0);              // the process ends with it: nothing to free, and nothing left for the next start
 #else
     while (!WindowShouldClose()) Frame(v);
 

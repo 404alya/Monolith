@@ -1,12 +1,14 @@
 // nob.c: the build program of this folder. ./build.sh compiles it into build/nob (when that is missing or older
 // than nob.c or nob.h) and runs it with its own arguments; it is written on nob.h (next to it, LICENSES/nob.txt).
 //
-//   ./build.sh [--win | --web] [--from-source]   Linux -> build/linux/viewer; --win (MinGW-w64) ->
-//                                        build/win/viewer.exe; --web (Emscripten) -> build/web/ (a web page)
+//   ./build.sh [--win | --web | --android] [--from-source]   Linux -> build/linux/viewer; --win (MinGW-w64) ->
+//                                        build/win/viewer.exe; --web (Emscripten) -> build/web/ (a web page);
+//                                        --android (Android's SDK and NDK) -> build/android/@MAP@.apk
+//   with --android: [--package <id>] [--label <text>] [--icon <png>] [--version <n>] [--quality <preset>]
 //
 // R3D, raylib and assimp come from prebuilt/ when they link, else they are built from r3d/ with CMake; the map
-// package is copied next to the program (for the web: packed into index.data). Exit codes: 0 built; 1 a step
-// failed; 2 usage.
+// package is copied next to the program (for the web: packed into index.data; for Android: into the APK). Exit
+// codes: 0 built; 1 a step failed; 2 usage.
 // Reference: monolith's docs/code/nob-export.md (in the monolith repository, not part of an export).
 
 // sysconf, readlink, symlink and the other POSIX declarations, before any system header (nob.h only sets
@@ -345,6 +347,7 @@ static bool CopyPackage(const char *src, const char *dst)
 // What the target decides (set in main()): the compiler, the program's path and the link flags after -L<dir>.
 static bool gWin;
 static bool gWeb;
+static bool gAndroid;
 static Nob_Cmd gCflags;
 static Nob_Cmd gSources;
 static const char *gExe;
@@ -547,11 +550,11 @@ static int CompareNames(const void *a, const void *b)
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-// The package's files for the web, from <folder>/<rel> down, in name order: what the program reads becomes a
-// --preload-file argument (each goes into index.data under its path in the package); the licence texts and
-// ASSETS.md, which whoever hosts the page needs, go to <licences>/<rel>. The rest stays out: the map's source
-// text (.map), notes (.md), its code (runtime/), hidden files.
-static bool PackPackage(const char *folder, const char *rel, const char *licences, Nob_Cmd *preload)
+// The package's files for the web and for Android, from <folder>/<rel> down, in name order: what the program reads
+// goes into `files` (its path in the package); the licence texts and ASSETS.md, which whoever passes the program on
+// needs, go to <licences>/<rel>. The rest stays out: the map's source text (.map), notes (.md), its code
+// (runtime/), hidden files.
+static bool PackPackage(const char *folder, const char *rel, const char *licences, Nob_File_Paths *files)
 {
     Nob_File_Paths names = {0};
     if (!nob_read_entire_dir(*rel ? nob_temp_sprintf("%s/%s", folder, rel) : folder, &names)) return false;
@@ -567,31 +570,35 @@ static bool PackPackage(const char *folder, const char *rel, const char *licence
             SayErr("cannot read '%s': %s", from, strerror(errno));
             ok = false;
         } else if (S_ISDIR(st.st_mode)) {
-            ok = PackPackage(folder, at, licences, preload);
+            ok = PackPackage(folder, at, licences, files);
             continue;
         }
         if (ok && (IsLicence(name) || strcmp(at, "ASSETS.md") == 0)) {
             const char *to = nob_temp_sprintf("%s/%s", licences, at);
             ok = MkdirP(nob_temp_dir_name(to)) && CopyFile(from, to);
         }
-        if (ok && !IsLicenceText(name) && !HasExtension(name, ".map") && !HasExtension(name, ".md")) {
-            // <file>@<path in the page>; an '@' of a path itself is written twice
-            Nob_String_Builder arg = {0};
-            const char *parts[] = {from, NULL, nob_temp_sprintf("/%s/%s", MAP_NAME, at)};
-            for (size_t k = 0; k < NOB_ARRAY_LEN(parts); k++) {
-                if (!parts[k]) nob_da_append(&arg, '@');
-                for (const char *c = parts[k]; c && *c; c++) {
-                    if (*c == '@') nob_da_append(&arg, '@');
-                    nob_da_append(&arg, *c);
-                }
-            }
-            nob_sb_append_null(&arg);
-            nob_cmd_append(preload, "--preload-file", nob_temp_strdup(arg.items));
-            nob_sb_free(arg);
-        }
+        if (ok && !IsLicenceText(name) && !HasExtension(name, ".map") && !HasExtension(name, ".md"))
+            nob_da_append(files, nob_temp_strdup(at));
     }
     nob_da_free(names);
     return ok;
+}
+
+// --preload-file <file>@<path in the page>: the file goes into index.data. An '@' of a path itself is written twice
+static void AppendPreload(Nob_Cmd *link, const char *from, const char *to)
+{
+    Nob_String_Builder arg = {0};
+    const char *parts[] = {from, to};
+    for (size_t k = 0; k < NOB_ARRAY_LEN(parts); k++) {
+        if (k > 0) nob_da_append(&arg, '@');
+        for (const char *c = parts[k]; *c; c++) {
+            if (*c == '@') nob_da_append(&arg, '@');
+            nob_da_append(&arg, *c);
+        }
+    }
+    nob_sb_append_null(&arg);
+    nob_cmd_append(link, "--preload-file", nob_temp_strdup(arg.items));
+    nob_sb_free(arg);
 }
 
 // Writes <out>/index.html from page.html: the sizes of the files it downloads, and a number made from their
@@ -682,11 +689,11 @@ static int BuildWeb(bool fromSource)
 
     // The map package, and every licence text next to the page: R3D's, raylib's ..., Emscripten's own (its C
     // library is linked in) and the map's
-    Nob_Cmd preload = {0};
+    Nob_File_Paths files = {0};
     const char *texts = nob_temp_sprintf("%s/LICENSES", gHere);
     if ((nob_file_exists(texts) == 1 && !CopyInto(texts, licences)) ||
         !PackPackage(nob_temp_sprintf("%s/%s", gHere, MAP_NAME), "", nob_temp_sprintf("%s/%s", licences, MAP_NAME),
-                     &preload)) return 1;
+                     &files)) return 1;
     const char *emLicences[][2] = {{"LICENSE", "emscripten.txt"}, {"system/lib/libc/musl/COPYRIGHT", "musl.txt"}};
     for (size_t i = 0; i < NOB_ARRAY_LEN(emLicences); i++) {
         const char *from = nob_temp_sprintf("%s/%s", em, emLicences[i][0]);
@@ -703,7 +710,8 @@ static int BuildWeb(bool fromSource)
                    "-sALLOW_MEMORY_GROWTH", "-sMAXIMUM_MEMORY=4GB", "-sSTACK_SIZE=1MB",
                    "-sINVOKE_RUN=0", "-sEXPORTED_RUNTIME_METHODS=callMain",
                    "-sINCOMING_MODULE_JS_API=canvas,print,printErr,onAbort,onRuntimeInitialized,wasmBinary");
-    nob_da_append_many(&link, preload.items, preload.count);
+    for (size_t i = 0; i < files.count; i++)
+        AppendPreload(&link, nob_temp_sprintf("%s/%s/%s", gHere, MAP_NAME, files.items[i]), nob_temp_sprintf("/%s/%s", MAP_NAME, files.items[i]));
 
     // The libraries: the prebuilt ones only from this very Emscripten version (its C library and the code its
     // compiler writes change between versions), else built from r3d/ into a folder of that version
@@ -753,6 +761,419 @@ static int BuildWeb(bool fromSource)
 
 // #endregion
 
+// #region The Android build
+
+// The lowest Android version the app starts on: Android 8.0. From here on icons have one format (adaptive, drawn
+// from XML: no pictures in five sizes), and the libraries are built for it. monolith's own ./build.sh --android has
+// the same number: keep the two in step.
+#define ANDROID_API "26"
+// The version the app is made for: what Google Play asks of new apps
+#define ANDROID_TARGET_API "35"
+
+// What the command line may set
+static struct {
+    const char *package, *label, *icon, *version, *quality;
+} gApp;
+
+// The newest folder <parent>/<name> whose name (or what follows its last '-') starts with a number of at least
+// `least` and that holds `file`; NULL when there is none
+static const char *NewestFolder(const char *parent, const char *file, int least)
+{
+    Nob_File_Paths names = {0};
+    if (nob_file_exists(parent) != 1 || !nob_read_entire_dir(parent, &names)) return NULL;
+    const char *best = NULL;
+    double bestVersion = least;
+    for (size_t i = 0; i < names.count; i++) {
+        const char *dash = strrchr(names.items[i], '-');
+        double version = atof(dash ? dash + 1 : names.items[i]);
+        const char *dir = nob_temp_sprintf("%s/%s", parent, names.items[i]);
+        if (version < bestVersion || !IsFile(nob_temp_sprintf("%s/%s", dir, file))) continue;
+        best = dir;
+        bestVersion = version;
+    }
+    nob_da_free(names);
+    return best;
+}
+
+// The tools of an Android build
+typedef struct {
+    const char *ndk, *ndkVersion;   // the C compiler's kit
+    const char *tools, *platform;   // the SDK's build-tools/<version> and platforms/android-<n>/android.jar
+    const char *java;               // the folder with jar and keytool, "" for PATH
+} AndroidTools;
+
+static const char *EnvPath(const char *name)
+{
+    const char *value = getenv(name);
+    return value && *value ? value : NULL;
+}
+
+// Finds them; false after saying what to install
+static bool FindAndroidTools(AndroidTools *t)
+{
+    const char *sdk = EnvPath("ANDROID_HOME"), *ndk = EnvPath("ANDROID_NDK_HOME"), *java = EnvPath("JAVA_HOME");
+    bool ok = true;
+    if (!sdk) sdk = EnvPath("ANDROID_SDK_ROOT");
+    if (!ndk && sdk) ndk = NewestFolder(nob_temp_sprintf("%s/ndk", sdk), "source.properties", 27);
+    if (ndk && IsFile(nob_temp_sprintf("%s/source.properties", ndk))) {
+        Nob_String_Builder sb = {0};
+        if (nob_read_entire_file(nob_temp_sprintf("%s/source.properties", ndk), &sb)) {
+            nob_sb_append_null(&sb);
+            const char *at = strstr(sb.items, "Pkg.Revision = ");
+            if (at) t->ndkVersion = nob_temp_sprintf("%.*s", (int)strcspn(at + 15, " \r\n"), at + 15);
+        }
+        nob_sb_free(sb);
+    }
+    t->ndk = ndk;
+    if (!t->ndkVersion || atoi(t->ndkVersion) < 27) {
+        SayErr("--android needs the Android NDK, r27 or newer (%s).", !ndk ? "neither $ANDROID_NDK_HOME nor $ANDROID_HOME/ndk has one"
+               : t->ndkVersion ? nob_temp_sprintf("%s is %s", ndk, t->ndkVersion) : nob_temp_sprintf("%s is none", ndk));
+        ok = false;
+    }
+    t->tools = sdk ? NewestFolder(nob_temp_sprintf("%s/build-tools", sdk), "aapt2", 35) : NULL;
+    if (!t->tools) {
+        SayErr("--android needs the Android SDK's build tools, 35 or newer (%s).", sdk ? nob_temp_sprintf("none in %s/build-tools", sdk) : "$ANDROID_HOME is not set");
+        ok = false;
+    }
+    const char *platform = sdk ? NewestFolder(nob_temp_sprintf("%s/platforms", sdk), "android.jar", atoi(ANDROID_TARGET_API)) : NULL;
+    if (!platform) {
+        SayErr("--android needs the Android SDK's platform " ANDROID_TARGET_API " or newer (%s).", sdk ? nob_temp_sprintf("none in %s/platforms", sdk) : "$ANDROID_HOME is not set");
+        ok = false;
+    } else t->platform = nob_temp_sprintf("%s/android.jar", platform);
+    t->java = java ? nob_temp_sprintf("%s/bin/", java) : "";
+    bool jdk = java && access(nob_temp_sprintf("%s/bin/jar", java), X_OK) == 0 && access(nob_temp_sprintf("%s/bin/keytool", java), X_OK) == 0;
+    if (!java) {
+        const char *path = getenv("PATH");
+        for (const char *p = path; p && *p && !jdk; p += strcspn(p, ":"), p += *p == ':')
+            jdk = access(nob_temp_sprintf("%.*s/jar", (int)strcspn(p, ":"), p), X_OK) == 0;
+    }
+    if (!jdk) {
+        SayErr("--android needs a Java development kit, 17 or newer (%s).", java ? nob_temp_sprintf("$JAVA_HOME, %s, has no bin/jar and bin/keytool", java) : "$JAVA_HOME is not set and PATH has no jar");
+        ok = false;
+    }
+    if (!ok) {
+        SayErr("Android Studio installs them all (Settings, Android SDK: a platform, the build tools, \"NDK (Side by side)\").");
+        SayErr("Then: export ANDROID_HOME=<the SDK's folder>  JAVA_HOME=<a JDK; Android Studio has one in jbr/>");
+    }
+    return ok;
+}
+
+// The app's name for Android, monolith.map.<map>: small letters, digits and '_', a letter first
+static const char *DefaultPackage(void)
+{
+    char *name = nob_temp_strdup(MAP_NAME);
+    for (char *c = name; *c; c++) *c = isalnum((unsigned char)*c) ? (char)tolower((unsigned char)*c) : '_';
+    return nob_temp_sprintf("monolith.map.%s%s", isalpha((unsigned char)name[0]) ? "" : "m", name);
+}
+
+// At least two parts, each a letter and then letters, digits and '_'
+static bool IsPackageName(const char *name)
+{
+    int parts = 0;
+    for (const char *p = name; ; p++) {
+        if (!isalpha((unsigned char)*p)) return false;
+        while (isalnum((unsigned char)*p) || *p == '_') p++;
+        parts++;
+        if (*p == '\0') return parts > 1;
+        if (*p != '.') return false;
+    }
+}
+
+// The name under the icon: the map's, as words
+static const char *DefaultLabel(void)
+{
+    char *name = nob_temp_strdup(MAP_NAME);
+    for (char *c = name; *c; c++) if (*c == '_' || *c == '-') *c = ' ';
+    name[0] = (char)toupper((unsigned char)name[0]);
+    return name;
+}
+
+// `text` for an XML attribute
+static const char *XmlText(const char *text)
+{
+    Nob_String_Builder sb = {0};
+    for (const char *c = text; *c; c++) {
+        if (*c == '&') nob_sb_append_cstr(&sb, "&amp;");
+        else if (*c == '<') nob_sb_append_cstr(&sb, "&lt;");
+        else if (*c == '"') nob_sb_append_cstr(&sb, "&quot;");
+        else nob_da_append(&sb, *c);
+    }
+    nob_sb_append_null(&sb);
+    const char *result = nob_temp_strdup(sb.items);
+    nob_sb_free(sb);
+    return result;
+}
+
+static bool WriteText(const char *path, const char *text)
+{
+    return MkdirP(nob_temp_dir_name(path)) && nob_write_entire_file(path, text, strlen(text));
+}
+
+// The manifest, and the icon: the PNG given, or three blocks drawn by Android itself from this XML
+static bool WriteManifest(const char *work, bool debuggable)
+{
+    const char *manifest = nob_temp_sprintf(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"%s\" android:versionCode=\"%s\" android:versionName=\"%s\">\n"
+        "  <uses-sdk android:minSdkVersion=\"" ANDROID_API "\" android:targetSdkVersion=\"" ANDROID_TARGET_API "\"/>\n"
+        "  <uses-feature android:glEsVersion=\"0x00030000\" android:required=\"true\"/>\n"
+        "  <uses-feature android:name=\"android.hardware.touchscreen\" android:required=\"false\"/>\n"
+        "  <application android:label=\"%s\" android:icon=\"@mipmap/icon\" android:hasCode=\"false\" android:debuggable=\"%s\"\n"
+        "      android:allowBackup=\"false\" android:extractNativeLibs=\"false\" android:isGame=\"true\" android:appCategory=\"game\"\n"
+        "      android:theme=\"@style/app\">\n"
+        "    <activity android:name=\"android.app.NativeActivity\" android:exported=\"true\" android:launchMode=\"singleTask\"\n"
+        "        android:screenOrientation=\"sensorLandscape\" android:resizeableActivity=\"false\"\n"
+        "        android:configChanges=\"orientation|keyboardHidden|keyboard|navigation|screenSize|screenLayout|smallestScreenSize|density|uiMode|fontScale|layoutDirection|locale\">\n"
+        "      <meta-data android:name=\"android.app.lib_name\" android:value=\"viewer\"/>\n"
+        "      <intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter>\n"
+        "    </activity>\n"
+        "  </application>\n"
+        "</manifest>\n",
+        gApp.package, gApp.version, gApp.version, XmlText(gApp.label), debuggable ? "true" : "false");
+    // (the picture goes under the camera hole too, on Android 9 and later: values-v28)
+    static const char style[] =
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n"
+        "  <style name=\"app\" parent=\"@android:style/Theme.NoTitleBar.Fullscreen\">\n"
+        "    <item name=\"android:windowBackground\">@android:color/black</item>\n%s"
+        "  </style>\n</resources>\n";
+    bool ok = WriteText(nob_temp_sprintf("%s/AndroidManifest.xml", work), manifest) &&
+              WriteText(nob_temp_sprintf("%s/res/values/style.xml", work), nob_temp_sprintf(style, "")) &&
+              WriteText(nob_temp_sprintf("%s/res/values-v28/style.xml", work), nob_temp_sprintf(style,
+                        "    <item name=\"android:windowLayoutInDisplayCutoutMode\">shortEdges</item>\n"));
+    if (gApp.icon) {
+        const char *to = nob_temp_sprintf("%s/res/mipmap-xxxhdpi/icon.png", work);
+        return ok && MkdirP(nob_temp_dir_name(to)) && CopyFile(gApp.icon, to);
+    }
+    return ok && WriteText(nob_temp_sprintf("%s/res/mipmap-anydpi/icon.xml", work),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<adaptive-icon xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
+        "  <background android:drawable=\"@drawable/icon_back\"/>\n  <foreground android:drawable=\"@drawable/icon_front\"/>\n"
+        "</adaptive-icon>\n") &&
+        WriteText(nob_temp_sprintf("%s/res/drawable/icon_back.xml", work),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<shape xmlns:android=\"http://schemas.android.com/apk/res/android\"><solid android:color=\"#FF20242C\"/></shape>\n") &&
+        // A tall block between two low ones, each with a lit top, a front and a side in shade
+        WriteText(nob_temp_sprintf("%s/res/drawable/icon_front.xml", work),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+        "<vector xmlns:android=\"http://schemas.android.com/apk/res/android\" android:width=\"108dp\" android:height=\"108dp\" android:viewportWidth=\"108\" android:viewportHeight=\"108\">\n"
+        "  <path android:fillColor=\"#FFF2E6C8\" android:pathData=\"M46,34 L54,30 L62,34 L54,38 Z\"/>\n"
+        "  <path android:fillColor=\"#FFC9A66B\" android:pathData=\"M46,34 L54,38 L54,78 L46,74 Z\"/>\n"
+        "  <path android:fillColor=\"#FF7A5C3A\" android:pathData=\"M54,38 L62,34 L62,74 L54,78 Z\"/>\n"
+        "  <path android:fillColor=\"#FFBFD0D8\" android:pathData=\"M28,58 L36,54 L44,58 L36,62 Z\"/>\n"
+        "  <path android:fillColor=\"#FF8A9EA8\" android:pathData=\"M28,58 L36,62 L36,74 L28,70 Z\"/>\n"
+        "  <path android:fillColor=\"#FF52636C\" android:pathData=\"M36,62 L44,58 L44,70 L36,74 Z\"/>\n"
+        "  <path android:fillColor=\"#FFBFD0D8\" android:pathData=\"M64,58 L72,54 L80,58 L72,62 Z\"/>\n"
+        "  <path android:fillColor=\"#FF8A9EA8\" android:pathData=\"M64,58 L72,62 L72,74 L64,70 Z\"/>\n"
+        "  <path android:fillColor=\"#FF52636C\" android:pathData=\"M72,62 L80,58 L80,70 L72,74 Z\"/>\n"
+        "</vector>\n");
+}
+
+// <work>/assets: the map's files in files/, their list files.txt (android.c, AndroidUnpack, says what is in it) and
+// every licence text
+static bool PackAssets(const char *work, const char *licences)
+{
+    const char *assets = nob_temp_sprintf("%s/assets", work), *package = nob_temp_sprintf("%s/%s", gHere, MAP_NAME);
+    Nob_File_Paths files = {0};
+    if (!PackPackage(package, "", nob_temp_sprintf("%s/%s", licences, MAP_NAME), &files)) return false;
+    Nob_String_Builder lines = {0};
+    unsigned long long hash = 14695981039346656037ULL, total = 0;      // FNV-1a 64
+    bool ok = true;
+    for (size_t i = 0; i < files.count && ok; i++) {
+        Nob_String_Builder sb = {0};
+        const char *line, *to = nob_temp_sprintf("%s/files/%s/%s", assets, MAP_NAME, files.items[i]);
+        if (strchr(files.items[i], '\n')) { SayErr("%s: a file's name can't have a line break", files.items[i]); ok = false; break; }
+        ok = nob_read_entire_file(nob_temp_sprintf("%s/%s", package, files.items[i]), &sb) && MkdirP(nob_temp_dir_name(to)) &&
+             nob_write_entire_file(to, sb.items, sb.count);
+        line = nob_temp_sprintf("%zu %s/%s\n", sb.count, MAP_NAME, files.items[i]);
+        for (const char *c = line; *c; c++) hash = (hash ^ (unsigned char)*c) * 1099511628211ULL;
+        for (size_t k = 0; k < sb.count; k++) hash = (hash ^ (unsigned char)sb.items[k]) * 1099511628211ULL;
+        total += sb.count;
+        nob_sb_append_cstr(&lines, line);
+        nob_sb_free(sb);
+    }
+    nob_sb_append_null(&lines);
+    ok = ok && WriteText(nob_temp_sprintf("%s/files.txt", assets), nob_temp_sprintf("%016llx %llu\n%s", hash, total, lines.items)) &&
+         MkdirP(nob_temp_sprintf("%s/LICENSES", assets)) && CopyInto(licences, nob_temp_sprintf("%s/LICENSES", assets));
+    nob_sb_free(lines);
+    nob_da_free(files);
+    return ok;
+}
+
+// Signs the APK. With $ANDROID_KEYSTORE: your key (its password in $ANDROID_KEYSTORE_PASS, the key's name in
+// $ANDROID_KEY_ALIAS, its own password in $ANDROID_KEY_PASS when it has one); apksigner reads the passwords from
+// the environment itself, so that they show in no list of processes. Without: the debug key that every Android
+// tool on this computer shares, made when there is none: an app signed with another key can't replace this one.
+static bool SignApk(const AndroidTools *t, const char *from, const char *to)
+{
+    Nob_Cmd cmd = {0};
+    const char *store = EnvPath("ANDROID_KEYSTORE");
+    if (!store) {
+        const char *home = EnvPath("HOME");
+        if (!home) { SayErr("$HOME is not set: there is no place for the debug key"); return false; }
+        store = nob_temp_sprintf("%s/.android/debug.keystore", home);
+        if (!IsFile(store)) {
+            Say("making a debug key (%s) ...", store);
+            nob_cmd_append(&cmd, nob_temp_sprintf("%skeytool", t->java), "-genkeypair", "-keystore", store, "-storepass", "android",
+                           "-keypass", "android", "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10950",
+                           "-dname", "CN=Android Debug,O=Android,C=US");
+            if (!MkdirP(nob_temp_dir_name(store)) || !Run(&cmd, NULL)) return false;
+        }
+        nob_cmd_append(&cmd, nob_temp_sprintf("%s/apksigner", t->tools), "-J-enable-native-access=ALL-UNNAMED", "sign", "--ks", store, "--ks-pass", "pass:android",
+                       "--ks-key-alias", "androiddebugkey", "--key-pass", "pass:android");
+    } else {
+        if (!EnvPath("ANDROID_KEYSTORE_PASS")) { SayErr("$ANDROID_KEYSTORE is set, so $ANDROID_KEYSTORE_PASS must hold its password"); return false; }
+        nob_cmd_append(&cmd, nob_temp_sprintf("%s/apksigner", t->tools), "-J-enable-native-access=ALL-UNNAMED", "sign", "--ks", store, "--ks-pass", "env:ANDROID_KEYSTORE_PASS");
+        if (EnvPath("ANDROID_KEY_ALIAS")) nob_cmd_append(&cmd, "--ks-key-alias", EnvPath("ANDROID_KEY_ALIAS"));
+        if (EnvPath("ANDROID_KEY_PASS")) nob_cmd_append(&cmd, "--key-pass", "env:ANDROID_KEY_PASS");
+    }
+    nob_cmd_append(&cmd, "--v4-signing-enabled", "false", "--out", to, from);
+    bool ok = Run(&cmd, NULL);
+    nob_cmd_free(cmd);
+    return ok;
+}
+
+// ./build.sh --android: build/android/<map>.apk and LICENSES/, for 64-bit ARM phones
+static int BuildAndroid(bool fromSource)
+{
+    AndroidTools t = {0};
+    if (!FindAndroidTools(&t)) return 1;
+    if (!gApp.package) gApp.package = DefaultPackage();
+    if (!gApp.label) gApp.label = DefaultLabel();
+    if (!gApp.version) gApp.version = "1";
+    if (!IsPackageName(gApp.package)) {
+        SayErr("--package %s: an app's name for Android has two or more parts of letters, digits and '_', each with a letter first (com.example.game)", gApp.package);
+        return 2;
+    }
+    if (gApp.version[strspn(gApp.version, "0123456789")] || atoi(gApp.version) < 1) { SayErr("--version %s: a whole number from 1 on, higher for every release", gApp.version); return 2; }
+    if (!gApp.quality) gApp.quality = "low";
+    const char *presets[] = {"potato", "low", "medium", "high", "ultra"};
+    bool known = false;
+    for (size_t i = 0; i < NOB_ARRAY_LEN(presets); i++) known |= strcmp(gApp.quality, presets[i]) == 0;
+    if (!known) { SayErr("--quality %s: potato, low, medium, high or ultra (what the app starts with)", gApp.quality); return 2; }
+    if (gApp.icon && !IsFile(gApp.icon)) { SayErr("--icon %s: no such file", gApp.icon); return 1; }
+
+    // work/ is filled afresh by every build; the objects are not in it
+    const char *out = nob_temp_sprintf("%s/build/android", gHere), *obj = nob_temp_sprintf("%s/build/android-obj", gHere);
+    const char *work = nob_temp_sprintf("%s/work", obj), *licences = nob_temp_sprintf("%s/LICENSES", out);
+    const char *library = nob_temp_sprintf("%s/lib/arm64-v8a/libviewer.so", work);
+    if (!MkdirP(licences) || !EmptyFolder(licences) || !MkdirP(work) || !EmptyFolder(work) || !MkdirP(nob_temp_dir_name(library))) return 1;
+
+    // The program is a library that Android's NativeActivity loads: position-independent, everything else as on
+    // the desktop. raylib brings the glue between the two (android_native_app_glue)
+#ifdef __APPLE__
+    const char *host = "darwin-x86_64";
+#else
+    const char *host = "linux-x86_64";
+#endif
+    const char *cc = nob_temp_sprintf("%s/toolchains/llvm/prebuilt/%s/bin/aarch64-linux-android" ANDROID_API "-clang", t.ndk, host);
+    const char *glue = nob_temp_sprintf("-I%s/sources/android/native_app_glue", t.ndk);
+    const char *names[] = {"viewer", "android", "touch", "monolith_scene", "monolith_lod"};
+    Nob_Cmd objects = {0};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(names); i++) {
+        const char *object = nob_temp_sprintf("%s/%s.o", obj, names[i]);
+        Say("compiling %s.c ...", names[i]);
+        Nob_Cmd cmd = {0};
+        nob_cmd_append(&cmd, cc);
+        nob_da_append_many(&cmd, gCflags.items, gCflags.count);
+        nob_cmd_append(&cmd, nob_temp_sprintf("-DANDROID_QUALITY=\"%s\"", gApp.quality));    // (viewer.c)
+        nob_cmd_append(&cmd, "-std=gnu11", "-fPIC", glue, "-c", nob_temp_sprintf("%s/%s.c", gHere, names[i]), "-o", object);
+        if (!Run(&cmd, NULL)) return 1;
+        nob_cmd_free(cmd);
+        nob_cmd_append(&objects, object);
+    }
+    if (gMapCode) {
+        const char *object = nob_temp_sprintf("%s/map_code.o", obj);
+        const char *extra[] = {"-std=gnu11", "-fPIC", NULL};
+        Say("compiling %s/runtime/map.c ...", MAP_NAME);
+        if (!CompileMapCode(cc, object, extra)) return 1;
+        nob_cmd_append(&objects, object);
+    }
+
+    // The link, as C++ (assimp), its library inside. -u: Android calls this function by name, nothing here does.
+    // max-page-size: phones with 16 KB memory pages load nothing that is laid out for 4 KB
+    Nob_Cmd link = {0};
+    nob_cmd_append(&link, nob_temp_sprintf("%s++", cc), "-shared", "-s", "-static-libstdc++", "-Wl,--no-undefined",
+                   "-Wl,-z,max-page-size=16384", "-u", "ANativeActivity_onCreate", "-o", library);
+    nob_da_append_many(&link, objects.items, objects.count);
+
+    // The libraries: the prebuilt ones only from an NDK of the same release (its C++ library's code is in them),
+    // else built from r3d/ into a folder of this version
+    const char *libs[] = {"-lr3d", "-lraylib", "-lassimp", "-lzlibstatic", "-lGLESv3", "-lEGL", "-lOpenSLES", "-llog", "-landroid", "-lm"};
+    const char *prebuilt = nob_temp_sprintf("%s/prebuilt/android/lib", gHere);
+    size_t base = link.count;
+    bool linked = false;
+    if (!fromSource && IsFile(nob_temp_sprintf("%s/libr3d.a", prebuilt))) {
+        const char *with = FirstWord(nob_temp_sprintf("%s/ndk-version.txt", prebuilt));
+        if (atoi(with) != atoi(t.ndkVersion)) {
+            Say("the prebuilt libraries are from NDK %s and this is %s: building them from r3d/ instead", *with ? with : "(unknown)", t.ndkVersion);
+        } else {
+            Say("linking against the prebuilt libraries (prebuilt/android/lib) ...");
+            nob_cmd_append(&link, nob_temp_sprintf("-L%s", prebuilt));
+            nob_da_append_many(&link, libs, NOB_ARRAY_LEN(libs));
+            Nob_Cmd cmd = {0};
+            nob_da_append_many(&cmd, link.items, link.count);
+            linked = Run(&cmd, NULL);
+            nob_cmd_free(cmd);
+            link.count = base;
+            if (!linked) SayErr("linking against the prebuilt libraries failed (see above): building them from r3d/ instead");
+        }
+    }
+    if (!linked) {
+        const char *dir = nob_temp_sprintf("%s/build/r3d-android-%s", gHere, t.ndkVersion);
+        Nob_Cmd args = {0};
+        nob_cmd_append(&args, nob_temp_sprintf("-DCMAKE_TOOLCHAIN_FILE=%s/build/cmake/android.toolchain.cmake", t.ndk),
+                       "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-" ANDROID_API, "-DANDROID_STL=c++_static",
+                       "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
+                       "-DPLATFORM=Android", "-DOPENGL_VERSION=ES 3.0",
+                       "-DR3D_RAYLIB_VENDORED=ON", "-DR3D_ASSIMP_VENDORED=ON", "-DASSIMP_BUILD_ZLIB=ON",
+                       "-DASSIMP_BUILD_MINIZIP=ON", "-DR3D_BUILD_EXAMPLES=OFF", "-DR3D_GPU_PROFILER=OFF",
+                       "-DR3D_WARNINGS_AS_ERRORS=OFF", "-DCUSTOMIZE_BUILD=ON", "-DSUPPORT_SCREEN_CAPTURE=OFF");
+        BuildR3D(dir, &args);
+        Say("linking ...");
+        nob_cmd_append(&link, nob_temp_sprintf("-L%s/lib", dir));
+        nob_da_append_many(&link, libs, NOB_ARRAY_LEN(libs));
+        if (!Run(&link, NULL)) return 1;
+    }
+
+    // Every licence text, next to the APK and in it: R3D's, raylib's ..., the NDK's (its C++ library and the glue
+    // are linked in) and the map's
+    Say("packing the app ...");
+    const char *texts = nob_temp_sprintf("%s/LICENSES", gHere);
+    if (nob_file_exists(texts) == 1 && !CopyInto(texts, licences)) return 1;
+    const char *ndkTexts[][2] = {{nob_temp_sprintf("toolchains/llvm/prebuilt/%s/NOTICE", host), "android-ndk.txt"},
+                                 {"sources/android/native_app_glue/NOTICE", "native_app_glue.txt"}};
+    for (size_t i = 0; i < NOB_ARRAY_LEN(ndkTexts); i++) {
+        const char *from = nob_temp_sprintf("%s/%s", t.ndk, ndkTexts[i][0]);
+        if (IsFile(from) && !CopyFile(from, nob_temp_sprintf("%s/%s", licences, ndkTexts[i][1]))) return 1;
+    }
+    if (!WriteManifest(work, !EnvPath("ANDROID_KEYSTORE")) || !PackAssets(work, licences)) return 1;
+
+    // The APK is a zip: aapt2 starts it with the manifest and the icon, jar adds the files (compressed) and the
+    // program (not: Android maps it into memory as it is), zipalign puts each where that works, on 16 KB pages too
+    const char *raw = nob_temp_sprintf("%s/raw.apk", work), *aligned = nob_temp_sprintf("%s/aligned.apk", work);
+    const char *apk = nob_temp_sprintf("%s/%s.apk", out, MAP_NAME);
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, nob_temp_sprintf("%s/aapt2", t.tools), "compile", "--dir", nob_temp_sprintf("%s/res", work), "-o", nob_temp_sprintf("%s/res.zip", work));
+    if (!Run(&cmd, NULL)) return 1;
+    nob_cmd_append(&cmd, nob_temp_sprintf("%s/aapt2", t.tools), "link", "-o", raw, "-I", t.platform, "--manifest",
+                   nob_temp_sprintf("%s/AndroidManifest.xml", work), nob_temp_sprintf("%s/res.zip", work));
+    if (!Run(&cmd, NULL)) return 1;
+    nob_cmd_append(&cmd, nob_temp_sprintf("%sjar", t.java), "-u", "-f", raw, "-M", "-C", work, "assets");
+    if (!Run(&cmd, NULL)) return 1;
+    nob_cmd_append(&cmd, nob_temp_sprintf("%sjar", t.java), "-u", "-f", raw, "-0", "-M", "-C", work, "lib");
+    if (!Run(&cmd, NULL)) return 1;
+    nob_cmd_append(&cmd, nob_temp_sprintf("%s/zipalign", t.tools), "-P", "16", "-f", "4", raw, aligned);
+    if (!Run(&cmd, NULL) || !SignApk(&t, aligned, apk)) return 1;
+    nob_cmd_free(cmd);
+
+    Say("built: build/android/%s.apk (%s, \"%s\"%s; to try it on a phone with USB debugging on: "
+        "adb install -r build/android/%s.apk)", MAP_NAME, gApp.package, gApp.label,
+        EnvPath("ANDROID_KEYSTORE") ? "" : ", signed with the debug key", MAP_NAME);
+    return 0;
+}
+
+// #endregion
+
 int main(int argc, char **argv)
 {
     nob_set_log_handler(LogHandler);
@@ -773,22 +1194,40 @@ int main(int argc, char **argv)
     nob__go_rebuild_urself(argc, argv, nob_temp_sprintf("%s/nob.c", gHere), nob_temp_sprintf("%s/nob.h", gHere),
                            NULL);
 
-    // The options: --win or --web, and --from-source, in any order; anything else is a usage error
+    // The options: --win, --web or --android, and --from-source, in any order; anything else is a usage error
     bool fromSource = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--win") == 0) {
             gWin = true;
         } else if (strcmp(argv[i], "--web") == 0) {
             gWeb = true;
+        } else if (strcmp(argv[i], "--android") == 0) {
+            gAndroid = true;
+        } else if (strcmp(argv[i], "--package") == 0 && i + 1 < argc) {
+            gApp.package = argv[++i];
+        } else if (strcmp(argv[i], "--label") == 0 && i + 1 < argc) {
+            gApp.label = argv[++i];
+        } else if (strcmp(argv[i], "--icon") == 0 && i + 1 < argc) {
+            gApp.icon = argv[++i];
+        } else if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) {
+            gApp.version = argv[++i];
+        } else if (strcmp(argv[i], "--quality") == 0 && i + 1 < argc) {
+            gApp.quality = argv[++i];
         } else if (strcmp(argv[i], "--from-source") == 0) {
             fromSource = true;
         } else {
-            SayErr("usage: ./build.sh [--win | --web] [--from-source]");
+            SayErr("usage: ./build.sh [--win | --web | --android] [--from-source]\n"
+                   "       with --android: [--package <id>] [--label <text>] [--icon <png>] [--version <n>]\n"
+                   "                       [--quality potato|low|medium|high|ultra]");
             return 2;
         }
     }
-    if (gWin && gWeb) {
-        SayErr("usage: ./build.sh [--win | --web] [--from-source] (one target at a time)");
+    if (gWin + gWeb + gAndroid > 1) {
+        SayErr("usage: ./build.sh [--win | --web | --android] [--from-source] (one target at a time)");
+        return 2;
+    }
+    if (!gAndroid && (gApp.package || gApp.label || gApp.icon || gApp.version || gApp.quality)) {
+        SayErr("--package, --label, --icon, --version and --quality belong to --android");
         return 2;
     }
 
@@ -810,6 +1249,7 @@ int main(int argc, char **argv)
     if (!FindMapCode()) return 1;
 
     if (gWeb) return BuildWeb(fromSource);
+    if (gAndroid) return BuildAndroid(fromSource);
 
     // Per target: the output folder, the program, where a source build of the libraries goes and its extra
     // CMake options

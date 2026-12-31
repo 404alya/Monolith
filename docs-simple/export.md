@@ -10,7 +10,7 @@ Press **F9** in the editor (the open map goes to `export/<map>-<stamp>/`), or ru
 ./build/linux/monolith --map maps/<name> --export /path/to/out
 ```
 
-Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, `./build.sh --web` for the browser) in the repo, so the prebuilt libraries the export ships are current; a target whose libraries are missing or stale is left out. The export checks every file the map uses first. A missing file stops it and nothing is written. The folder is only put in place when it is complete. The export needs the repo, so a copied build folder can't export. The editor that writes it runs on Linux only; the view-only build refuses F9. An older map must be migrated first (`/migrate-map <package>` in Claude Code).
+Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, `./build.sh --web` for the browser, `./build.sh --android` for phones) in the repo, so the prebuilt libraries the export ships are current; a target whose libraries are missing or stale is left out. The export checks every file the map uses first. A missing file stops it and nothing is written. The folder is only put in place when it is complete. The export needs the repo, so a copied build folder can't export. The editor that writes it runs on Linux only; the view-only build refuses F9. An older map must be migrated first (`/migrate-map <package>` in Claude Code).
 
 | In the folder | What |
 |---|---|
@@ -19,6 +19,7 @@ Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, 
 | `monolith_scene.h`, `monolith_scene.c` | the scene runtime, without the map text parser: it reads only compiled maps |
 | `viewer.c` | a small example program: window, fly camera, the map's viewpoint names on screen; on a map with variations, V shows the next one (its name on screen; a short pause the first time each one is shown) and `--variation <n|name>` starts in one; `--quality low` (`medium`, `high`, `ultra`) applies a quality preset |
 | `page.html` | the web page around the viewer |
+| the Android and touch files | what the viewer needs to run as an app on a phone |
 | `build.sh`, `nob.c`, `nob.h`, `cmake/` | the one-step build |
 | `r3d/`, `prebuilt/` | the patched R3D the map was made with, and its libraries already built |
 | `LICENSES/`, `README.md` | licence texts, and a README with the build steps |
@@ -33,6 +34,7 @@ cd export/<map>-<stamp>     # or the folder you gave --export
 ./build.sh --win            # Windows -> build/win/viewer.exe, cross-compiled with MinGW-w64
                             #   (Arch: mingw-w64-gcc, Debian / Ubuntu: gcc-mingw-w64)
 ./build.sh --web            # browser -> build/web/, with Emscripten (see below)
+./build.sh --android        # phone   -> build/android/<map>.apk (see below)
 ./build/linux/viewer        # run it
 ```
 
@@ -58,6 +60,28 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web
 Open <http://localhost:8000/> to try it. (Opening `index.html` as a file doesn't work; the page tells you so.) To publish it, copy the whole `build/web/` folder to any web host. Keep its `LICENSES/` folder, and credit the files that ask for it (listed in `LICENSES/<name>/ASSETS.md`).
 
 The keys are the same as on the desktop. Add to the address to start elsewhere: `?view=2`, `?variation=winter`, `?quality=medium` (for slower computers), or several: `?view=2&quality=medium`. The browser needs WebGL 2, as current browsers have (tested in Firefox and Brave); if something is missing, the page says what.
+
+### As an Android app
+
+`./build.sh --android` makes an app of the map, for phones and tablets with a 64-bit ARM processor, Android 8.0 or newer and OpenGL ES 3.0. It needs the Android SDK (a platform and the build tools, both 35 or newer), the NDK (r27 or newer) and a Java development kit (17 or newer). Android Studio installs them all.
+
+```sh
+export ANDROID_HOME=<the SDK's folder> JAVA_HOME=<a JDK>
+./build.sh --android
+adb install -r build/android/<map>.apk     # a phone with USB debugging on
+```
+
+The map is inside the app; it asks for no permissions. On the phone, the left thumb moves, the right one looks around, the arrows at the top change the viewpoint (and a button below them the variation), the arrows at the right go up and down. A gamepad or a keyboard works too. BACK closes the app.
+
+| Option | Meaning |
+|---|---|
+| `--package <id>` | the app's identity, like `com.example.game` (default `monolith.map.<map>`) |
+| `--label <text>` | the name under the icon |
+| `--icon <png>` | your own icon |
+| `--version <n>` | a whole number, higher for every release |
+| `--quality <preset>` | how the app looks at the start: `potato`, `low` (default), `medium`, `high`, `ultra`. They are lighter than the computer's presets, and all but `ultra` draw at a lower resolution |
+
+The app is signed with a debug key: good for trying it out, not for a store. For your own key set `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASS` and, when needed, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASS` before building. Keep the key safe and out of your project. Keep `build/android/LICENSES/`, and credit the files that ask for it.
 
 An export keeps working when monolith changes later. To update it, export the map again; don't copy a new runtime or `.mapb` into an old export.
 
@@ -115,4 +139,4 @@ A failed `MS_Load` returns NULL and `MS_LastError()` says why (`file: message`).
 
 Use a single-sampled window (no `FLAG_MSAA_4X_HINT`): R3D smooths the image itself, and a 4x multisampled window shows black on some drivers. The header `runtime/monolith_scene.h` documents every call. Doors and other movable objects: [movable objects](movable-objects.md).
 
-Full reference: [docs/export.md](../docs/export.md), [docs/web-export.md](../docs/web-export.md), [docs/compiled-map.md](../docs/compiled-map.md)
+Full reference: [docs/export.md](../docs/export.md), [docs/web-export.md](../docs/web-export.md), [docs/android-export.md](../docs/android-export.md), [docs/compiled-map.md](../docs/compiled-map.md)

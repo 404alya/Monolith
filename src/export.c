@@ -332,33 +332,39 @@ static void R3DFile(const char *path, const char *rel, void *user)
 }
 
 // The static libraries monolith's build.sh made from this R3D tree (<r3d>/build-linux/lib,
-// <r3d>/build-mingw/lib, <r3d>/build-web/lib), as prebuilt/<target>/lib/ of the export, so the package's build.sh
+// <r3d>/build-mingw/lib, <r3d>/build-web/lib, <r3d>/build-android/lib), as prebuilt/<target>/lib/ of the export, so the package's build.sh
 // can skip the R3D build. A target is left out (with a message) when its libraries are
 // missing or not a static Release build, or when the last build of that folder (build.sh
 // appends cmake --build's output to monolith-build.log) failed or ran before the newest
 // source file changed; the package then builds that target from source. (Not the libraries'
 // own times: a change that recompiles nothing, e.g. an umbrella header, leaves them as they are.)
-static const char *const PREBUILT_LIBS[] = { "libr3d.a", "libraylib.a", "libassimp.a", "libzlibstatic.a",
-                                             "emscripten-version.txt" };
-enum { PREBUILT_LIB_COUNT = 4 };    // the libraries alone; the web ones come with the version that built them
+static const char *const PREBUILT_LIBS[] = { "libr3d.a", "libraylib.a", "libassimp.a", "libzlibstatic.a" };
+enum { PREBUILT_LIB_COUNT = 4 };    // the libraries alone; some come with the version of what built them
 
 // The targets with prebuilt libraries: the build folder in the R3D tree, the folder in prebuilt/, the
 // name in messages, the command that builds them
 typedef struct {
     const char *buildDir, *target, *label, *again;
+    const char *version;        // the file that names the compiler kit's version, NULL: none
 } PrebuiltTarget;
 static const PrebuiltTarget PREBUILT_TARGETS[] = {
-    { "build-linux", "linux", "Linux", "./build.sh" },
-    { "build-mingw", "win", "Windows", "./build.sh --win" },
-    { "build-web", "web", "web", "./build.sh --web" },
+    { "build-linux", "linux", "Linux", "./build.sh", NULL },
+    { "build-mingw", "win", "Windows", "./build.sh --win", NULL },
+    { "build-web", "web", "web", "./build.sh --web", "emscripten-version.txt" },
+    { "build-android", "android", "Android", "./build.sh --android", "ndk-version.txt" },
 };
-enum { PREBUILT_LINUX, PREBUILT_WIN, PREBUILT_WEB, PREBUILT_TARGET_COUNT };
+enum { PREBUILT_LINUX, PREBUILT_WIN, PREBUILT_WEB, PREBUILT_ANDROID, PREBUILT_TARGET_COUNT };
 _Static_assert(sizeof(PREBUILT_TARGETS) / sizeof(PREBUILT_TARGETS[0]) == PREBUILT_TARGET_COUNT, "one entry per target");
 
 // The files of a target in prebuilt/<target>/lib/
 static int PrebuiltFiles(int target)
 {
-    return target == PREBUILT_WEB ? PREBUILT_LIB_COUNT + 1 : PREBUILT_LIB_COUNT;
+    return PREBUILT_LIB_COUNT + (PREBUILT_TARGETS[target].version != NULL);
+}
+
+static const char *PrebuiltFile(int target, int i)
+{
+    return i < PREBUILT_LIB_COUNT ? PREBUILT_LIBS[i] : PREBUILT_TARGETS[target].version;
 }
 
 // The targets whose libraries were added, "Linux, Windows" (heap; "" for none, NULL when out of memory)
@@ -390,7 +396,7 @@ static bool AddPrebuilt(Plan *P, const char *r3d, const R3DScan *rs, int t, Mono
         return false;
     }
     for (int i = 0; i < files; i++) {
-        char *lib = MonoStrf("%s%s/lib/%s", r3d, buildDir, PREBUILT_LIBS[i]);
+        char *lib = MonoStrf("%s%s/lib/%s", r3d, buildDir, PrebuiltFile(t, i));
         bool found = lib && FileExists(lib);
         if (!found) MsgSetf(why, "%s is missing (run %s)", lib ? lib : "a prebuilt library (out of memory)", again);
         free(lib);
@@ -416,7 +422,7 @@ static bool AddPrebuilt(Plan *P, const char *r3d, const R3DScan *rs, int t, Mono
     free(log);
     if (!fresh) return false;
     for (int i = 0; i < files; i++) {
-        char *from = MonoStrf("%s%s/lib/%s", r3d, buildDir, PREBUILT_LIBS[i]), *to = MonoStrf("prebuilt/%s/lib/%s", target, PREBUILT_LIBS[i]);
+        char *from = MonoStrf("%s%s/lib/%s", r3d, buildDir, PrebuiltFile(t, i)), *to = MonoStrf("prebuilt/%s/lib/%s", target, PrebuiltFile(t, i));
         if (from && to) AddCopy(P, from, to, NULL);
         else P->errors++;
         free(from);
@@ -624,7 +630,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         ? MonoStrf("Prebuilt R3D, raylib and assimp libraries are included for %s (`prebuilt/`, built by monolith "
                    "from `r3d/`), so the build only compiles the viewer and the scene runtime and links them: "
                    "seconds. If linking against them fails (a compiler or C library older than the one they were "
-                   "built with; for the web another Emscripten version), `build.sh` says so and builds R3D, raylib "
+                   "built with; for the web another Emscripten version, for Android another NDK release), `build.sh` says so and builds R3D, raylib "
                    "and assimp from `r3d/` instead (a few minutes, once); `./build.sh --from-source` always does. "
                    "The Linux and Windows libraries have R3D's GPU pass profiler compiled in (monolith uses it for "
                    "benchmarks): it stays off unless a program calls `R3D_SetProfilerEnabled`, and never changes "
@@ -652,14 +658,17 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "| `viewer.c` | A plain example program: opens a window, loads the package, flies the camera and switches "
         "between the map's viewpoints. |\n"
         "| `page.html` | The web page around the viewer (`./build.sh --web`). |\n"
+        "| `android.h`, `android.c` | What an Android app needs around the viewer (`./build.sh --android`): its files, "
+        "messages on the screen, pause and return. |\n"
+        "| `touch.h`, `touch.c` | Touch controls: a stick, looking around, buttons. |\n"
         "| `build.sh` | Builds the viewer with the bundled R3D in one step (Linux; `--win` for Windows, `--web` for "
-        "the browser). |\n"
+        "the browser, `--android` for phones). |\n"
         "| `nob.c`, `nob.h` | The build itself: `build.sh` compiles `nob.c` (a C program written on the single-header "
         "library `nob.h`) into `build/nob` and runs it. |\n"
         "| `r3d/` | The renderer monolith uses, MR3D (a modified R3D, https://github.com/404alya/MR3D), with the raylib and "
         "assimp it is built with (`r3d/external/`). Only what a build needs. |\n"
         "| `prebuilt/` | R3D, raylib and assimp as static libraries, built by monolith from `r3d/` "
-        "(`prebuilt/<linux|win|web>/lib/`; the targets are listed under \"Build and run\"). |\n"
+        "(`prebuilt/<linux|win|web|android>/lib/`; the targets are listed under \"Build and run\"). |\n"
         "| `cmake/` | The MinGW-w64 toolchain file for `./build.sh --win`. |\n"
         "| `LICENSES/` | Licence texts of monolith, R3D, raylib, assimp, uthash and nob.h. |\n\n",
         name, name, name);
@@ -670,6 +679,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "./build.sh                # Linux x86_64   -> build/linux/viewer\n"
         "./build.sh --win          # Windows x86_64 -> build/win/viewer.exe (MinGW-w64 cross-compiler)\n"
         "./build.sh --web          # a web page     -> build/web/ (Emscripten; see \"In a browser\")\n"
+        "./build.sh --android      # an Android app -> build/android/%s.apk (Android's SDK and NDK; see \"On Android\")\n"
         "build/linux/viewer        # opens %s (or: build/linux/viewer path/to/another/package)\n"
         "```\n\n"
         "The viewer's window is single-sampled: a 4x multisampled window is presented black on some drivers "
@@ -693,7 +703,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "In the viewer: hold the right mouse button to look around, `W` `A` `S` `D` to move, `E` / `Q` up and down, "
         "`SHIFT` faster, `LEFT` / `RIGHT` for the map's viewpoints (their names are shown at the top; `--view <n>` "
         "starts at viewpoint n). `--quality potato|low|medium|high|ultra` applies a quality preset (below); without it the map "
-        "is drawn as written.\n\n", name,
+        "is drawn as written.\n\n", name, name,
         libraries ? libraries : "");
     free(libraries);
     free(targets);
@@ -742,6 +752,37 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "place of `while (!WindowShouldClose())`, as `viewer.c` does under `#ifdef __EMSCRIPTEN__`. `--preload-file` "
         "puts files where `MS_Load` finds them. Without the prebuilt libraries, build R3D with CMake (`emcmake cmake -S "
         "r3d -B build-web`) and the options `nob.c` lists in `BuildWeb`.\n\n", name, name);
+
+    fprintf(f,
+        "### On Android\n\n"
+        "`./build.sh --android` writes `build/android/%s.apk`: the same viewer as an app for 64-bit ARM phones and tablets "
+        "with Android 8 or newer and OpenGL ES 3.0. It is native code, without a browser and without Java code of its own "
+        "(tested on one phone, a Mali-G52 with Android 15). It needs Android's NDK (release 27), its SDK (build tools and a "
+        "platform, 35 or newer) and a JDK (17 or newer), found through `$ANDROID_NDK_HOME`, `$ANDROID_HOME` and "
+        "`$JAVA_HOME`; what is missing is named. With USB debugging on in the phone's developer options:\n\n"
+        "```sh\n"
+        "./build.sh --android                                     # in this folder\n"
+        "adb install -r build/android/%s.apk\n"
+        "```\n\n"
+        "| Option | What |\n|---|---|\n"
+        "| `--package <id>` | The app's identity (default: `monolith.map.<name>`). Your own for an app you give away: "
+        "`com.example.game` |\n"
+        "| `--label <text>`, `--icon <png>` | Name and icon on the phone |\n"
+        "| `--version <n>` | A whole number, higher for every release |\n"
+        "| `--quality <preset>` | What the app starts with: `potato`, `low` (the default), `medium`, `high` or `ultra`. These are "
+        "presets for phones (`MS_QualityPresetMobile`): lighter than the computer's of the same name, and all but `ultra` "
+        "draw at a lower resolution and scale up |\n\n"
+        "The left thumb moves, the right one looks around; the buttons go up, down, to the next viewpoint and to the next "
+        "variation. A gamepad or a keyboard works too. BACK leaves the app.\n\n"
+        "**Signing.** Without a key of your own the app is signed with this computer's debug key, which is enough to try "
+        "it. To give it away, make a key once (`keytool -genkeypair -keystore my.keystore -alias game -keyalg RSA -validity "
+        "10000`), keep it, and name it in the environment: `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASS`, "
+        "`ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS`. A phone takes an update only with the same key. The licence texts are in "
+        "the app and in `build/android/LICENSES/`: credit CC-BY files where your players see it.\n\n"
+        "**Your own program on Android.** Put your code in place of `viewer.c`, or add its files to the list in "
+        "`BuildAndroid` (`nob.c`), and keep `android.c`: the example at the top of `android.h` shows the calls in their "
+        "order. An ordinary `main` with `while (!WindowShouldClose())` works; the app's files are unpacked at the first start, "
+        "so `fopen` and `MS_Load` find them as on a computer. `touch.h` is optional.\n\n", name, name);
 
     if (MS_VariationCount(s) > 1) {     // a map with variations: the viewer's key and the calls
         fprintf(f, "**Variations.** The map has %d variations, other looks of the same level, all in the compiled map:",
@@ -916,7 +957,8 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "filter, anti-aliasing, sun shadow size / range / softness / mode, AO mode and the baked occlusion volume, "
         "SSAO/SSIL samples and radius, volumetric fog step / length / cache, distance fog, bloom, SSR/SSGI, exposure "
         "and colour trims, depth pre-pass). Every value is relative to the map, so ultra renders exactly what the map "
-        "describes and an effect the map turns off stays off. Apply it with `MS_ApplyQuality(scene, &q)` right after "
+        "describes and an effect the map turns off stays off. `MS_QualityPresetMobile(level)` has lighter presets of the "
+        "same names for phones and tablets. Apply it with `MS_ApplyQuality(scene, &q)` right after "
         "every `MS_ApplyEnvironment(scene)`, then `MS_ApplyRenderResolution(scene, w, h)`; `q.shadowSize`, "
         "`q.shadowCascades` and `q.shadowTaps` are R3D init hints, so put them into the load options with "
         "`MS_QualityLoadOptions(&q, &opt)` for the peek load before `R3D_Init` and for the real load. Lower presets need the patched R3D for the baked parts (fog cache, occlusion volume); with "
@@ -1574,11 +1616,11 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
         }
     }
 
-    // --- viewer.c, page.html (the web build's page), build.sh (the launcher) and nob.c (the build program) from
+    // --- viewer.c, its Android parts, page.html (the web build's page), build.sh (the launcher) and nob.c (the build program) from
     // the templates, nob.h, which nob.c is written on, and the MinGW toolchain file
     if (parts & EXPORT_PART_VIEWER) {
         P->part = PART_VIEWER;
-        static const char *const TEMPLATES[] = { "viewer.c", "page.html", "build.sh", "nob.c" };
+        static const char *const TEMPLATES[] = { "viewer.c", "android.h", "android.c", "touch.h", "touch.c", "page.html", "build.sh", "nob.c" };
         for (int i = 0; i < (int)(sizeof(TEMPLATES) / sizeof(TEMPLATES[0])) && !failed; i++) {
             char *path = MonoStrf("%sruntime/export/%s", rt, TEMPLATES[i]);
             char *text = path ? LoadTemplate(path, name) : NULL;

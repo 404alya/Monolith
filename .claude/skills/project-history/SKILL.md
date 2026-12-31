@@ -462,6 +462,17 @@ The developer wanted a level that opens from a link. The design and the numbers 
 - **`--export` doesn't judge whether a map's shader compiles for the web:** only a compiler can, and it would need `glslangValidator` on every machine. The checker's `--es` mode and the page's own message do.
 - **Only `web-shot` starts a browser,** enforced by run-sh since the same day (the developer approved the rule): headless, a fresh profile, no display for Chromium. Firefox needs the display connection to reach the GPU, so it is told to be headless twice.
 
+## Android export: a native app, presets of its own (2026-12-30)
+
+The developer wanted exported maps as apps, without a browser. (The web export runs in the phone's browser too.) Design and numbers: `docs/android-export.md`, R3D patch 68, `measurements.md` "Android".
+- **OpenGL ES 3, the web's path, not Vulkan:** the split of `R3D_WEB` into `R3D_GLES` and `R3D_WEB` was enough. A Vulkan renderer would be a second backend.
+- **No Java, no Gradle:** `NativeActivity` and four command-line tools make the APK, so the build stays one C program without downloads.
+- **Presets for phones under the same names** (`MS_QualityPresetMobile`): the developer's decision, because phones are less capable than computers. On the desktop presets never lower the resolution (2026-11-15); on a phone they do, since its GPU is bound by pixels. The app starts with `low`.
+- **60 frames a second was the wish and is not reached:** about 22 at `low` on the test phone. R3D's full-screen passes alone take longer than such a frame even with a flat colour for the light; R3D's own forward shader for everything was slower still. It takes a second, simpler renderer for phones: the developer chose to finish this round without it.
+- **The process ends with the app:** Android keeps a process and calls into the same library again, with the old static data. Ending it is simpler than making every module start twice.
+- **Pictures from the app's own framebuffer, never from the phone's screen,** which can show private things. `phone-shot` starts only `monolith.map.*` apps and never wakes or unlocks a phone.
+- **What cost time:** a shot of a map with code needs the code accepted on the desktop too; a clip box in the plane of a wall looks different on every GPU and first looked like a shadow bug of the phone.
+
 ## Other AI programs: the program brings the models (2026-12-14)
 
 Everything AI did here ran only on Claude Code. The developer wanted almost every model to work. The design and the evidence are in `docs/ai-programs.md`; the choices behind them:

@@ -46,6 +46,16 @@ What you are most likely to hit, each as symptom, then what to do.
 
 **A material is missing or black in the browser only.** Its shader doesn't compile for the web; the browser's console (F12) names it. Check it with `python3 -I .claude/skills/shaders/check_surface_shader.py --es <shader>`: usually a number needs a decimal point (`2.0 * x`).
 
+## Android app
+
+**`./build.sh --android` says something is missing.** Install the Android SDK's platform and build tools, the NDK and a Java development kit (Android Studio has them all), then set `ANDROID_HOME` and `JAVA_HOME`.
+
+**The phone doesn't take the app.** Turn on USB debugging and allow the computer on the phone's screen. An installed app signed with another key must be uninstalled first.
+
+**The app shows a message.** It says what the phone lacks or what went wrong. BACK closes it.
+
+**The app closes while loading, or runs slowly.** The phone may lack memory or speed. See [the full troubleshooting page](../docs/troubleshooting.md) for how to start it with a lower quality preset.
+
 ## Requests
 
 **`coordinator: not started: claude not found …`.** Install Claude Code and log in once (run `claude` in a terminal). The editor looks in `PATH` and `~/.local/bin`; or set `MONOLITH_CLAUDE`. Queued requests start with your next submit.

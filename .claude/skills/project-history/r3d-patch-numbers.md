@@ -71,3 +71,4 @@ Until 2026-12-31 monolith kept R3D as a plain copy (`submodules/r3d`) and number
 | 65 | `43e01fa7` | Skip lights whose rectangle lies off the screen |
 | 66 | `37416938` | Keep the ambient pass within 16 textures for macOS browsers |
 | 67 | `2c7a4a9f` | Run on Android phones with four render targets |
+| 68 | `db890e27` | Run on Android as a native app |

@@ -49,7 +49,7 @@ python3 -I .claude/skills/shaders/check_r3d_shaders.py --screen src/vision.c:NV_
 - **Both platforms:** `./build.sh` and `./build.sh --win` with zero warnings after an R3D shader change; the Windows build runs the same GLSL on the host driver under wine, so it doesn't replace `glslangValidator` for AMD / Intel.
 - **No leak check for map-only shader edits** (the `leak-check` skill); R3D and editor shaders are code: `build/tools/leakcheck`.
 
-## 5. The web: GLSL ES 3.00
+## 5. The web and Android: GLSL ES
 
 Web exports run the same shader sources on WebGL 2 (R3D patch 38, `docs/web-export.md`): R3D swaps the `#version 330 core` line for `shaders/generic/es_prelude.glsl`. Every changed shader passes **both** checkers' modes, plain and `--es`.
 
@@ -57,4 +57,6 @@ Web exports run the same shader sources on WebGL 2 (R3D patch 38, `docs/web-expo
 - **Not in ES:** 1D samplers, `samplerCubeArray` (use `CubeArray` and its lookups from `lib/cube_array.glsl`), `textureGather`, `#extension` after the first statement. Code for one side only goes under `#ifdef GL_ES` / `#ifndef GL_ES`, never into a second file.
 - **At most 16 samplers in a fragment shader** (a Mac's limit; GPUs that take 32 draw on without a word). `check_r3d_shaders.py --es` and `web-shot` count them and fail above it. `deferred/ambient.frag` has 16: a new one there needs another one gone (R3D patch 66 put two volumes into one texture). A new sampler in R3D also needs a unit in `WEB_SAMPLER_UNITS` (`r3d_shader.c`), one that no other sampler of the same program has.
 - **At most 4 render targets at once, and no `float[n](...)` arrays:** many Android phones have no more targets, and some Mali compilers refuse the arrays (`vec4` works; int and vec2 arrays do too). R3D patch 67; the desktop shows neither.
+- **A phone with OpenGL ES 3.2 compiles the same sources as `#version 320 es`** (R3D patch 68), with real cube map arrays: `lib/cube_array.glsl` tests `__VERSION__`. `check_r3d_shaders.py --es` checks both versions.
+- **A Mali GPU pays for what a shader could do, not only for what it does:** branches on a uniform that are never taken, and an early-out that saves texture reads on the desktop, both cost time there (patch 68: `R3D_NO_SUN_MINMAX`, the programs `R3D_AMBIENT_*`). Something a frame often has switched off gets a program without it.
 - **WebGL checks every draw:** a declared uniform block needs a buffer of its full size even if unused, attribute and output types must match, and a texture can't be read at a level that is being written. The errors are only in the browser's console; `build/tools/web-shot` prints them and exits 1.

@@ -258,6 +258,17 @@ A failed reload keeps the old map, and the code notices nothing.
 - **Building:** `nob.c` compiles `<name>/runtime/map.c` when it is there and tells `viewer.c` the entry point with a define. So a `map` part can be exported alone into an older folder, and an export without code builds as today.
 - **Warnings:** map code is compiled with `-Wall -Wextra -Wno-unused-parameter`, in the export and in the editor: the functions' parameters are fixed, and few use all of them.
 - **Beside the program** (the copied package, `index.data`) go no `.c` and `.h` files, only what the program reads.
+- **In a browser and on Android** the map draws with OpenGL ES 3.0 ([web-export.md](web-export.md), [android-export.md](android-export.md)). The code and its shaders must keep to it:
+
+| Rule | Why |
+|---|---|
+| Shaders compile as GLSL ES 3.00 (`check_surface_shader.py --es`; a number needs its decimal point: `2.0 * x`) | the same on both |
+| A shader goes through `MS_GetScreenShader` or the material, not one of GLSL 3.30 loaded with raylib's own calls | only R3D puts in the ES header |
+| No desktop OpenGL calls | OpenGL ES 3.0 has no such calls |
+| `char` isn't taken to be signed | it is unsigned on 64-bit ARM |
+| No `timespec_get` | Android has it only from version 10 on, and the app starts on 8.0 |
+
+- **No touch controls for map code.** The app's buttons are the viewer's own, and map code gets none. Code that waits for a key works only with a keyboard or a gamepad. A touch also reads as raylib's left mouse button.
 - **A game** compiles `<name>/runtime/map.c` with its own sources, once per map, and calls `MS_AttachMapCode` with that map's `MS_MapCode_<ident>()`.
 - **Names:** two packages whose names give the same `<ident>` (`a-b` and `a_b`) can't be in one game: the linker refuses. In `maps/` the id header's check (§8) reports it earlier. After a package is renamed, its `MS_MAP_CODE(...)` line has to be changed; the build's message says to what.
 

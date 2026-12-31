@@ -992,6 +992,10 @@ typedef struct {
 // Potato / low / medium / high / ultra (= the map exactly, but for the level of detail: lodPixels 1, medium
 // 1.5, low 2, potato 4); MS_QUALITY_CUSTOM returns ultra
 MS_Quality MS_QualityPreset(MS_QualityLevel level);
+// The same names for a phone or a tablet, whose GPU has a fraction of a computer's speed and often more pixels
+// to fill: every preset but ultra also draws at a lower resolution and scales up. ultra is what a computer
+// calls high (the map exactly: MS_QualityPreset(MS_QUALITY_ULTRA))
+MS_Quality MS_QualityPresetMobile(MS_QualityLevel level);
 // "potato" .. "ultra", "custom"; a level outside the enum is a bug: an assert, NULL under NDEBUG
 const char *MS_QualityName(MS_QualityLevel level);
 bool MS_QualityFromName(const char *name, MS_QualityLevel *level);
