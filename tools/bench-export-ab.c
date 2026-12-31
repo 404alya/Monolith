@@ -625,9 +625,20 @@ static void Build(const char *dir, const char *sub)
         if ((status = ToolRun(&cmd, (ToolIo){0})) != 0) exit(status);
     }
 
+    // what stands behind large boxes (the same: an older export doesn't have it)
+    const char *occlusionC = nob_temp_sprintf("%s/monolith_occlusion.c", dir);
+    const char *occlusionO = IsFile(occlusionC) ? nob_temp_sprintf("%s/monolith_occlusion.o", sub) : NULL;
+    if (occlusionO) {
+        nob_cmd_append(&cmd, cc);
+        nob_da_append_many(&cmd, flags, NOB_ARRAY_LEN(flags));
+        nob_cmd_append(&cmd, "-c", occlusionC, "-o", occlusionO);
+        if ((status = ToolRun(&cmd, (ToolIo){0})) != 0) exit(status);
+    }
+
     // the link, against the export's libraries
     nob_cmd_append(&cmd, cc, viewerO, sceneO);
     if (lodO) nob_cmd_append(&cmd, lodO);
+    if (occlusionO) nob_cmd_append(&cmd, occlusionO);
     nob_cmd_append(&cmd, "-o", nob_temp_sprintf("%s/viewer-bench", sub),
                    nob_temp_sprintf("-L%s", lib), "-lr3d", "-lraylib", "-lassimp", "-lzlibstatic", "-lstdc++", "-lGL",
                    "-lm", "-lpthread", "-ldl");

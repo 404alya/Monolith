@@ -61,7 +61,7 @@ monolith/
 ├── maps/                        # map packages (docs/map-format.md), copied next to the executable by the build (nob.c)
 │   ├── monolith/                # the monolith map (kept outside the repository): monolith.map, MAP.md, shaders/, ...
 │   └── pine_forest/             # pine_forest.map, MAP.md, ASSETS.md, models/ (+ sidecars), textures/
-├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c, monolith_lod.h/.c,
+├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c, monolith_lod.h/.c, monolith_occlusion.h/.c,
 │                                #   export/ (viewer.c, android.h/.c, touch.h/.c, page.html, nob.c + build.sh templates for --export)
 ├── resources/fonts/             # the editor's fonts (Outfit; Pixelify Sans for titles; SIL OFL 1.1): .ttf sources, licences, ASSETS.md + sidecars
 ├── tools/                       # fetch_asset.py, normalize_model.py, record_asset.py (models and licences);
@@ -200,7 +200,10 @@ R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(camera), .target = target })
                                // are drawn from coarser levels (MS_RenderSettings.lodPixels; region "Levels of the merged box
                                // meshes"), and only the near meshes are in video memory (.streaming; region "Streaming of
                                // level 0"); a frame that draws a shadow map casts from the full geometry where resident (patch 30)
-                               // Out of view and shadow-only draws are queued by R3D_End, if a shadow map needs
+                               // What stands completely behind the map's large boxes isn't drawn for the camera
+                               // (.occlusion; region "Draws behind large boxes", docs/code/monolith_occlusion.md);
+                               // the test pauses by itself where next to nothing is hidden
+                               // Out of view, hidden and shadow-only draws are queued by R3D_End, if a shadow map needs
                                // them (R3D_PushLateDraws, R3D patch 59)
 VisionApply(aids, true, bufferView);   // night vision (SHIFT+L), if on: its screen shader in R3D's POST stage for this render
 R3D_End();

@@ -41,6 +41,18 @@ Ranges are cut by material and 32 m cell. Where a material has at most `CELL_JOI
 
 Don't lower `LOD_SIZE_1` (0.18 m) to make level 1 start nearer on a small map: 0.10 and 0.06 m cut draws and memory but cost more GPU time than they save (thin instances: 0.2 and 0.7 ms on a dense city), so the frame got slower.
 
+## Draws behind large boxes
+
+A static draw that stands completely behind the map's large boxes isn't drawn for the camera (`MS_RenderSettings.occlusion`, always on; `--no-occlusion` for A/B). Region "Draws behind large boxes" in `runtime/monolith_scene.c`, the test itself in `docs/code/monolith_occlusion.md`. It must never change a pixel, so an occluder has to be **really drawn where it stands, on every pixel of its outline**. What new code has to keep:
+
+- **A new way of taking a box out of the static draws** (a level that leaves out larger boxes, another object kind that takes boxes over, a filter): either `OccluderFaces` returns 0 for the box in the same frame, or the test is off while it lasts (as in a transform preview, the draw filter, a 3D snip and a probe's picture). A level that leaves out boxes of `LOD_SIZE_2` (0.7 m) or more needs the limit in `OcclusionLists` raised with it.
+- **A face that isn't in the mesh** (hidden by a neighbour) covers nothing itself: every new source of missing faces belongs in `OccluderFaces`. Otherwise single pixels open along the edge where the two boxes meet.
+- **A material that can leave pixels open** (a new cutout, dither or fade) must not be `MatDef.solid`.
+- **A draw whose vertices can leave its bounds** must count as moving (`OcclusionMoves`, `OcclusionModelMoves`): it is then always drawn.
+- **A new kind of static draw** asks `DrawSkipped` / `DrawSeen` with its bounds, once for `DRAW_SEEN` and `DRAW_LATE` alike, or it is missing from the shadows.
+
+Check it with shots on and off (0 pixels), also after taking a large wall away live, by a variation and as a unit. The test pauses for 15 frames after one that hid too little to pay (`OcclusionPays`), so shots of such views compare nothing: check with a scratch build that has `OCCLUSION_PAUSE` 0. How much it finds: `hidden_draws` in `--tri-report`. It pays on large dense maps; open or small ones have next to nothing to hide.
+
 ## Check a model
 
 `build/linux/monolith --inspect-model <file>` prints, per mesh, each level's triangles, error (model units; multiply by the instance `scale`) and switch distance. The load log has one line per model file: levels, triangles at level 1 and at the coarsest, build time.

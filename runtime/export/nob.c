@@ -664,7 +664,7 @@ static int BuildWeb(bool fromSource)
 
     // The viewer and the runtime. gnu11: Emscripten's EM_JS; -fwasm-exceptions: as the libraries are built
     // (assimp throws C++ exceptions)
-    const char *names[] = {"viewer", "monolith_scene", "monolith_lod"};
+    const char *names[] = {"viewer", "monolith_scene", "monolith_lod", "monolith_occlusion"};
     Nob_Cmd objects = {0};
     for (size_t i = 0; i < NOB_ARRAY_LEN(names); i++) {
         const char *object = nob_temp_sprintf("%s/build/web-obj/%s.o", gHere, names[i]);
@@ -1072,7 +1072,7 @@ static int BuildAndroid(bool fromSource)
 #endif
     const char *cc = nob_temp_sprintf("%s/toolchains/llvm/prebuilt/%s/bin/aarch64-linux-android" ANDROID_API "-clang", t.ndk, host);
     const char *glue = nob_temp_sprintf("-I%s/sources/android/native_app_glue", t.ndk);
-    const char *names[] = {"viewer", "android", "touch", "monolith_scene", "monolith_lod"};
+    const char *names[] = {"viewer", "android", "touch", "monolith_scene", "monolith_lod", "monolith_occlusion"};
     Nob_Cmd objects = {0};
     for (size_t i = 0; i < NOB_ARRAY_LEN(names); i++) {
         const char *object = nob_temp_sprintf("%s/%s.o", obj, names[i]);
@@ -1261,7 +1261,7 @@ int main(int argc, char **argv)
                    "-DMS_PATCHED_R3D", nob_temp_sprintf("-I%s", gHere), nob_temp_sprintf("-I%s/include", r3d),
                    nob_temp_sprintf("-I%s/external/raylib/src", r3d));
     nob_cmd_append(&gSources, nob_temp_sprintf("%s/viewer.c", gHere), nob_temp_sprintf("%s/monolith_scene.c", gHere),
-                   nob_temp_sprintf("%s/monolith_lod.c", gHere));
+                   nob_temp_sprintf("%s/monolith_lod.c", gHere), nob_temp_sprintf("%s/monolith_occlusion.c", gHere));
 
     if (!FindMapCode()) return 1;
 

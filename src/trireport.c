@@ -6,7 +6,7 @@
 //   map "<path>"
 //   total boxes <n> box_triangles <t> models <n> model_triangles <t> triangles <t> ranges <n>
 //   lod_pixels <x> render <w> x <h>
-//   viewpoint <i> "<name>" draws <n> triangles <t> levels_draws <n> levels_triangles <t>
+//   viewpoint <i> "<name>" draws <n> triangles <t> levels_draws <n> levels_triangles <t> hidden_draws <n> hidden_triangles <t>
 //       (the camera's frustum-culled box, model and shape draws from it at fovy 70: all at level 0,
 //       and with the mesh levels at lod_pixels; movable units not counted)
 //   group "<name>" boxes <n> models <n> triangles <t> (<p>%)
@@ -152,8 +152,9 @@ bool WriteTriReport(MS_Scene *s, const char *path)
             Camera3D cam = { .position = V->eye, .target = V->target, .up = { 0, 1, 0 }, .fovy = 70.0f,
                              .projection = CAMERA_PERSPECTIVE };
             MS_ViewCost c = MS_ViewDrawCost(s, cam, height > 0 ? (float)width / height : 1.0f, height);
-            fprintf(f, "viewpoint %d \"%s\" draws %lld triangles %lld levels_draws %lld levels_triangles %lld\n", v + 1,
-                    V->name, c.draws, c.triangles, c.levelDraws, c.levelTriangles);
+            fprintf(f, "viewpoint %d \"%s\" draws %lld triangles %lld levels_draws %lld levels_triangles %lld "
+                    "hidden_draws %lld hidden_triangles %lld\n", v + 1,
+                    V->name, c.draws, c.triangles, c.levelDraws, c.levelTriangles, c.hiddenDraws, c.hiddenTriangles);
         }
 
         int *order = SortedRows(groups, s->groupCount + 1);

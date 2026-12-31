@@ -809,8 +809,8 @@ static void Object(const Nob_Cmd *flags, const char *source, const char *obj)
 }
 
 // The runtime's objects for one flag set (editor: -DMONOLITH_EDITOR, the runtime with hot reload): registers
-// them and appends their paths to <objects>: runtime/monolith_scene.c, runtime/monolith_lod.c and the extra sources (Linux:
-// src/glibc_compat.c), compiled with $CC CFLAGS INCLUDES -DMS_PATCHED_R3D [-DMONOLITH_EDITOR], the flags the
+// them and appends their paths to <objects>: runtime/monolith_scene.c, monolith_lod.c, monolith_occlusion.c and the extra
+// sources (Linux: src/glibc_compat.c), compiled with $CC CFLAGS INCLUDES -DMS_PATCHED_R3D [-DMONOLITH_EDITOR], the flags the
 // link command compiled them with when they were sources on it. <out>-obj/runtime/ or runtime-editor/.
 static void RuntimeObjects(bool editor, bool runtime, Nob_Cmd *objects)
 {
@@ -824,7 +824,8 @@ static void RuntimeObjects(bool editor, bool runtime, Nob_Cmd *objects)
     Nob_Cmd sources = {0};
     if (runtime)
         nob_cmd_append(&sources, nob_temp_sprintf("%s/runtime/monolith_scene.c", gRoot),
-                                nob_temp_sprintf("%s/runtime/monolith_lod.c", gRoot));
+                                nob_temp_sprintf("%s/runtime/monolith_lod.c", gRoot),
+                                nob_temp_sprintf("%s/runtime/monolith_occlusion.c", gRoot));
     nob_da_append_many(&sources, gExtraSrc.items, gExtraSrc.count);
     for (size_t i = 0; i < sources.count; i++) {
         const char *base = strrchr(sources.items[i], '/') + 1;

@@ -12,6 +12,7 @@
 
 #include "monolith_scene.h"
 #include "monolith_lod.h"
+#include "monolith_occlusion.h"
 #include <r3d/r3d_texture.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -102,6 +103,7 @@ typedef struct {
     unsigned char uvFaces[6];
     unsigned char filter;               // `filter`: TEX_TRILINEAR (default) or TEX_NEAREST, for its four maps
     bool merge, occluder;               // set at upload: boxes become a visible-face mesh / may hide other boxes' faces
+    bool solid;                         // set at upload: every pixel is drawn, if its albedo texture has no holes
     int faceCube;                       // set at upload: 1 + its entry in faceCubes[] (hasFaces), 0 = R3D's cube
     // The paint layer: `paint "path"` (its atlas, NULL = none) and `paint_filter` (TEX_*); painted:
     // it has an active paint entry, so it draws with the paint version of its shader (PaintResolve);
@@ -251,7 +253,8 @@ typedef struct {
 // linear light, stored sRGB-encoded) so filtering transparent texels adds no dark fringe; straight:
 // with runtime paint, the atlas's texels as loaded (straight-alpha RGBA8, tex's size; NULL: none)
 // (packed: loaded while R3D compressed textures, so new pixels need R3D_ReplaceTextureImage)
-typedef struct { char *path; bool isColor, data, premul, packed; int wrap, filter; Texture2D tex; unsigned char *straight; } TexEntry;
+// (solid: every texel has alpha 1)
+typedef struct { char *path; bool isColor, data, premul, packed, solid; int wrap, filter; Texture2D tex; unsigned char *straight; } TexEntry;
 
 // The unit cube of one face layout (`uv_faces`): R3D's cube with each face's UVs moved into its
 // cell (FaceLayoutData), as mesh data for the merged meshes and as a mesh for instanced draws
@@ -1198,6 +1201,8 @@ struct MS_Private {
     int drawPart;                               // which of the static draws a call queues (DRAW_*)
 #ifdef MS_PATCHED_R3D
     R3D_Frustum drawFrustum;                    // the camera's, for DRAW_SEEN and DRAW_LATE
+    Camera3D camera;                            // of the last MS_PushLights
+    struct Occlusion *occlusion;                // region "Draws behind large boxes" (NULL until its first use)
 #endif
     double frameStart;                          // time of its last call
     // Fog zones (ApplyFogZones): the fog values the zones blend from and the ones they last wrote
@@ -1236,6 +1241,9 @@ static bool UnitsRecords(SceneData *d, int first);
 static bool UnitsGpu(SceneData *d, int first);
 static void UnitsFreeGpu(SceneData *d);
 static void LodFree(SceneData *d);
+#ifdef MS_PATCHED_R3D
+static void OcclusionFree(MS_Private *p);
+#endif
 struct HideGrid;
 static void HideGridFree(struct HideGrid *g);
 static void UnitsFreeOverlays(SceneData *d);
@@ -12896,7 +12904,7 @@ static void TextureCompression(bool on)
 // (GetTextureEx): the list in the order the materials ask for them
 #define IMAGES_AHEAD        8
 
-typedef struct { char *path; bool isColor, data; int wrap, filter; Image img; } ImageItem;
+typedef struct { char *path; bool isColor, data, solid; int wrap, filter; Image img; } ImageItem;
 
 struct ImageJob {
     ImageItem *items;
@@ -12905,6 +12913,21 @@ struct ImageJob {
     Ahead ahead;
 };
 
+// Has every texel within x0 .. x1, y0 .. y1 alpha 1? (a format not known here: no)
+static bool ImageSolid(const Image *img, int x0, int y0, int x1, int y1)
+{
+    if (img->format == PIXELFORMAT_UNCOMPRESSED_GRAYSCALE || img->format == PIXELFORMAT_UNCOMPRESSED_R5G6B5 ||
+        img->format == PIXELFORMAT_UNCOMPRESSED_R8G8B8) return true;
+    if (img->format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 || !img->data) return false;
+    for (int y = y0; y < y1; y++) {
+        const unsigned char *row = (const unsigned char *)img->data + 4 * ((size_t)y * (size_t)img->width);
+        unsigned char all = 255;
+        for (int x = x0; x < x1; x++) all &= row[4 * x + 3];
+        if (all != 255) return false;
+    }
+    return true;
+}
+
 static void ImageWork(void *ctx, int i)
 {
     ImageItem *I = &((struct ImageJob *)ctx)->items[i];
@@ -12912,6 +12935,7 @@ static void ImageWork(void *ctx, int i)
     int size = 0;
     unsigned char *bytes = LoadFileData(I->path, &size);
     if (bytes) I->img = LoadImageFromMemory(GetFileExtension(I->path), bytes, size);
+    I->solid = I->isColor && !I->data && I->img.data && ImageSolid(&I->img, 0, 0, I->img.width, I->img.height);
     UnloadFileData(bytes);
 }
 
@@ -12952,9 +12976,9 @@ static void ImagesStart(SceneData *d)
 }
 
 // The image made ahead for this texture (the caller's to unload); none: { 0 }
-static Image ImagesTake(SceneData *d, const char *full, bool isColor, bool data, int wrap, int filter, bool *listed)
+static Image ImagesTake(SceneData *d, const char *full, bool isColor, bool data, int wrap, int filter, bool *listed, bool *solid)
 {
-    *listed = false;
+    *listed = *solid = false;
     struct ImageJob *J = d->images;
     for (int i = J ? J->at : 0; J && i < J->count; i++) {
         ImageItem *I = &J->items[i];
@@ -12962,6 +12986,7 @@ static Image ImagesTake(SceneData *d, const char *full, bool isColor, bool data,
         AheadGet(&J->ahead, i);
         J->at = i + 1;
         *listed = true;
+        *solid = I->solid;
         Image img = I->img;
         I->img = (Image){ 0 };
         return img;
@@ -13018,7 +13043,7 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     TextureFilter tf = data ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_TRILINEAR;
     Texture2D tex = { 0 };
     unsigned char *straight = NULL;
-    bool packed = false;
+    bool packed = false, solid = false;
     if (premul) {
         // A paint atlas: RGBA8, premultiplied in linear light (PremulLut), from the provided pixels
         // or the file; the image keeps straight alpha
@@ -13040,8 +13065,10 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     } else {
 #ifdef MONOLITH_EDITOR
         // A live edit uses the pixels provided for the path (a canvas in memory) instead of the file
-        if (prov) tex = R3D_LoadTextureFromImageEx(*prov, WRAPS[wrap % 3], tf, isColor && !data);
-        else
+        if (prov) {
+            tex = R3D_LoadTextureFromImageEx(*prov, WRAPS[wrap % 3], tf, isColor && !data);
+            solid = isColor && !data && ImageSolid(prov, 0, 0, prov->width, prov->height);
+        } else
 #endif
         {
             // (crisp texels show a block's error: `filter nearest` stays as it is. The worker threads read and
@@ -13050,7 +13077,7 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
             TextureCompression(packed);
             // (one that failed on its worker has logged what is wrong with it: not tried again)
             bool listed;
-            Image img = ImagesTake(d, full, isColor, data, wrap, filter, &listed);
+            Image img = ImagesTake(d, full, isColor, data, wrap, filter, &listed, &solid);
             if (IsImageValid(img)) tex = R3D_LoadTextureFromImageEx(img, WRAPS[wrap % 3], tf, isColor && !data);
             else if (!listed) tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
             UnloadImage(img);
@@ -13077,6 +13104,7 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
     e->data = data;
     e->premul = premul;
     e->packed = packed;
+    e->solid = solid;
     e->wrap = wrap;
     e->filter = filter;
     e->tex = tex;
@@ -15530,6 +15558,382 @@ static void LodRuns(const MS_Private *p, const BoxLevels *L, int from, int to, b
 
 // #endregion
 
+// #region Draws behind large boxes
+// A static draw that stands completely behind the map's large boxes isn't drawn for the camera
+// (MS_RenderSettings.occlusion). Nothing is written in the map: the occluders are the large boxes that are
+// solid (MatDef.solid, a texture without holes) and drawn where they stand. Each frame those covering the most
+// of the picture go into a small depth buffer on the CPU, and every draw in view is tested against it by its
+// bounds (monolith_occlusion.h). The rest of the draws, their shadows, their levels and what is streamed stay
+// as they are. A new way of taking a box out of the static draws must be seen by OccluderFaces.
+
+#ifdef MS_PATCHED_R3D
+
+#define OCCLUSION_WIDTH     256         // the buffer over the whole picture
+#define OCCLUSION_HEIGHT    128
+#define OCCLUSION_BOXES     256         // occluders a frame, those that cover the most first
+#define OCCLUSION_MIN_AREA  1.0f        // m2 of an occluder's largest side
+#define OCCLUSION_MIN_COVER 48.0        // pixels of the buffer an occluder has to cover, roughly
+
+#define OCCLUSION_PAYS      200         // draws a frame has to hide, and one more for every 8 asked about, to be worth it
+#define OCCLUSION_PAUSE     15          // frames drawn without the test after one that wasn't
+#define OCCLUSION_BLOCK     64          // neighbouring boxes looked at, or passed over, together
+
+#define OCCLUSION_TURNS     8           // the candidates are looked through in as many frames, unless the view jumps
+
+typedef struct { float cover; int at; } OccluderPick;     // at: in Occlusion.boxes
+
+typedef struct { BoundingBox bounds; int box; } OccluderBox;
+
+// Boxes [first, first + count) of Occlusion.boxes; side: the largest side of any of them across each axis (m2)
+typedef struct { BoundingBox bounds; float side[3]; int first, count; } OccluderBlock;
+
+typedef struct { int cell[3], box; } OccluderKey;
+
+struct Occlusion {
+    bool on;                            // the buffer holds this frame's view
+    int asked, hidden;                  // the draws since OcclusionBegin
+    int pause;                          // frames left to draw without it (OcclusionPays)
+    MO_Buffer buffer;
+    OccluderBox *boxes;                 // the boxes that can be occluders, neighbours together
+    int boxCount;
+    OccluderBlock *blocks;
+    int blockCount;
+    OccluderPick picks[OCCLUSION_BOXES];    // the last frame's: a heap, the one that covers the least first
+    int pickCount;
+    int turn;                           // of OCCLUSION_TURNS
+    MO_View view;                       // the last frame's
+    unsigned char *moves;               // per material, then per model group: its vertices can leave the bounds
+    int materialCount, groupCount;
+    int faceBit[6];                     // the unit cube's face f as a bit of MO_AddBox's faces
+    const SceneData *d;                 // what the lists are of (NULL: none yet)
+    unsigned int version;
+};
+
+static void OcclusionFree(MS_Private *p)
+{
+    struct Occlusion *O = p->occlusion;
+    if (!O) return;
+    MO_Free(&O->buffer);
+    free(O->boxes);
+    free(O->blocks);
+    free(O->moves);
+    free(O);
+    p->occlusion = NULL;
+}
+
+// Is every pixel of material m's boxes drawn? (MatDef.solid leaves its albedo texture open)
+static bool MaterialSolid(const SceneData *d, int m)
+{
+    const MatDef *D = &d->matDefs[m];
+    if (!D->solid || !D->maps[MAP_ALBEDO]) return D->solid;
+    unsigned int id = d->materials[m].material.albedo.texture.id;
+    for (int i = 0; i < d->textureCount; i++)
+        if (d->textures[i].tex.id == id) return d->textures[i].solid;
+    return false;
+}
+
+// Can the material move vertices out of a draw's bounds? (its shader reads POSITION, or it turns to the camera)
+static bool MaterialMoves(SceneData *d, int m)
+{
+    return d->materials[m].material.billboardMode != R3D_BILLBOARD_DISABLED || MaterialReadsPosition(d, m);
+}
+
+static int OccluderCell(float twice)
+{
+    float c = floorf(twice / 32.0f);
+    return c < -1e6f ? -1000000 : c > 1e6f ? 1000000 : (int)c;
+}
+
+static int CompareOccluderKeys(const void *a, const void *b)
+{
+    const OccluderKey *x = a, *y = b;
+    for (int k = 0; k < 3; k++)
+        if (x->cell[k] != y->cell[k]) return x->cell[k] < y->cell[k] ? -1 : 1;
+    return (x->box > y->box) - (x->box < y->box);
+}
+
+// The lists for the scene as it is now; false when out of memory (everything is drawn then)
+static bool OcclusionLists(struct Occlusion *O, SceneData *d)
+{
+    size_t kinds = (size_t)d->materialCount + (size_t)d->modelGroupCount;
+    free(O->moves);
+    O->moves = calloc(kinds > 0 ? kinds : 1, 1);
+    unsigned char *solid = calloc(d->materialCount > 0 ? (size_t)d->materialCount : 1, 1);
+    R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+    bool ok = O->moves && solid && cube.vertexCount == 24;
+    for (int f = 0; ok && f < 6; f++) O->faceBit[f] = FaceOfNormal(R3D_UnpackNormal(cube.vertices[4 * f].normal));
+    R3D_UnloadMeshData(cube);
+    O->materialCount = d->materialCount;
+    O->groupCount = d->modelGroupCount;
+    for (int m = 0; ok && m < d->materialCount; m++) {
+        solid[m] = MaterialSolid(d, m);
+        O->moves[m] = MaterialMoves(d, m);
+    }
+    for (int g = 0; ok && g < d->modelGroupCount; g++) {
+        const ModelGroup *G = &d->modelGroups[g];
+        bool moves = G->moves;
+        for (int k = 0; k < G->model.materialCount; k++) moves |= G->model.materials[k].billboardMode != R3D_BILLBOARD_DISABLED;
+        O->moves[d->materialCount + g] = moves;
+    }
+
+    // The occluders, sorted by 16 m cells, in blocks
+    OccluderKey *keys = NULL;
+    int count = 0, cap = 0;
+    for (int b = 0; ok && b < d->boxCount; b++) {
+        int m = d->boxRefs[b].material;
+        if (m < 0 || m >= d->materialCount || !solid[m] || TurnedOf(d, b)) continue;
+        // (a level leaves out no box this large: LOD_SIZE_2)
+        BoundingBox x = d->boxes[b];
+        Vector3 s = Vector3Subtract(x.max, x.min);
+        float largest = fmaxf(s.x, fmaxf(s.y, s.z)), second = SecondExtent(s);
+        if (second < LOD_SIZE_2 || largest * second < OCCLUSION_MIN_AREA) continue;
+        OccluderKey *k = MS_PUSH(keys, count, cap);
+        ok = k != NULL;
+        if (ok) *k = (OccluderKey){ { OccluderCell(x.min.x + x.max.x), OccluderCell(x.min.z + x.max.z), OccluderCell(x.min.y + x.max.y) }, b };
+    }
+    if (count > 0) qsort(keys, (size_t)count, sizeof(OccluderKey), CompareOccluderKeys);
+    free(O->boxes);
+    free(O->blocks);
+    O->boxCount = count;
+    O->blockCount = (count + OCCLUSION_BLOCK - 1) / OCCLUSION_BLOCK;
+    O->boxes = malloc(sizeof(OccluderBox) * (count > 0 ? (size_t)count : 1));
+    O->blocks = calloc(O->blockCount > 0 ? (size_t)O->blockCount : 1, sizeof(OccluderBlock));
+    ok = ok && O->boxes && O->blocks;
+    for (int i = 0; ok && i < count; i++) {
+        OccluderBlock *B = &O->blocks[i / OCCLUSION_BLOCK];
+        BoundingBox x = d->boxes[keys[i].box];
+        Vector3 s = Vector3Subtract(x.max, x.min);
+        O->boxes[i] = (OccluderBox){ x, keys[i].box };
+        if (B->count == 0) *B = (OccluderBlock){ .bounds = x, .first = i };
+        B->bounds = BoundsUnion(B->bounds, x);
+        B->side[0] = fmaxf(B->side[0], s.y * s.z);
+        B->side[1] = fmaxf(B->side[1], s.z * s.x);
+        B->side[2] = fmaxf(B->side[2], s.x * s.y);
+        B->count++;
+    }
+    free(keys);
+    free(solid);
+    return ok;
+}
+
+// The faces of box b that are drawn in every level, as MO_AddBox takes them. 0: the box isn't in the static
+// draws (left out by only / except, moved by a unit), or nothing says which faces were built
+static unsigned OccluderFaces(const struct Occlusion *O, const SceneData *d, int b)
+{
+    if (Gone(d->boxGone, b) || Gone(d->boxOut, b)) return 0;
+    const unsigned char *built = d->hidden ? d->hidden : d->lodHidden;
+    const BoxLevels *L = d->lod;
+    if (!built && !L) return 0;
+    unsigned hidden = built ? built[b] : 0, faces = 0;
+    for (int k = 0; L && k < 3; k++) hidden |= L->hidden[k][b];
+    for (int f = 0; f < 6; f++) faces |= (hidden >> f & 1u) ? 0u : 1u << O->faceBit[f];
+    return faces;
+}
+
+// About how many pixels of the buffer a box covers, `side` m2 across each axis; 0: out of view. For a block:
+// at least as many as any of its boxes (block: it can be seen from any direction)
+static float OccluderCover(const MO_View *v, BoundingBox box, const float side[3], bool block)
+{
+    const double mn[3] = { box.min.x, box.min.y, box.min.z }, mx[3] = { box.max.x, box.max.y, box.max.z };
+    double to[3], d2 = 0.0, area = 0.0;
+    for (int a = 0; a < 3; a++) {
+        to[a] = v->eye[a] < mn[a] ? mn[a] - v->eye[a] : v->eye[a] > mx[a] ? v->eye[a] - mx[a] : 0.0;
+        d2 += to[a] * to[a];
+    }
+    double dist2 = v->orthographic ? 1.0 : d2 > 0.01 ? d2 : 0.01, dist = sqrt(dist2);
+    for (int a = 0; a < 3; a++) area += side[a] * (block ? 1.0 : v->orthographic ? fabs(v->forward[a]) : to[a] / dist);
+    float cover = (float)(area / (dist2 * 4.0 * v->halfWidth * v->halfHeight) * OCCLUSION_WIDTH * OCCLUSION_HEIGHT);
+    if (cover < (float)OCCLUSION_MIN_COVER) return 0.0f;
+    // In view: its farthest corner inward of each side
+    for (int k = 0; k < 5; k++) {
+        double in = k == 4 ? -v->nearPlane : v->orthographic ? (k < 2 ? v->halfWidth : v->halfHeight) : 0.0;
+        for (int a = 0; a < 3; a++) {
+            double s = k < 2 ? v->right[a] : v->up[a], n = k == 4 ? v->forward[a] : k & 1 ? -s : s;
+            if (k < 4 && !v->orthographic) n += v->forward[a] * (k < 2 ? v->halfWidth : v->halfHeight);
+            in += n * ((n > 0.0 ? mx[a] : mn[a]) - v->eye[a]);
+        }
+        if (in <= 0.0) return 0.0f;
+    }
+    return cover;
+}
+
+// Does pick a cover less than b? (as much: the later one)
+static inline bool PickLess(OccluderPick a, OccluderPick b)
+{
+    return a.cover < b.cover || (a.cover == b.cover && a.at > b.at);
+}
+
+// Puts a pick into the heap of n: at its end, or in place of the least one when it is full
+static void PickAdd(OccluderPick *h, int *n, OccluderPick pick)
+{
+    int i;
+    if (*n < OCCLUSION_BOXES) {
+        for (i = (*n)++; i > 0 && PickLess(pick, h[(i - 1) / 2]); i = (i - 1) / 2) h[i] = h[(i - 1) / 2];
+    } else {
+        if (!PickLess(h[0], pick)) return;
+        for (i = 0; 2 * i + 1 < *n; ) {
+            int c = 2 * i + 1;
+            if (c + 1 < *n && PickLess(h[c + 1], h[c])) c++;
+            if (!PickLess(h[c], pick)) break;
+            h[i] = h[c];
+            i = c;
+        }
+    }
+    h[i] = pick;
+}
+
+// Adds box `at` to the picks when it covers enough of the view
+static void PickBox(struct Occlusion *O, const SceneData *d, const MO_View *view, int at)
+{
+    BoundingBox b = O->boxes[at].bounds;
+    Vector3 s = Vector3Subtract(b.max, b.min);
+    OccluderPick pick = { OccluderCover(view, b, (float[3]){ s.y * s.z, s.z * s.x, s.x * s.y }, false), at };
+    if (pick.cover == 0.0f || (O->pickCount == OCCLUSION_BOXES && !PickLess(O->picks[0], pick))) return;
+    if (OccluderFaces(O, d, O->boxes[at].box)) PickAdd(O->picks, &O->pickCount, pick);
+}
+
+// This view's picks. Any choice is right, a better one only hides more: so the last frame's are kept and one
+// eighth of the candidates looked through again, all of them after a jump (or without a last frame)
+static void PickBoxes(struct Occlusion *O, const SceneData *d, const MO_View *view)
+{
+    const MO_View *w = &O->view;
+    double moved = 0.0, along = 0.0;
+    for (int a = 0; a < 3; a++) {
+        moved += (view->eye[a] - w->eye[a]) * (view->eye[a] - w->eye[a]);
+        along += view->forward[a] * w->forward[a];
+    }
+    bool all = O->pickCount == 0 || moved > 1.0 || along < 0.99 || view->orthographic != w->orthographic;
+    OccluderPick last[OCCLUSION_BOXES];
+    int count = all ? 0 : O->pickCount;
+    memcpy(last, O->picks, sizeof(OccluderPick) * (size_t)count);
+    O->view = *view;
+    O->turn = (O->turn + 1) % OCCLUSION_TURNS;
+    O->pickCount = 0;
+    for (int i = 0; i < count; i++)
+        if (last[i].at / OCCLUSION_BLOCK % OCCLUSION_TURNS != O->turn) PickBox(O, d, view, last[i].at);
+    for (int k = all ? 0 : O->turn; k < O->blockCount; k += all ? 1 : OCCLUSION_TURNS) {
+        const OccluderBlock *B = &O->blocks[k];
+        float most = OccluderCover(view, B->bounds, B->side, true);
+        if (most == 0.0f || (O->pickCount == OCCLUSION_BOXES && most < O->picks[0].cover)) continue;
+        for (int i = B->first; i < B->first + B->count; i++) PickBox(O, d, view, i);
+    }
+}
+
+// Fills the buffer for a view; from here to `on` = false OcclusionHides answers for it. False: it doesn't
+static bool OcclusionBegin(MS_Private *p, SceneData *d, unsigned int version, const MO_View *view)
+{
+    if (!p->occlusion && !(p->occlusion = calloc(1, sizeof(struct Occlusion)))) return false;
+    struct Occlusion *O = p->occlusion;
+    O->on = false;
+    O->asked = O->hidden = 0;
+    if (O->d != d || O->version != version) {
+        O->d = NULL;
+        O->pickCount = 0;
+        if (!OcclusionLists(O, d)) return false;
+        O->d = d;
+        O->version = version;
+    }
+    PickBoxes(O, d, view);
+    if (O->pickCount == 0 || !MO_Begin(&O->buffer, OCCLUSION_WIDTH, OCCLUSION_HEIGHT, view)) return false;
+    for (int i = 0; i < O->pickCount; i++) {
+        const OccluderBox *B = &O->boxes[O->picks[i].at];
+        BoundingBox b = B->bounds;
+        MO_AddBox(&O->buffer, (float[3]){ b.min.x, b.min.y, b.min.z }, (float[3]){ b.max.x, b.max.y, b.max.z }, OccluderFaces(O, d, B->box));
+    }
+    MO_Finish(&O->buffer);
+    return O->on = true;
+}
+
+// A camera's place, direction and height (halfWidth: the caller's, from the picture's shape)
+static MO_View OcclusionCamera(Camera3D camera)
+{
+    Vector3 f = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
+    Vector3 r = Vector3Normalize(Vector3CrossProduct(f, camera.up)), u = Vector3CrossProduct(r, f);
+    MO_View v = { .eye = { camera.position.x, camera.position.y, camera.position.z }, .right = { r.x, r.y, r.z },
+                  .up = { u.x, u.y, u.z }, .forward = { f.x, f.y, f.z },
+                  .nearPlane = rlGetCullDistanceNear(), .farPlane = rlGetCullDistanceFar(),
+                  .orthographic = camera.projection == CAMERA_ORTHOGRAPHIC };
+    v.halfHeight = v.orthographic ? camera.fovy * 0.5 : tan(camera.fovy * DEG2RAD * 0.5);
+    return v;
+}
+
+// The view this frame is drawn with: the camera of the last MS_PushLights, in the frustum R3D draws. False when
+// the two don't belong together (a program that began the frame with another camera)
+static bool OcclusionView(const MS_Private *p, MO_View *out)
+{
+    MO_View v = OcclusionCamera(p->camera);
+    static const int SIDE[4] = { R3D_PLANE_LEFT, R3D_PLANE_RIGHT, R3D_PLANE_BOTTOM, R3D_PLANE_TOP };
+    double half[4];
+    for (int k = 0; k < 4; k++) {
+        Vector4 P = p->drawFrustum.planes[SIDE[k]];
+        const double n[3] = { P.x, P.y, P.z };
+        double side = 0.0, other = 0.0, ahead = 0.0, off = P.w;
+        for (int a = 0; a < 3; a++) {
+            side += n[a] * (k < 2 ? v.right[a] : v.up[a]) * (k & 1 ? -1.0 : 1.0);
+            other += n[a] * (k < 2 ? v.up[a] : v.right[a]);
+            ahead += n[a] * v.forward[a];
+            off += n[a] * v.eye[a];
+        }
+        // (not a number: false too)
+        if (!(side > 0.01 && fabs(other) < 1e-3)) return false;
+        if (v.orthographic ? !(fabs(ahead) < 1e-3) : !(fabs(off) < 2e-3)) return false;
+        half[k] = v.orthographic ? off / side : ahead / side;
+    }
+    if (!(half[0] > 0.0 && fabs(half[1] - half[0]) < 1e-3 * half[0])) return false;
+    if (!(fabs(half[2] - v.halfHeight) < 1e-3 * v.halfHeight && fabs(half[3] - v.halfHeight) < 1e-3 * v.halfHeight)) return false;
+    v.halfWidth = 0.5 * (half[0] + half[1]);
+    // The near plane too is the frustum's: the clip distances may be the next frame's by now (1 mm for its float)
+    Vector4 N = p->drawFrustum.planes[R3D_PLANE_FRONT];
+    double near = -(N.x * v.eye[0] + N.y * v.eye[1] + N.z * v.eye[2] + N.w);
+    if (!(near > 0.0 && near < v.farPlane)) return false;
+    v.nearPlane = near + 1e-3;
+    *out = v;
+    return true;
+}
+
+// Whether a draw within b certainly stands behind the large boxes
+static inline bool OcclusionHides(const MS_Private *p, BoundingBox b, bool moves)
+{
+    struct Occlusion *O = p->occlusion;
+    if (!O || !O->on || moves) return false;
+    bool hidden = MO_Hidden(&O->buffer, (float[3]){ b.min.x, b.min.y, b.min.z }, (float[3]){ b.max.x, b.max.y, b.max.z });
+    O->asked++;
+    O->hidden += hidden;
+    return hidden;
+}
+
+// After a frame's draws: where next to nothing stands behind the boxes (an open place, a small map) the test costs
+// more than it saves, so the next frames are drawn without it and then it is tried again
+static void OcclusionPays(MS_Private *p)
+{
+    struct Occlusion *O = p->occlusion;
+    if (O && O->on && O->hidden < OCCLUSION_PAYS + O->asked / 8) O->pause = OCCLUSION_PAUSE;
+}
+
+// Can the vertices of a material's boxes and shapes, or of a model group, leave a draw's bounds?
+static inline bool OcclusionMoves(const MS_Private *p, int material)
+{
+    const struct Occlusion *O = p->occlusion;
+    return !O || !O->on || material < 0 || material >= O->materialCount || O->moves[material];
+}
+
+static inline bool OcclusionModelMoves(const MS_Private *p, int group)
+{
+    const struct Occlusion *O = p->occlusion;
+    return !O || !O->on || group < 0 || group >= O->groupCount || O->moves[O->materialCount + group];
+}
+
+#else
+
+// (upstream R3D has no late draws: everything is drawn)
+static inline bool OcclusionHides(const MS_Private *p, BoundingBox b, bool moves) { (void)p; (void)b; (void)moves; return false; }
+static inline bool OcclusionMoves(const MS_Private *p, int material) { (void)p; (void)material; return true; }
+static inline bool OcclusionModelMoves(const MS_Private *p, int group) { (void)p; (void)group; return true; }
+
+#endif
+
+// #endregion
+
 // #region Streaming of level 0
 //
 // The merged box ranges the levels hold (DrawRange.streamed) have no mesh after the load. Per level 1
@@ -16789,8 +17193,9 @@ static void MaterialDrawMode(SceneData *d, int i)
 #ifdef MS_PATCHED_R3D   // R3D patch 28; upstream R3D always pre-passes
     m->noDepthPrepass = D->noPrepass;
 #endif
-    D->occluder = D->merge && !cutout && m->billboardMode == R3D_BILLBOARD_DISABLED && m->albedo.color.a == 255 &&
-                  !D->maps[MAP_ALBEDO] && m->alphaCutoff <= 1.0f;
+    D->solid = D->merge && !cutout && m->billboardMode == R3D_BILLBOARD_DISABLED && m->albedo.color.a == 255 &&
+               m->alphaCutoff <= 1.0f;
+    D->occluder = D->solid && !D->maps[MAP_ALBEDO];
     // Such a material without a shader has alpha 1 on every pixel, so its alpha test never discards;
     // but R3D's default cutoff (0.5) alone keeps a material out of the depth pre-pass, and without
     // it every hidden face drawn before the face in front of it is shaded into the G-buffer. Same
@@ -18306,11 +18711,13 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18 };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18,
+                                 .occlusion = true };
 #else
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18 };
+                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18,
+                                 .occlusion = true };
 #endif
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
@@ -18420,6 +18827,7 @@ void MS_Unload(MS_Scene *s)
 #ifdef MS_PATCHED_R3D
         free(p->bankPush);
         ProbesFree(p);
+        OcclusionFree(p);
 #endif
 #ifdef MS_PATCHED_R3D
         SkyAheadDrop(p);
@@ -22203,7 +22611,15 @@ static bool InView(const ViewPlanes *f, BoundingBox b)
     return true;
 }
 
-typedef struct { const ViewPlanes *f; MS_ViewCost *c; } LodCount;
+typedef struct { const ViewPlanes *f; MS_ViewCost *c; const MS_Private *p; } LodCount;
+
+// A draw the view's levels show: counted as hidden too when it stands behind the large boxes
+static void CountHidden(const MS_Private *p, MS_ViewCost *c, BoundingBox b, bool moves, long long tris)
+{
+    if (!OcclusionHides(p, b, moves)) return;
+    c->hiddenDraws++;
+    c->hiddenTriangles += tris;
+}
 
 static void CountLodRun(void *ctx, const LodRun *run)
 {
@@ -22211,12 +22627,13 @@ static void CountLodRun(void *ctx, const LodRun *run)
     if (!InView(n->f, run->bounds)) return;
     n->c->levelDraws++;
     n->c->levelTriangles += (run->face < 6 ? 2LL : 12LL) * run->count;
+    CountHidden(n->p, n->c, run->bounds, OcclusionMoves(n->p, run->group), (run->face < 6 ? 2LL : 12LL) * run->count);
 }
 
 MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int renderHeight)
 {
     MS_Private *p = s->priv;
-    const SceneData *d = p->d;
+    SceneData *d = p->d;
     MS_ViewCost c = { 0 };
     if (!d->gpu) return c;
     MS_FitClipPlanes(s, camera);
@@ -22230,6 +22647,11 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
     BoxLevels *L = d->lod;
     for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].shown = false;
     bool lod = LodSelect(p, L, false);
+#ifdef MS_PATCHED_R3D
+    MO_View view = OcclusionCamera(camera);
+    view.halfWidth = view.halfHeight * aspect;
+    bool shown = OcclusionBegin(p, d, s->version, &view);
+#endif
     for (int r = 0; r < d->boxRangeCount; r++) {
         const DrawRange *R = &d->boxRanges[r];
         bool merged = d->matDefs[R->group].merge, seen = InView(&f, R->bounds);
@@ -22240,10 +22662,14 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
             const LodNode *N = &L->nodes[L->rangeNode[r]];
             far = N->shown || L->nodes[N->parent].shown;
         }
-        if (!far && seen && tris > 0) { c.levelDraws++; c.levelTriangles += tris; }
+        if (!far && seen && tris > 0) {
+            c.levelDraws++;
+            c.levelTriangles += tris;
+            CountHidden(p, &c, R->bounds, OcclusionMoves(p, R->group), tris);
+        }
     }
     if (lod) {
-        LodCount count = { &f, &c };
+        LodCount count = { &f, &c, p };
         LodRuns(p, L, 0, L->meshCount, false, CountLodRun, &count);
     }
     long long draws = 0, tris = 0, levelTris = 0;       // the models and shapes (the same draws at every level)
@@ -22257,7 +22683,9 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
             const R3D_Mesh *full = &M->meshes[k];
             long long n = (long long)(full->indexCount ? full->indexCount : full->vertexCount) / 3 * R->count;
             tris += n;
-            levelTris += levels ? (long long)levels[k].indexCount / 3 * R->count : n;
+            n = levels ? (long long)levels[k].indexCount / 3 * R->count : n;
+            levelTris += n;
+            CountHidden(p, &c, R->bounds, OcclusionModelMoves(p, R->group), n);
         }
     }
     for (int r = 0; p->shapeMeshLoaded && r < d->shapeRangeCount; r++) {
@@ -22267,7 +22695,11 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
         long long n = (long long)p->shapeMesh[d->shapeGroups[R->group].piece].indexCount / 3 * R->count;
         tris += n;
         levelTris += n;
+        CountHidden(p, &c, R->bounds, OcclusionMoves(p, d->shapeGroups[R->group].material), n);
     }
+#ifdef MS_PATCHED_R3D
+    if (shown) p->occlusion->on = false;
+#endif
     c.draws += draws;
     c.triangles += tris;
     c.levelDraws += draws;
@@ -22566,6 +22998,11 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
     for (int i = 0; x1 > x0 && y1 > y0 && i < d->textureCount; i++) {
         TexEntry *e = &d->textures[i];
         if (strcmp(e->path, full) != 0 || e->tex.width != img->width || e->tex.height != img->height) continue;
+        bool solid = e->solid && ImageSolid(img, x0, y0, x1, y1);
+#ifdef MS_PATCHED_R3D
+        if (solid != e->solid && p->occlusion) p->occlusion->d = NULL;
+#endif
+        e->solid = solid;
 #ifdef MS_PATCHED_R3D
         // (a compressed texture takes no rectangle: the whole image, uncompressed from now on)
         if (e->packed) {
@@ -24467,6 +24904,9 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     }
     if (!p->capturing) p->frameStart = now;
     p->viewPos = camera.position;
+#ifdef MS_PATCHED_R3D
+    p->camera = camera;
+#endif
     MS_FitClipPlanes(s, camera);    // (for a program that didn't call it before R3D_Begin: the next frame's)
     p->shadowFrame = false;
     int rw = 0, rh = 0;
@@ -24943,8 +25383,8 @@ static R3D_Mesh ShadowOnlyMesh(R3D_Mesh m)
     return m;
 }
 
-// Can the camera see something with bounds b? (R3D's own test of a cluster; DRAW_ALL: never asked)
-static inline bool DrawSeen(const MS_Private *p, BoundingBox b)
+// Is something with bounds b in the camera's view? (R3D's own test of a cluster; DRAW_ALL: never asked)
+static inline bool DrawInView(const MS_Private *p, BoundingBox b)
 {
 #ifdef MS_PATCHED_R3D
     return p->drawPart == DRAW_ALL || R3D_FrustumIntersectsBoundingBox(&p->drawFrustum, b);
@@ -24954,11 +25394,18 @@ static inline bool DrawSeen(const MS_Private *p, BoundingBox b)
 #endif
 }
 
+// Can the camera see it: in view and not behind the large boxes. moves: its vertices can leave b. The same
+// answer for DRAW_SEEN and DRAW_LATE: nothing it follows from changes within a frame
+static inline bool DrawSeen(const MS_Private *p, BoundingBox b, bool moves)
+{
+    return DrawInView(p, b) && (p->drawPart == DRAW_ALL || !OcclusionHides(p, b, moves));
+}
+
 // Is a draw with bounds b, for the shadow maps only when shadowOnly, not one of p->drawPart?
-static inline bool DrawSkipped(const MS_Private *p, BoundingBox b, bool shadowOnly)
+static inline bool DrawSkipped(const MS_Private *p, BoundingBox b, bool moves, bool shadowOnly)
 {
     if (p->drawPart == DRAW_ALL) return false;
-    const bool camera = !shadowOnly && DrawSeen(p, b);
+    const bool camera = !shadowOnly && DrawSeen(p, b, moves);
     return camera != (p->drawPart == DRAW_SEEN);
 }
 
@@ -24968,7 +25415,7 @@ static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const D
 {
     bool noShadow = d->materials[R->group].noShadow;
     if (shadowOnly && noShadow) return;             // (a shadow-only draw of a material without shadows)
-    if (DrawSkipped(p, R->bounds, shadowOnly)) return;
+    if (DrawSkipped(p, R->bounds, OcclusionMoves(p, R->group), shadowOnly)) return;
     R3D_Material mat = d->materials[R->group].material;
     mat.shader = MatDrawShader(d, R->group);
 #ifdef MONOLITH_EDITOR
@@ -25001,7 +25448,7 @@ static void DrawLodRun(void *ctx, const LodRun *run)
 {
     const LodDraw *D = ctx;
     const SceneData *d = D->d;
-    if (DrawSkipped(D->p, run->bounds, D->cast)) return;
+    if (DrawSkipped(D->p, run->bounds, OcclusionMoves(D->p, run->group), D->cast)) return;
     R3D_Material mat = d->materials[run->group].material;
     mat.shader = MatDrawShader(d, run->group);
     int c = d->matDefs[run->group].faceCube;
@@ -25072,15 +25519,17 @@ static void DrawModelRange(const MS_Private *p, const SceneData *d, DrawRange *R
     if (p->clipOn) model.materials = p->clip->groupMats[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
     R3D_Mesh *levels = NULL;
-    bool seen = DrawSeen(p, R->bounds);
-    if (ModelLevelsOn(p) && seen) {
+    bool inView = DrawInView(p, R->bounds), seen = inView;
+    if (p->drawPart != DRAW_ALL && inView) seen = !OcclusionHides(p, R->bounds, OcclusionModelMoves(p, R->group));
+    if (ModelLevelsOn(p) && inView) {
         // (a level comes at its distance and goes back to the finer one at 0.9 of it)
         float dist = ModelLevelDistance(p, R);
         R->lodDist = Clamp(R->lodDist, dist, dist / LOD_HYSTERESIS);
-        levels = ModelLevelMeshes(p, d, R, R->lodDist);
+        // (behind a wall too: which level shows afterwards doesn't depend on it)
+        if (seen) levels = ModelLevelMeshes(p, d, R, R->lodDist);
     }
     // (the camera's draws first; late: what it doesn't see, and the full meshes of what it sees by levels)
-    bool draw = !DrawSkipped(p, R->bounds, false);
+    bool draw = p->drawPart == DRAW_ALL || seen == (p->drawPart == DRAW_SEEN);
     if (!draw && !(levels && shadows && G->castShadow)) return;
     R3D_BeginCluster(R->bounds);
     if (levels && draw) {
@@ -25102,7 +25551,7 @@ static inline void DrawShapeRange(const MS_Private *p, const SceneData *d, const
 {
     const ShapeGroup *G = &d->shapeGroups[R->group];
     const MS_Material *M = &d->materials[G->material];
-    if (!p->shapeMeshLoaded || DrawSkipped(p, R->bounds, false)) return;
+    if (!p->shapeMeshLoaded || DrawSkipped(p, R->bounds, OcclusionMoves(p, G->material), false)) return;
     R3D_Mesh mesh = p->shapeMesh[G->piece];
     if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
     R3D_Material mat = M->material;
@@ -25176,6 +25625,7 @@ void MS_DrawGeometry(MS_Scene *s)
     p->retiredCount = 0;
     p->drawPart = DRAW_ALL;
 #ifdef MS_PATCHED_R3D
+    if (p->occlusion) p->occlusion->on = false;
     // Levels built where the box draws were made without them (a live edit, a variation switch, a unit made)
     bool build = !d->lodTried && p->lodScale > 0.0f;
 #ifdef MONOLITH_EDITOR
@@ -25196,6 +25646,14 @@ void MS_DrawGeometry(MS_Scene *s)
         p->drawPart = DRAW_SEEN;
         p->drawFrustum = R3D_GetFrustum();
         R3D_PushLateDraws(DrawLate, p);
+        // (without MS_PushLights there is no camera to go by)
+        bool occlusion = p->rs.occlusion && !p->capturing && p->streamPushed;
+#ifdef MONOLITH_EDITOR
+        occlusion = occlusion && !p->pv;    // (a transform preview takes boxes out of the draws)
+#endif
+        MO_View view;
+        if (occlusion && p->occlusion && p->occlusion->pause > 0) p->occlusion->pause--;
+        else if (occlusion && OcclusionView(p, &view)) OcclusionBegin(p, d, s->version, &view);
     }
 #endif
 #ifdef MONOLITH_EDITOR
@@ -25213,6 +25671,7 @@ void MS_DrawGeometry(MS_Scene *s)
     }
 #endif
 #ifdef MS_PATCHED_R3D
+    OcclusionPays(p);
     // Occlusion volume: once per map load (CPU bake + upload; not a pass of this frame)
     if (p->rs.aoVolumeVoxel > 0.0f && p->aoVersion != s->version) {
         if (!BakeOcclusionVolume(p, d, p->rs.aoVolumeVoxel, p->rs.aoVolumeIntensity)) R3D_ClearWorldOcclusion();

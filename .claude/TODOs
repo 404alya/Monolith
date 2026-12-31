@@ -56,3 +56,4 @@
 5589932226847975569 - bug: neon_district shots differ from run to run Same binary, --view 1: ~140k px differ, also --no-map-code and no probes; liminal_voxel view 2 too (2026-12-27)
 5960998296102242515 - bug: movable group without a pose casts no sun shadow MS_MakeGroupMovable in Init, no step yet: tests/phone (android-export) view 3 --shot; after 1 step it is right
 7312851594185743924 - bug: probe capture draws unit shadow maps without units A lamp's first draw and the sun's overlay (SunPushUnits), kept as valid after; from reading. r3d-pitfalls.md §3
+366478836742564280 - bug: brick_works shots sometimes differ between runs 1 of 4 runs: 172 of 301 pictures by a few pixels of 1/255, --no-occlusion; seen 2026-12-31. See 5589932226847975569

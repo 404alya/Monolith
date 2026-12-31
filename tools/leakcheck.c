@@ -522,7 +522,8 @@ int main(int argc, char **argv)
                            nob_temp_sprintf("%s/tests/unit/paintunwrap_test.c", root),
                            nob_temp_sprintf("%s/src/paintunwrap.c", root),
                            nob_temp_sprintf("%s/runtime/monolith_scene.c", root),
-                           nob_temp_sprintf("%s/runtime/monolith_lod.c", root), xatlas, "-o", unwrapBin,
+                           nob_temp_sprintf("%s/runtime/monolith_lod.c", root),
+                           nob_temp_sprintf("%s/runtime/monolith_occlusion.c", root), xatlas, "-o", unwrapBin,
                            nob_temp_sprintf("-L%s/lib", libDir), "-lr3d", "-lraylib", "-lassimp", "-lzlibstatic",
                            "-l:libstdc++.a", "-lgcc_s", "-lGL", "-lm", "-lpthread", "-ldl");
             int status = ToolRun(&cmd, (ToolIo){0});

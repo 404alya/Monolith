@@ -8,7 +8,7 @@ Measurement history and the reasoning behind the engine's caches and trade-off k
 
 | Machine | Hardware | Sections |
 |---|---|---|
-| **A** | Laptop: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71, AMD Ryzen 7 7435HS (CPU recorded 2026-10-24, same GPU and driver), CachyOS (Linux), picom compositor | everything up to 2026-10-13, editor UI font, CPU profile (2026-10-25), nsys geometry pass (2026-10-27), paint layer (2026-11-04) |
+| **A** | Laptop: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71, AMD Ryzen 7 7435HS (CPU recorded 2026-10-24, same GPU and driver), CachyOS (Linux), picom compositor | everything up to 2026-10-13, editor UI font, CPU profile (2026-10-25), nsys geometry pass (2026-10-27), paint layer (2026-11-04), draws behind large boxes (2026-12-31) |
 | **B** | NVIDIA GeForce GTX 1660 Ti, Intel i5-10400F (desktop) | box culling, collider BVH (2026-10-20), hysteria first test (2026-11-27), levels of detail and streaming (2026-12-24) |
 | **C** | Laptop (plugged in): Intel HD Graphics 5500 (Broadwell GT2, integrated, unified memory), Mesa 25.0.7 (25.2.8 from 2026-11-05), Intel i5-5300U, Ubuntu 24.04 (Linux 6.8), 1366 × 768 display | integrated-GPU diagnosis (2026-10-26), GPU per program (2026-10-27), native resolution and volumetric fog (2026-11-05), voxel-test at low (2026-11-14) |
 | **D** | Phone: realme RMX3710, Mali-G52 MC2 (draws in tiles), OpenGL ES 3.2, Android 15, 2400 x 1080 | Android export (2026-12-30) |
@@ -1019,3 +1019,39 @@ Frames a second of the running app: `docs/android-export.md` §14. The two metho
 - GPU time of the shadow maps, swinging: out of view 0.800 -> 0.040 ms (the rest is the door's own sun shadow), in view 0.754 -> 0.757 ms.
 - **Lamp in view:** the base ran first in each pair above. Four more pairs with the change first: -0.124 / +0.043 / -0.059 / -0.013 ms, so no change.
 - Out of view the swinging door still costs +0.30 ms against the standing one (its sun shadow, and the frame that draws it).
+
+## Draws behind large boxes (2026-12-31, machine A)
+
+`docs/code/monolith_occlusion.md`. Machine A: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, on AC power, 1920 x 1006, ultra. **Not a quiet machine:** a Unity editor was open and used about 6 cores and part of the GPU (load average 5 to 7 in the full runs, 10 to 15 in the first part), so absolute times are too high; the pairs were interleaved, their order swapped every time. Base: `aa7a1d2`.
+
+**What hidden draws cost** (scratch build: per draw a GPU query over all viewpoints of a map says what no pixel shows). Share of the draws / triangles in view that are hidden, and how much of that the finished test finds:
+
+| Map | Hidden, exactly | Found |
+|---|---:|---:|
+| `liminal_voxel` | 90 % / 83 % | 43 % / 39 % |
+| `monolith` | 78 % / 44 % | 31 % / 11 % |
+| `hysteria-whitespace` | 55 % / 25 % | 38 % / 25 % |
+| `brick_works` | 51 % / 44 % | 48 % / 20 % |
+| `voxel-test` | 39 % / 25 % | 28 % / 13 % |
+| `neon_district` | 38 % / 12 % | 1 % / 1 % |
+| `pine_forest` | 21 % / 16 % | 0 |
+| `hysteria` | 18 % / 3 % | 0 |
+
+Leaving out exactly the hidden ones took `liminal_voxel` (views 60, 104, 6, 33) from 15.4 to 8.9 ms (**-42 %**), `brick_works` (views 10, 4, 6) from 7.9 to 6.5 ms (3 pairs, 300 frames): the upper limit.
+
+**The finished test, on against `--no-occlusion`,** one binary, full runs (600 frames), 3 pairs, ms per frame:
+
+| Map | Off | On | Paired differences |
+|---|---:|---:|---|
+| `liminal_voxel`, views 60, 104, 6, 33, `--bench-still` | 21.242 | 19.037 | -2.137 / -2.241 / -2.237 (**-10.4 %**) |
+| `liminal_voxel`, `--bench-fly` past 8 viewpoints | 19.490 | 19.048 | +0.556 / -1.763 / -0.120 (noise) |
+| `brick_works`, all views, spinning | 9.185 | 9.301 | -0.176 / -0.109 / +0.633 (noise) |
+| `monolith`, all views, spinning | 6.933 | 6.882 | +0.319 / -0.025 / -0.445 (noise) |
+| `pine_forest`, all views, spinning | 6.229 | 6.228 | -0.035 / -0.016 / +0.049 |
+| `hysteria`, all views, spinning (nothing hidden) | 5.725 | 5.742 | +0.084 / -0.018 / -0.014 |
+
+- **Where it goes:** the GPU's geometry pass (`liminal_voxel` 10.51 -> 7.45 ms). The CPU stays even (5.05 -> 4.99 ms): what fewer draws save there, the test takes.
+- **The test's own CPU time** (`liminal_voxel`, scratch timer): choosing and drawing 256 boxes 0.4 ms, 1 750 to 2 500 questions 0.5 to 1.1 ms. The first version took up to 10 ms at a load of 14. What brought it down: blocks of neighbouring candidates, the last frame's choice kept (1.05 -> 0.43 ms), 8 x 8 tiles, an early "seen" from a few points, and pixels only where the tiles leave it open (1.7 -> 1.0 ms).
+- **Without the pause** (`OcclusionPays`) it cost 0.4 to 0.5 ms of CPU for next to nothing on `hysteria`, `pine_forest` and `brick_works` (+0.3 to +0.6 ms a frame in screening runs).
+- **Buffer and boxes** (`liminal_voxel`, view 60, draws found hidden): 128 x 64 1 024, 256 x 128 1 743, 512 x 256 1 752 at 2.5 times the cost; 128 boxes 716, 256 1 743, 512 1 784, 1 024 1 865.
+- What is hidden and not found stands behind many small boxes together, or has bounds much larger than itself.

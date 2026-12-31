@@ -50,7 +50,7 @@ The map package is copied next to the program, so `build/linux/` (or `build/win/
 `BuildAndroid`, in this order ([android-export.md](../android-export.md) §3 to §7 for the why):
 
 1. **The tools** (`FindAndroidTools`): the NDK (`$ANDROID_NDK_HOME`, else the newest in `$ANDROID_HOME/ndk`; r27 or newer), the build tools (35 or newer) and the platform (35 or newer) of the SDK, a JDK's `jar`, `javac` and `keytool` (`$JAVA_HOME/bin`, else `PATH`). Every missing one is named, then exit 1.
-2. **Compile** `viewer.c`, `android.c`, `touch.c`, `monolith_scene.c`, `monolith_lod.c` and the map's code into `build/android-obj/` for `aarch64-linux-android26`, with `-std=gnu11 -fPIC`.
+2. **Compile** `viewer.c`, `android.c`, `touch.c`, `monolith_scene.c`, `monolith_lod.c`, `monolith_occlusion.c` and the map's code into `build/android-obj/` for `aarch64-linux-android26`, with `-std=gnu11 -fPIC`.
 3. **Link** `libviewer.so` with `clang++` against `prebuilt/android/lib/` when `ndk-version.txt` there has this NDK's major release; else, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-android-<version>/`.
 4. **Licences** into `build/android/LICENSES/`: the export's, the NDK's, the glue's, the map's.
 5. **The manifest and the icon** (`WriteManifest`), **the assets** (`PackAssets`: `PackPackage`'s files, `files.txt`, the licences).

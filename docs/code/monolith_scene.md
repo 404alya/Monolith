@@ -502,6 +502,17 @@ With `MS_RenderSettings.lodPixels` > 0 (R3D patch 30) the merged materials' boxe
 - **The picture.** A level's faces are drawn direction by direction, not box by box as a mesh is: where two faces meet at the same depth (the edges of voxel steps) the other one can show, a pixel-wide difference.
 - A load logs one line (`mesh levels: ...`: nodes, meshes, faces, turned boxes, MB, dropped boxes, ms).
 
+## Draws behind large boxes (region "Draws behind large boxes")
+
+With `MS_RenderSettings.occlusion` (on by default, in every quality preset) a static draw that stands completely behind the map's large boxes isn't drawn for the camera. No pixel changes, nothing is written in the map, and shadows, levels and streaming stay as they are. How the cover is computed: [monolith_occlusion.md](monolith_occlusion.md).
+
+- **Occluders** (`OcclusionLists`, once per `scene->version` and `SceneData`): merged boxes whose material draws every pixel (`MatDef.solid`: no `discard` or `ALPHA` in its shader, alpha 255, no billboard; an albedo texture only when every texel has alpha 1, `TexEntry.solid`, looked up while the image is decoded), not turned, the largest side at least 1 m², the second largest size at least `LOD_SIZE_2`, so no level leaves one out.
+- **Each frame** (`OcclusionBegin` in `MS_DrawGeometry`): up to `OCCLUSION_BOXES` (256) occluders in view, those that cover the most, go into a buffer of 256 x 128 pixels with the faces that are drawn in every level (`OccluderFaces`). A box a unit took over (`boxOut`) or `only` / `except` left out (`boxGone`) is no occluder. Any choice of occluders is correct, so `PickBoxes` keeps the last frame's and looks through one eighth of the candidates again (blocks of 64 neighbours, passed over together when they are out of view); after a jump of the camera, or for a new `scene->version`, through all of them.
+- **Only where it pays** (`OcclusionPays`): a frame that hid fewer than 200 draws, plus one for every 8 asked about, is followed by 15 frames without the test. An open place or a small map so pays a sixteenth of it, and a view that comes to hide a lot gains at most 15 frames later. `MS_ViewDrawCost` always tests: it says what stands behind the boxes, also where the frames leave the test out.
+- **Asked** in `DrawSeen`: box ranges, level runs, model ranges and shapes, by their bounds. `DRAW_SEEN` and `DRAW_LATE` get the same answer, so a hidden draw is queued by R3D_End when a shadow map needs it. A hidden model range still updates the distance its level is chosen at. Draws whose vertices can leave their bounds (a shader that reads `POSITION`, billboards) are always drawn, and so are movable units.
+- **Off** in a probe's picture, while the draw filter, a 3D snip clip or a transform preview is on, for a program that draws without `MS_PushLights` or began the frame with another camera (`OcclusionView` compares the camera with R3D's frustum), and without `MS_PATCHED_R3D`.
+- `MS_ViewDrawCost` counts `hiddenDraws` and `hiddenTriangles` of the draws it counts with levels.
+
 ## Streaming of level 0 (region "Streaming of level 0")
 
 With `MS_RenderSettings.streaming` (on by default) the level 0 meshes the levels cover (`DrawRange.streamed`) are not built at the load. Levels 1 and 2 are always resident.

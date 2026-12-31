@@ -249,6 +249,7 @@ typedef struct {
     const char **fx;            // the --fx arguments (argv strings)
     int fxCount;
     bool flip[6];               // keys 1-6: volumetric fog, fog, SSAO, SSIL, bloom, sun
+    bool noOcclusion;           // --no-occlusion
 } EffectState;
 
 // The map's environment, then the quality settings (runtime MS_ApplyQuality: --ao, --bloom,
@@ -269,6 +270,7 @@ static void ApplyEnvironment(const EffectState *fx)
     if (fx->flip[4]) env->bloom.mode = env->bloom.mode ? R3D_BLOOM_DISABLED : R3D_BLOOM_MIX;
     MS_RenderSettings rs = MS_GetRenderSettings(scene);
     rs.sunOn = !fx->flip[5];
+    rs.occlusion = !fx->noOcclusion;
     MS_SetRenderSettings(scene, rs);
     MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
     VisionSceneChanged(&vision);    // (every load and reload runs this: the flashlight's shadow is drawn anew)
@@ -1120,6 +1122,7 @@ static int Run(int argc, char **argv)
     // settings file, if read, or the defaults; -1 / NULL = not given)
     int windowMsaa = -1;        // --window-msaa
     bool noPrepass = false;     // --no-prepass
+    bool noOcclusion = false;   // --no-occlusion
     float renderScale = -1.0f;  // --render-scale
     float aoVolumeVoxel = -1.0f, aoVolumeIntensity = 1.0f;  // --ao-volume
     int upscale = -1;           // --upscale
@@ -1425,6 +1428,7 @@ static int Run(int argc, char **argv)
             i += 2;
         }
         else if (strcmp(a, "--no-prepass") == 0) noPrepass = true;
+        else if (strcmp(a, "--no-occlusion") == 0) noOcclusion = true;
         else if (strcmp(a, "--ao-volume") == 0) {
             NEED(2);
             NUM(1, -1e9, 1e9, aoVolumeVoxel);
@@ -2368,7 +2372,7 @@ static int Run(int argc, char **argv)
             DrawModeInit(&pd, &pe);
             DesignerSync(&pdes);
             // (`pick screen`: the scene in the main loop's environment, which isn't applied yet)
-            EffectState pfx = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount };
+            EffectState pfx = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount, .noOcclusion = noOcclusion };
             ScreenReadCtx psr = { .camera = PlayerCamera(&player), .fx = &pfx };
             pd.screenRead = ScreenRead;
             pd.screenUser = &psr;
@@ -2449,7 +2453,7 @@ static int Run(int argc, char **argv)
     }
     // --- Environment: the map's, then the graphics settings (render settings, AA, render
     // scale; --ao / --bloom / --render-scale / ... are part of them), --fx, the 1-6 toggles
-    EffectState effects = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount };
+    EffectState effects = { .gfx = &gfx, .fx = fxSettings, .fxCount = fxCount, .noOcclusion = noOcclusion };
     ApplyEnvironment(&effects);
     VisionLoad(&vision);        // (--flashlight / --night-vision: their R3D objects; nothing while both are off)
     // The map's own code: its effects always run, its behaviour (steps, update) only while F7 or

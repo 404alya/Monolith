@@ -834,8 +834,9 @@ bool MS_GetDrawRange(const MS_Scene *scene, int range, MS_DrawRangeInfo *out);
 int MS_BoxTriangles(const MS_Scene *scene, int box);
 // The box, model and shape draws of one view (the camera's passes only, frustum-culled; movable
 // units not counted): all at level 0, and with the mesh levels MS_DrawGeometry would choose there at
-// a render height of renderHeight pixels and the current lodPixels
-typedef struct { long long draws, triangles, levelDraws, levelTriangles; } MS_ViewCost;
+// a render height of renderHeight pixels and the current lodPixels. hidden: how many of the latter
+// aren't drawn because they stand behind large boxes (MS_RenderSettings.occlusion)
+typedef struct { long long draws, triangles, levelDraws, levelTriangles, hiddenDraws, hiddenTriangles; } MS_ViewCost;
 MS_ViewCost MS_ViewDrawCost(MS_Scene *scene, Camera3D camera, float aspect, int renderHeight);
 // hidden[r] true: range r is not drawn (camera and shadow passes). Copied; NULL / count 0 = off.
 // A change redraws the sun shadow tiles and light shadows; fog cache and AO volume keep everything.
@@ -907,6 +908,8 @@ typedef struct {
     int fogBankSteps;       // steps of a view ray through the fog banks (4..128, 0 = 18): fewer cost less and
                             // are grainier (MS_PATCHED_R3D)
     bool probesOff;         // no reflection probes: neither taken nor shown (MS_PATCHED_R3D)
+    bool occlusion;         // default true: what stands completely behind the map's large boxes isn't drawn for
+                            // the camera (its shadows stay). Changes no pixel (MS_PATCHED_R3D)
 } MS_RenderSettings;
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *scene);
