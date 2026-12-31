@@ -19467,6 +19467,8 @@ struct Units {
                                         //   whether it holds the units as they stand
     unsigned char *lightBaseUnits;      // per light: its static map was last drawn with the units in it (its
                                         //   light moved with its unit: one job, every caster, no overlay)
+    unsigned char *lightMissed;         // per light: a unit moved in its range and its map wasn't drawn again yet
+                                        //   (out of view: MS_PushLights)
     int *bvhParent, *colliderLeaf;      // the collider BVH: per node its parent, per collider its leaf
     bool anyMoved;
     // The draws (GPU uploads; UnitsGpu): the boxes, the model instances and the shape pieces (their
@@ -19514,6 +19516,7 @@ static bool UnitsRecords(SceneData *d, int first)
         !MS_RESERVE(u->moved, u->movedCap, d->movableCount) || !MS_RESERVE(u->movedBounds, u->movedBoundsCap, d->movableCount))
         return false;
     if (!u->lightMoved && d->lightCount > 0 && !(u->lightMoved = calloc((size_t)d->lightCount, 1))) return false;
+    if (!u->lightMissed && d->lightCount > 0 && !(u->lightMissed = calloc((size_t)d->lightCount, 1))) return false;
 
     // Room for the boxes' records first (a box can't fail half-way)
     int boxes = 0, aligned = 0;
@@ -19642,6 +19645,7 @@ static void UnitsFree(SceneData *d)
         free(u->moved);
         free(u->movedBounds);
         free(u->lightMoved);
+        free(u->lightMissed);
         free(u->bvhParent);
         free(u->colliderLeaf);
         free(u);
@@ -20149,6 +20153,14 @@ static bool UnitsHitSphere(const SceneData *d, Vector3 c, float r)
     for (int m = 0; m < d->movableCount; m++)
         if (d->units->moved[m] && BoxHitsSphere(d->units->movedBounds[m], c, r)) return true;
     return false;
+}
+
+// Whether light i's shadow map is drawn and right for another scene that takes it over: not when it holds units
+// that moved since, while the light was out of view (MS_PushLights)
+static bool LightMapKeeps(const SceneData *d, int i)
+{
+    const struct Units *u = d->units;
+    return d->lightShadowDrawn[i] && !(u && u->lightBaseUnits && u->lightBaseUnits[i] && u->lightMissed && u->lightMissed[i]);
 }
 
 // The frame has drawn again what the moves reached: nothing has moved since
@@ -21630,7 +21642,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
 #endif
             if (i >= 0) {
                 d->lightShadow[j] = old->lightShadow[i];
-                d->lightShadowDrawn[j] = old->lightShadowDrawn[i];
+                d->lightShadowDrawn[j] = LightMapKeeps(old, i);
             } else if (d->lights[j].shadow) {
                 d->lightShadow[j] = LoadLightShadow(&d->lights[j], size);
                 st.lightShadowsDirty++;
@@ -23981,11 +23993,11 @@ static bool SunPushFar(MS_Scene *s, R3D_Light sun)
 // range (loaded the first time one is, at the static map's size). A light that moved with its own unit
 // (byUnit) has its map drawn again anyway: then it is drawn once from every caster, the units in its range
 // included, and sampled without an overlay (lightBaseUnits); when another unit in its range moves while it
-// stands, its map is drawn from the static casters again and the overlay takes over. 0: not pushed here (no
-// unit in range: the caller pushes `base`), 1: pushed with the overlay as it is, 2: pushed with the overlay
-// drawn this frame, 3: pushed with its map drawn from every caster.
+// stands (hit: now, or while the light was out of view), its map is drawn from the static casters again and
+// the overlay takes over. 0: not pushed here (no unit in range: the caller pushes `base`), 1: pushed with the
+// overlay as it is, 2: pushed with the overlay drawn this frame, 3: pushed with its map drawn from every caster.
 static unsigned char LightPushUnits(SceneData *d, int i, R3D_Light light, R3D_ShadowMap base, bool draw, bool byUnit,
-                                    bool moved)
+                                    bool hit)
 {
     struct Units *u = d->units;
     if (!u || !u->gpu) return 0;
@@ -24019,7 +24031,6 @@ static unsigned char LightPushUnits(SceneData *d, int i, R3D_Light light, R3D_Sh
     if (u->lightBaseUnits[i]) {
         // its map holds the units as they stood when it moved: kept while none of them moves (or none is in
         // range any more), else drawn again from the static casters, with the overlay on top
-        bool hit = moved && UnitsHitSphere(d, light.position, light.range);
         if (!hit && reach && !draw) {
             R3D_PushLightEx(light, base, false);
             return 1;
@@ -24040,7 +24051,7 @@ static unsigned char LightPushUnits(SceneData *d, int i, R3D_Light light, R3D_Sh
     R3D_ShadowMap over = base;
     over.handle = u->lightOverlay[i].handle;
     over.cullMask = UNIT_LAYER;
-    if (draw || !u->lightOverlayValid[i] || (moved && UnitsHitSphere(d, light.position, light.range))) {
+    if (draw || !u->lightOverlayValid[i] || hit) {
         R3D_PushLightShadowOver(light, over, base, NULL, draw);
         u->lightOverlayValid[i] = 1;
         return 2;
@@ -24547,6 +24558,9 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         if (over) p->stats.movableShadowDraws++;
     }
     int again = 0;
+#ifdef MS_PATCHED_R3D
+    R3D_Frustum view = R3D_GetFrustum();    // (of this R3D_Begin: the one R3D culls the lights with)
+#endif
     for (int i = 0; i < d->lightCount; i++) {
         const MS_LightDef *L = &d->lights[i];
         if (Gone(d->lightGone, i)) continue;    // (left out by only / except)
@@ -24570,33 +24584,46 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         // extra directional lights follow the camera
         bool draw = !d->lightShadowDrawn[i] || dir;
         bool byUnit = u && u->lightMoved && u->lightMoved[i];
-        if (u && u->lightMoved) u->lightMoved[i] = 0;
         R3D_ShadowMap base = d->lightShadow[i];
 #ifdef MS_PATCHED_R3D
+        // A map only a unit made stale waits while the camera can't see the light's range: such a light lights no
+        // pixel, so it isn't pushed, and what moved is remembered (lightMoved, lightMissed) for its next push in
+        // view. A map stale for another reason (a load, an edit, streaming) is drawn out of view too.
+        bool hit = !dir && u && u->lightMissed && (u->lightMissed[i] || (moved && UnitsHitSphere(d, light.position, light.range)));
+        if (!dir && (byUnit || (hit && !draw)) && !R3D_FrustumIntersectsSphere(&view, light.position, light.range)) {
+            if (u->lightMissed) u->lightMissed[i] = hit;
+            continue;
+        }
+        // (a probe's picture is drawn without the units: the next frame of the camera still has to draw them)
+        bool keep = p->capturing && !dir;
+        if (u && u->lightMoved) u->lightMoved[i] = keep && byUnit;
+        if (u && u->lightMissed) u->lightMissed[i] = keep && hit;
         if (u) base.cullMask = R3D_LAYER_01;    // (the static casters: the units go into the overlay)
-        unsigned char pushed = dir ? 0 : LightPushUnits(d, i, light, base, draw, byUnit, moved);
+        unsigned char pushed = dir ? 0 : LightPushUnits(d, i, light, base, draw, byUnit, hit);
         p->shadowFrame |= pushed == 3 || (pushed != 1 && draw);
         if (pushed != 0) {
-            d->lightShadowDrawn[i] = true;
-            if (pushed == 3) p->stats.movableShadowDraws++;     // (every caster, for a unit)
-            else {
-                if (draw) {
-                    if (byUnit) p->stats.movableShadowDraws++;
-                    else p->stats.lightShadowRenders++;
-                }
-                if (pushed == 2) p->stats.movableShadowDraws++;
-            }
+            d->lightShadowDrawn[i] = !(keep && byUnit);
+            int units = (pushed >= 2) + (pushed != 3 && draw && byUnit);    // (3: every caster, for a unit)
+            p->stats.movableShadowDraws += units;
+            p->stats.movableLightDraws += units;
+            if (pushed != 3 && draw && !byUnit) p->stats.lightShadowRenders++;
             continue;
         }
 #else
+        if (u && u->lightMoved) u->lightMoved[i] = 0;
         if (moved && !dir && !draw && UnitsHitSphere(d, L->light.position, L->light.range)) draw = byUnit = true;
 #endif
         R3D_PushLightEx(light, base, draw);
         d->lightShadowDrawn[i] = true;
+#ifdef MS_PATCHED_R3D
+        if (keep && byUnit) d->lightShadowDrawn[i] = false;
+#endif
         p->shadowFrame |= draw;
         if (draw && !dir) {
-            if (byUnit) p->stats.movableShadowDraws++;
-            else p->stats.lightShadowRenders++;
+            if (byUnit) {
+                p->stats.movableShadowDraws++;
+                p->stats.movableLightDraws++;
+            } else p->stats.lightShadowRenders++;
         }
     }
     if (moved) UnitsMovedClear(d);
@@ -25963,7 +25990,7 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
             take = L->type == R3D_LIGHT_DIR ? !DirtyAll(p) && nd == 0 : !DirtyHitsSphere(p, 0, nd, L->position, L->range);
         if (take) {
             d->lightShadow[j] = b->lightShadow[i];
-            d->lightShadowDrawn[j] = !redraw && b->lightShadowDrawn[i];
+            d->lightShadowDrawn[j] = !redraw && LightMapKeeps(b, i);
             d->lightShared[j] = 1;
         } else d->lightShadow[j] = LoadLightShadow(&d->lights[j], size);
     }
@@ -26273,7 +26300,7 @@ static void VarLeaveMaps(SceneData *x)
         SceneData *o = VarMapOwner(x, j, &k);
         if (!o->mapFor) continue;
         o->mapFor[k] = x;
-        o->mapDrawn[k] = x->lightShadowDrawn[j];
+        o->mapDrawn[k] = LightMapKeeps(x, j);
     }
 }
 

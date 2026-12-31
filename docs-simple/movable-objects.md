@@ -30,7 +30,7 @@ model "models/chest_lid.glb" 3 0.6 0 pivot face -z         # a lid hinged at its
 
 A group's relative pivot names a point of the group's bounds on the world axes. Group ids and line ids share one number space (1 to 2147483647, unique in the whole map). Your game finds a group by id, so renaming the group never breaks it. Lights take no `pivot` or `movable`: a light in a group turns with the group. A wrong pivot word, a missing axis or an axis named twice is a load error with the line.
 
-At rest a movable object looks and collides like any other object. Moving objects cast shadows as they move; one door costs little, but a lamp that moves with its door and casts shadows costs noticeably more.
+At rest a movable object looks and collides like any other object. Moving objects cast shadows as they move; one door costs little, but a lamp that moves with its door and casts shadows costs noticeably more while the camera sees the area it lights. Out of view it costs nothing extra.
 
 ## Editor keys
 

@@ -1279,6 +1279,8 @@ typedef struct {
     int fogCacheBakes, aoBakes; // fog cache / occlusion volume bakes (whole or part)
     int movableShadowDraws;     // shadow maps the movable units were drawn into (sun tiles and lights,
                                 // summed over frames)
+    int movableLightDraws;      //   ... those of them for point / spot lights (none while the camera can't
+                                //   see the light's range)
     int movableUnitsMade;       // units made after the load (groups turned for the first time)
     double movableMakeMs;       // the time those took (the stalls), summed
     int variationSwitches;      // MS_SetVariation calls that published a built variation

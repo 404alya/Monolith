@@ -54,3 +54,5 @@
 9830853917015621732 - bug: view-only settings panel shows 4 Editor rows EDITOR_ROW_COUNT is 1, the table ends with 5 Editor rows (src/settings.c). docs/known-issues.md, Open decisions 9
 7680984496227006052 - bug: s->colliders stale after MS_MakeGroupMovable A shown variation set gets its own colliders, s->colliders keeps the base's. docs/known-issues.md, Open decisions 9
 5589932226847975569 - bug: neon_district shots differ from run to run Same binary, --view 1: ~140k px differ, also --no-map-code and no probes; liminal_voxel view 2 too (2026-12-27)
+5960998296102242515 - bug: movable group without a pose casts no sun shadow MS_MakeGroupMovable in Init, no step yet: tests/phone (android-export) view 3 --shot; after 1 step it is right
+7312851594185743924 - bug: probe capture draws unit shadow maps without units A lamp's first draw and the sun's overlay (SunPushUnits), kept as valid after; from reading. r3d-pitfalls.md §3

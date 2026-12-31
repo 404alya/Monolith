@@ -16,7 +16,8 @@
 //     --view <n>       start at viewpoint n (1-based)
 //     --check          the self-check (printed): every object of the door group turned about the group's
 //                      pivot, the door's hinge, a ray through the doorway, making the group's unit, the
-//                      static caches not drawn again by a pose; exit status 1 when one fails
+//                      static caches not drawn again by a pose, the lamps' shadow maps left alone while the
+//                      camera looks away and right in the first frame it looks back; exit status 1 when one fails
 //   Interactive: right mouse + WASD/QE fly, LEFT/RIGHT viewpoints.
 
 #include "monolith_scene.h"
@@ -247,6 +248,93 @@ static void CheckScene(MS_Scene *scene, int door, int doorUnit, int group)
     } else printf("  skip  allocations of a pose: no sanitizer malloc hooks in this build (the lsan build counts them)\n");
 }
 
+// --- The lamps out of view: a lamp whose range the camera can't see draws no shadow map for a door that
+// moves, and its shadow is right in the first frame that sees it again
+
+#define AWAY_STEPS 5            // frames the doors take from one pose to the other
+
+// Where both doors stand
+typedef struct {
+    float door, group;          // their opening angles
+    Vector3 shift;              // the single-line door, moved by this too
+} DoorsPose;
+
+static void DoorsSet(MS_Scene *scene, int doorUnit, int group, DoorsPose p)
+{
+    MS_SetMovablePose(scene, doorUnit, DoorRotation(p.door), p.shift);
+    MS_SetGroupPose(scene, group, DoorRotation(p.group), Vector3Zero());
+}
+
+// The picture after the doors went from one pose to the other: `away`: while the camera looked the other way
+// (then *draws is the number of lamp shadow maps drawn meanwhile), else in its view. *statics: lamp maps drawn
+// again from the static casters alone, the first frame back in view included (never needed: a lamp that moved is
+// drawn once, from every caster)
+static Image DoorsPicture(MS_Scene *scene, RenderTexture target, int doorUnit, int group, DoorsPose from, DoorsPose to,
+                          bool away, int *draws, int *statics)
+{
+    Camera3D look = { .position = { 3.0f, 3.0f, 7.0f }, .target = { 3.0f, 1.0f, -4.0f }, .up = { 0, 1, 0 },
+                      .fovy = 70.0f, .projection = CAMERA_PERSPECTIVE };
+    Camera3D meanwhile = look;
+    if (away) meanwhile.target = (Vector3){ 3.0f, 3.0f, 20.0f };
+
+    DoorsSet(scene, doorUnit, group, from);
+    for (int k = 0; k < 2; k++) MS_Draw(scene, look, target);
+    MS_CacheStats before = MS_GetCacheStats(scene);
+    for (int k = 1; k <= AWAY_STEPS; k++) {
+        float f = (float)k / AWAY_STEPS;
+        DoorsSet(scene, doorUnit, group, (DoorsPose){ Lerp(from.door, to.door, f), Lerp(from.group, to.group, f),
+                                                      Vector3Lerp(from.shift, to.shift, f) });
+        MS_Draw(scene, meanwhile, target);
+    }
+    MS_CacheStats after = MS_GetCacheStats(scene);
+    *draws = after.movableLightDraws - before.movableLightDraws + after.lightShadowRenders - before.lightShadowRenders;
+    MS_Draw(scene, look, target);
+    *statics += MS_GetCacheStats(scene).lightShadowRenders - before.lightShadowRenders;
+    Image img = LoadImageFromTexture(target.texture);
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
+    return img;
+}
+
+// The pixels two pictures differ in
+static int PixelsChanged(Image a, Image b)
+{
+    if (!a.data || !b.data || a.width != b.width || a.height != b.height) return -1;
+    const unsigned char *x = a.data, *y = b.data;
+    int n = 0;
+    for (int i = 0; i < a.width * a.height; i++) n += memcmp(x + 3 * i, y + 3 * i, 3) != 0;
+    return n;
+}
+
+// Leaves both doors at rest
+static void CheckOutOfView(MS_Scene *scene, int doorUnit, int group)
+{
+    static const struct { const char *what; DoorsPose from, to; } CASES[] = {
+        // (the lamp of the door group, 44, is within reach of the single-line door only when that is shifted)
+        { "a door comes into a lamp's range", { 0, 30, { 0, 0, 0 } }, { 20, 30, { 3, 0, 1 } } },
+        { "a door moves in the range of a lamp that stands", { 0, 0, { 0, 0, 0 } }, { 70, 0, { 0, 0, 0 } } },
+        { "a lamp moves with its door", { 0, 0, { 0, 0, 0 } }, { 0, 70, { 0, 0, 0 } } },
+        { "a lamp and another door in its range move", { 0, 0, { 3, 0, 1 } }, { 50, 70, { 3.5f, 0, 1.5f } } },
+        { "a door leaves the range", { 20, 30, { 3, 0, 1 } }, { 20, 30, { -20, 0, 1 } } },
+        { "a lamp moves with its door, the other door leaves", { 0, 0, { 3, 0, 1 } }, { 0, 70, { -20, 0, 1 } } },
+    };
+    printf("check: the lamps' shadows while the camera looks away\n");
+    RenderTexture target = LoadRenderTexture(GetScreenWidth(), GetScreenHeight());
+    for (int c = 0; c < (int)(sizeof(CASES) / sizeof(CASES[0])); c++) {
+        // (looking away first: it also meets a lamp that has no map for the doors yet)
+        int hidden = 0, seen = 0, statics = 0;
+        Image away = DoorsPicture(scene, target, doorUnit, group, CASES[c].from, CASES[c].to, true, &hidden, &statics);
+        Image watched = DoorsPicture(scene, target, doorUnit, group, CASES[c].from, CASES[c].to, false, &seen, &statics);
+        int changed = PixelsChanged(away, watched);
+        Check(hidden == 0 && seen > 0 && statics == 0,
+              TextFormat("%s: %d lamp shadow maps drawn out of view (in view: %d), %d static ones again", CASES[c].what, hidden, seen, statics));
+        Check(changed == 0, TextFormat("%s: back in view, %d pixels differ from the run that never looked away", CASES[c].what, changed));
+        UnloadImage(away);
+        UnloadImage(watched);
+    }
+    UnloadRenderTexture(target);
+    DoorsSet(scene, doorUnit, group, (DoorsPose){ 0 });
+}
+
 // ======================================================================================
 // The example
 // ======================================================================================
@@ -298,6 +386,7 @@ int main(int argc, char **argv)
     if (check) CheckScene(scene, door, doorUnit, group);
     // (a game would take the group's stall at a level start: MS_MakeGroupMovable)
     if (group >= 0 && MS_MakeGroupMovable(scene, group) < 0) printf("the door group can't turn: %s\n", MS_LastError());
+    if (check && doorUnit >= 0 && group >= 0) CheckOutOfView(scene, doorUnit, group);
 
     if (view < 0 || view >= scene->viewpointCount) view = 0;
     Camera3D camera = ViewpointCamera(scene, view);

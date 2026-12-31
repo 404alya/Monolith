@@ -1004,3 +1004,18 @@ Frames a second of the running app: `docs/android-export.md` §14. The two metho
 - Not tried: a simpler renderer for phones (one forward pass with few lights, a simple shadow, fog in the same pass).
 
 **The desktop is unchanged** (machine A, driver 615.71.09, pine_forest, ultra, full runs, 3 interleaved pairs, before -> after): 3.951 -> 3.978, 4.289 -> 4.147, 4.592 -> 4.664 ms (+0.7, -3.3, +1.6 %; both sides slowed down over the session).
+
+## Lamps out of view: no shadow redraws for moving units (2026-12-31, machine A)
+
+`docs/movable-objects.md` §5, "Out of view". Machine A: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, on AC power. Base: `d194e62`. A scratch copy of `maps/monolith` with one door group that carries a shadowed point lamp (range 5) on a floor of its own; `--bench --headless --bench-still`, full runs (600 frames), 3 interleaved pairs, ultra; `--pose` + `--swing 90` (swinging) or `--pose` alone (standing). ms per frame, means:
+
+| Case | Base | Change | Paired differences |
+|---|---:|---:|---|
+| Door swinging, lamp out of view | 5.767 | 4.625 | -1.220 / -1.233 / -0.975 (**-19.8 %**) |
+| Door swinging, lamp in view | 8.080 | 8.220 | +0.030 / +0.239 / +0.151 (+1.7 %: run order, below) |
+| Door standing, lamp out of view | 4.285 | 4.322 | -0.136 / +0.341 / -0.093 |
+| Door standing, lamp in view | 7.143 | 7.058 | -0.298 / +0.310 / -0.267 |
+
+- GPU time of the shadow maps, swinging: out of view 0.800 -> 0.040 ms (the rest is the door's own sun shadow), in view 0.754 -> 0.757 ms.
+- **Lamp in view:** the base ran first in each pair above. Four more pairs with the change first: -0.124 / +0.043 / -0.059 / -0.013 ms, so no change.
+- Out of view the swinging door still costs +0.30 ms against the standing one (its sun shadow, and the frame that draws it).

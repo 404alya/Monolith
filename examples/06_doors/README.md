@@ -14,7 +14,8 @@ moved by `translation`. Drawing, shadows (in the sun and in a shadowed lamp's ra
 `MS_FirstCollision`, `MS_Raycast`, the records (`boxes[]`, `turnedBoxes`, `models[]`, `lights[]`,
 `entityTransforms`) and a group's lights follow it; `scene->bounds` keeps the rest pose. A pose
 allocates nothing. While a door moves, the shadow maps it reaches draw it again each frame over
-their cached static depth (`MS_GetCacheStats`); a door that stands still costs nothing.
+their cached static depth (`MS_GetCacheStats`), a lamp's map only while the camera sees the lamp's range;
+a door that stands still costs nothing.
 
 The scene is `scene/doors.map`: `tests/pivots` with a static shadowed lamp in front of the
 single-line door. It is built like an exported game: the runtime without its editor parts.
@@ -33,7 +34,10 @@ turned corners on its hinge (to 1e-4); a ray and a box through the doorway hit t
 miss the open one; 200 poses allocate nothing (counted in the `lsan` test build through the
 sanitizer's malloc hooks; other builds say they can't count); and, ten frames after the doors
 opened, no static cache (sun tiles, light shadows, fog cache, AO volume) was drawn again for it,
-only the shadow maps the doors reached (`movableShadowDraws`). With `--angle`, the doors stand
+only the shadow maps the doors reached (`movableShadowDraws`). It also turns the camera away while the
+doors move (a lamp that moves with its door, a lamp that stands while a door moves in, into or out of its
+range): no lamp's shadow map is drawn meanwhile (`movableLightDraws`), and the first picture back in view
+has the same pixels as after a run that never looked away. With `--angle`, the doors stand
 closed for the first 10 frames (`--rest <frames>`), so their shadows are drawn there first and the
 shot shows them following: a shot with `--rest 10` equals one with `--rest 0` (open from the first
 frame) where the shadows are concerned.
