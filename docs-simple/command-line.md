@@ -28,6 +28,7 @@ The flags and environment variables you are likely to use. Run the editor as `./
 | | `--inspect-model <file>` | bounds, meshes, materials of a model file |
 | | `--variation <n\|name>` | with `--shot`, the dumps or `--bench`: the map in that [variation](variations.md) (the editor starts in it too) |
 | | `--uncompressed-textures` | textures stored as the files hold them, to compare: normally those of 128 pixels and more are compressed on load (a quarter of the video memory, a loss you can hardly see) |
+| | `--texture-streaming on` | load only the texture detail you can see, for this run; for maps too large for the graphics card. `off`, or a limit in MB, works too |
 | | `--no-texture-pack` | ignore the map's texture pack, to compare |
 | | `--flatten-variation <n\|name> --out <file.map>` | write the `--map` text with that variation written into its lines (to check it) |
 | | `--dump-collision <file>` | collision and ray probes over the map, as text (compare two variations or builds) |

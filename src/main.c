@@ -1233,6 +1233,8 @@ static int Run(int argc, char **argv)
     int varArgCount = 0;
     bool uncompressedTextures = false;              // --uncompressed-textures
     bool noTexturePack = false;                     // --no-texture-pack
+    int textureStreamingArg = -1;                   // --texture-streaming: 0 off, 1 on (-1: as the settings say)
+    int textureBudgetArg = -1;                      // ... <MB>: on, with this budget (-1: the settings' own)
     const char *packPath = NULL;                    // --pack-textures <out.mapt>
     int variationBuild = -1, variationCaches = -1;  // --variation-build, --variation-caches
     int switchEvery = 0;                    // --switch-every <frames> (benches)
@@ -1531,6 +1533,20 @@ static int Run(int argc, char **argv)
         }
         else if (strcmp(a, "--uncompressed-textures") == 0) uncompressedTextures = true;
         else if (strcmp(a, "--no-texture-pack") == 0) noTexturePack = true;
+        else if (strcmp(a, "--texture-streaming") == 0) {
+            NEED(1);
+            const char *v = argv[i + 1];
+            if (strcmp(v, "on") == 0 || strcmp(v, "off") == 0) textureStreamingArg = v[1] == 'n';
+            else {
+                INT(1, textureBudgetArg);
+                if (textureBudgetArg < 1 || textureBudgetArg > 65536) {
+                    fprintf(stderr, "monolith: --texture-streaming takes on, off or a budget of 1 to 65536 (MB), not '%s'\n", v);
+                    return 1;
+                }
+                textureStreamingArg = 1;
+            }
+            i++;
+        }
         else if (strcmp(a, "--variation-build") == 0 || strcmp(a, "--variation-caches") == 0) {
             NEED(1);
             const char *v = argv[++i];
@@ -2026,6 +2042,8 @@ static int Run(int argc, char **argv)
     if (shadowMode >= 0) gfx.q.shadowMode = (MS_ShadowMode)shadowMode;
     if (fogCacheVoxel >= 0.0f) { gfx.q.fogCacheVoxel = fogCacheVoxel; gfx.q.fogCacheSub = fogCacheSub; }
     if (noPrepass) gfx.q.depthPrepass = false;
+    if (textureStreamingArg >= 0) gfx.q.textureStreaming = textureStreamingArg == 1;
+    if (textureBudgetArg > 0) gfx.q.textureBudgetMB = textureBudgetArg;
     if (renderScale > 0.0f) gfx.q.renderScale = renderScale;
     if (upscale >= 0) gfx.q.upscale = (R3D_UpscaleMode)upscale;
     if (windowMsaa >= 0) gfx.windowMsaa = windowMsaa == 1;

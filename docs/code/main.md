@@ -350,6 +350,7 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--flatten-variation <n\|name>` + `--out <file.map>` | with `--map`: write the map's text with that variation resolved, line for line (`src/flatten.c`, [flatten.md](flatten.md)); no window, nothing else loads. Refused without both `--map` and `--out` |
 | `--switch-variation <n\|name>[@frame]`, `--group-variation "<g>" <v>`, `--entity-variation <key>:<i> <v>` | variation changes (`VarArg`, `ApplyVariationArgs`): right after the load (and in the peek load), or at a frame of a `--shot` / bench run, each followed by `ApplyEnvironment`; runs without a window apply all of them after the load in order. The dumps then list the scene as the flattened text's load does |
 | `--uncompressed-textures` | textures stored as the files hold them instead of BC7 (`MS_LoadOptions.uncompressedTextures`; `--bake-surface` always does) |
+| `--texture-streaming <on\|off\|MB>` | `MS_Quality.textureStreaming` (and `textureBudgetMB`) for this run, before the map loads; not saved |
 | `--no-texture-pack` | don't use a texture pack beside the map (`MS_LoadOptions.noTexturePack`) |
 | `--variation-build prebuild\|on-switch`, `--variation-caches kept\|redraw` | the load options (`variationBuild`: automated runs prebuild, the interactive editor builds on switch) |
 | `--switch-every <frames>` | a bench run switches to the map's next variation every that many frames |
