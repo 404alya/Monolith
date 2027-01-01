@@ -563,6 +563,14 @@ typedef struct {
                             // of the video memory, a loss of a few 8-bit steps. true: stored as the files
                             // hold them. Never compressed: `filter nearest`, data samplers, paint, small
                             // textures, and everything on a GPU without BC7 or on the web
+    bool noTexturePack;     // false (default): textures come from the map's texture pack, a file <name>.mapt
+                            // beside the map, where there is one: the same picture, loaded several times faster.
+                            // A texture whose image has changed since, and every one of a damaged pack, is
+                            // loaded from its image. Nothing reads a pack with uncompressedTextures, on a GPU
+                            // without BC7 or on the web. true: always from the images
+    bool textureStreaming;  // true: MS_RenderSettings.textureStreaming from the start, so the load reads only the
+                            // textures' small levels and the first frame what it needs. (Turned on after the load,
+                            // everything is loaded first and dropped then)
     // Runtime paint (the "Runtime paint" section below; monolith's docs/painting.md 19): every
     // surface that can take paint gets a paint key at load, so MS_PaintAt and friends can paint it
     // later without rebuilding a mesh. Off: the load is exactly as without these fields.
@@ -644,6 +652,12 @@ unsigned char MS_BeginGLDebugOutput(void *(*getProc)(const char *name));
 void MS_EndGLDebugOutput(void);
 
 #ifdef MONOLITH_EDITOR
+// Writes the texture pack of a map (any path MS_Load takes) to outPath: every texture its loads compress, in all
+// of its variations, as the graphics card stores it. The pack belongs beside the map as <name>.mapt. Needs
+// R3D_Init and a GPU with BC7. False with the reason in MS_LastError(); a pack that was there then stays as it was.
+typedef struct { int textures; long long bytes; } MS_PackStats;
+bool MS_PackTextures(const char *mapPath, const char *outPath, MS_PackStats *stats);
+
 // ======================================================================================
 // Hot reload and source lines (editor)
 // ======================================================================================
@@ -909,6 +923,15 @@ typedef struct {
     // rest. false: all of it. streamBudgetMB > 0 caps what is kept (0: by distance only)
     bool streaming;
     int streamBudgetMB;
+    // Textures streamed (default false): of the textures in the map's pack only the levels that can be seen from
+    // here are in video memory, read from the pack as the camera moves; the picture is the same once they are there
+    // (MS_StreamStats.texturesPending). Whole at any time: textures of materials with a surface shader or paint, of
+    // movable units, of MS_KeepTexturesWhole, and what isn't in the pack. textureBudgetMB caps the pack's textures
+    // (what is needed least gets blurrier); 0: half of the video memory where the driver says how much there is, else
+    // 1024. No effect without a pack, on a GPU without BC7, on the web and on phones, and after a live edit until the
+    // next load. MS_LoadOptions.textureStreaming starts a load with it. Off again: the next MS_PushLights loads all
+    bool textureStreaming;
+    int textureBudgetMB;
     int effectDetail;       // how much of a map's own effects is drawn: 1 least, 2, 3 (default) all. The map's
                             // code reads it ("Map code" below)
     int fogBankSteps;       // steps of a view ray through the fog banks (4..128, 0 = 18): fewer cost less and
@@ -995,6 +1018,8 @@ typedef struct {
     float lodPixels;                // level of detail error in pixels (MS_RenderSettings), 0 = off
     bool streaming;                 // level 0 streamed (MS_RenderSettings)
     int streamBudgetMB;             //   and its cap, 0 = none
+    bool textureStreaming;          // textures streamed from the map's pack (MS_RenderSettings), false in every preset
+    int textureBudgetMB;            //   and their cap, 0 = by the video memory
     int effectDetail;                 // 1..3 (MS_RenderSettings.effectDetail), 0 = 3
     int fogBankSteps;               // steps of a view ray through the fog banks, 0 = 18 (MS_RenderSettings)
 } MS_Quality;
@@ -1012,7 +1037,8 @@ bool MS_QualityFromName(const char *name, MS_QualityLevel *level);
 // The preset q equals field by field, else MS_QUALITY_CUSTOM
 MS_QualityLevel MS_QualityMatch(const MS_Quality *q);
 bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b);
-// Puts q's R3D init hints into opt (shadowSizeOverride, shadowCascadesOverride, shadowTaps): pass opt
+// Puts what a load needs of q into opt (shadowSizeOverride, shadowCascadesOverride, shadowTaps, R3D init hints, and
+// textureStreaming): pass opt
 // to the peek load before MS_SetInitHints / R3D_Init and to the real load
 void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt);
 
@@ -1305,15 +1331,24 @@ typedef struct {
     bool on;                        // streaming: false when everything is kept (off, or after an edit)
     int nodes, nodesResident;       // level 1 nodes, and those whose level 0 meshes are all in video memory
     double residentMB[3];           // merged box geometry in video memory: level 0, level 1, level 2
-    int pending;                    // meshes wanted and not built yet, and lights to draw again
+    int pending;                    // meshes wanted and not built yet, lights to draw again, and texturesPending
     int built, released;            // meshes, this frame
     double ms;                      // time the builds took this frame
     unsigned int generation;        // changes whenever what is in video memory does
+    // Texture streaming (MS_RenderSettings.textureStreaming), of the textures from the map's pack
+    int texturesStreamed;           // how many can be there in part (0: off, or nothing to stream)
+    int texturesPending;            // ... miss levels the camera wants, or get others; at least 1 until that is known
+    double textureMB, textureFullMB;    // in video memory now, and if all were whole
+    double textureUploadMB;         // uploaded this frame
 } MS_StreamStats;
 MS_StreamStats MS_GetStreamStats(const MS_Scene *scene);
 // The next MS_PushLights builds all that is wanted at once (a screenshot, a measured view); a load's
 // first frame does so by itself
 void MS_StreamSettle(MS_Scene *scene);
+// For a program (or a map's code) that draws with a material or a model file of the scene itself: its textures are
+// kept whole, texture streaming doesn't know where they are seen. name: the material's name or the model file's path,
+// as in materials[] and modelFiles[]; from the next MS_PushLights on, across reloads. False when out of memory
+bool MS_KeepTexturesWhole(MS_Scene *scene, const char *name);
 
 // ======================================================================================
 // Variations (monolith's docs/variations.md)

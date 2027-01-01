@@ -635,10 +635,32 @@ static void Build(const char *dir, const char *sub)
         if ((status = ToolRun(&cmd, (ToolIo){0})) != 0) exit(status);
     }
 
+    // the texture pack's reader (the same)
+    const char *texpackC = nob_temp_sprintf("%s/monolith_texpack.c", dir);
+    const char *texpackO = IsFile(texpackC) ? nob_temp_sprintf("%s/monolith_texpack.o", sub) : NULL;
+    if (texpackO) {
+        nob_cmd_append(&cmd, cc);
+        nob_da_append_many(&cmd, flags, NOB_ARRAY_LEN(flags));
+        nob_cmd_append(&cmd, "-c", texpackC, "-o", texpackO);
+        if ((status = ToolRun(&cmd, (ToolIo){0})) != 0) exit(status);
+    }
+
+    // which texture levels a scene needs (the same)
+    const char *texstreamC = nob_temp_sprintf("%s/monolith_texstream.c", dir);
+    const char *texstreamO = IsFile(texstreamC) ? nob_temp_sprintf("%s/monolith_texstream.o", sub) : NULL;
+    if (texstreamO) {
+        nob_cmd_append(&cmd, cc);
+        nob_da_append_many(&cmd, flags, NOB_ARRAY_LEN(flags));
+        nob_cmd_append(&cmd, "-c", texstreamC, "-o", texstreamO);
+        if ((status = ToolRun(&cmd, (ToolIo){0})) != 0) exit(status);
+    }
+
     // the link, against the export's libraries
     nob_cmd_append(&cmd, cc, viewerO, sceneO);
     if (lodO) nob_cmd_append(&cmd, lodO);
     if (occlusionO) nob_cmd_append(&cmd, occlusionO);
+    if (texpackO) nob_cmd_append(&cmd, texpackO);
+    if (texstreamO) nob_cmd_append(&cmd, texstreamO);
     nob_cmd_append(&cmd, "-o", nob_temp_sprintf("%s/viewer-bench", sub),
                    nob_temp_sprintf("-L%s", lib), "-lr3d", "-lraylib", "-lassimp", "-lzlibstatic", "-lstdc++", "-lGL",
                    "-lm", "-lpthread", "-ldl");

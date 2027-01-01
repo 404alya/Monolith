@@ -20,7 +20,7 @@ maps/<name>/
 ├── gen/           the package's scripts and their data files (generators, plans); not map content
 ├── brief/         the design brief's topic files, brief/<topic>.md (§1.2)
 ├── ASSETS.md      every external file: source URL, author, licence (+ URL), date, sha256, changes
-├── .gitignore     *.mapb and draw.ini: what the package holds that is not map content
+├── .gitignore     *.mapb, *.mapt and draw.ini: what the package holds that is not map content
 └── .git/          the package's own git repository: its history, one commit per request
 ```
 

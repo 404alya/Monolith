@@ -62,8 +62,12 @@ MS_ClearError();                   // frees the last error message, if any
 Part of a load's CPU work runs on worker threads (region "Small helpers: work on several threads"; at most 16, and the caller does all of it when no thread can be made). OpenGL is called only on the calling thread, and the result is the same for every number of threads.
 
 - `WorkRun` (all items, any order): the collider BVH (`ColliderBvhThreaded`: the top levels, then their subtrees, put together in the order the one-thread build gives), the sorting of boxes and shape pieces into cells (`SortCellItems`), the stale check of a compiled map's source files (editor).
-- `Ahead` (items made a few ahead of a caller that uses them in order, so only a few are in memory): the materials' texture images (`ImagesStart`, 8 ahead; one that fails is loaded again by the caller, which reports it as ever) and the merged box meshes (`MeshWork`, 63 ahead).
+- `Ahead` (items made a few ahead of a caller that uses them in order, so only a few are in memory): the materials' texture images, or their levels from the texture pack (`ImagesStart`, 8 ahead; one that fails is loaded again by the caller, which reports it as ever), the model files' textures from the pack (`PackModelsStart`, 8 ahead) and the merged box meshes (`MeshWork`, 63 ahead).
 - `BvhStart` / `BvhWait`: the collider BVH beside the entities and pivots. The load log's `collider BVH` is only what the load waited for it.
+
+### Texture pack
+
+A file `<name>.mapt` beside the map holds its textures ready for the graphics card. A load then reads and uploads them instead of unpacking and compressing images; the picture is the same. `MS_LoadOptions.noTexturePack` ignores it. A texture whose image changed since, and everything when the pack is damaged, loads from the images, with one log line. `MS_PackTextures` (editor builds) writes one. Format, keys and rules: [monolith_texpack.md](monolith_texpack.md).
 
 ### Inside your own R3D frame
 
@@ -525,6 +529,10 @@ With `MS_RenderSettings.streaming` (on by default) the level 0 meshes the levels
 - **Editing.** Live edits, the transform preview, making a group movable, the draw filter and the 3D snip clip call `StreamAll` first: everything resident, in the ranges, until the next load. A map with `movable` lines builds its meshes at the load.
 - **Counters.** `MS_GetStreamStats`; one log line at the first frame (`streaming on: level 0 ...`); the bench report's `Streaming` line. `generation` changes with what is resident (the editor's frame reuse keys on it and keeps drawing while `pending` > 0).
 - A far sun map drawn while a node isn't resident has that node's level 1 casters: its shadows can differ by a few pixels from the fully resident picture.
+
+## Texture streaming (region "Texture streaming")
+
+With `MS_RenderSettings.textureStreaming` (off by default) the textures from the map's pack have only the levels that can be seen from where the camera is. Rules, loader and limits: [monolith_texstream.md](monolith_texstream.md).
 
 ## Variations (region "Variations", ResolveVariation; [variations.md](../variations.md))
 

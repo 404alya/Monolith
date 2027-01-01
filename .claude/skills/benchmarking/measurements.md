@@ -1081,3 +1081,28 @@ Leaving out exactly the hidden ones took `liminal_voxel` (views 60, 104, 6, 33) 
 - **Load times** the same within their spread.
 - **One tile per cascade needs probe pictures kept out of the camera's tiles:** a prototype without that drew 855 tiles instead of 64 on another flight over `liminal_voxel`, with worst frames of 50 to 56 ms.
 - **The look, on against off** (pixels off by more than 8 / 24 of 255, worst view found): `monolith` 1213 / 0, `hysteria` 64 / 0, `pine_forest` 2 / 0, `brick_works` 684 / 8.
+
+## Texture pack and texture streaming (2026-12-31, machine A)
+
+`docs/streaming.md`. `brick_works` (1 414 MB of BC7 textures): full runs, 3 interleaved rounds, means; the flight is `--bench-fly` past all viewpoints at 40 m/s. The large map is generated (4 x 4 km, 756 000 boxes, 7 680 models, 4 808 MB of textures), compiled, one round, views of 300 frames.
+
+| `brick_works` | Load s | Video memory MiB (whole process) | Frame ms, spinning | Frame ms, flight | Worst frame of the flight ms |
+|---|---:|---:|---:|---:|---:|
+| Before | 23.0 | 2664 | 6.10 | 6.18 | 14.3 |
+| No pack | 23.0 | 2443 | 6.11 | | |
+| Pack | 5.2 | 2436 to 2564 | 6.05 | 6.17 | 14.3 |
+| Pack, streaming | 3.5 | 2073 (flight 2163 to 2291) | 6.21 | 7.15 | 15.1 |
+
+| Large map | Load s | Video memory MiB | Frame ms | Frame ms, flight | Worst frame ms |
+|---|---:|---:|---:|---:|---:|
+| No pack | 121 (260 before the lamp fix) | the card is full | | | |
+| Pack | 13.6 to 14.0 | 4900 (full) | 59.9 | 51.7 | 214 |
+| Pack, streaming (limit 3 070 MB) | 3.6 to 3.8 | 2560 to 2910 | 13.0 / 13.7 | 14.2 | 158 |
+
+- **It pays where the textures don't fit.** On `brick_works` most of the map is within reach of level 0: it saves memory and load time, and costs 0.15 ms a frame standing and 1 ms in a fast flight (CPU: 1.4 -> 2.2 ms).
+- **The upload calls were the cost:** at first the flight took 9.1 ms a frame, worst 29 to 33 ms. 2.5 ms per upload were `glCompressedTexImage2D` changing a texture's size with level 0 first; the smallest level first takes a tenth. Mapping with `GL_MAP_INVALIDATE_BUFFER_BIT` cost 0.7 ms each (up to 18 ms for a new buffer), unsynchronized with a fence 0.002 ms. The first use of a `GL_STREAM_DRAW` buffer of 24 MB took 180 ms, of a `GL_STREAM_READ` one nothing.
+- **Micro test, 2048 x 2048 BC7, ms of calls (median / worst):** redefined from 512 with level 0 first 1.64 / 4.44, smallest first 0.15 / 0.18, same size 0.01, new name with `glTexImage` 0.98 / 3.13, new name with `glTexStorage2D` 0.08 / 0.11 (cheapest, but every holder of the name would have to be told).
+
+## Lamp shadow maps reserved at once (2026-12-31, machine A)
+
+496 shadowed lamps: from over 100 s (stopped by the time limit, thousands of GL errors past 2 048 layers, those lamps without shadows) to 23 ms, no error. The array had grown by one lamp at a time and copied all earlier ones.

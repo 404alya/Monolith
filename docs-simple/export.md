@@ -24,6 +24,16 @@ Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, 
 | `r3d/`, `prebuilt/` | the patched R3D the map was made with, and its libraries already built |
 | `LICENSES/`, `README.md` | licence texts, and a README with the build steps |
 
+### Faster loading: a texture pack
+
+Add `--texture-pack` to the command and the export also gets `<name>/<name>.mapt`: the map's textures, ready for the graphics card. The program finds it by itself and loads much faster; the picture is the same. The file can be larger than the images, which must stay in the folder. Browsers and phones can't use it, so their builds leave it out.
+
+```sh
+./build/linux/monolith --map maps/<name> --export /path/to/out --texture-pack
+```
+
+For a map you work on, `--pack-textures maps/<name>/<name>.mapt --map maps/<name>` writes the same file. When you change a texture afterwards, that one is loaded from its image until you write the pack again.
+
 ## Building the export
 
 Copy the folder to the machine that will build it (or stay on this one), go into it and build:
@@ -118,7 +128,7 @@ The export compiles for you. Compile again whenever the map text changes, and wh
 
 ## Using a map in your own program
 
-The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c` and the package folder into your project and call, in this order:
+The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c`, `monolith_lod.h/.c`, `monolith_occlusion.h/.c`, `monolith_texpack.h/.c`, `monolith_texstream.h/.c` and the package folder into your project and call, in this order:
 
 1. `InitWindow`, `R3D_Init`, then `MS_InitRenderer`.
 2. `MS_Load(path, NULL)` with the package folder (it opens the `.mapb`).

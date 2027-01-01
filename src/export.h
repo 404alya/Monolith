@@ -24,13 +24,14 @@ typedef struct {
     const char *dir;
     unsigned parts;
     bool overwrite;
+    bool texturePack;       // with the map part: the package gets a texture pack (needs OpenGL: packtextures.h)
 } ExportTarget;
 
 // Writes every target (see docs/code/export.md), all or nothing: every source of every target is
 // checked first, each is written as <dir>.partial (a map part compiled and loaded again there), and
 // only when all of them succeeded are they moved into place; a failure removes what was written and
 // puts back any old file already moved aside. scene: the map, NULL when no target has the map or
-// viewer part (ExportNeedsMap). Works with a noGpu scene (no window needed). Needs the monolith repo
+// viewer part (ExportNeedsMap). Works with a noGpu scene (no window needed, but for a texture pack). Needs the monolith repo
 // for every part but the map (the runtime, templates and R3D sources). Details are printed to
 // stdout/stderr; the result is printed too: console = true as "monolith: <text>" on stdout (exported)
 // or stderr (not), as --export does; false as a TraceLog (INFO / WARNING) for the editor key.

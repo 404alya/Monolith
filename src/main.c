@@ -23,6 +23,7 @@
 #include "export.h"
 #include "inspect.h"
 #include "bake.h"
+#include "packtextures.h"
 #include "dumpscene.h"
 #include "runtimepaint.h"
 #include "flatten.h"
@@ -549,6 +550,7 @@ static void RenderSnips(DesignRequest *req)
             Camera3D cam = v->views[k].camera;
             MS_FitClipPlanes(scene, cam);
             R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(cam), .target = rt });
+                SettleTextures();
                 MS_PushLights(scene, cam, (float)w / h);
                 // (after MS_PushLights: a map's fog zones set the distance fog there)
                 env->background.sky = (R3D_Cubemap){ 0 };
@@ -1230,6 +1232,8 @@ static int Run(int argc, char **argv)
     VarArg *varArgs = mainHeap.varArgs;     // --switch-variation, --group-variation, --entity-variation
     int varArgCount = 0;
     bool uncompressedTextures = false;              // --uncompressed-textures
+    bool noTexturePack = false;                     // --no-texture-pack
+    const char *packPath = NULL;                    // --pack-textures <out.mapt>
     int variationBuild = -1, variationCaches = -1;  // --variation-build, --variation-caches
     int switchEvery = 0;                    // --switch-every <frames> (benches)
     const char *flattenGroup = NULL, *flattenGroupVar = NULL, *flattenEntity = NULL, *flattenEntityVar = NULL;
@@ -1416,7 +1420,16 @@ static int Run(int argc, char **argv)
                 }
             } else t->overwrite = true;
         }
+        else if (strcmp(a, "--texture-pack") == 0) {
+            // An option of the --export before it, like --export-only
+            if (mainHeap.exportCount == 0) {
+                fprintf(stderr, "monolith: --texture-pack goes after the --export <dir> it applies to\n");
+                return 1;
+            }
+            mainHeap.exports[mainHeap.exportCount - 1].texturePack = true;
+        }
         else if (strcmp(a, "--compile") == 0) { NEED(1); compilePath = argv[++i]; }
+        else if (strcmp(a, "--pack-textures") == 0) { NEED(1); packPath = argv[++i]; }
         else if (strcmp(a, "--write-ids") == 0) writeIds = true;
         else if (strcmp(a, "--fog-cache") == 0) {
             // Clamped: 0.25 m is already 228 MB over the default region; 0 or less turns it off
@@ -1517,6 +1530,7 @@ static int Run(int argc, char **argv)
             i += 2;
         }
         else if (strcmp(a, "--uncompressed-textures") == 0) uncompressedTextures = true;
+        else if (strcmp(a, "--no-texture-pack") == 0) noTexturePack = true;
         else if (strcmp(a, "--variation-build") == 0 || strcmp(a, "--variation-caches") == 0) {
             NEED(1);
             const char *v = argv[++i];
@@ -1776,7 +1790,7 @@ static int Run(int argc, char **argv)
             "--close-submitted", "--type", "--classify", "--edit-mode", "--edit-id", "--edit-modal",
             "--edit-save", "--runtime-paint", "--runtime-paint-script", "--runtime-paint-budget", "--runtime-paint-atlas", "--model-picker", "--model-picker-key", "--draw-mode", "--draw-panel", "--draw-state", "--cursor", "--region",
             "--volume", "--sketch", "--work-plane", "--bake-surface", "--bake-face", "--bake-size", "--bake-texels", "--bake-levels", "--export",
-            "--export-only", "--export-overwrite", "--compile", "--write-ids", "--accept-map-code",
+            "--export-only", "--export-overwrite", "--texture-pack", "--pack-textures", "--compile", "--write-ids", "--accept-map-code",
         };
         for (int i = 1; i < argc; i++)
             for (size_t k = 0; k < sizeof(REFUSED) / sizeof(REFUSED[0]); k++)
@@ -1834,14 +1848,14 @@ static int Run(int argc, char **argv)
     // (--edit-script is no mode of its own: it runs before --shot or a --dump-* flag, see below)
     bool windowless = shotPath || (bench && headless) || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
                       mainHeap.exportCount || compilePath || classifyText || bake.material || triReportPath ||
-                      dumpCollisionPath || flattenArg || walk->on || askPath || writeIds || acceptMapCode;
+                      dumpCollisionPath || flattenArg || walk->on || askPath || writeIds || acceptMapCode || packPath;
     // (--write-ids alone ends after it; with another mode it goes first)
     bool writeIdsOnly = writeIds && !(shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath ||
                                       mainHeap.exportCount || classifyText || bake.material || triReportPath ||
                                       dumpCollisionPath || walk->on || askPath);
     if (acceptMapCode && (shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
                           compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || flattenArg || walk->on ||
-                          askPath || writeIds)) {
+                          askPath || writeIds || packPath)) {
         fprintf(stderr, "monolith: --accept-map-code goes alone, with --map <package>\n");
         return 1;
     }
@@ -1971,7 +1985,7 @@ static int Run(int argc, char **argv)
     if (!windowless && AgentShell()) {
         fprintf(stderr, "monolith: refusing to open the editor window from an AI agent's shell (CLAUDECODE / AI_AGENT is set).\n"
                         "  Use --shot, --ask, --dump-boxes, --dump-scene(-diff), --dump-entities (each also with --edit-script), --dump-collision, --apply-edits,\n"
-                        "  --inspect-model, --new-map, --export, --compile, --flatten-variation, --classify, --bake-surface, --walk-to, --write-ids or --bench --headless;\n"
+                        "  --inspect-model, --new-map, --export, --compile, --pack-textures, --flatten-variation, --classify, --bake-surface, --walk-to, --write-ids or --bench --headless;\n"
                         "  a person who wants the window from this shell sets\n"
                         "  MONOLITH_ALLOW_WINDOW=1.\n");
         return 1;
@@ -1985,7 +1999,8 @@ static int Run(int argc, char **argv)
     // --quality, then the single flags: they apply to this run and are never saved.
     // Last --settings-set: a change "as if made in the panel" (applies, and is saved).
     bool automated = shotPath || bench || dumpPath || dumpScenePath || dumpEntitiesPath || applyEditsPath || mainHeap.exportCount ||
-                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on || askPath || writeIds || acceptMapCode;
+                     compilePath || classifyText || bake.material || triReportPath || dumpCollisionPath || walk->on || askPath || writeIds || acceptMapCode ||
+                     packPath;
     const char *settingsFile = noSettings ? NULL : settingsPath ? settingsPath : automated ? NULL : GfxDefaultPath();
     GfxSettings gfx = GfxDefaults();
     if (settingsFile) {
@@ -2053,6 +2068,12 @@ static int Run(int argc, char **argv)
         else fprintf(stderr, "monolith: cannot compile the map\n%s\n", MS_LastError());
         return ok ? 0 : 1;
     }
+    if (packPath) return PackTexturesMode(mapPath, packPath);
+    for (int k = 0; k < mainHeap.exportCount; k++)
+        if (mainHeap.exports[k].texturePack && !(mainHeap.exports[k].parts & EXPORT_PART_MAP)) {
+            fprintf(stderr, "monolith: --texture-pack: --export %s doesn't have the map part, where the pack goes\n", mainHeap.exports[k].dir);
+            return 1;
+        }
     // --export with only parts that need no map (runtime, r3d, licences): no map is read at all
     if (mainHeap.exportCount) {
         bool exportNeedsMap = false;
@@ -2074,6 +2095,7 @@ static int Run(int argc, char **argv)
     loadOpt.variationBuild = variationBuild >= 0 ? (MS_VariationBuild)variationBuild
                            : automated ? MS_VARIATIONS_PREBUILD : MS_VARIATIONS_ON_SWITCH;
     loadOpt.uncompressedTextures = uncompressedTextures || bake.material;    // (a bake keeps exact texels)
+    loadOpt.noTexturePack = noTexturePack;
     if (variationCaches >= 0) loadOpt.variationCaches = (MS_VariationCaches)variationCaches;
     bool variationDump = variationArg || varArgCount > 0;   // (dumps list the scene as its flattened text would)
     MS_Scene *peek;     // parsed only (no GPU); gives the R3D init hints once a GL context exists, and
@@ -2209,6 +2231,7 @@ static int Run(int argc, char **argv)
             // (ExportScene prints its own result line, as this did)
             unsigned char r = ExportScene(peek, mainHeap.exports, mainHeap.exportCount, true);
             MS_Unload(peek);
+            PackTexturesClose();
             return r == 0 ? 0 : 1;      // 0: exported
         }
         if (dumpScenePath && peek->modelCount == 0 && !editScriptPath && !dumpCollisionPath && !runtimePaintFlag) {

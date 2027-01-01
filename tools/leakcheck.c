@@ -523,7 +523,9 @@ int main(int argc, char **argv)
                            nob_temp_sprintf("%s/src/paintunwrap.c", root),
                            nob_temp_sprintf("%s/runtime/monolith_scene.c", root),
                            nob_temp_sprintf("%s/runtime/monolith_lod.c", root),
-                           nob_temp_sprintf("%s/runtime/monolith_occlusion.c", root), xatlas, "-o", unwrapBin,
+                           nob_temp_sprintf("%s/runtime/monolith_occlusion.c", root),
+                           nob_temp_sprintf("%s/runtime/monolith_texpack.c", root),
+                           nob_temp_sprintf("%s/runtime/monolith_texstream.c", root), xatlas, "-o", unwrapBin,
                            nob_temp_sprintf("-L%s/lib", libDir), "-lr3d", "-lraylib", "-lassimp", "-lzlibstatic",
                            "-l:libstdc++.a", "-lgcc_s", "-lGL", "-lm", "-lpthread", "-ldl");
             int status = ToolRun(&cmd, (ToolIo){0});
@@ -1244,6 +1246,33 @@ int main(int argc, char **argv)
     RUN("export-stale", 1, M, "--export", T("export-stale"), "--map", cmMapb);
     RUN("export-stale-map", 1, M, "--export", T("export-stale-map"), "--export-only", "map", "--map", cmMapb);
     ExpectNothingWritten("export-stale-map", T("export-stale-map"));
+
+    // A texture pack (docs/streaming.md): written by an export, read whole, streamed (with reloads into itself and into a
+    // map without a pack, and a limit below what the view needs), switched on and off live, ignored, and cut off
+    RUN("export-texture-pack", 0, M, "--export", T("export-pack"), "--texture-pack", "--map", "tests/shapes");
+    const char *TP = strdup(T("export-pack/shapes")), *tpMapb = strdup(T("export-pack/shapes/shapes.mapb"));
+    RUN("shot-pack", 0, M, "--shot", T("pack.png"), "--view", "1", "--map", tpMapb);
+    RUN("shot-pack-ignored", 0, M, "--shot", T("pack-no.png"), "--view", "1", "--map", tpMapb, "--no-texture-pack");
+    RUN("shot-texture-stream", 0, M, "--shot", T("tex.png"), "--view", "1", "--shot-views", "--map", tpMapb,
+        "--settings-set", "texture_streaming=on", "--reload-test", tpMapb);
+    RUN("shot-texture-stream-reload", 0, M, "--shot", T("tex-reload.png"), "--view", "1", "--map", tpMapb,
+        "--settings-set", "texture_streaming=on", "--reload-test", "tests/models");
+    RUN("shot-texture-stream-budget", 0, M, "--shot", T("tex-budget.png"), "--view", "1", "--map", tpMapb,
+        "--settings-set", "texture_streaming=on", "--settings-set", "texture_budget=1");
+    RUN("shot-texture-stream-on", 0, M, "--shot", T("tex-on.png"), "--view", "1", "--map", tpMapb, "--settings-change",
+        "texture_streaming=on");
+    RUN("shot-texture-stream-off", 0, M, "--shot", T("tex-off.png"), "--view", "1", "--map", tpMapb, "--settings-set",
+        "texture_streaming=on", "--settings-change", "texture_streaming=off");
+    HeadBytes(nob_temp_sprintf("%s/shapes.mapt", TP), T("cut.mapt"), 4000);
+    CatInto(T("cut.mapt"), nob_temp_sprintf("%s/shapes.mapt", TP), false);
+    RUN("shot-pack-damaged", 0, M, "--shot", T("pack-cut.png"), "--view", "1", "--map", tpMapb, "--settings-set",
+        "texture_streaming=on");
+
+    // The sun's compact shadow maps: from the start, and switched live
+    RUN("shot-sun-compact", 0, M, "--shot", T("compact.png"), "--view", "1", "--shot-views", "--map", "tests/sun-far",
+        "--settings-set", "shadow_compact=on");
+    RUN("shot-sun-compact-switch", 0, M, "--shot", T("compact-off.png"), "--view", "1", "--map", "tests/sun-far",
+        "--settings-set", "shadow_compact=on", "--settings-change", "shadow_compact=off");
 
     // Parts of an export (docs/export.md "Exporting only a part"): the runtime without a map, the map package, both,
     // two exports in one command, an overwrite (an older runtime, a map package with an extra file and a file of

@@ -80,6 +80,11 @@ Every run uses a hidden window (`--shot`, `--dump-*`, ...) or none: nothing appe
 - `--inspect-model`, `--new-map`.
 - Every example's `--shot` (the game-style ones load compiled maps).
 
+**Texture packs, texture streaming, compact sun shadows**
+
+- An export of `tests/shapes` with `--texture-pack`, then shots of its compiled map: with the pack, with `--no-texture-pack`, streaming (every viewpoint and a reload; a reload into a map without a pack; a 1 MB limit; switched on and off live), and with a pack that is cut off.
+- `tests/sun-far` with `shadow_compact`: from the start, and switched off live.
+
 **Tools and tests**
 
 - The profiling tool (`tools/profile.c`) on the fixtures in `tests/profile/` (`--report-only`, no perf run).

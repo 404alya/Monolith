@@ -350,6 +350,7 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--flatten-variation <n\|name>` + `--out <file.map>` | with `--map`: write the map's text with that variation resolved, line for line (`src/flatten.c`, [flatten.md](flatten.md)); no window, nothing else loads. Refused without both `--map` and `--out` |
 | `--switch-variation <n\|name>[@frame]`, `--group-variation "<g>" <v>`, `--entity-variation <key>:<i> <v>` | variation changes (`VarArg`, `ApplyVariationArgs`): right after the load (and in the peek load), or at a frame of a `--shot` / bench run, each followed by `ApplyEnvironment`; runs without a window apply all of them after the load in order. The dumps then list the scene as the flattened text's load does |
 | `--uncompressed-textures` | textures stored as the files hold them instead of BC7 (`MS_LoadOptions.uncompressedTextures`; `--bake-surface` always does) |
+| `--no-texture-pack` | don't use a texture pack beside the map (`MS_LoadOptions.noTexturePack`) |
 | `--variation-build prebuild\|on-switch`, `--variation-caches kept\|redraw` | the load options (`variationBuild`: automated runs prebuild, the interactive editor builds on switch) |
 | `--switch-every <frames>` | a bench run switches to the map's next variation every that many frames |
 | `--flatten-group "<g>" <v>`, `--flatten-entity <id>:0 <v>` | with `--flatten-variation`: a mix (`FlattenVariation`) |
@@ -358,8 +359,10 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--export <dir>` | write the map as a self-contained folder and exit without opening a window (see below); repeatable |
 | `--export-only <parts>` | only these parts (`map`, `runtime`, `viewer`, `r3d`, `licences`, comma list) of the `--export` before it |
 | `--export-overwrite` | the `--export` before it may write into a non-empty folder, replacing only its own paths |
+| `--texture-pack` | the `--export` before it (with the map part) also writes the map's texture pack, in a hidden window ([monolith_texpack.md](monolith_texpack.md)) |
 | `--bake-surface <material> <out-prefix>` | bake a material of the map into a tile and exit (see below) |
 | `--compile <out>` | compile the map's text (`--map` or the default) into the compiled map `<out>` (`<name>.mapb`, [compiled-map.md](../compiled-map.md)), the file games load, and exit without a window. Checks the package like `--dump-boxes`; the same text always gives the same bytes. Paths in it are package-relative: write it into the package folder |
+| `--pack-textures <out.mapt>` | write the map's texture pack (`packtextures.c`) in a hidden window and exit: 0 written, 1 not |
 
 **`--map <path>`.** The path is relative to the CWD; the default is the repo's `maps/` while it exists, else `maps/` next to the executable. A folder loads `<folder>/<name>.map`, else its only `.map` file (else a compiled `<name>.mapb`). The package is reloaded whenever one of its files changes (format: [monolith_scene.md](monolith_scene.md)). A compiled map (`.mapb`, `--compile`) loads too, for the `--shot` and `--dump-*` checks; it has no text, so `--apply-edits`, manual edits and requests refuse it, and a warning says when its `.map` has changed since it was compiled.
 

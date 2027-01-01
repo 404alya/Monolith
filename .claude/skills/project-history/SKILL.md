@@ -607,6 +607,11 @@ Rain was a region of the scene runtime with four `env` keys: every game shipped 
 - **Found by the independent check, in no map we have:** the far map was laid over the content without wide slabs and without units that move, so a wide roof, a plateau, a box floating above the ground, a very low sun and a unit swung far out lost shadows from about 56 m on. The map now has to prove that it covers them (`SunFarPlanMake`, `SunFarTakes`); otherwise the last cascade keeps its own tile. Judge such cases against a longer `shadow_range`, not against the old layout, which cut the same shadows off at the range.
 - **Where one far map isn't enough:** a level near 1 km wide has 22 cm texels in it, too coarse for the last cascade, which then stays.
 
+**Texture packs and texture streaming** (2026-12-31, `docs/streaming.md`). The measurements behind it: textures were 74 % of `brick_works`' video memory and nearly all of its load time (unpacking and compressing), meshes 4 %.
+- **Chosen:** a file of its own beside the map (`.mapt`), because a compiled map may have 256 MB at most and a pack is larger than the images it comes from; only on request (`--texture-pack`), as it triples what an export weighs. Streaming is off by default: it pays only where the textures don't fit into video memory.
+- **A settled picture must equal streaming off, to the pixel.** So a texture stays whole wherever a coarser start could show in another way (surface shaders, alpha tests that shadows sample, movable units, triangles with a single texture coordinate).
+- **Rejected:** *freeing single levels* (the driver gives no memory back). *Streaming models too* (73 MiB on the largest real map). *Areas of a map loaded and dropped whole*: the developer skipped it; no real map is large enough yet.
+
 ## The instruction files
 
 Superseded layouts, for reading old bundles, commits and notes; the current layout is `AGENTS.md` (which `CLAUDE.md` imports) + `.claude/skills/` + `docs/`.

@@ -10,6 +10,7 @@
 #include "drawmode.h"
 #include "paintunwrap.h"
 #include "png.h"
+#include "shotwalk.h"
 #include "ui.h"
 #include <ctype.h>
 #include <math.h>
@@ -3506,6 +3507,7 @@ static bool AlbedoAt(Camera3D cam, int w, int h, Vector2 px, Color *out)
     R3D_SetOutputMode(R3D_OUTPUT_ALBEDO);
     MS_FitClipPlanes(scene, cam);
     R3D_BeginPro((R3D_View){ .camera = R3D_CameraFromRL(cam), .target = rt });
+        SettleTextures();
         MS_PushLights(scene, cam, (float)w / h);
         MS_DrawGeometry(scene);
     R3D_End();

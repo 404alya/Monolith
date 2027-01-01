@@ -37,6 +37,8 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 |---|---|
 | [monolith_lod.md](monolith_lod.md) | `runtime/monolith_lod.c` and `.h`: automatic mesh levels of detail (quadric edge collapse onto existing vertices), its API and limits |
 | [monolith_occlusion.md](monolith_occlusion.md) | `runtime/monolith_occlusion.c` and `.h`: which draws stand completely behind large boxes (a small depth buffer on the CPU), its rules and limits |
+| [monolith_texpack.md](monolith_texpack.md) | `runtime/monolith_texpack.c` and `.h`: the texture pack `<name>.mapt` (textures as the graphics card stores them, for a fast load), its format, keys and use by the runtime; `src/packtextures.c`, which writes it |
+| [monolith_texstream.md](monolith_texstream.md) | `runtime/monolith_texstream.c` and `.h`: which levels of its textures a scene needs from where the camera is (texture streaming), and how the runtime loads them |
 | [monolith_scene.md](monolith_scene.md) | `runtime/monolith_scene.c` and `.h`: overview, minimal use, and the complete `.map` format reference (authoritative) |
 | [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export (Linux, Windows, web, Android) |
 | [nob.md](nob.md) | `nob.c` (repo root): monolith's build program: every `./build.sh` mode, its environment, timing and output |

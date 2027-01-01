@@ -1254,7 +1254,7 @@ static const UnitTest UNIT_TESTS[] = {
         // into build/unit/compiled/ and compiled there with monolith --compile (PrepareCompiled), each run
         // through the test; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "compiled",
-        .sources = (const char *[]){"tests/unit/compiled_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+        .sources = (const char *[]){"tests/unit/compiled_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
@@ -1266,7 +1266,7 @@ static const UnitTest UNIT_TESTS[] = {
         // error messages of the map-text parser (tests/unit/parse_error_test.c), against the runtime as the
         // editor has it (MONOLITH_EDITOR: the parser); the folder it may write in is build/unit/parse_error/
         .name = "parse_error",
-        .sources = (const char *[]){"tests/unit/parse_error_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+        .sources = (const char *[]){"tests/unit/parse_error_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1277,7 +1277,7 @@ static const UnitTest UNIT_TESTS[] = {
         // it writes small packages into build/unit/map_ids/
         .name = "map_ids",
         .sources = (const char *[]){"tests/unit/map_ids_test.c", "src/mapids.c", "src/msg.c", "runtime/monolith_scene.c",
-                                    "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+                                    "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1287,7 +1287,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the walking physics against turned boxes (tests/unit/collision_test.c): src/player.c's PlayerStep
         // on a noGpu load of tests/rotated, with the editor's runtime (it parses the map text)
         .name = "collision",
-        .sources = (const char *[]){"tests/unit/collision_test.c", "src/player.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+        .sources = (const char *[]){"tests/unit/collision_test.c", "src/player.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1298,7 +1298,7 @@ static const UnitTest UNIT_TESTS[] = {
         // {out}. Extra arguments (<package> <from x y z> <to x y z> [straight] [jump]) walk there instead
         .name = "walkroute",
         .sources = (const char *[]){"tests/unit/walkroute_test.c", "src/walkroute.c", "src/walksearch.c", "src/player.c", "src/msg.c",
-                                    "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+                                    "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1311,7 +1311,7 @@ static const UnitTest UNIT_TESTS[] = {
         // creation are suppressed by tools/lsan.supp (any-frame rule).
         .name = "paintunwrap",
         .sources = (const char *[]){"tests/unit/paintunwrap_test.c", "src/paintunwrap.c", "runtime/monolith_scene.c",
-                                    "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "{out}/xatlas.o", NULL},
+                                    "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", "{out}/xatlas.o", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1336,7 +1336,7 @@ static const UnitTest UNIT_TESTS[] = {
         // its scratch files go into {out}
         .name = "drawsettings",
         .sources = (const char *[]){"tests/unit/drawsettings_test.c", "src/drawsettings.c", "src/drawkeys.c",
-                                    "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+                                    "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
         .args = (const char *[]){"{out}", NULL},
@@ -1345,7 +1345,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the runtime's enum-to-name functions (tests/unit/enum_names_test.c): a distinct name for every
         // level and the name -> level round trip; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "enum_names",
-        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
@@ -1357,6 +1357,27 @@ static const UnitTest UNIT_TESTS[] = {
         .sources = (const char *[]){"tests/unit/occlusion_test.c", "runtime/monolith_occlusion.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .libs = (const char *[]){"-lm", NULL},
+    },
+    {
+        // the texture pack's reader and writer (runtime/monolith_texpack.c, tests/unit/texpack_test.c;
+        // docs/code/monolith_texpack.md): written and read back, cut off everywhere, every byte of its header and
+        // index changed; then which entries a load takes, with changed and missing images (the test includes
+        // monolith_scene.c for that: no window). Its scratch files go into build/unit/texpack/
+        .name = "texpack",
+        .sources = (const char *[]){"tests/unit/texpack_test.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c",
+                                    "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
+        .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
+        .includes = (const char *[]){"runtime", NULL},
+        .r3d = true,
+        .args = (const char *[]){"{out}", NULL},
+    },
+    {
+        // which levels of its textures a scene needs (runtime/monolith_texstream.c, tests/unit/texstream_test.c;
+        // docs/code/monolith_texstream.md): made-up and random scenes, no window
+        .name = "texstream",
+        .sources = (const char *[]){"tests/unit/texstream_test.c", "runtime/monolith_texstream.c", "runtime/monolith_texpack.c", NULL},
+        .includes = (const char *[]){"runtime", NULL},
+        .r3d = true,
     },
     {
         // the mesh levels of detail (runtime/monolith_lod.c, tests/unit/lod_test.c; docs/code/monolith_lod.md):
@@ -1371,7 +1392,7 @@ static const UnitTest UNIT_TESTS[] = {
         // file:line: message of every kind of bad one; the folder it may write in is build/unit/shotlist/
         .name = "shotlist",
         .sources = (const char *[]){"tests/unit/shotlist_test.c", "src/shotlist.c", "src/words.c", "runtime/monolith_scene.c",
-                                    "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+                                    "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1436,7 +1457,7 @@ static const UnitTest UNIT_TESTS[] = {
         // outline on every face direction, the first stroke on a grid writes paint_filter nearest, a grouped
         // face's target line. Needs ./build.sh first; the editor's runtime (it parses the map text)
         .name = "paintgrid",
-        .sources = (const char *[]){"tests/unit/paintgrid_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+        .sources = (const char *[]){"tests/unit/paintgrid_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1454,7 +1475,7 @@ static const UnitTest UNIT_TESTS[] = {
     },
     {
         .name = "variations",
-        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
+        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", "runtime/monolith_texpack.c", "runtime/monolith_texstream.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,

@@ -128,9 +128,10 @@ static bool WriteText(const char *path, const char *fmt, const char *a, const ch
 // doesn't inherit the main repo's .gitignore. Keep in step with PACKAGE_GITIGNORE in
 // tools/request-queue.c (docs/map-format.md section 1).
 static const char *GITIGNORE =
-    "# Not map content (docs/map-format.md section 1): the compiled map (monolith --compile)\n"
-    "# and the draw mode's UI state, which the editor rewrites\n"
+    "# Not map content (docs/map-format.md section 1): the compiled map (monolith --compile), the\n"
+    "# texture pack (--pack-textures) and the draw mode's UI state, which the editor rewrites\n"
     "*.mapb\n"
+    "*.mapt\n"
     "draw.ini\n";
 
 static bool IsSep(char c) { return c == '/' || c == '\\'; }

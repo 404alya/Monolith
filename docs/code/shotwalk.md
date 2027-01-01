@@ -23,6 +23,7 @@ The last line has the largest jump, its step, and the sum of all jumps.
 - With `--settings-set lod_pixels=0` both pictures are the same: every number must be 0. Anything else means the map draws differently from frame to frame (a shader that reads `TIME`).
 - The effects of the map's own code stand still, as in every shot (`--effect-time`).
 - Each picture is the second of two frames drawn at its place.
+- `SettleTextures`: with texture streaming every frame drawn for a picture (here, in `walkshots.c`, a 3D snip, the eyedropper) first waits for the textures its camera needs. Without it nothing changes.
 - Exit status 1: a picture could not be read, or something failed that fails a shot ([shotcheck](shotcheck.md)).
 
 ## Every viewpoint from one load

@@ -13,6 +13,8 @@
 #include "monolith_scene.h"
 #include "monolith_lod.h"
 #include "monolith_occlusion.h"
+#include "monolith_texpack.h"
+#include "monolith_texstream.h"
 #include <r3d/r3d_texture.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -325,6 +327,8 @@ typedef struct {
     int meshCount;
     // Levels of the meshes (region "Levels of the model files"); lodPending: not built yet
     bool lodPending;
+    float *uvDensity;           // per mesh: how little its texture coordinates change per metre (MeshUvDensity), 0:
+                                // not known. NULL: the map has no texture pack
     struct MeshLod *lod;        // per mesh, NULL = no mesh of the file has a level
     R3D_Mesh *lodScratch;       // meshCount of the model: what one draw call takes
 } ModelPick;
@@ -717,6 +721,9 @@ typedef struct SceneData {
     // (1 x 1 transparent, GPU; 0: not made yet)
     bool rtPaint;
     bool packTextures;                  // map and model textures are stored compressed (uncompressedTextures off)
+    bool noPack, packTried;             // the texture pack isn't to be used; it was looked for
+    bool texSmall;                      // its textures start with their small levels (texture streaming)
+    struct TexturePack *pack;           // the map's texture pack (region "Texture pack"), NULL: none
     Texture2D paintBlank;
     BoundingBox *colliders;             // boxes, then model colliders, then shapes, then barriers (only
                                         // with models, shapes or barriers: OwnColliders)
@@ -1064,6 +1071,13 @@ struct MS_Private {
     int retiredCount, retiredCap;
     // Streaming of level 0 (region "Streaming of level 0"). Frozen: an edit path made everything
     // resident (StreamAll), until the next load. pushed: MS_PushLights has run since the load
+    // Texture streaming (region of that name). texFrozen: everything whole until the next load; texKeep: the
+    // materials and model files the program draws itself (MS_KeepTexturesWhole)
+    struct TexStreamer *tex;
+    bool texFrozen, texLogged;
+    unsigned int texLoads;
+    char **texKeep;
+    int texKeepCount, texKeepCap;
     bool streamFrozen, streamSettle, streamPushed, streamBudgetLogged, streamFailLogged, streamLogged, warming;
     Vector3 viewDir;
     MS_StreamStats stream;
@@ -12999,13 +13013,521 @@ static void TextureCompression(bool on)
 #endif
 }
 
+// ======================================================================================
+// #region Texture pack
+// ======================================================================================
+// <name>.mapt beside the map (monolith_texpack.h): the textures a load would compress, as R3D stored them when the
+// pack was written, so the picture is the same with it and without it. A texture that isn't in the pack, or was made
+// from another image than the one there now, loads from its image; so does everything when the pack is damaged.
+//
+// An entry's key is the texture's package path; for a texture of a model file it is the model's package path, '|' and
+// the key R3D gives it (R3D_TextureSource: the kind of map and the images it is made of).
+
+#ifdef MS_PATCHED_R3D
+#define PACK_AHEAD      8           // textures of model files read ahead of their upload, and the threads for it
+
+// A file that textures of the pack were made from, as it is now
+typedef struct {
+    char *path;
+    unsigned long long pathHash, size, hash;    // (hash: 0 when only the size counts)
+    bool read, found;
+} PackSource;
+
+// Per entry: its sources (indices, -1: none known), whether it can be used (0: not known yet, 1: yes, -1: no),
+// its place among the textures read ahead (+ 1; 0: none), and whether it was logged that it can't be used
+typedef struct { int source[3], sourceCount, item; signed char usable; bool logged; } PackUse;
+
+typedef struct { int entry; unsigned char *levels; } PackItem;
+
+// A texture made from an entry: it has the levels from `first` on (region "Texture streaming"). replaced: it got other
+// pixels since
+typedef struct { Texture2D tex; TextureFilter filter; int entry, first; bool replaced; } PackTexture;
+
+struct TexturePack {
+    TPK_Pack file;
+    char *path;
+    PackSource *sources;
+    int sourceCount, sourceCap;
+    PackUse *use;
+    PackItem *items;                // the model files' textures, read ahead while the files are loaded
+    int itemCount, itemCap;
+    Ahead ahead;
+    PackTexture *loaded;            // every texture made from the pack
+    int loadedCount, loadedCap;
+    struct TexStreamer *streamer;   // who may be reading the pack (NULL: nobody)
+    bool readFailed;                // (logged once)
+};
+
+static void TexForget(struct TexStreamer *t);
+
+// a's first n characters + b's first m, with '/' for '\\' (heap; NULL when out of memory)
+static char *PackJoin(const char *a, size_t n, const char *b, size_t m)
+{
+    char *s = malloc(n + m + 1);
+    if (!s) return NULL;
+    memcpy(s, a, n);
+    memcpy(s + n, b, m);
+    s[n + m] = '\0';
+    for (char *c = s + n; *c; c++) if (*c == '\\') *c = '/';
+    return s;
+}
+
+// The file at `path` (taken over, NULL: out of memory) as a source: its index, -1 when out of memory
+static int PackSourceAdd(struct TexturePack *T, char *path)
+{
+    if (!path) return -1;
+    unsigned long long h = Fnv1a64Update(FNV_OFFSET, path, strlen(path));
+    for (int i = 0; i < T->sourceCount; i++)
+        if (T->sources[i].pathHash == h && strcmp(T->sources[i].path, path) == 0) {
+            free(path);
+            return i;
+        }
+    PackSource *S = MS_PUSH(T->sources, T->sourceCount, T->sourceCap);
+    if (!S) { free(path); return -1; }
+    *S = (PackSource){ .path = path, .pathHash = h };
+    return T->sourceCount - 1;
+}
+
+// The files the texture `key` is made from, found as R3D finds them: relative to the model file; an image inside
+// the model file (*<index>) is the model file. False when out of memory or for a key without any
+static bool PackSourcesOf(struct TexturePack *T, const char *root, const char *key, PackUse *U)
+{
+    U->sourceCount = 0;
+    const char *bar = strchr(key, '|');
+    size_t rootLen = strlen(root);
+    if (!bar) {
+        U->source[0] = PackSourceAdd(T, PackJoin(root, rootLen, key, strlen(key)));
+        U->sourceCount = U->source[0] >= 0;
+        return U->sourceCount > 0;
+    }
+    char *model = PackJoin(root, rootLen, key, (size_t)(bar - key));
+    if (!model) return false;
+    const char *slash = strrchr(model, '/');
+    size_t dirLen = slash ? (size_t)(slash - model) + 1 : 0;
+    bool ok = true;
+    for (const char *p = strchr(bar + 1, '|'); ok && p && U->sourceCount < 3; ) {
+        const char *name = p + 1;
+        size_t len = strcspn(name, "|");
+        p = name[len] ? name + len : NULL;
+        if (len == 0) continue;
+        bool absolute = name[0] == '/' || name[0] == '\\' || (len > 1 && name[1] == ':');
+        int s = PackSourceAdd(T, name[0] == '*' ? MS_StrDup(model) : PackJoin(model, absolute ? 0 : dirLen, name, len));
+        ok = s >= 0;
+        if (ok) U->source[U->sourceCount++] = s;
+    }
+    free(model);
+    return ok && U->sourceCount > 0;
+}
+
+typedef struct { PackSource *sources; int *todo; } PackReadJob;
+
+// A source's size, and in a program that edits maps the hash of its bytes (on any thread)
+static void PackSourceRead(void *ctx, int i)
+{
+    PackReadJob *J = ctx;
+    PackSource *S = &J->sources[J->todo[i]];
+    FILE *f = fopen(S->path, "rb");
+    if (!f) return;
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    fclose(f);
+    S->found = size >= 0;
+    S->size = size >= 0 ? (unsigned long long)size : 0;
+#ifdef MONOLITH_EDITOR
+    S->found = S->found && FileHash(S->path, &S->hash);
+#endif
+}
+
+// The sources of an entry together: the size of all, and the file's hash or, of several, the hash of their hashes
+static bool PackSum(const struct TexturePack *T, const PackUse *U, unsigned long long *size, unsigned long long *hash)
+{
+    *size = 0;
+    *hash = FNV_OFFSET;
+    for (int k = 0; k < U->sourceCount; k++) {
+        const PackSource *S = &T->sources[U->source[k]];
+        if (!S->found) return false;
+        *size += S->size;
+        *hash = U->sourceCount == 1 ? S->hash : Fnv1a64Update(*hash, &S->hash, sizeof(S->hash));
+    }
+    return U->sourceCount > 0;
+}
+
+// Reads the sources of n uses that weren't read yet, on several threads. False when out of memory
+static bool PackReadSources(struct TexturePack *T, PackUse *const *uses, int n)
+{
+    PackReadJob J = { .sources = T->sources, .todo = malloc(sizeof(int) * (size_t)(T->sourceCount > 0 ? T->sourceCount : 1)) };
+    if (!J.todo) return false;
+    int count = 0;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < uses[i]->sourceCount; k++) {
+            PackSource *S = &T->sources[uses[i]->source[k]];
+            if (!S->read) J.todo[count++] = uses[i]->source[k];
+            S->read = true;
+        }
+    WorkRun(count, 1, PackSourceRead, &J);
+    free(J.todo);
+    return true;
+}
+
+// Finds out which of n entries can be used: those whose sources are as they were when the pack was written
+static void PackCheck(SceneData *d, const int *entries, int n)
+{
+    struct TexturePack *T = d->pack;
+    PackUse **uses = calloc((size_t)(n > 0 ? n : 1), sizeof(PackUse *));
+    if (!uses) return;                      // (not known: loaded from their images)
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        PackUse *U = &T->use[entries[i]];
+        if (U->usable == 0 && PackSourcesOf(T, d->root, T->file.entries[entries[i]].key, U)) uses[count++] = U;
+    }
+    if (PackReadSources(T, uses, count))
+        for (int i = 0; i < count; i++) {
+            const TPK_Entry *e = &T->file.entries[uses[i] - T->use];
+            unsigned long long size, hash;
+            bool same = PackSum(T, uses[i], &size, &hash) && size == e->sourceSize;
+#ifdef MONOLITH_EDITOR
+            same = same && hash == e->sourceHash;
+#endif
+            uses[i]->usable = same ? 1 : -1;
+        }
+    free(uses);
+}
+
+static void PackClose(SceneData *d)
+{
+    struct TexturePack *T = d->pack;
+    if (!T) return;
+    if (T->streamer) TexForget(T->streamer);
+    TPK_Close(&T->file);
+    for (int i = 0; i < T->sourceCount; i++) free(T->sources[i].path);
+    free(T->sources);
+    free(T->use);
+    free(T->items);
+    free(T->loaded);
+    free(T->path);
+    free(T);
+    d->pack = NULL;
+}
+
+// The map's pack, opened when the first texture is wanted from it. NULL: none, or not to be used
+static struct TexturePack *PackOf(SceneData *d)
+{
+    if (d->packTried || d->noPack || !d->packTextures || !d->gpu) return d->pack;
+    d->packTried = true;
+    if (!R3D_IsTextureBC7Supported()) return NULL;
+    const char *slash = strrchr(d->path, '/'), *dot = strrchr(slash ? slash : d->path, '.');
+    size_t stem = dot ? (size_t)(dot - d->path) : strlen(d->path);
+    struct TexturePack *T = d->pack = calloc(1, sizeof(*T));
+    if (!T || !(T->path = PackJoin(d->path, stem, ".mapt", 5)) || !FileExists(T->path)) {
+        PackClose(d);
+        return NULL;
+    }
+    const char *wrong = TPK_Open(&T->file, T->path);
+    if (!wrong && !(T->use = calloc((size_t)(T->file.count > 0 ? T->file.count : 1), sizeof(PackUse)))) wrong = "out of memory";
+    if (wrong) {
+        TraceLog(LOG_WARNING, "monolith_scene: texture pack %s: %s: the textures are loaded from their images", T->path, wrong);
+        PackClose(d);
+        return NULL;
+    }
+    TraceLog(LOG_INFO, "monolith_scene: texture pack %s: %d textures, %.1f MB", T->path, T->file.count, (double)T->file.size / 1e6);
+    return T;
+}
+
+// The entry of a texture that can be used, -1: none (one that can't is logged once)
+static int PackFind(SceneData *d, const char *key, bool isColor)
+{
+    struct TexturePack *T = PackOf(d);
+    int e = T ? TPK_Find(&T->file, key, isColor) : -1;
+    if (e < 0) return -1;
+    if (T->use[e].usable == 0) PackCheck(d, &e, 1);
+    if (T->use[e].usable == 1) return e;
+    if (!T->use[e].logged)
+        TraceLog(LOG_INFO, "monolith_scene: texture pack: %s was made from another image than the one there now: loaded from the image", key);
+    T->use[e].logged = true;
+    return -1;
+}
+
+// The first level a load reads of an entry: with texture streaming only the small ones, the first frame gets what it needs
+static int PackFirst(const SceneData *d, int entry)
+{
+    const TPK_Entry *e = &d->pack->file.entries[entry];
+    return d->texSmall ? TXS_Top(e->width, e->height, e->levels) : 0;
+}
+
+// The levels of an entry from PackFirst on (heap), NULL when they can't be read. From any thread
+static unsigned char *PackRead(const SceneData *d, int entry)
+{
+    const TPK_Pack *file = &d->pack->file;
+    int first = PackFirst(d, entry), last = file->entries[entry].levels - 1;
+    unsigned char *levels = malloc(TPK_RangeSize(&file->entries[entry], first, last));
+    if (levels && TPK_Read(file, entry, first, last, levels)) return levels;
+    free(levels);
+    return NULL;
+}
+
+// The texture of an entry from its levels. Its id is 0 when there are none (logged once per pack)
+static Texture2D PackUpload(SceneData *d, int entry, const unsigned char *levels, TextureWrap wrap, TextureFilter filter)
+{
+    struct TexturePack *T = d->pack;
+    if (!levels) {
+        if (!T->readFailed) TraceLog(LOG_WARNING, "monolith_scene: texture pack %s: cannot be read: textures are loaded from their images", T->path);
+        T->readFailed = true;
+        return (Texture2D){ 0 };
+    }
+    const TPK_Entry *e = &T->file.entries[entry];
+    if (!MS_RESERVE(T->loaded, T->loadedCap, T->loadedCount + 1)) return (Texture2D){ 0 };
+    int first = PackFirst(d, entry);
+    size_t offsets[TPK_LEVELS_MAX] = { 0 };
+    for (int l = 0; l < e->levels; l++) offsets[l] = (size_t)(e->offset[l] - e->offset[e->levels - 1]);
+    Texture2D tex = R3D_LoadTextureBC7(e->width, e->height, first, e->levels, levels, offsets, wrap, filter, e->isColor);
+    tex.format = e->format;
+    if (tex.id) T->loaded[T->loadedCount++] = (PackTexture){ .tex = tex, .filter = filter, .entry = entry, .first = first };
+    return tex;
+}
+
+static void PackItemWork(void *ctx, int i)
+{
+    SceneData *d = ctx;
+    PackItem *I = &d->pack->items[i];
+    I->levels = PackRead(d, I->entry);
+}
+
+// Before the model files are loaded: their textures start to be read ahead, in the order the files ask for them
+static void PackModelsStart(SceneData *d)
+{
+    struct TexturePack *T = d->modelFileCount > 0 ? PackOf(d) : NULL;
+    int *entries = T ? calloc((size_t)(T->file.count > 0 ? T->file.count : 1), sizeof(int)) : NULL;
+    if (!entries) return;
+    int n = 0;
+    for (int f = 0; f < d->modelFileCount; f++) {
+        size_t len = strlen(d->modelFiles[f].path);
+        for (int e = 0; e < T->file.count; e++) {
+            const char *key = T->file.entries[e].key;
+            if (T->use[e].item == 0 && strncmp(key, d->modelFiles[f].path, len) == 0 && key[len] == '|') {
+                entries[n++] = e;
+                T->use[e].item = -1;        // (listed; a file named twice)
+            }
+        }
+    }
+    PackCheck(d, entries, n);
+    for (int i = 0; i < n; i++) {
+        PackUse *U = &T->use[entries[i]];
+        U->item = 0;
+        PackItem *I = U->usable == 1 ? MS_PUSH(T->items, T->itemCount, T->itemCap) : NULL;
+        if (!I) continue;                   // (out of memory: read when it is asked for)
+        *I = (PackItem){ .entry = entries[i] };
+        U->item = T->itemCount;
+    }
+    free(entries);
+    AheadStart(&T->ahead, T->itemCount, PACK_AHEAD, PACK_AHEAD, PackItemWork, d);
+}
+
+static void PackModelsStop(SceneData *d)
+{
+    struct TexturePack *T = d->pack;
+    if (!T) return;
+    AheadStop(&T->ahead);
+    for (int i = 0; i < T->itemCount; i++) {
+        T->use[T->items[i].entry].item = 0;
+        free(T->items[i].levels);
+    }
+    T->itemCount = 0;
+}
+
+// The model file whose textures R3D asks for or tells of
+typedef struct { SceneData *d; const char *path; } PackModel;
+
+// The pack's key of a model's texture (heap; NULL when out of memory)
+static char *PackModelKey(const PackModel *M, const char *key)
+{
+    size_t size = strlen(M->path) + 1 + strlen(key) + 1;
+    char *s = malloc(size);
+    if (s) snprintf(s, size, "%s|%s", M->path, key);
+    return s;
+}
+
+// R3D_TextureSource: a model file's texture from the pack
+static bool PackSupply(void *ctx, const char *key, TextureWrap wrap, TextureFilter filter, bool isColor, Texture2D *out)
+{
+    PackModel *M = ctx;
+    char *full = PackModelKey(M, key);
+    int e = full ? PackFind(M->d, full, isColor) : -1;
+    free(full);
+    if (e < 0) return false;
+    struct TexturePack *T = M->d->pack;
+    unsigned char *levels = NULL;
+    if (T->use[e].item > 0) {
+        int i = T->use[e].item - 1;
+        AheadGet(&T->ahead, i);
+        levels = T->items[i].levels;
+        T->items[i].levels = NULL;
+        T->use[e].item = 0;                 // (asked for again, with another wrap: read again)
+    } else levels = PackRead(M->d, e);
+    *out = PackUpload(M->d, e, levels, wrap, filter);
+    free(levels);
+    return out->id != 0;
+}
+
+#ifdef MONOLITH_EDITOR
+static bool ImageSolid(const Image *img, int x0, int y0, int x1, int y1);
+
+// The pack being written (MS_PackTextures), else NULL: every load then adds the textures it compressed
+static struct PackOut { TPK_Writer w; struct TexturePack made; } *packOut;
+
+static void PackAdd(const char *root, const char *key, Texture2D tex, bool isColor, bool solid)
+{
+    TPK_Writer *w = &packOut->w;
+    int levels = R3D_GetTextureLevelsBC7(tex);
+    if (levels <= 0 || w->error || TPK_WriteHas(w, key, isColor)) return;
+    PackUse U = { 0 }, *use = &U;
+    TPK_Entry e = { .key = key, .isColor = isColor, .solid = solid, .width = tex.width, .height = tex.height, .levels = levels,
+                    .format = tex.format };
+    if (!PackSourcesOf(&packOut->made, root, key, &U) || !PackReadSources(&packOut->made, &use, 1) ||
+        !PackSum(&packOut->made, &U, &e.sourceSize, &e.sourceHash)) {
+        TraceLog(LOG_WARNING, "monolith_scene: texture pack: %s: its image can't be read: not in the pack", key);
+        return;
+    }
+    size_t size = TPK_RangeSize(&e, 0, levels - 1), at = 0;
+    unsigned char *data = malloc(size);
+    bool ok = data != NULL;
+    for (int l = levels - 1; ok && l >= 0; l--) {
+        size_t n = TPK_LevelSize(e.width, e.height, l);
+        ok = R3D_ReadTextureBC7(tex, l, data + at, n);
+        at += n;
+    }
+    if (ok) TPK_WriteAdd(w, &e, data);
+    else w->error = data ? "a texture cannot be read back from the graphics card" : "out of memory";
+    free(data);
+}
+
+// A map texture was loaded
+static void PackTook(const SceneData *d, const char *rel, Texture2D tex, bool isColor, bool solid)
+{
+    if (packOut) PackAdd(d->root, rel, tex, isColor, solid);
+}
+
+// R3D_TextureSink: a model file's texture into the pack being written
+static void PackTell(void *ctx, const char *key, Texture2D texture, bool isColor)
+{
+    const PackModel *M = ctx;
+    char *full = PackModelKey(M, key);
+    if (full && !TPK_WriteHas(&packOut->w, full, isColor)) {
+        // (whether every texel is opaque: from the texture itself, R3D has let go of the image)
+        Image img = isColor ? LoadImageFromTexture(texture) : (Image){ 0 };
+        PackAdd(M->d->root, full, texture, isColor, img.data && ImageSolid(&img, 0, 0, img.width, img.height));
+        UnloadImage(img);
+    } else if (!full) packOut->w.error = "out of memory";
+    free(full);
+}
+
+bool MS_PackTextures(const char *mapPath, const char *outPath, MS_PackStats *stats)
+{
+    ErrClear();
+    if (stats) *stats = (MS_PackStats){ 0 };
+    if (!R3D_IsTextureBC7Supported()) return ErrSet("%s: this graphics card has no BC7 textures", outPath);
+    struct PackOut out = { 0 };
+    const char *wrong = TPK_WriteBegin(&out.w, outPath);
+    MS_Scene *s = NULL;
+    if (!wrong) {
+        // (every variation, for the textures only some of them use)
+        packOut = &out;
+        s = MS_Load(mapPath, &(MS_LoadOptions){ .noTexturePack = true, .variationBuild = MS_VARIATIONS_PREBUILD });
+        packOut = NULL;
+        MS_Unload(s);
+    }
+    bool loaded = s != NULL || wrong;       // (a failed load has set the error)
+    wrong = TPK_WriteEnd(&out.w, s != NULL);
+    for (int i = 0; i < out.made.sourceCount; i++) free(out.made.sources[i].path);
+    free(out.made.sources);
+    if (!loaded) return false;
+
+    // Read again as a load reads it
+    TPK_Pack check = { 0 };
+    if (!wrong) wrong = TPK_Open(&check, outPath);
+    if (wrong) return ErrSet("%s: %s", outPath, wrong);
+    if (stats) *stats = (MS_PackStats){ .textures = check.count, .bytes = (long long)check.size };
+    TPK_Close(&check);
+    return true;
+}
+#endif
+
+// R3D asks the pack for the textures of the model file it loads next (or nobody: `path` NULL)
+static void PackModelBegin(PackModel *M, SceneData *d, const char *path)
+{
+    *M = (PackModel){ .d = d, .path = path };
+    R3D_SetTextureSource(path && PackOf(d) ? PackSupply : NULL, M);
+#ifdef MONOLITH_EDITOR
+    R3D_SetTextureSink(path && packOut ? PackTell : NULL, M);
+#endif
+}
+#else
+// An R3D without BC7 textures: no pack
+typedef struct { int none; } PackModel;
+static void PackClose(SceneData *d) { (void)d; }
+static int PackFind(SceneData *d, const char *key, bool isColor) { (void)d; (void)key; (void)isColor; return -1; }
+static unsigned char *PackRead(const SceneData *d, int entry) { (void)d; (void)entry; return NULL; }
+static Texture2D PackUpload(SceneData *d, int entry, const unsigned char *levels, TextureWrap wrap, TextureFilter filter)
+{
+    (void)d; (void)entry; (void)levels; (void)wrap; (void)filter;
+    return (Texture2D){ 0 };
+}
+static void PackModelsStart(SceneData *d) { (void)d; }
+static void PackModelsStop(SceneData *d) { (void)d; }
+static void PackModelBegin(PackModel *M, SceneData *d, const char *path) { (void)M; (void)d; (void)path; }
+#ifdef MONOLITH_EDITOR
+static void PackTook(const SceneData *d, const char *rel, Texture2D tex, bool isColor, bool solid)
+{
+    (void)d; (void)rel; (void)tex; (void)isColor; (void)solid;
+}
+bool MS_PackTextures(const char *mapPath, const char *outPath, MS_PackStats *stats)
+{
+    (void)mapPath;
+    (void)stats;
+    return ErrSet("%s: this R3D has no BC7 textures", outPath);
+}
+#endif
+#endif
+
+// Whether an entry's texture is known to be opaque
+static bool PackSolid(const SceneData *d, int entry)
+{
+#ifdef MS_PATCHED_R3D
+    return d->pack->file.entries[entry].solid;
+#else
+    (void)d; (void)entry;
+    return false;
+#endif
+}
+
+// The options of a load that say how textures are stored and where they come from. A set of a map with variations
+// doesn't look again for a pack the set it borrows from didn't find
+static void TextureOptions(SceneData *d, const MS_LoadOptions *opt)
+{
+    d->packTextures = !opt->uncompressedTextures;
+#ifdef MONOLITH_EDITOR
+    d->texSmall = opt->textureStreaming && !d->live;    // (a live edit keeps everything whole)
+#else
+    d->texSmall = opt->textureStreaming;
+#endif
+    d->noPack = opt->noTexturePack || (d->borrow && d->borrow->packTried && !d->borrow->pack);
+}
+
+// #endregion
+
 // The images of the materials' textures, read and decoded on worker threads ahead of their upload
-// (GetTextureEx): the list in the order the materials ask for them
+// (GetTextureEx): the list in the order the materials ask for them. entry: the texture is in the map's texture pack
+// (-1: not), and its levels are read instead of an image; levels: NULL when that failed (the image is there then)
 #define IMAGES_AHEAD        8
 
-typedef struct { char *path; bool isColor, data, solid; int wrap, filter; Image img; } ImageItem;
+typedef struct {
+    char *path;
+    bool isColor, data, solid;
+    int wrap, filter, entry;
+    Image img;
+    unsigned char *levels;
+} ImageItem;
 
 struct ImageJob {
+    const SceneData *d;
     ImageItem *items;
     int count, cap;
     int at;                             // the first item not asked for yet
@@ -13029,7 +13551,9 @@ static bool ImageSolid(const Image *img, int x0, int y0, int x1, int y1)
 
 static void ImageWork(void *ctx, int i)
 {
-    ImageItem *I = &((struct ImageJob *)ctx)->items[i];
+    const struct ImageJob *J = ctx;
+    ImageItem *I = &J->items[i];
+    if (I->entry >= 0 && (I->levels = PackRead(J->d, I->entry))) return;
     // (LoadImage's own steps: with several threads the file name helpers with a static buffer are out)
     int size = 0;
     unsigned char *bytes = LoadFileData(I->path, &size);
@@ -13057,7 +13581,38 @@ static void ImageAdd(SceneData *d, const char *rel, bool isColor, bool data, int
     char *path = MS_StrDup(full);
     ImageItem *I = path ? MS_PUSH(J->items, J->count, J->cap) : NULL;
     if (!I) { free(path); return; }
-    *I = (ImageItem){ .path = path, .isColor = isColor, .data = data, .wrap = wrap, .filter = filter };
+    *I = (ImageItem){ .path = path, .isColor = isColor, .data = data, .wrap = wrap, .filter = filter, .entry = -1 };
+}
+
+// Whether a texture is one a load compresses (when it is large enough): only those are in a texture pack. (Crisp
+// texels show a block's error: `filter nearest` stays as it is)
+static bool TexturePacked(const SceneData *d, bool data, int filter)
+{
+    return d->packTextures && !data && filter != TEX_NEAREST;
+}
+
+// Which of the listed images the texture pack has: their sources are looked at together, on several threads
+static void PackFindImages(SceneData *d, struct ImageJob *J)
+{
+    size_t rootLen = strlen(d->root);
+#ifdef MS_PATCHED_R3D
+    int *entries = NULL, n = 0;
+    for (int i = 0; i < J->count; i++) {
+        const ImageItem *I = &J->items[i];
+        struct TexturePack *T = TexturePacked(d, I->data, I->filter) ? PackOf(d) : NULL;
+        if (!T || (!entries && !(entries = calloc((size_t)J->count, sizeof(int))))) continue;
+        int e = TPK_Find(&T->file, I->path + rootLen, I->isColor);
+        bool listed = e < 0;
+        for (int k = 0; k < n && !listed; k++) listed = entries[k] == e;
+        if (!listed) entries[n++] = e;
+    }
+    if (entries) PackCheck(d, entries, n);
+    free(entries);
+#endif
+    for (int i = 0; i < J->count; i++) {
+        ImageItem *I = &J->items[i];
+        if (TexturePacked(d, I->data, I->filter)) I->entry = PackFind(d, I->path + rootLen, I->isColor);
+    }
 }
 
 // Before the materials are built: their images start to be made ahead
@@ -13071,13 +13626,16 @@ static void ImagesStart(SceneData *d)
         for (int k = 0; k < MAP_COUNT; k++)
             if (D->maps[k]) ImageAdd(d, D->maps[k], k == MAP_ALBEDO || k == MAP_EMISSION, false, D->wrap, D->filter);
     }
+    struct ImageJob *J = d->images;
+    J->d = d;
+    PackFindImages(d, J);
     AheadStart(&d->images->ahead, d->images->count, IMAGES_AHEAD, IMAGES_AHEAD, ImageWork, d->images);
 }
 
-// The image made ahead for this texture (the caller's to unload); none: { 0 }
-static Image ImagesTake(SceneData *d, const char *full, bool isColor, bool data, int wrap, int filter, bool *listed, bool *solid)
+// What was made ahead for this texture: its image or its levels (the caller's to unload); `listed` false: nothing
+static ImageItem ImagesTake(SceneData *d, const char *full, bool isColor, bool data, int wrap, int filter, bool *listed)
 {
-    *listed = *solid = false;
+    *listed = false;
     struct ImageJob *J = d->images;
     for (int i = J ? J->at : 0; J && i < J->count; i++) {
         ImageItem *I = &J->items[i];
@@ -13085,12 +13643,12 @@ static Image ImagesTake(SceneData *d, const char *full, bool isColor, bool data,
         AheadGet(&J->ahead, i);
         J->at = i + 1;
         *listed = true;
-        *solid = I->solid;
-        Image img = I->img;
+        ImageItem made = *I;
         I->img = (Image){ 0 };
-        return img;
+        I->levels = NULL;
+        return made;
     }
-    return (Image){ 0 };
+    return (ImageItem){ .entry = -1 };
 }
 
 static void ImagesStop(SceneData *d)
@@ -13101,6 +13659,7 @@ static void ImagesStop(SceneData *d)
     for (int i = 0; i < J->count; i++) {
         free(J->items[i].path);
         UnloadImage(J->items[i].img);
+        free(J->items[i].levels);
     }
     free(J->items);
     free(J);
@@ -13170,17 +13729,26 @@ static Texture2D GetTextureEx(SceneData *d, const char *rel, bool isColor, bool 
         } else
 #endif
         {
-            // (crisp texels show a block's error: `filter nearest` stays as it is. The worker threads read and
-            // decode the file; the compression runs on the GPU, so here)
-            packed = d->packTextures && !data && filter != TEX_NEAREST;
-            TextureCompression(packed);
-            // (one that failed on its worker has logged what is wrong with it: not tried again)
+            // From the texture pack, else from the image. The worker threads read and decode the file; the
+            // compression runs on the GPU, so here
+            packed = TexturePacked(d, data, filter);
             bool listed;
-            Image img = ImagesTake(d, full, isColor, data, wrap, filter, &listed, &solid);
-            if (IsImageValid(img)) tex = R3D_LoadTextureFromImageEx(img, WRAPS[wrap % 3], tf, isColor && !data);
-            else if (!listed) tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
-            UnloadImage(img);
-            TextureCompression(false);
+            ImageItem made = ImagesTake(d, full, isColor, data, wrap, filter, &listed);
+            if (!listed && packed && (made.entry = PackFind(d, rel, isColor)) >= 0) made.levels = PackRead(d, made.entry);
+            if (made.entry >= 0) tex = PackUpload(d, made.entry, made.levels, WRAPS[wrap % 3], tf);
+            solid = tex.id ? PackSolid(d, made.entry) : made.solid;
+            if (tex.id == 0) {
+                // (one that failed on its worker has logged what is wrong with it: not tried again)
+                TextureCompression(packed);
+                if (IsImageValid(made.img)) tex = R3D_LoadTextureFromImageEx(made.img, WRAPS[wrap % 3], tf, isColor && !data);
+                else if (!listed || made.levels) tex = R3D_LoadTextureEx(full, WRAPS[wrap % 3], tf, isColor && !data);
+                TextureCompression(false);
+            }
+            UnloadImage(made.img);
+            free(made.levels);
+#ifdef MONOLITH_EDITOR
+            if (packed && tex.id) PackTook(d, rel, tex, isColor, solid);
+#endif
         }
     }
     // `filter nearest`: crisp texels up close (nearest magnification), and nearest texels of the
@@ -13286,6 +13854,7 @@ static void FreeModelPick(ModelPick *mp)
     free(mp->triSrc);
     free(mp->triAt);
     free(mp->meshTri);
+    free(mp->uvDensity);
     free(mp->lod);
     free(mp->lodScratch);
     memset(mp, 0, sizeof(*mp));
@@ -13366,8 +13935,38 @@ static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool surface)
 
 #define MODEL_LOD_THREADS 8         // at most (with the calling thread)
 
-typedef struct { int file, mesh, levels; float ms; ML_Level level[MODEL_LEVELS]; } LodJob;
+typedef struct { int file, mesh, levels; float ms, uvDensity; ML_Level level[MODEL_LEVELS]; } LodJob;
 typedef struct { const SceneData *d; LodJob *jobs; int count; atomic_int next; } LodJobs;
+
+// How little the texture coordinates of these triangles change per metre: per triangle the direction they change most
+// in, and of those the smallest. A pixel on them then spans at least that much of a texture (texture streaming).
+// Triangles without an area are never drawn and don't count; one whose corners share a coordinate makes it 0
+static float MeshUvDensity(const R3D_MeshData *md, const uint32_t *indices, int count)
+{
+    double least = INFINITY;
+    for (int t = 0; t + 2 < count; t += 3) {
+        const R3D_Vertex *v[3] = { &md->vertices[indices[t]], &md->vertices[indices[t + 1]], &md->vertices[indices[t + 2]] };
+        Vector2 uv[3] = { R3D_UnpackTexCoord(v[0]->texcoord), R3D_UnpackTexCoord(v[1]->texcoord), R3D_UnpackTexCoord(v[2]->texcoord) };
+        double a[3] = { (double)v[1]->position.x - v[0]->position.x, (double)v[1]->position.y - v[0]->position.y,
+                        (double)v[1]->position.z - v[0]->position.z };
+        double b[3] = { (double)v[2]->position.x - v[0]->position.x, (double)v[2]->position.y - v[0]->position.y,
+                        (double)v[2]->position.z - v[0]->position.z };
+        double aa = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+        if (!(aa > 0.0)) continue;
+        // (in the triangle's plane: x along its first edge, y across it)
+        double length = sqrt(aa), along = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / length;
+        double height2 = b[0] * b[0] + b[1] * b[1] + b[2] * b[2] - along * along;
+        if (!(height2 > 1e-14 * aa)) continue;
+        double height = sqrt(height2);
+        double ux = ((double)uv[1].x - uv[0].x) / length, vx = ((double)uv[1].y - uv[0].y) / length;
+        double uy = ((double)uv[2].x - uv[0].x - along * ux) / height, vy = ((double)uv[2].y - uv[0].y - along * vx) / height;
+        // (the larger singular value of the 2 x 2 matrix)
+        double p = ux * ux + uy * uy, q = vx * vx + vy * vy, r = ux * vx + uy * vy;
+        double most = sqrt(0.5 * (p + q + sqrt((p - q) * (p - q) + 4.0 * r * r)));
+        if (most < least) least = most;
+    }
+    return least < INFINITY ? (float)least : 0.0f;
+}
 
 // The levels of one mesh, from its CPU data (on any thread)
 static void ModelLodJob(const SceneData *d, LodJob *J)
@@ -13386,6 +13985,11 @@ static void ModelLodJob(const SceneData *d, LodJob *J)
                          .uvStride = sizeof(Vector2), .vertexCount = md->vertexCount, .indices = md->indices,
                          .indexCount = md->indexCount };
         J->levels = ML_BuildLevels(&mesh, NULL, J->level, MODEL_LEVELS);
+    }
+    if (d->pack) {
+        J->uvDensity = MeshUvDensity(md, md->indices, md->indexCount);
+        for (int k = 0; k < J->levels; k++)
+            if (J->level[k].indexCount > 0) J->uvDensity = fminf(J->uvDensity, MeshUvDensity(md, J->level[k].indices, J->level[k].indexCount));
     }
     free(normals);
     free(uvs);
@@ -13478,6 +14082,9 @@ static void ModelLevelsBuild(SceneData *d)
         for (; j < count && jobs[j].file == f; j++) {
             LodJob *J = &jobs[j];
             ms += J->ms;
+            ModelPick *mp = &d->modelPick[f];
+            if (d->pack && !mp->uvDensity) mp->uvDensity = calloc((size_t)m->meshCount, sizeof(float));
+            if (mp->uvDensity) mp->uvDensity[J->mesh] = J->uvDensity;
             if (J->levels <= 0) continue;
             ModelLodUpload(d, J);
             if (J->levels > levels) levels = J->levels;
@@ -13522,8 +14129,11 @@ static bool LoadModelFile(SceneData *d, int i)
     MS_ModelFile *F = &d->modelFiles[i];
     char full[MS_PATH_MAX + MS_PATH_MAX];
     snprintf(full, sizeof(full), "%s%s", d->root, F->path);
+    PackModel ask;
     TextureCompression(d->packTextures);
+    PackModelBegin(&ask, d, F->path);
     F->model = R3D_LoadModelEx(full, R3D_IMPORT_RETAIN_MESH_DATA);
+    PackModelBegin(&ask, d, NULL);
     TextureCompression(false);
     if (F->model.meshCount <= 0 || !F->model.meshes) {
         ErrSet(MODEL_LOAD_ERROR, SrcName(d, F->file), F->line, F->path);
@@ -13548,10 +14158,12 @@ static bool LoadModelFile(SceneData *d, int i)
 // Loads every model file of `d` (GPU). On failure: "map:line: message"
 static bool LoadModelFiles(SceneData *d)
 {
-    for (int i = 0; i < d->modelFileCount; i++)
-        if (!LoadModelFile(d, i)) return false;
-    ModelLevelsBuild(d);
-    return true;
+    bool ok = true;
+    PackModelsStart(d);
+    for (int i = 0; ok && i < d->modelFileCount; i++) ok = LoadModelFile(d, i);
+    PackModelsStop(d);
+    if (ok) ModelLevelsBuild(d);
+    return ok;
 }
 
 // Another set's model files (the same list: the same map), taken as they are: loaded once per scene
@@ -16329,6 +16941,720 @@ void MS_StreamSettle(MS_Scene *s)
 
 // #endregion
 
+// ======================================================================================
+// #region Texture streaming
+// ======================================================================================
+// With MS_RenderSettings.textureStreaming the textures of the map's pack have only the levels something on screen can
+// ask for: monolith_texstream.c decides from where they are used, this region tells it (TexCollect), loads and drops.
+// A texture keeps its OpenGL name, so nothing that holds it notices.
+//
+// The rule is that a settled picture equals one with everything loaded. So a use counts with the least its texture
+// can change per metre on any of its triangles, seen from the nearest point of its bounds at the corner of the
+// picture; and where a coarser start could be noticed in another way, the texture stays whole:
+//   - materials with a surface shader (it may ask for sizes and levels) or paint, and their samplers
+//   - movable units, and what the program draws itself (MS_KeepTexturesWhole)
+//   - colour textures with transparent texels under an alpha test: shadow maps sample them at a size of their own
+//
+// A worker thread reads the pack into mapped staging buffers; this thread uploads from them, TEX_JOB_BYTES a frame.
+// What needs a finished picture (the first frame, MS_StreamSettle, a probe) loads all that is wanted at once.
+
+#ifdef MS_PATCHED_R3D
+#define TEX_JOB_BYTES       (4 << 20)   // of an upload, a frame at most one (one larger texture alone)
+#define TEX_JOBS            2
+#define TEX_JOB_KEEP        (24 << 20)  // the size a staging buffer keeps: a texture of 4096 x 4096 with its levels
+#define TEX_SYNC_BYTES      (64 << 20)  // read at a time when everything is loaded at once
+#define TEX_BUDGET_MB       1024        // the automatic limit when the driver doesn't say how much memory there is
+#define TEX_MARGIN          0.98f       // of a density: what the graphics card's rounding may add
+
+typedef struct { struct TexturePack *pack; int loaded; } TexItem;       // the stream's texture: T->loaded[loaded]
+typedef struct { unsigned int id; int item; } TexName;
+
+// New levels for a texture: from `first` on, at `at` in the buffer
+typedef struct { int item, first; size_t at; bool ok; } TexPart;
+
+enum { TEX_FREE = 0, TEX_READING, TEX_READ, TEX_UPLOADED };     // TEX_UPLOADED: the graphics card may still read it
+
+typedef struct {
+    int state;                          // (the worker's: under the lock)
+    R3D_StagingBuffer buffer;
+    unsigned char *to;
+    TexPart *parts;
+    int count, cap;
+} TexJob;
+
+struct TexStreamer {
+    TXS_Stream s;
+    TexItem *items;                     // per texture of s
+    int itemCap;
+    TexName *names;                     // sorted by id
+    int nameCap;
+    TexPart *parts;                     // of a load of everything at once
+    int partCount, partCap;
+    unsigned long long key;             // what was collected (TexKey)
+    bool collected, whole, known;       // whole: collected to load everything; known: a round is complete for `seen`
+    TXS_Camera round, seen;
+    int autoMB;
+    TXS_Change carry;                   // a change that didn't fit into the last job
+    bool carried;
+    TexJob job[TEX_JOBS];               // used in turn
+    int fill, take;                     // the next one to fill, to upload
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t work, done;
+    bool running, stop;
+};
+
+static const TPK_Entry *TexEntryOf(const struct TexStreamer *t, int item)
+{
+    const TexItem *I = &t->items[item];
+    return &I->pack->file.entries[I->pack->loaded[I->loaded].entry];
+}
+
+static bool TexRead(const struct TexStreamer *t, const TexPart *P, unsigned char *to)
+{
+    const TexItem *I = &t->items[P->item];
+    return TPK_Read(&I->pack->file, I->pack->loaded[I->loaded].entry, P->first, TexEntryOf(t, P->item)->levels - 1, to + P->at);
+}
+
+static void *TexThread(void *arg)
+{
+    struct TexStreamer *t = arg;
+    int next = 0;
+    pthread_mutex_lock(&t->lock);
+    while (!t->stop) {
+        TexJob *J = &t->job[next];
+        if (J->state != TEX_READING) {
+            pthread_cond_wait(&t->work, &t->lock);
+            continue;
+        }
+        pthread_mutex_unlock(&t->lock);
+        for (int i = 0; i < J->count; i++) J->parts[i].ok = TexRead(t, &J->parts[i], J->to);
+        pthread_mutex_lock(&t->lock);
+        J->state = TEX_READ;
+        next = (next + 1) % TEX_JOBS;
+        pthread_cond_signal(&t->done);
+    }
+    pthread_mutex_unlock(&t->lock);
+    return NULL;
+}
+
+static bool TexStart(struct TexStreamer *t)
+{
+    if (t->running) return true;
+    t->stop = false;
+    t->fill = t->take = 0;
+    pthread_mutex_init(&t->lock, NULL);
+    pthread_cond_init(&t->work, NULL);
+    pthread_cond_init(&t->done, NULL);
+    t->running = pthread_create(&t->thread, NULL, TexThread, t) == 0;
+    if (!t->running) {
+        pthread_mutex_destroy(&t->lock);
+        pthread_cond_destroy(&t->work);
+        pthread_cond_destroy(&t->done);
+    }
+    return t->running;
+}
+
+// Ends the worker and forgets what was collected: before any of the packs or textures goes. What was read and not
+// uploaded is dropped: PackTexture.first says what each texture has
+static void TexForget(struct TexStreamer *t)
+{
+    if (t->running) {
+        pthread_mutex_lock(&t->lock);
+        t->stop = true;
+        pthread_cond_signal(&t->work);
+        pthread_mutex_unlock(&t->lock);
+        pthread_join(t->thread, NULL);
+        pthread_mutex_destroy(&t->lock);
+        pthread_cond_destroy(&t->work);
+        pthread_cond_destroy(&t->done);
+        t->running = false;
+    }
+    for (int k = 0; k < TEX_JOBS; k++) {
+        R3D_UnloadStagingBuffer(&t->job[k].buffer);
+        t->job[k].state = TEX_FREE;
+        t->job[k].count = 0;
+    }
+    for (int i = 0; i < t->s.textureCount; i++) t->items[i].pack->streamer = NULL;
+    TXS_Free(&t->s);
+    t->collected = t->known = t->carried = false;
+}
+
+static void TexFree(MS_Private *p)
+{
+    struct TexStreamer *t = p->tex;
+    if (!t) return;
+    TexForget(t);
+    for (int k = 0; k < TEX_JOBS; k++) free(t->job[k].parts);
+    free(t->items);
+    free(t->names);
+    free(t->parts);
+    free(t);
+    p->tex = NULL;
+}
+
+// The k-th set of the scene (NULL: none there), k < TexSetCount
+static int TexSetCount(const MS_Private *p) { return p->vs.ref ? p->vs.count + 3 : 1; }
+
+static SceneData *TexSet(const MS_Private *p, int k)
+{
+    SceneData *x = !p->vs.ref || k == p->vs.count + 2 ? p->d : k < p->vs.count ? p->vs.sets[k] : k == p->vs.count ? p->vs.mix : p->vs.ref;
+    for (int j = 0; x && j < k; j++) if (TexSet(p, j) == x) return NULL;     // (listed before)
+    return x;
+}
+
+// Changes whenever who uses the textures does
+static unsigned long long TexKey(const MS_Private *p)
+{
+    unsigned long long key = Fnv1a64Update(FNV_OFFSET, &p->texLoads, sizeof(p->texLoads));
+    key = Fnv1a64Update(key, &p->texKeepCount, sizeof(p->texKeepCount));
+    for (int k = 0; k < TexSetCount(p); k++) {
+        const SceneData *x = TexSet(p, k);
+        if (!x) continue;
+        struct { const SceneData *x; long long seq, movables, loaded; } of = { x, x->buildSeq, x->movableCount, x->pack ? x->pack->loadedCount : 0 };
+        key = Fnv1a64Update(key, &of, sizeof(of));
+    }
+    return key;
+}
+
+static int CompareTexNames(const void *pa, const void *pb)
+{
+    const TexName *a = pa, *b = pb;
+    return a->id < b->id ? -1 : a->id > b->id;
+}
+
+// The stream's texture with this name, -1: not from a pack
+static int TexOf(const struct TexStreamer *t, unsigned int id)
+{
+    const TexName key = { .id = id };
+    const TexName *n = id && t->s.textureCount > 0 ? bsearch(&key, t->names, (size_t)t->s.textureCount, sizeof(TexName), CompareTexNames) : NULL;
+    return n ? n->item : -1;
+}
+
+static void TexWholeId(struct TexStreamer *t, unsigned int id)
+{
+    int i = TexOf(t, id);
+    if (i >= 0) TXS_KeepWhole(&t->s, i, 1);
+}
+
+static void TexWholeMaterial(struct TexStreamer *t, const R3D_Material *m)
+{
+    TexWholeId(t, m->albedo.texture.id);
+    TexWholeId(t, m->normal.texture.id);
+    TexWholeId(t, m->orm.texture.id);
+    TexWholeId(t, m->emission.texture.id);
+}
+
+// Material m is drawn within these bounds, its texture coordinates changing by at least uvDensity per metre before
+// its uv_scale. False when out of memory
+static bool TexUse(struct TexStreamer *t, const R3D_Material *m, BoundingBox bounds, float uvDensity)
+{
+    if (m->shader || m->billboardMode != R3D_BILLBOARD_DISABLED) {
+        TexWholeMaterial(t, m);
+        return true;
+    }
+    const unsigned int id[4] = { m->albedo.texture.id, m->normal.texture.id, m->orm.texture.id, m->emission.texture.id };
+    for (int k = 0; k < 4; k++) {
+        int i = TexOf(t, id[k]);
+        if (i < 0) continue;
+        const TPK_Entry *e = TexEntryOf(t, i);
+        if (k == 0 && !e->solid && m->alphaCutoff > 0.0f) {
+            TXS_KeepWhole(&t->s, i, 1);
+            continue;
+        }
+        // (a level is chosen by the longer of the pixel's two sides in the texture: at least 1 / sqrt(2) of its diagonal)
+        float texels = fminf((float)e->width * fabsf(m->uvScale.x), (float)e->height * fabsf(m->uvScale.y));
+        if (!TXS_AddUser(&t->s, i, bounds, uvDensity * texels * TEX_MARGIN * 0.70710678f)) return false;
+    }
+    return true;
+}
+
+// Per face of the unit cube `md` and axis: how much its texture coordinates change over the cube's side
+static void TexCubeFaces(const R3D_MeshData *md, float change[6][3])
+{
+    memset(change, 0, sizeof(float) * 18);
+    for (int f = 0; f < 6; f++)
+        for (int i = 0; i < 4; i++)
+            for (int j = i + 1; j < 4; j++) {
+                const R3D_Vertex *a = &md->vertices[4 * f + i], *b = &md->vertices[4 * f + j];
+                Vector3 to = Vector3Subtract(b->position, a->position);
+                Vector2 u = R3D_UnpackTexCoord(a->texcoord), w = R3D_UnpackTexCoord(b->texcoord);
+                float side[3] = { fabsf(to.x), fabsf(to.y), fabsf(to.z) };
+                for (int k = 0; k < 3; k++)
+                    if (side[k] > 0.5f && side[(k + 1) % 3] < 0.5f && side[(k + 2) % 3] < 0.5f)
+                        change[f][k] = fmaxf(fabsf(w.x - u.x), fabsf(w.y - u.y));
+            }
+}
+
+// The boxes of set x: per draw range, those of about the same density together. False when out of memory
+static bool TexCollectBoxes(struct TexStreamer *t, const SceneData *x)
+{
+    if (x->boxCount == 0 || x->boxRangeCount == 0) return true;
+    bool ok = false;
+    const BoxLevels *L = x->lod && x->lod->l0 ? x->lod : NULL;
+    CellItem *items = L ? NULL : malloc(sizeof(CellItem) * (size_t)x->boxCount);
+    int *at = calloc((size_t)x->materialCount + 1, sizeof(int));
+    R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
+    if ((!L && !items) || !at || cube.vertexCount != 24) goto done;
+    if (!L) {
+        bool merge;
+        BoxCellItems(x, items, &merge);
+    }
+    for (int m = 0; m < x->materialCount; m++) at[m + 1] = at[m] + x->instCount[m];
+    for (int r = 0; r < x->boxRangeCount; r++) {
+        const DrawRange *R = &x->boxRanges[r];
+        const R3D_Material *M = &x->materials[R->group].material;
+        if (TexOf(t, M->albedo.texture.id) < 0 && TexOf(t, M->normal.texture.id) < 0 && TexOf(t, M->orm.texture.id) < 0 &&
+            TexOf(t, M->emission.texture.id) < 0) continue;
+        float change[6][3];
+        TexCubeFaces(MaterialCube(x, R->group, &cube), change);
+        struct { BoundingBox bounds; float density; int step; } near[8];
+        int nearCount = 0;
+        Vector3 size = Vector3Subtract(R->bounds.max, R->bounds.min);
+        bool wide = fmaxf(size.x, size.z) > 2.0f * MS_CELL_SIZE;    // (the boxes larger than a cell: each on its own)
+        for (int k = 0; k < R->count; k++) {
+            int b = L ? L->drawOrder[L->l0At[r] + k] : items[at[R->group] + R->first + k].index;
+            const MS_TurnedBox *turned = TurnedOf(x, b);
+            float3 s = Vector3ToFloatV(turned ? turned->size : Vector3Subtract(x->boxes[b].max, x->boxes[b].min));
+            float density = INFINITY;
+            for (int f = 0; f < 6; f++) {
+                float most = 0.0f;
+                for (int a = 0; a < 3; a++) if (change[f][a] > 0.0f) most = fmaxf(most, change[f][a] / s.v[a]);
+                density = fminf(density, most);
+            }
+            if (wide) {
+                if (!TexUse(t, M, x->boxes[b], density)) goto done;
+                continue;
+            }
+            int step = density > 0.0f ? (int)Clamp(floorf(log2f(density)), -100.0f, 100.0f) : -101, n = 0;
+            while (n < nearCount && near[n].step != step) n++;
+            if (n == nearCount && n == (int)COUNT(near)) n--;       // (more kinds than places: the last takes them)
+            else if (n == nearCount) {
+                near[nearCount].bounds = x->boxes[b];
+                near[nearCount].density = density;
+                near[nearCount++].step = step;
+            }
+            near[n].bounds = BoundsUnion(near[n].bounds, x->boxes[b]);
+            near[n].density = fminf(near[n].density, density);
+        }
+        for (int n = 0; n < nearCount; n++) if (!TexUse(t, M, near[n].bounds, near[n].density)) goto done;
+    }
+    ok = true;
+done:
+    R3D_UnloadMeshData(cube);
+    free(items);
+    free(at);
+    return ok;
+}
+
+// The models of set x, per draw range and material slot. False when out of memory
+static bool TexCollectModels(struct TexStreamer *t, const SceneData *x)
+{
+    for (int r = 0; r < x->modelRangeCount; r++) {
+        const DrawRange *R = &x->modelRanges[r];
+        const ModelGroup *G = &x->modelGroups[R->group];
+        const R3D_Model *m = &G->model;
+        const float *uvDensity = x->modelPick[G->file].uvDensity;
+        for (int slot = 0; slot < m->materialCount; slot++) {
+            float least = INFINITY;
+            for (int k = 0; k < m->meshCount; k++)
+                if (m->meshMaterials[k] == slot) least = fminf(least, uvDensity ? uvDensity[k] : 0.0f);
+            if (!(least < INFINITY)) continue;
+            if (OwnAtlasFind(x, G->file, slot) >= 0 && G->slotMat[slot] < 0) TexWholeMaterial(t, &m->materials[slot]);
+            else if (!TexUse(t, &m->materials[slot], R->bounds, R->scale > 0.0f ? least / R->scale : 0.0f)) return false;
+        }
+    }
+    return true;
+}
+
+// The shapes of set x. False when out of memory
+static bool TexCollectShapes(struct TexStreamer *t, const SceneData *x)
+{
+    if (x->shapeCount == 0 || !ShapeMeshData()) return true;
+    float unit[SHAPE_PIECE_COUNT];
+    for (int k = 0; k < SHAPE_PIECE_COUNT; k++) {
+        R3D_MeshData md = ShapePieceData(k);
+        unit[k] = MeshUvDensity(&md, md.indices, md.indexCount);
+    }
+    for (int i = 0; i < x->shapeCount; i++) {
+        const MS_Shape *S = &x->shapes[i];
+        if (Gone(x->shapeGone, i) || S->ref.material < 0) continue;
+        ShapePiece pc[SHAPE_PIECES_MAX];
+        float density = INFINITY;
+        for (int k = ShapePieces(S, pc) - 1; k >= 0; k--) density = fminf(density, unit[pc[k].piece] / MaxAbsComponent(pc[k].scale));
+        if (!TexUse(t, &x->materials[S->ref.material].material, S->box, density)) return false;
+    }
+    return true;
+}
+
+// Model instance i's materials, all of its slots
+static void TexWholeModel(struct TexStreamer *t, const SceneData *x, int i)
+{
+    const MS_ModelInstance *M = &x->models[i];
+    const R3D_Model *m = &x->modelFiles[M->file].model;
+    for (int s = 0; s < m->materialCount; s++) {
+        int mi = SlotMaterial(x, M, s);
+        TexWholeMaterial(t, &m->materials[s]);
+        if (mi >= 0) TexWholeMaterial(t, &x->materials[mi].material);
+    }
+}
+
+// The textures of set x that are whole at all times
+static void TexCollectWhole(const MS_Private *p, struct TexStreamer *t, const SceneData *x)
+{
+    for (int i = 0; i < x->textureCount; i++) {
+        const TexEntry *e = &x->textures[i];
+        bool map = false;           // (one of a material's four maps; else a shader samples it)
+        for (int m = 0; m < x->materialCount && !map; m++) {
+            const R3D_Material *M = &x->materials[m].material;
+            map = M->albedo.texture.id == e->tex.id || M->normal.texture.id == e->tex.id || M->orm.texture.id == e->tex.id ||
+                  M->emission.texture.id == e->tex.id;
+        }
+        if (!map) TexWholeId(t, e->tex.id);
+    }
+    size_t root = strlen(x->root);
+    for (int m = 0; m < x->materialCount; m++) {
+        const MatDef *D = &x->matDefs[m];
+        if (!x->materials[m].shader && !D->painted) continue;
+        TexWholeMaterial(t, &x->materials[m].material);
+        for (int s = 0; s < D->samplerCount; s++)
+            for (int i = 0; i < x->textureCount; i++)
+                if (strcmp(x->textures[i].path + root, D->samplers[s].path) == 0) TexWholeId(t, x->textures[i].tex.id);
+    }
+    for (int k = 0; x->units && k < x->movableEntityCount; k++) {
+        MS_ObjRef o = x->entityObjects[x->movableEntityList[k]];
+        int m = o.kind == MS_OBJ_BOX ? x->boxRefs[o.index].material : o.kind == MS_OBJ_SHAPE ? x->shapes[o.index].ref.material : -1;
+        if (m >= 0) TexWholeMaterial(t, &x->materials[m].material);
+        else if (o.kind == MS_OBJ_MODEL) TexWholeModel(t, x, o.index);
+    }
+    for (int k = 0; k < p->texKeepCount; k++) {
+        for (int m = 0; m < x->materialCount; m++)
+            if (strcmp(x->materials[m].name, p->texKeep[k]) == 0) TexWholeMaterial(t, &x->materials[m].material);
+        for (int f = 0; f < x->modelFileCount; f++)
+            for (int s = 0; strcmp(x->modelFiles[f].path, p->texKeep[k]) == 0 && s < x->modelFiles[f].model.materialCount; s++)
+                TexWholeMaterial(t, &x->modelFiles[f].model.materials[s]);
+    }
+}
+
+// Every texture of the packs, and who uses it (`whole`: nobody asked, all of them whole). False when out of memory:
+// nothing is collected then
+static bool TexCollect(MS_Private *p, bool whole)
+{
+    if (!p->tex && !(p->tex = calloc(1, sizeof(struct TexStreamer)))) return false;
+    struct TexStreamer *t = p->tex;
+    TexForget(t);
+    t->key = TexKey(p);
+    t->whole = whole;
+    bool ok = true;
+    for (int k = 0; k < TexSetCount(p); k++) {
+        SceneData *x = TexSet(p, k);
+        struct TexturePack *T = x ? x->pack : NULL;
+        for (int i = 0; ok && T && i < T->loadedCount; i++) {
+            const PackTexture *of = &T->loaded[i];
+            const TPK_Entry *e = &T->file.entries[of->entry];
+            if (of->replaced) continue;
+            int n = t->s.textureCount;
+            ok = MS_RESERVE(t->items, t->itemCap, n + 1) && MS_RESERVE(t->names, t->nameCap, n + 1);
+            if (!ok) break;
+            t->items[n] = (TexItem){ T, i };
+            t->names[n] = (TexName){ of->tex.id, n };
+            ok = TXS_AddTexture(&t->s, e->width, e->height, e->levels, of->first) == n;
+            if (!ok) break;
+            T->streamer = t;
+            // (sampled without smaller levels, or by a filter not reckoned with)
+            if (whole || of->filter != TEXTURE_FILTER_TRILINEAR) TXS_KeepWhole(&t->s, n, 1);
+        }
+    }
+    if (ok && t->s.textureCount > 0) qsort(t->names, (size_t)t->s.textureCount, sizeof(TexName), CompareTexNames);
+    for (int k = 0; ok && !whole && k < TexSetCount(p); k++) {
+        const SceneData *x = TexSet(p, k);
+        if (!x || !x->gpu) continue;
+        TexCollectWhole(p, t, x);
+        ok = TexCollectBoxes(t, x) && TexCollectModels(t, x) && TexCollectShapes(t, x);
+    }
+    if (!ok) {
+        TexForget(t);
+        TraceLog(LOG_WARNING, "monolith_scene: out of memory: textures are not streamed");
+        return false;
+    }
+    t->collected = true;
+    return true;
+}
+
+// One part's levels are in the bound staging buffer (data NULL) or at `data`: they become the texture's
+static void TexUpload(MS_Private *p, struct TexStreamer *t, const TexPart *P, const unsigned char *data)
+{
+    const TexItem *I = &t->items[P->item];
+    PackTexture *of = &I->pack->loaded[I->loaded];
+    const TPK_Entry *e = TexEntryOf(t, P->item);
+    if (t->s.textures[P->item].stuck) return;
+    if (!P->ok) {
+        TXS_Failed(&t->s, P->item, of->first);
+        if (!I->pack->readFailed)
+            TraceLog(LOG_WARNING, "monolith_scene: texture pack %s: cannot be read any more: textures stay as they are", I->pack->path);
+        I->pack->readFailed = true;
+        return;
+    }
+    size_t offsets[TPK_LEVELS_MAX] = { 0 };
+    for (int l = P->first; l < e->levels; l++) offsets[l] = P->at + (size_t)(e->offset[l] - e->offset[e->levels - 1]);
+    R3D_UpdateTextureBC7(of->tex, P->first, e->levels, data, offsets, e->isColor);
+    of->first = P->first;
+    p->stream.textureUploadMB += (double)TPK_RangeSize(e, P->first, e->levels - 1) / 1048576.0;
+}
+
+static size_t TexPartSize(const struct TexStreamer *t, TXS_Change c)
+{
+    const TPK_Entry *e = TexEntryOf(t, c.texture);
+    return TPK_RangeSize(e, c.first, e->levels - 1);
+}
+
+// Uploads the oldest job if it is read (wait: when it is). False: there is none to upload
+static bool TexUploadJob(MS_Private *p, struct TexStreamer *t, bool wait)
+{
+    TexJob *J = &t->job[t->take];
+    if (!t->running) return false;
+    pthread_mutex_lock(&t->lock);
+    while (wait && J->state == TEX_READING) pthread_cond_wait(&t->done, &t->lock);
+    bool ready = J->state == TEX_READ;
+    pthread_mutex_unlock(&t->lock);
+    if (!ready) return false;
+    if (R3D_BindStagingBuffer(&J->buffer)) {
+        for (int i = 0; i < J->count; i++) TexUpload(p, t, &J->parts[i], NULL);
+    } else {        // (the driver lost it: asked for again)
+        for (int i = 0; i < J->count; i++) {
+            const TexItem *I = &t->items[J->parts[i].item];
+            TXS_Failed(&t->s, J->parts[i].item, I->pack->loaded[I->loaded].first);
+            t->s.textures[J->parts[i].item].stuck = false;
+        }
+    }
+    R3D_ReleaseStagingBuffer(&J->buffer);
+    J->count = 0;
+    J->state = TEX_UPLOADED;        // (the worker looks only for TEX_READING)
+    t->take = (t->take + 1) % TEX_JOBS;
+    return true;
+}
+
+// Fills free staging buffers with the next changes
+static void TexFillJobs(struct TexStreamer *t)
+{
+    for (;;) {
+        TexJob *J = &t->job[t->fill];
+        if (J->state == TEX_UPLOADED && R3D_IsStagingBufferFree(&J->buffer)) J->state = TEX_FREE;
+        // (the state is the worker's only from TEX_READING on, and then this thread's again at TEX_READ)
+        if (J->count > 0 || J->state != TEX_FREE) return;
+        size_t bytes = 0;
+        for (;;) {
+            TXS_Change c = t->carry;
+            if (!t->carried && !TXS_Next(&t->s, true, &c)) break;
+            size_t size = TexPartSize(t, c);
+            TexPart *P = bytes == 0 || bytes + size <= TEX_JOB_BYTES ? MS_PUSH(J->parts, J->count, J->cap) : NULL;
+            t->carried = P == NULL;
+            t->carry = c;
+            if (!P) break;
+            *P = (TexPart){ .item = c.texture, .first = c.first, .at = bytes };
+            bytes += size;
+        }
+        if (J->count == 0) return;
+        J->to = TexStart(t) ? R3D_MapStagingBuffer(&J->buffer, bytes, TEX_JOB_KEEP) : NULL;
+        if (!J->to) {       // (no memory or no thread: these stay as they are)
+            for (int i = 0; i < J->count; i++) {
+                const TexItem *I = &t->items[J->parts[i].item];
+                TXS_Failed(&t->s, J->parts[i].item, I->pack->loaded[I->loaded].first);
+            }
+            J->count = 0;
+            return;
+        }
+        pthread_mutex_lock(&t->lock);
+        J->state = TEX_READING;
+        pthread_cond_signal(&t->work);
+        pthread_mutex_unlock(&t->lock);
+        t->fill = (t->fill + 1) % TEX_JOBS;
+    }
+}
+
+typedef struct { struct TexStreamer *t; unsigned char *data; } TexSyncJob;
+
+static void TexSyncRead(void *ctx, int i)
+{
+    TexSyncJob *J = ctx;
+    J->t->parts[i].ok = J->data && TexRead(J->t, &J->t->parts[i], J->data);
+}
+
+// Everything wanted, now. drops: textures may lose levels
+static void TexSync(MS_Private *p, struct TexStreamer *t, bool drops)
+{
+    while (TexUploadJob(p, t, true)) {}
+    for (bool more = true; more;) {
+        size_t bytes = 0;
+        t->partCount = 0;
+        for (;;) {
+            TXS_Change c = t->carry;
+            if (!t->carried && !(more = TXS_Next(&t->s, drops, &c))) break;
+            size_t size = TexPartSize(t, c);
+            TexPart *P = bytes == 0 || bytes + size <= TEX_SYNC_BYTES ? MS_PUSH(t->parts, t->partCount, t->partCap) : NULL;
+            t->carried = P == NULL && t->partCount > 0;
+            t->carry = c;
+            if (!P && !t->carried) TXS_Failed(&t->s, c.texture, t->items[c.texture].pack->loaded[t->items[c.texture].loaded].first);
+            if (!P) break;
+            *P = (TexPart){ .item = c.texture, .first = c.first, .at = bytes };
+            bytes += size;
+        }
+        if (t->partCount == 0) continue;
+        TexSyncJob J = { t, malloc(bytes) };
+        WorkRun(t->partCount, 1, TexSyncRead, &J);
+        for (int i = 0; i < t->partCount; i++) TexUpload(p, t, &t->parts[i], J.data);
+        free(J.data);
+    }
+}
+
+// Every texture whole, and the worker ended
+static void TexAllWhole(MS_Private *p)
+{
+    bool any = false;
+    for (int k = 0; k < TexSetCount(p); k++) {
+        const SceneData *x = TexSet(p, k);
+        for (int i = 0; x && x->pack && i < x->pack->loadedCount; i++) any |= x->pack->loaded[i].first > 0 && !x->pack->loaded[i].replaced;
+    }
+    if (any && !(p->tex && p->tex->collected && p->tex->whole && p->tex->key == TexKey(p)) && TexCollect(p, true)) {
+        struct TexStreamer *t = p->tex;
+        t->s.limit = INFINITY;
+        TXS_Look(&t->s, &(TXS_Camera){ .pixels = 1.0f }, true);
+        TexSync(p, t, false);
+        p->stream.generation++;
+        return;                 // (kept: a texture that couldn't be read isn't tried every frame)
+    }
+    if (p->tex && !any) TexFree(p);
+}
+
+// Whole until the next load: for a live edit, and a program that draws without MS_PushLights
+static void TexFreeze(MS_Private *p)
+{
+    if (p->texFrozen || !p->gpu || !p->d) return;
+    p->texFrozen = true;
+    TexAllWhole(p);
+}
+
+#ifdef MONOLITH_EDITOR
+// A texture of the scene gets other pixels: it is no longer the pack's
+static void TexReplaced(MS_Private *p, unsigned int id)
+{
+    for (int k = 0; k < TexSetCount(p); k++) {
+        const SceneData *x = TexSet(p, k);
+        for (int i = 0; x && x->pack && i < x->pack->loadedCount; i++) {
+            if (x->pack->loaded[i].tex.id != id || x->pack->loaded[i].replaced) continue;
+            if (x->pack->streamer) TexForget(x->pack->streamer);
+            x->pack->loaded[i].replaced = true;
+        }
+    }
+}
+#endif
+
+// The frame's textures, from the camera of this MS_PushLights. rw, rh: the size it is drawn at
+static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int rh, bool settle)
+{
+    MS_StreamStats *st = &p->stream;
+    st->texturesPending = 0;
+    st->textureUploadMB = 0.0;
+    if (p->warming) return;
+    bool on = p->rs.textureStreaming && !p->texFrozen;
+    if (!on) TexAllWhole(p);
+    else if (!(p->tex && p->tex->collected && !p->tex->whole && p->tex->key == TexKey(p)))
+        on = TexCollect(p, false);
+    if (on && p->tex->s.textureCount > 0) {
+        struct TexStreamer *t = p->tex;
+        if (t->autoMB == 0) {
+            int all = R3D_GetVideoMemory();
+            t->autoMB = all > 0 ? all / 2 : TEX_BUDGET_MB;
+        }
+        double limit = (p->rs.textureBudgetMB > 0 ? p->rs.textureBudgetMB : t->autoMB) * 1048576.0;
+        if (t->s.limit != limit) t->known = false;      // (looked at again, also for a camera that stands)
+        t->s.limit = limit;
+        bool flat = camera.projection == CAMERA_ORTHOGRAPHIC;
+        float half = flat ? camera.fovy * 0.5f : tanf(camera.fovy * DEG2RAD * 0.5f);
+        aspect = aspect > 0.0f ? aspect : 1.0f;
+        float pixels = fmaxf((float)rh, (float)rw / aspect) / (2.0f * half);
+        // (towards a corner of the picture a pixel covers a smaller angle)
+        if (!flat) pixels *= 1.0f + half * half * (1.0f + aspect * aspect);
+        TXS_Camera c = { camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)), pixels, flat };
+        if (settle) {
+            TexSync(p, t, false);       // (what is under way)
+            TXS_Look(&t->s, &c, true);
+            TexSync(p, t, !p->capturing);
+            // (the staging buffers now: a new one takes the driver up to 18 ms)
+            for (int k = 0; k < TEX_JOBS; k++) {
+                TexJob *J = &t->job[k];
+                if (J->buffer.id || J->state != TEX_FREE || !R3D_MapStagingBuffer(&J->buffer, TEX_JOB_KEEP, TEX_JOB_KEEP)) continue;
+                R3D_BindStagingBuffer(&J->buffer);
+                R3D_ReleaseStagingBuffer(&J->buffer);
+                J->state = TEX_UPLOADED;
+            }
+            t->known = !p->capturing;
+            t->seen = c;
+            if (p->capturing) {         // (what a probe wants isn't what the camera does)
+                t->s.at = 0;
+                t->s.looked = false;
+            }
+        } else {
+            if (t->s.at == 0) t->round = c;
+            if (!t->known || t->s.at != 0 || memcmp(&t->seen, &c, sizeof(c)) != 0) {
+                t->known = TXS_Look(&t->s, &c, false);
+                if (t->known) t->seen = t->round;
+            }
+            TexUploadJob(p, t, false);
+            TexFillJobs(t);
+        }
+        for (int k = 0; k < TEX_JOBS; k++) st->texturesPending += t->job[k].count;
+        st->texturesPending += TXS_Pending(&t->s) + t->carried;
+        // (not known yet what this camera wants: something may be)
+        if (st->texturesPending == 0 && (!t->known || memcmp(&t->seen, &c, sizeof(c)) != 0)) st->texturesPending = 1;
+        st->pending += st->texturesPending;
+    }
+    if (st->textureUploadMB > 0.0) st->generation++;
+    st->texturesStreamed = 0;
+    st->textureMB = st->textureFullMB = 0.0;
+    for (int k = 0; k < TexSetCount(p); k++) {
+        const SceneData *x = TexSet(p, k);
+        for (int i = 0; x && x->pack && i < x->pack->loadedCount; i++) {
+            const PackTexture *of = &x->pack->loaded[i];
+            const TPK_Entry *e = &x->pack->file.entries[of->entry];
+            if (of->replaced) continue;
+            st->textureMB += (double)TPK_RangeSize(e, of->first, e->levels - 1) / 1048576.0;
+            st->textureFullMB += (double)TPK_RangeSize(e, 0, e->levels - 1) / 1048576.0;
+        }
+    }
+    int whole = 0;
+    for (int i = 0; on && i < p->tex->s.textureCount; i++) {
+        const TXS_Texture *x = &p->tex->s.textures[i];
+        st->texturesStreamed += x->whole == 0 && x->top > 0;
+        whole += x->whole > 0;
+    }
+    if (on && settle && !p->capturing && !p->texLogged && st->textureFullMB > 0.0) {
+        p->texLogged = true;
+        TraceLog(LOG_INFO, "monolith_scene: texture streaming: %.1f of %.1f MB for the first frame, limit %.0f MB; %d textures, %d kept whole, %d uses",
+                 st->textureMB, st->textureFullMB, p->tex->s.limit / 1048576.0, p->tex->s.textureCount, whole, p->tex->s.userCount);
+    }
+}
+#else
+#define TexFreeze(p) ((void)(p))
+#endif
+
+// PUBLIC API
+bool MS_KeepTexturesWhole(MS_Scene *s, const char *name)
+{
+    MS_Private *p = s->priv;
+    for (int i = 0; i < p->texKeepCount; i++) if (strcmp(p->texKeep[i], name) == 0) return true;
+    char *copy = MS_StrDup(name);
+    char **slot = copy ? MS_PUSH(p->texKeep, p->texKeepCount, p->texKeepCap) : NULL;
+    if (!slot) {
+        free(copy);
+        return ErrSet("%s: out of memory", s->path);
+    }
+    *slot = copy;
+    return true;
+}
+
+// #endregion
+
 // Whole-identifier search for `word` in s[0..end)
 static bool HasWord(const char *s, const char *end, const char *word)
 {
@@ -17320,6 +18646,29 @@ static R3D_ShadowMap LoadLightShadow(const MS_LightDef *L, int size)
     return m;
 }
 
+// Room for the shadow maps that the lights with need[i] get, in one allocation per kind and size: R3D's
+// arrays grow by a map or a few at a time, and each growth copies every earlier map (512 point lights: over
+// two minutes). sizes: OmniShadowSizes, or NULL
+static void ReserveLightShadows(const SceneData *d, const int *sizes, const bool *need)
+{
+#ifdef MS_PATCHED_R3D
+    for (int i = 0; i < d->lightCount; i++) {
+        if (!need[i]) continue;
+        R3D_LightType type = d->lights[i].light.type;
+        int size = sizes ? sizes[i] : 0, count = 0;
+        bool first = true;
+        for (int j = 0; j < d->lightCount && first; j++) {
+            if (!need[j] || d->lights[j].light.type != type || (sizes ? sizes[j] : 0) != size) continue;
+            first = j >= i;         // (an earlier light of the same kind reserved for all of them)
+            count++;
+        }
+        if (first && count > 1) R3D_ReserveShadowMapsSized(type, size, count);
+    }
+#else
+    (void)d; (void)sizes; (void)need;
+#endif
+}
+
 // Point-light shadow cubes (R3D patch 34: four sizes, R3D_HINT_SHADOW_OMNI_SIZE and its 1/2,
 // 1/4 and 1/8). While every shadowed point light's full-size cube fits in OMNI_SHADOW_BUDGET,
 // each gets the full size (48 MiB at 2048). Past it, each gets the size that gives
@@ -17544,6 +18893,10 @@ static bool UploadGpu(SceneData *d)
 
     t0 = GetTime();
     int *shadowSizes = OmniShadowSizes(d);
+    bool *need = calloc(d->lightCount > 0 ? (size_t)d->lightCount : 1, sizeof(bool));
+    for (int i = 0; need && i < d->lightCount; i++) need[i] = d->lights[i].shadow && !Gone(d->lightGone, i);
+    if (need) ReserveLightShadows(d, shadowSizes, need);
+    free(need);
     for (int i = 0; i < d->lightCount; i++) {
         d->lightShadowDrawn[i] = false;
         if (d->lights[i].shadow && !Gone(d->lightGone, i))
@@ -17602,6 +18955,7 @@ static void FreeData(SceneData *d)
 {
     if (!d) return;
     FreeGpu(d);
+    PackClose(d);
     for (int i = 0; i < d->modelFileCount; i++) {
         if (!d->filesBorrowed) FreeModelPick(&d->modelPick[i]);
         free((char *)d->modelFiles[i].path);
@@ -18480,7 +19834,7 @@ static bool FinishLoad(SceneData *d, const MS_LoadOptions *opt, bool gpu, const 
 #endif
     t0 = LoadClock();
     d->rtPaint = opt->runtimePaint;
-    d->packTextures = !opt->uncompressedTextures;
+    TextureOptions(d, opt);
     PaintPrepare(d);
     if (gpu) {
         d->gpu = true;                  // (so FreeData unloads what LoadModelFiles loaded)
@@ -18525,6 +19879,7 @@ static bool FinishUpload(SceneData *d, const MS_LoadOptions *opt)
 #endif
     double t0 = LoadClock();
     d->rtPaint = opt->runtimePaint;
+    TextureOptions(d, opt);
     for (int f = 0; d->filePaint && f < d->modelFileCount; f++) FreeFilePaint(&d->filePaint[f]);
     free(d->filePaint);
     d->filePaint = NULL;
@@ -18712,6 +20067,8 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->d = d;
     p->streamFrozen = p->streamPushed = p->streamBudgetLogged = p->streamFailLogged = p->streamLogged = false;   // (streams again)
     p->streamSettle = true;
+    p->texFrozen = p->texLogged = false;
+    p->texLoads++;
     p->probeSettle = p->probeSettle || p->probeCount == 0;      // (a new map starts with its probes; a reload keeps the pictures it has until the new ones are there)
     s->version++;
 #ifdef MONOLITH_EDITOR
@@ -18812,6 +20169,9 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
 #ifdef MONOLITH_EDITOR
     p->rs.sunOn = true;
 #endif
+#ifdef MS_PATCHED_R3D
+    p->rs.textureStreaming = p->opt.textureStreaming;
+#endif
     SunTilesClear(&p->tiles);
     if (p->gpu) GpuBegin(p);
     if (!LoadPath(s, path)) {
@@ -18829,6 +20189,10 @@ bool MS_Upload(MS_Scene *s, const MS_LoadOptions *opt)
     MS_LoadOptions was = p->opt;
     p->opt = opt ? *opt : (MS_LoadOptions){ 0 };
     p->opt.noGpu = false;
+#ifdef MS_PATCHED_R3D
+    p->opt.textureStreaming |= p->rs.textureStreaming;
+    p->rs.textureStreaming = p->opt.textureStreaming;
+#endif
     p->gpu = true;
     GpuBegin(p);
 
@@ -18908,6 +20272,11 @@ void MS_Unload(MS_Scene *s)
         free(p->retired);
         if (p->vs.ref) VarSetsFree(&p->vs, NULL);     // (a map with variations: every set, the shown one too)
         else FreeData(p->d);
+#ifdef MS_PATCHED_R3D
+        TexFree(p);
+#endif
+        for (int i = 0; i < p->texKeepCount; i++) free(p->texKeep[i]);
+        free(p->texKeep);
         free(p->dirty);
         free(p->aoGrid);
         VarAssignFree(&p->assign);
@@ -21899,6 +23268,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     ErrClear();
     if (p->pv) MS_EditPreviewEnd(s);
     StreamAll(p);       // (a live edit keeps and rebuilds the drawn meshes)
+    TexFreeze(p);
     if (!old || size < 0 || size > MS_FILE_MAX) {
         ErrSet("%s: no map loaded, or the text is larger than 4 MB", old ? old->path : "map");
         return MS_RELOAD_FAILED;
@@ -21920,7 +23290,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
         d->shaderDefines = p->opt.shaderDefines;
         d->shaderDefinesFile = p->opt.shaderDefinesFile;
         d->rtPaint = p->opt.runtimePaint;
-        d->packTextures = !p->opt.uncompressedTextures;
+        TextureOptions(d, &p->opt);
         st.parseMs = d->times.parse = (GetTime() - t0) * 1000.0;
     }
     // A map with variations: the records of the scene's variation (0 when the text lost it)
@@ -22309,6 +23679,7 @@ bool MS_EditPreviewBegin(MS_Scene *s, const MS_ObjRef *objs, int count)
     SceneData *d = p->d;
     if (p->pv || !p->gpu || !d || !d->gpu || count <= 0) return false;
     StreamAll(p);       // (it builds merged ranges again from the drawn ones)
+    TexFreeze(p);
     for (int i = 0; i < count; i++) {
         int n = objs[i].kind == MS_OBJ_BOX ? d->boxCount : objs[i].kind == MS_OBJ_MODEL ? d->modelCount
               : objs[i].kind == MS_OBJ_LIGHT ? d->lightCount : objs[i].kind == MS_OBJ_BARRIER ? d->barrierCount
@@ -23099,6 +24470,7 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
 #ifdef MS_PATCHED_R3D
         // (a compressed texture takes no rectangle: the whole image, uncompressed from now on)
         if (e->packed) {
+            TexReplaced(p, e->tex.id);
             R3D_ReplaceTextureImage(e->tex, *img, e->isColor && !e->data);
             e->tex.format = img->format;
             e->packed = false;
@@ -23935,6 +25307,11 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
     rs.shadowSoftness = rs.shadowSoftness > 0.0f ? rs.shadowSoftness : 0.0f;
     rs.lodPixels = rs.lodPixels > 0.0f ? Clamp(rs.lodPixels, 0.1f, 100.0f) : 0.0f;   // (NaN: off)
     if (rs.streamBudgetMB < 0) rs.streamBudgetMB = 0;
+    if (rs.textureBudgetMB < 0) rs.textureBudgetMB = 0;
+#ifndef MS_PATCHED_R3D
+    rs.textureStreaming = false;
+#endif
+    p->opt.textureStreaming = rs.textureStreaming;      // (what the next load of the scene starts with)
     if (rs.effectDetail < 1 || rs.effectDetail > 3) rs.effectDetail = 3;
     rs.fogBankSteps = rs.fogBankSteps > 0 ? (int)Clamp((float)rs.fogBankSteps, 4.0f, 128.0f) : 18;
     if ((int)rs.upscale < (int)R3D_UPSCALE_NEAREST || (int)rs.upscale > (int)R3D_UPSCALE_LANCZOS) rs.upscale = R3D_UPSCALE_BICUBIC;
@@ -24108,7 +25485,7 @@ bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
            EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
            EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
            EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(lodPixels) &&
-           EQ(streaming) && EQ(streamBudgetMB) && EQ(effectDetail) && EQ(fogBankSteps) && EQ(probes);
+           EQ(streaming) && EQ(streamBudgetMB) && EQ(textureStreaming) && EQ(textureBudgetMB) && EQ(effectDetail) && EQ(fogBankSteps) && EQ(probes);
 #undef EQ
 }
 
@@ -24117,6 +25494,7 @@ void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt)
     opt->shadowSizeOverride = q->shadowSize;
     opt->shadowCascadesOverride = q->shadowCascades;
     opt->shadowTaps = q->shadowTaps;
+    opt->textureStreaming = q->textureStreaming;
 }
 
 MS_QualityLevel MS_QualityMatch(const MS_Quality *q)
@@ -24183,6 +25561,8 @@ void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
     rs.lodPixels = q->lodPixels;
     rs.streaming = q->streaming;
     rs.streamBudgetMB = q->streamBudgetMB;
+    rs.textureStreaming = q->textureStreaming;
+    rs.textureBudgetMB = q->textureBudgetMB;
     rs.effectDetail = q->effectDetail;
     rs.fogBankSteps = q->fogBankSteps;
     rs.probesOff = !q->probes;
@@ -25100,6 +26480,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         bool settle = p->streamSettle || p->capturing;
         if (!p->warming && !p->capturing) p->streamSettle = false;
         StreamUpdate(p, d, range, near, settle);
+        TexUpdate(p, camera, aspect, rw, rh, settle);
     }
 #else
     (void)StreamUpdate;     // (levels and streaming need the patched R3D)
@@ -25837,7 +27218,10 @@ void MS_DrawGeometry(MS_Scene *s)
 #ifdef MONOLITH_EDITOR
     if (p->filterOn || p->clipOn) StreamAll(p);
 #endif
-    if (!p->streamPushed) StreamAll(p);
+    if (!p->streamPushed) {
+        StreamAll(p);
+        TexFreeze(p);
+    }
     bool late = true;
 #ifdef MONOLITH_EDITOR
     late = !p->filterOn && !p->clipOn;      // (the inspector and 3D snips draw every range)

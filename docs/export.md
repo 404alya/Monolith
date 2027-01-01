@@ -15,6 +15,8 @@ The exported code is what ships in a game, so it is held to the same rules as th
 | `monolith_scene.h/.c` | the scene runtime **without its `#ifdef MONOLITH_EDITOR` blocks**: no text parser (it reads only the compiled map), no compiler, hot reload, source lines, writers or editor toggles; loading, drawing, quality presets, spawn / viewpoints / colliders and the queries stay. `./build.sh test export_strip` checks that no parser is left |
 | `monolith_lod.h/.c` | automatic mesh levels of detail ([code/monolith_lod.md](code/monolith_lod.md)); libc and libm only |
 | `monolith_occlusion.h/.c` | finds what stands completely behind large boxes ([code/monolith_occlusion.md](code/monolith_occlusion.md)); libc and libm only |
+| `monolith_texpack.h/.c` | reads a texture pack ([code/monolith_texpack.md](code/monolith_texpack.md)); libc and the system's file calls only |
+| `monolith_texstream.h/.c` | which levels of its textures a scene needs ([code/monolith_texstream.md](code/monolith_texstream.md)); libc only |
 | `viewer.c`, `android.h/.c`, `touch.h/.c`, `page.html`, `nob.c` from `runtime/export/` with `@MAP@` = the map's name; `build.sh` (the launcher: compiles `nob.c` into `build/nob` and runs it); `nob.h` from `src/vendor/nob/` | a plain example program (window, fly camera, viewpoint names on screen, `--view <n>`; on a map with variations **V** shows the next one, its name on screen, and `--variation <n|name>` starts in one; the viewer builds each variation at its first switch, a short pause the first time, to keep its memory and load time down; a map without variations shows no line and V does nothing; `--quality potato\|low\|medium\|high\|ultra` applies a quality preset, by default the map is drawn as written), its Android parts (the app's side and the touch controls), the web page around it and the one-step build (R3D + raylib + assimp as static libraries via CMake, `-DMS_PATCHED_R3D`) |
 | `r3d/` | MR3D, the modified R3D monolith builds with (`submodules/mr3d` or its `R3D_DIR`), with the vendored raylib, assimp, glad, tinycthread, uthash; only what a build reads (`R3D_KEEP` / `R3D_SKIP` in `src/export.c`; no `.git*`, build folders, examples, docs, tests): ~33 MB |
 | `prebuilt/<linux\|win\|web\|android>/lib/` | `libr3d.a`, `libraylib.a`, `libassimp.a`, `libzlibstatic.a` exactly as monolith's `build.sh` built them from that tree (R3D's GPU profiler compiled in, off at run time): `build.sh` only compiles the viewer and runtime and links (~2 s); if that link fails (an older toolchain or glibc than the machine that built them; for example gcc 16 / glibc 2.44) it builds from `r3d/`, as `--from-source` always does. A target is left out, with the reason in the log, when its libraries are missing, not a static Release build, or its last build (`monolith-build.log`) failed or ran before the newest R3D / raylib / assimp source changed: run `./build.sh` / `./build.sh --win` / `./build.sh --web` / `./build.sh --android` before exporting. The web libraries come with `emscripten-version.txt`, the Emscripten version that built them, and have no GPU profiler. The Android libraries come with `ndk-version.txt`, the NDK that built them; its major release must be the one that links them. ~26 MB for Linux and Windows, ~9 MB for the web |
@@ -25,6 +27,15 @@ Nothing partial: every source is checked first (a referenced file that is missin
 An exported package is self-contained: it ships its own runtime together with the compiled map that runtime reads, so it keeps working as it is when monolith's map format changes later, and it is never migrated. Only the editor reads the `.map` text, and only in the current format: an older map can't be exported until it is migrated (`/migrate-map <package>` in Claude Code, [map-format.md](map-format.md) §1.3). To bring an export up to date, migrate the map in the repo and export it again; don't copy a new runtime or a new `.mapb` into an old export (a runtime reads only compiled maps of its own version and map format, [compiled-map.md](compiled-map.md)).
 
 Build needs on the target machine (not bundled): with the prebuilt libraries a C compiler, the C++ runtime and on Linux libGL / X11; from source also cmake ≥ 3.22, python3 (R3D's shader embedding), a C++ compiler and on Linux the X11 / GL development headers (listed in the README); `--win` the MinGW-w64 cross-compilers; `--web` Emscripten (with the prebuilt libraries the same version that built them, else cmake and python3 too); `--android` the Android SDK and NDK and a Java development kit ([android-export.md](android-export.md) §1).
+
+## With a texture pack
+
+`--export <dir> --texture-pack` adds `<name>/<name>.mapt`: the map's textures as the graphics card stores them ([code/monolith_texpack.md](code/monolith_texpack.md)). The program finds it beside the `.mapb` by itself and loads several times faster, with the same picture. It is written from the exported package, in a hidden window, before the folder is put in place; if that fails, nothing is written.
+
+- **It is large:** 1 byte per texel and a third more for the mip levels, which can be more than the images.
+- **The images stay in the export:** an entry counts only while its image is there with the size it had. A GPU without BC7 loads them, and so does a program that sets `MS_LoadOptions.noTexturePack`.
+- **The web and Android builds leave it out:** browsers and phones have no BC7.
+- **Without the flag** nothing about an export changes.
 
 ## In a browser
 
@@ -68,7 +79,7 @@ Without `ANDROID_KEYSTORE` the app is signed with the debug key: for trying out,
 The full folder is right for a first hand-off. To update a game that already has its own build, its R3D or its runtime, export only the part it needs, straight into the folder it belongs in:
 
 ```sh
-monolith --export game/src --export-only runtime                         # monolith_scene.h/.c, monolith_lod.h/.c, monolith_occlusion.h/.c
+monolith --export game/src --export-only runtime                         # monolith_scene.h/.c, monolith_lod.h/.c, monolith_occlusion.h/.c, monolith_texpack.h/.c, monolith_texstream.h/.c
 monolith --map maps/<name> --export game/assets --export-only map        # game/assets/<name>/ (.mapb, .map, assets)
 monolith --map maps/<name> --export game/src --export-only runtime --export-overwrite \
                            --export game/assets --export-only map --export-overwrite
@@ -77,7 +88,7 @@ monolith --map maps/<name> --export game/src --export-only runtime --export-over
 | Part | Writes into `<dir>` |
 |---|---|
 | `map` | `<name>/`, exactly as the full export has it: the compiled `<name>.mapb` (compiled and loaded again), `<name>.map` and its imported parts, `MAP.md`, `ASSETS.md`, every referenced file, sidecars, licence files, model parts, paint atlases and `.paintuv` files |
-| `runtime` | `monolith_scene.h`, `monolith_scene.c` without their editor parts, `monolith_lod.h`, `monolith_lod.c`, `monolith_occlusion.h`, `monolith_occlusion.c`. Needs no map: `--map` is not read |
+| `runtime` | `monolith_scene.h`, `monolith_scene.c` without their editor parts, `monolith_lod.h`, `monolith_lod.c`, `monolith_occlusion.h`, `monolith_occlusion.c`, `monolith_texpack.h`, `monolith_texpack.c`, `monolith_texstream.h`, `monolith_texstream.c`. Needs no map: `--map` is not read |
 | `viewer` | `viewer.c`, `android.h/.c`, `touch.h/.c`, `page.html`, `build.sh`, `nob.c`, `nob.h`, `cmake/` (the viewer and its build, written for the map's name) |
 | `r3d` | `r3d/` and `prebuilt/` (the patched R3D and its prebuilt libraries) |
 | `licences` | `LICENSES/`: monolith (MIT: the runtime, viewer and build), R3D, raylib, assimp, uthash, nob.h |

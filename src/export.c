@@ -15,6 +15,7 @@
 
 #include "export.h"
 #include "mapids.h"
+#include "packtextures.h"
 #include "dirscan.h"
 #include <ctype.h>
 #include <errno.h>
@@ -614,7 +615,7 @@ static void WriteAssets(FILE *f, const char *assetsPath)
 
 // README.md as a malloc'd string (NULL on failure). ident: the map's C identifier when it has code of its own, else NULL
 static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, const char *assetsPath, int pkgFiles,
-                        const bool prebuilt[PREBUILT_TARGET_COUNT])
+                        const bool prebuilt[PREBUILT_TARGET_COUNT], bool texturePack)
 {
     char *buf = NULL;
     size_t size = 0;
@@ -657,6 +658,10 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "libm only. |\n"
         "| `monolith_occlusion.h`, `monolith_occlusion.c` | Finds what stands completely behind large boxes, for the "
         "runtime. C11, libc and libm only. |\n"
+        "| `monolith_texpack.h`, `monolith_texpack.c` | Reads a texture pack (`<map>.mapt`), for the runtime. C11 and the "
+        "system's file calls only. |\n"
+        "| `monolith_texstream.h`, `monolith_texstream.c` | Which levels of its textures a scene needs from where the "
+        "camera is, for the runtime. C11, libc and libm only. |\n"
         "| `viewer.c` | A plain example program: opens a window, loads the package, flies the camera and switches "
         "between the map's viewpoints. |\n"
         "| `page.html` | The web page around the viewer (`./build.sh --web`). |\n"
@@ -674,6 +679,10 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "| `cmake/` | The MinGW-w64 toolchain file for `./build.sh --win`. |\n"
         "| `LICENSES/` | Licence texts of monolith, R3D, raylib, assimp, uthash and nob.h. |\n\n",
         name, name, name);
+    if (texturePack)
+        fprintf(f, "`%s/%s.mapt` is the map's texture pack: its textures as the graphics card stores them, for a faster load. It is "
+                   "optional: without it, and for an image changed since, the program loads the images, with the same picture. "
+                   "The web and Android builds leave it out.\n\n", name, name);
 
     fprintf(f,
         "## Build and run\n\n"
@@ -743,12 +752,12 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "version the libraries were built with (`prebuilt/web/lib/emscripten-version.txt`):\n\n"
         "```sh\n"
         "F=\"-O2 -fwasm-exceptions\"                # the libraries are built so: needed in every compile and the link\n"
-        "for c in main monolith_scene monolith_lod monolith_occlusion; do\n"
+        "for c in main monolith_scene monolith_lod monolith_occlusion monolith_texpack monolith_texstream; do\n"
         "  emcc -std=gnu11 $F -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src -c $c.c -o $c.o\n"
         "done\n"
-        "em++ $F main.o monolith_scene.o monolith_lod.o monolith_occlusion.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
+        "em++ $F main.o monolith_scene.o monolith_lod.o monolith_occlusion.o monolith_texpack.o monolith_texstream.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
         "  -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB \\\n"
-        "  -sSTACK_SIZE=1MB --preload-file %s --exclude-file '*.map' --exclude-file '*.md'\n"
+        "  -sSTACK_SIZE=1MB --preload-file %s --exclude-file '*.map' --exclude-file '*.mapt' --exclude-file '*.md'\n"
         "```\n\n"
         "No `-pthread`. A browser calls your frame function instead of your program looping: `emscripten_set_main_loop` in "
         "place of `while (!WindowShouldClose())`, as `viewer.c` does under `#ifdef __EMSCRIPTEN__`. `--preload-file` "
@@ -823,7 +832,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
 
     fprintf(f,
         "## Use the map in your own program\n\n"
-        "Add `monolith_scene.c`, `monolith_lod.c` and `monolith_occlusion.c` to your sources, this folder to the include path and ship the `%s/` folder with the "
+        "Add `monolith_scene.c`, `monolith_lod.c`, `monolith_occlusion.c`, `monolith_texpack.c` and `monolith_texstream.c` to your sources, this folder to the include path and ship the `%s/` folder with the "
         "program (`MS_Load` on the folder opens its `.mapb`; the `.map` can stay behind). The scene only renders and "
         "answers queries: the window, the main loop, the camera, the player and the physics stay yours.\n\n"
         "```c\n"
@@ -905,7 +914,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "set(R3D_BUILD_EXAMPLES OFF CACHE BOOL \"\")\n"
         "add_subdirectory(external/monolith/r3d)\n"
         "add_executable(game main.c external/monolith/monolith_scene.c external/monolith/monolith_lod.c\n"
-        "               external/monolith/monolith_occlusion.c)\n"
+        "               external/monolith/monolith_occlusion.c external/monolith/monolith_texpack.c external/monolith/monolith_texstream.c)\n"
         "target_include_directories(game PRIVATE external/monolith)\n"
         "target_compile_definitions(game PRIVATE MS_PATCHED_R3D)  # this R3D is the patched one\n"
         "target_link_libraries(game PRIVATE r3d raylib)\n"
@@ -913,7 +922,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "or, from this folder, against the prebuilt static libraries (`prebuilt/linux/lib`; after a build from "
         "source: `build/r3d-linux/lib`):\n\n"
         "```sh\n"
-        "cc -std=c11 -O2 -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src main.c monolith_scene.c monolith_lod.c monolith_occlusion.c -o game \\\n"
+        "cc -std=c11 -O2 -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src main.c monolith_scene.c monolith_lod.c monolith_occlusion.c monolith_texpack.c monolith_texstream.c -o game \\\n"
         "   -Lprebuilt/linux/lib -lr3d -lraylib -lassimp -lzlibstatic -lstdc++ -lGL -lm -lpthread -ldl\n"
         "# Windows (MinGW-w64, prebuilt/win/lib): ... -lr3d -lraylib -lassimp -lzlibstatic -lstdc++ "
         "-lopengl32 -lgdi32 -lwinmm -lshell32 -static\n"
@@ -986,7 +995,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "- uthash: BSD licence, `LICENSES/uthash.txt`; tinycthread (zlib licence) and the glad loader carry theirs in "
         "their sources under `r3d/external/`\n"
         "- nob.h: MIT licence or public domain (Unlicense), `LICENSES/nob.txt` (the licence text at the end of `nob.h`)\n"
-        "- The scene runtime (`monolith_scene.h/.c`, `monolith_lod.h/.c`, `monolith_occlusion.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
+        "- The scene runtime (`monolith_scene.h/.c`, `monolith_lod.h/.c`, `monolith_occlusion.h/.c`, `monolith_texpack.h/.c`, `monolith_texstream.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
         "The map's own files, from `%s/ASSETS.md` (the package's record of every external file; keep it with the "
         "package and credit CC-BY assets as listed):\n\n", name);
     WriteAssets(f, assetsPath);
@@ -1602,14 +1611,16 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
         for (int i = 0; i < 2; i++)
             if (FileExistsf("%s%s", root, DOCS[i])) AddPkg(P, root, name, DOCS[i], NULL);
         if (!failed && !PlanIds(P, s, name, J->code)) failed = true;
-        J->pkgFiles = P->count + 1;         // (+ the compiled map, made after writing the package)
+        // (+ the compiled map and the texture pack, made after writing the package)
+        J->pkgFiles = P->count + 1 + (J->t->texturePack ? 1 : 0);
     }
 
     // --- The runtime without its editor parts
     if (parts & EXPORT_PART_RUNTIME) {
         P->part = PART_RUNTIME;
         static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c", "monolith_lod.h", "monolith_lod.c",
-                                          "monolith_occlusion.h", "monolith_occlusion.c" };
+                                          "monolith_occlusion.h", "monolith_occlusion.c", "monolith_texpack.h",
+                                          "monolith_texpack.c", "monolith_texstream.h", "monolith_texstream.c" };
         for (size_t i = 0; i < sizeof(RT) / sizeof(RT[0]) && !failed; i++) {
             char *textPath = MonoStrf("%sruntime/%s", rt, RT[i]);
             char *text = textPath ? LoadFileText(textPath) : NULL;
@@ -1692,7 +1703,7 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
         char code[MS_PATH_MAX + 16];
         snprintf(code, sizeof(code), "%sruntime/map.c", root);
         char *ident = FileExists(code) ? MapIdent(name) : NULL;
-        AddData(P, "README.md", MakeReadme(s, name, ident, assets, J->pkgFiles, J->prebuilt), false);
+        AddData(P, "README.md", MakeReadme(s, name, ident, assets, J->pkgFiles, J->prebuilt, J->t->texturePack), false);
         free(ident);
     }
 
@@ -1775,6 +1786,24 @@ static bool WriteJob(Job *J, const MS_Scene *s)
             }
             MS_Unload(check);
         }
+    }
+    // The texture pack, from the package as it was written
+    if (ok && J->t->texturePack) {
+        char *packTo = MonoStrf("%s/%s.mapt", name, name), *pack = packTo ? MonoStrf("%s/%s", J->staging, packTo) : NULL;
+        MS_PackStats st;
+        if (!pack) ok = MS_SetError("export: out of memory; nothing written");
+        else {
+            AddWritten(P, packTo);
+            ok = PackTextures(compiled, pack, &st);
+            if (!ok) MS_SetError("export: the texture pack: %s; nothing written", MS_LastError());
+        }
+        if (ok) {
+            J->files[PART_MAP]++;
+            J->bytes[PART_MAP] += st.bytes;
+            printf("monolith: export: texture pack %s: %d textures, %.1f MB\n", packTo, st.textures, (double)st.bytes / 1e6);
+        }
+        free(packTo);
+        free(pack);
     }
     free(mapText);
     free(compiledTo);

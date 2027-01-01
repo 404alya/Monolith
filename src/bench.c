@@ -181,6 +181,8 @@ Vector3 BenchFlyPose(int frame, float *yaw, float *pitch)
 static double streamPeakMB, streamMsMax;
 static int streamPendingMax, streamPendingFrames;
 static long long streamBuilt, streamReleased;
+static double texturePeakMB, textureUploadMB, textureUploadMax;
+static int texturePendingFrames;
 
 void BenchFrameHook(int view, int frame)
 {
@@ -189,7 +191,12 @@ void BenchFrameHook(int view, int frame)
     HwVramSample();
     MS_StreamStats st = MS_GetStreamStats(scene);
     if (st.residentMB[0] > streamPeakMB) streamPeakMB = st.residentMB[0];
+    if (st.textureMB > texturePeakMB) texturePeakMB = st.textureMB;
     if (frame < 0) return;
+    textureUploadMB += st.textureUploadMB;
+    if (st.textureUploadMB > textureUploadMax) textureUploadMax = st.textureUploadMB;
+    texturePendingFrames += st.texturesPending > 0;
+    st.pending -= st.texturesPending;
     if (st.pending > streamPendingMax) streamPendingMax = st.pending;
     if (st.ms > streamMsMax) streamMsMax = st.ms;
     streamBuilt += st.built;
@@ -416,6 +423,10 @@ static void WriteRunSummary(FILE *f, bool md, const double *times, int frames)
              "build time at most %.2f ms a frame, pending in %d frames (at most %d)", st.on ? "on" : "off (all resident)",
              st.residentMB[0], streamPeakMB, st.residentMB[1], st.residentMB[2], streamBuilt, streamReleased, streamMsMax,
              streamPendingFrames, streamPendingMax);
+        if (st.textureFullMB > 0.0)
+            LINE("Texture streaming", "%s: %.1f of %.1f MB at the end, peak %.1f MB; %.1f MB uploaded, at most %.1f MB a frame, pending in %d frames",
+                 MS_GetRenderSettings(scene).textureStreaming ? "on" : "off (all resident)", st.textureMB, st.textureFullMB,
+                 texturePeakMB, textureUploadMB, textureUploadMax, texturePendingFrames);
     }
     if (haveVram) LINE("VRAM used", "%.0f MB at the end, peak %.0f MB (whole GPU, since before the scene load)", vramNow, vramPeak);
     else LINE("VRAM used", "%s", "unknown (no GL memory-info extension)");

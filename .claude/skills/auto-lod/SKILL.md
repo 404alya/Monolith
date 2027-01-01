@@ -33,7 +33,7 @@ Region "Streaming of level 0" in `runtime/monolith_scene.c`. Levels 1 and 2 of t
 - **Editing:** whatever reads or edits level 0 meshes calls `StreamAll` first: all resident, no streaming until the next load. New code that touches `DrawRange.mesh` of a merged range must do the same: a streamed range's mesh is empty.
 - **Watch it:** `MS_GetStreamStats`, the log line `streaming on: ...` and the *Streaming* line of the bench report.
 
-It pays with the size of the map. On a map that fits in the level 1 distance nearly all of level 0 stays resident and the levels come on top; there `stream_budget` or a larger `lod_pixels` is what saves memory. Textures, shadow maps and render targets aren't streamed (the sun's maps have their own saving, `shadow_compact`): check what the memory goes to before blaming the boxes.
+It pays with the size of the map. On a map that fits in the level 1 distance nearly all of level 0 stays resident and the levels come on top; there `stream_budget` or a larger `lod_pixels` is what saves memory. Textures are streamed on their own, from a texture pack and only when switched on (`texture_streaming`, `docs/streaming.md`); shadow maps and render targets aren't (the sun's maps have their own saving, `shadow_compact`): check what the memory goes to before blaming the boxes.
 
 ## Draw calls: sparse cells are joined
 

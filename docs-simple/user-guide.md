@@ -98,7 +98,7 @@ Use the arrow keys or the mouse; values that differ from the preset are pink. **
 
 **Far shadows** keeps the sun's shadows past the shadow range, coarser (off: no shadows there). **Compact sun shadows** halves the video memory of the sun's shadows; far shadow edges can look very slightly different. **Sun cascades** (fewer: cheaper, coarser near shadows) and **Shadow taps** (8 / 16 / 32: grainier to smoother soft edges) restart the renderer, about a second.
 
-**LOD pixels** sets how early far boxes and models are drawn simplified (off: never); **Streaming** keeps only the nearby detail in video memory (**Stream budget** caps it); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
+**LOD pixels** sets how early far boxes and models are drawn simplified (off: never); **Streaming** keeps only the nearby detail in video memory (**Stream budget** caps it); **Texture streaming** does the same for textures when the map has a texture pack (**Texture budget** caps it); **Render scale** is lowered by hand. The panel also has **Save edits** (manual, or auto: every edit written at once) **Barrier overlay**, **Notes overlay** and **Key hints**. `--settings`, `--no-settings` and `--quality` change settings for one run ([command line](command-line.md)).
 
 **Effect detail** (1 to 3) trades details of a map's own effects for speed: in a map with rain the splashes, drips and far drops.
 

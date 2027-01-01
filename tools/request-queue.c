@@ -1108,9 +1108,10 @@ static int Changed(const char *d, Nob_String_Builder *out)
 // The package .gitignore the queue writes when it makes a package a repository: what a package holds that is
 // not map content. Keep in step with GITIGNORE in src/newmap.c.
 static const char *PACKAGE_GITIGNORE =
-    "# Not map content (docs/map-format.md section 1): the compiled map (monolith --compile)\n"
-    "# and the draw mode's UI state, which the editor rewrites\n"
+    "# Not map content (docs/map-format.md section 1): the compiled map (monolith --compile), the\n"
+    "# texture pack (--pack-textures) and the draw mode's UI state, which the editor rewrites\n"
     "*.mapb\n"
+    "*.mapt\n"
     "draw.ini\n";
 
 // The bundle's git.log (absolute) while a bundle's history is worked on: git's own output goes there. NULL:

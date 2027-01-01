@@ -246,6 +246,8 @@ A failed reload keeps the old map, and the code notices nothing.
 
 **A shader file** is asked for by its package path, written as one string literal: `MS_GetScreenShader(scene, "shaders/rain.glsl")`. The export finds it that way (§7), and the editor watches it and reloads it when it changes.
 
+**A material or model of the scene that the code draws itself** (with raylib's or R3D's own calls): name it once in `init` with `MS_KeepTexturesWhole(scene, name)`. Texture streaming (`docs/streaming.md`) only knows where the map's own objects show a texture; without the call the code's draws can get a blurred one.
+
 ## 7. Exports and games
 
 | Part | What it writes for map code |

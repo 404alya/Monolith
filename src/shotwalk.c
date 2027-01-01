@@ -18,13 +18,21 @@ typedef struct {
     int blob;               // the largest connected patch of visible ones
 } WalkDiff;
 
+void SettleTextures(void)
+{
+    if (MS_GetRenderSettings(scene).textureStreaming) MS_StreamSettle(scene);
+}
+
 // The picture at `camera` with the levels at `lodPixels` (MS_RenderSettings.lodPixels; 0: off)
 static Image Picture(Camera3D camera, RenderTexture target, float lodPixels, ShotWalkDraw draw, void *user)
 {
     MS_RenderSettings rs = MS_GetRenderSettings(scene);
     rs.lodPixels = lodPixels;
     MS_SetRenderSettings(scene, rs);
-    for (int i = 0; i < WALK_SETTLE; i++) draw(camera, target, user);
+    for (int i = 0; i < WALK_SETTLE; i++) {
+        SettleTextures();
+        draw(camera, target, user);
+    }
     Image img = LoadImageFromTexture(target.texture);
     ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);     // drop alpha
     return img;
@@ -146,7 +154,10 @@ unsigned char ShotViewsRun(const char *shotPath, Camera3D camera, RenderTexture 
         LookAngles(v->eye, v->target, &yaw, &pitch);
         camera.position = v->eye;
         camera.target = Vector3Add(v->eye, LookDir(yaw, pitch));
-        for (int k = 0; k < VIEW_SETTLE; k++) draw(camera, target, user);
+        for (int k = 0; k < VIEW_SETTLE; k++) {
+            SettleTextures();
+            draw(camera, target, user);
+        }
         char number[16];
         snprintf(number, sizeof(number), "%d", i + 1);
         if (SavePicture(target, shotPath, number) != 0) return 1;
