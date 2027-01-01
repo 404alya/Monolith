@@ -11,10 +11,10 @@
 #endif
 
 #include "monolith_scene.h"
-#include "monolith_lod.h"
-#include "monolith_occlusion.h"
+#include <r3d/r3d_lod.h>
+#include <r3d/r3d_occlusion.h>
 #include "monolith_texpack.h"
-#include "monolith_texstream.h"
+#include <r3d/r3d_texture_stream.h>
 #include <r3d/r3d_texture.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -54,20 +54,13 @@ static double fitFar;
 // moment, then finish within the same second (same mtime).
 #define MS_SETTLE_TIME      2.0f
 #endif
-#define SUN_CASCADE_MAX     4                       // most sun shadow cascades (R3D_HINT_SHADOW_DIR_CASCADES)
 
-// The sun's far shadow map: the box it is laid over, how far its depth reaches past it along the light, the
-// lowest height a shadow can fall on, and whether it serves the last cascade too (SunFarPlanMake)
-typedef struct { BoundingBox box; float beyond, low; bool takes; } SunFarPlan;
-#define SUN_TILE_MAX        (2 * SUN_CASCADE_MAX)   // two tiles (directional layers) per cascade
 // The fog cache without a region hint: at most this many voxels (bytes of VRAM)
 #define FOG_CACHE_BUDGET    (64.0 * 1024.0 * 1024.0)
 // The occlusion volume (aoVolumeVoxel): at most this many voxels (bytes of VRAM), and the
 // distance range it stores (the AO probes reach 3.2 m out; inside geometry only the first
 // voxel matters, for the trilinear filter)
 #define AO_VOLUME_BUDGET    (32.0 * 1024.0 * 1024.0)
-#define AO_DIST_MIN         (-1.0f)
-#define AO_DIST_MAX         4.0f
 // The meshes shapes are drawn with ("pieces", region "Shapes"): one per kind, except a capsule, which
 // is drawn as three (its side and its two half-ellipsoid caps, whose heights follow its size)
 enum { SHAPE_PIECE_CUBE, SHAPE_PIECE_SPHERE, SHAPE_PIECE_CYLINDER, SHAPE_PIECE_CONE, SHAPE_PIECE_CAPSULE_SIDE,
@@ -329,92 +322,26 @@ typedef struct {
     bool lodPending;
     float *uvDensity;           // per mesh: how little its texture coordinates change per metre (MeshUvDensity), 0:
                                 // not known. NULL: the map has no texture pack
-    struct MeshLod *lod;        // per mesh, NULL = no mesh of the file has a level
+    R3D_MeshLevels *lod;        // per mesh, NULL = no mesh of the file has a level
     R3D_Mesh *lodScratch;       // meshCount of the model: what one draw call takes
 } ModelPick;
 
 // The levels of one mesh: index ranges after its own in R3D's element buffer, the same vertices
-#define MODEL_LEVELS 4
-typedef struct MeshLod {
-    int levels, at[MODEL_LEVELS], count[MODEL_LEVELS];  // at: indices from the mesh's first
-    float error[MODEL_LEVELS];                          // model units, growing
-} MeshLod;
+#define MODEL_LEVELS R3D_MESH_LEVEL_MAX
+typedef R3D_MeshLevels MeshLod;
 
-// Which of the static draws are queued (MS_Private.drawPart): all; those the camera can see; the others
-// (out of its view, or shadow casters only), when a shadow map is drawn in the frame
-enum { DRAW_ALL, DRAW_SEEN, DRAW_LATE };
+// One draw of the boxes, the models or the shapes (r3d/r3d_scene_draw.h): group = the material for boxes, the ModelGroup
+// for models, the ShapeGroup for shapes. shared: a merged box range's mesh is another set's (region "Variations: sets":
+// never freed here)
+typedef R3D_DrawRange DrawRange;
 
-// One draw: instances [first, first + count) of a buffer (group = the material for boxes, the
-// ModelGroup for models), bounds = the union of their boxes. Clustered and instanced, except a
-// merged box range (MatDef.merge): its draw is `mesh`, the visible faces of its boxes (empty: none).
-// shared: a merged box range's mesh is another set's (region "Variations: sets": never freed here)
-// streamed: a merged box range whose mesh is in its levels (BoxLevels.l0) when resident, not in `mesh`.
-// tris: a merged box range's triangles
-// scale, lodDist: model ranges: the largest instance scale; the distance their levels are chosen at
-// (with hysteresis)
-typedef struct {
-    int group, first, count;
-    BoundingBox bounds;
-    R3D_Mesh mesh;
-    bool shared, streamed;
-    int tris;
-    float scale, lodDist;
-    int cx, cz;                 // its cell (CellItem)
-} DrawRange;
+// The levels of the merged box meshes are MR3D's (r3d/r3d_box_levels.h)
+typedef R3D_BoxLevelNode LodNode;
+typedef R3D_BoxLevelMesh LodMesh;
+typedef R3D_BoxLevelRun LodRun;
+typedef R3D_BoxLevels BoxLevels;
 
-// Levels of the merged box meshes (region "Levels of the merged box meshes"). Level 0 is the box
-// ranges; a level 1 node is 4 x 4 of their 32 m cells (128 m), a level 2 node 4 x 4 level 1 nodes
-// (512 m). Per node and material a level mesh leaves small boxes out; its visible faces are
-// instances of one face of the unit cube.
-typedef struct {
-    int level;                  // 1 or 2
-    BoundingBox bounds;         // of its boxes (the ones a level leaves out too): the selection distance
-    int parent;                 // level 1: its level 2 node; level 2: -1
-    int meshFirst, meshCount;   // its level meshes, one per material
-    bool far, shown;            // selection: far enough for its level (hysteresis) / drawn this frame
-    bool ready;                 // level 1: all of its level 0 can be drawn (streaming)
-    bool farKept;               // `far` of the camera's frames while a probe's picture is taken
-} LodNode;
-
-typedef struct {
-    int group, node;            // material and node
-    int first, count;           // the boxes it keeps: BoxLevels.boxes[first .. first + count)
-    BoundingBox bounds;         // of those
-    int at[7], n[7];            // its instances in the level's buffers by cube face (0..5: `faces`,
-                                // one per visible face; 6: `turned`, one per turned box)
-} LodMesh;
-
-typedef struct BoxLevels {
-    LodNode *nodes;             // the level 2 nodes, then the level 1 nodes (grouped by their parent)
-    int nodeCount, nodeCap;
-    LodMesh *meshes;
-    int meshCount, meshCap;
-    int *boxes;
-    int boxTotal, boxCap;
-    unsigned char *keep;        // per box: the coarsest level that keeps it
-    unsigned char *hidden[3];   // per box its hidden faces at each level
-    int *rangeNode;             // per box range: its level 1 node (-1: in no level)
-    int rangeCount;
-    int *order;                 // the meshes by material, level and node: their instances' order
-    R3D_InstanceBuffer faces[2];    // level 1 / 2: position, scale (painted: custom) of each face's box
-    R3D_InstanceBuffer turned[2];   // ... and of each turned box, with its rotation
-    int faceDir[6];             // the unit cube's face f: which way it looks (FaceOfNormal)
-    int dropped[2];             // boxes level 1 / 2 leave out
-    int refs;                   // sets of a map with variations that share these (LodShare)
-    double mb[2];               // video memory of level 1 / 2
-    // Level 0 streamed (region "Streaming of level 0"): per box range its mesh when resident, per level 1
-    // node its ranges (nodeRanges[nodeStart[n] .. nodeStart[n + 1])), per range where its boxes are in
-    // drawOrder (the boxes in draw order)
-    R3D_Mesh *l0;
-    unsigned char *taken;       // StreamFill: l0[r] has its owner
-    int *nodeStart, *nodeRanges, *l0At, *drawOrder;
-    R3D_MeshData cube;          // the unit cube the meshes are built from
-} BoxLevels;
-
-// An object to sort into cells: group, then big (wider than a cell in x or z: one cluster per
-// group), then turned (a turned box: ranges of their own after the axis-aligned ones), then cell,
-// then index (keeps map order within a cluster)
-typedef struct { int group, big, turned, cx, cz, index; BoundingBox bounds; } CellItem;
+typedef R3D_CellItem CellItem;      // (r3d/r3d_cells.h)
 
 // One instanced draw of shapes: the pieces (SHAPE_PIECE_*: a capsule is three) of one kind drawn with
 // one material, in the scene's shape mesh of that piece; painted: its buffer carries the paint keys
@@ -886,61 +813,15 @@ typedef struct SceneData {
     BoxLevels *lod;                     // the levels of the merged meshes (NULL: none built yet, or none)
     bool lodTried;                      // the levels were built (or tried) for these box draws
     unsigned char *lodHidden;           // the upload's hidden faces, kept for them where the draw index isn't
-    struct HideGrid *lodGrid;           // the upload's grid of occluders, for them (only between the two)
+    R3D_FaceGrid *lodGrid;           // the upload's grid of occluders, for them (only between the two)
 } SceneData;
-
-typedef struct {
-    bool valid;             // rendered for the current map version and settings
-    int key[3];             // tile cell in light space
-    Matrix viewProj;        // light-space matrix the tile is rendered (and sampled) with
-    unsigned int lastUsed;  // for least-recently-used replacement
-} SunShadowTile;
-
-// Slots 2k and 2k+1 are cascade k's tiles (`cascades` is the count the layout was made for)
-typedef struct {
-    SunShadowTile tile[SUN_TILE_MAX];
-    int current[SUN_CASCADE_MAX];   // slot used last frame per cascade, -1 = none yet
-    unsigned int useCount;
-    unsigned int version;   // scene version the tiles were rendered for
-    float range;            // settings the tiles were laid out for
-    int mapSize;
-    int cascades;
-    Vector3 home;
-    int renders;            // tile renders so far (log)
-} SunShadowTiles;
-
-typedef struct {
-    bool valid;
-    Matrix viewProj;        // our copy of the light-space matrix R3D cached with the map
-    float aspect;           // fit inputs that change the radius, i.e. the texel grid
-    float range;
-    unsigned int version;
-} SunShadowCache;
-
-// Boxes drawn outside the static draws (the movable units' boxes; the editor's transform preview):
-// instanced cubes (position, rotation, scale) from buf, sorted by material, one draw range per material.
-// turnMeshes (the preview): the turned boxes of a merged material are drawn as one mesh per range
-// instead (as their merged range will draw them after the edit; their cubes get a zero scale). The
-// units draw every box as a cube, so a pose writes the buffer and builds nothing.
-struct BoxDraw {
-    R3D_InstanceBuffer buf;
-    int *box, count;                    // box of each slot
-    int *drawMat, *drawFirst, *drawCount, drawRanges;
-    BoundingBox *drawBounds;
-    bool turnMeshes;
-    R3D_Mesh *turnMesh;                 // turnMeshes: per draw range its turned boxes as one mesh, and
-    BoundingBox *turnBounds;            //   their bounds; R3D's cube data
-    R3D_MeshData cube;
-};
 
 // A set's sun shadow maps and their state while another set is shown (MS_VARIATION_CACHES_KEPT): its
 // own maps (own) or the scene's first ones (the first set's), the tiles and the camera-fitted cache as
 // they were when it was last shown, and whether they were up to date then
 struct SetCache {
-    R3D_ShadowMap maps[SUN_TILE_MAX];
-    bool own, saved, tilesValid, camValid;
-    SunShadowTiles tiles;
-    SunShadowCache camCache;
+    R3D_SunState sun;
+    bool own;
     const struct SceneData *last;       // the set the saved state was drawn for (NULL: unknown)
 };
 
@@ -967,12 +848,7 @@ typedef struct {
 // What taking boxes out of the static draws changed (DrawOutTake), so it can be put back
 // (DrawOutUndo: the preview's End) or kept (DrawOutKeep: a movable unit)
 struct DrawOut {
-    unsigned char *hiddenOrig;          // d->hidden before (NULL: none)
-    int *ranges, rangeCount;            // merged ranges built again without the boxes
-    R3D_Mesh *meshOrig;                 //   and their meshes before
-    bool *sharedOrig;                   //   and whether those were another set's (DrawRange.shared)
-    int *instMat, *instSlot, instCount; // the boxes of instanced materials: material, slot in its buffer
-    Vector3 *instScaleOrig;             //   and its scale before
+    R3D_BoxCut cut;
     long long trisDrawn;                // d->boxTrisDrawn, d->boxMeshCount before
     int meshCount;
 };
@@ -1016,7 +892,7 @@ struct EditPreview {
     unsigned char *boxSel;              // per box: selected
     BoundingBox *modelRangeOrig;        // model range bounds at Begin (grown while models move)
     struct DrawOut out;                 // what Begin took out of the static draws (End puts it back)
-    struct BoxDraw draw;                // the selected boxes as cubes, by material
+    R3D_LooseBoxes draw;                // the selected boxes as cubes, by material
 };
 #endif
 
@@ -1054,17 +930,14 @@ struct MS_Private {
     int madeCount, madeCap;
     unsigned char *cmBytes;
     int cmSize;
-    R3D_ShadowMap sunShadowBase[SUN_TILE_MAX];
+    R3D_ShadowMap sunShadowBase[R3D_SUN_TILE_MAX];
     MS_RenderSettings rs;
     // A scene built from another (region "Building from a built scene"): the world bounds of what differs
     // (dirty regions), the occlusion volume's bytes as last uploaded (kept by the editor and for a map with
     // variations: a change recomputes only the voxels near it)
     BoundingBox *dirty;
     int dirtyCount, dirtyCap;
-    unsigned char *aoGrid;
-    int aoDim[3];
-    BoundingBox aoRegion;
-    float aoVoxel, aoIntensity;
+    R3D_BoxOcclusion ao;
     // Meshes replaced since the last frame (a live edit, a set of a map with variations built or freed),
     // freed by the next MS_DrawGeometry, after a frame drew their successors: see LiveRetire
     R3D_Mesh *retired;
@@ -1144,38 +1017,16 @@ struct MS_Private {
     R3D_Mesh cube;
     R3D_Mesh shapeMesh[SHAPE_PIECE_COUNT];      // the shapes' unit meshes (ShapeMeshesLoad: on the first map
     bool shapeMeshLoaded;                       //   with shapes; kept until MS_Unload)
-    R3D_ShadowMap sunShadow[SUN_TILE_MAX];      // one per cached tile ([0] for the camera-fitted map), loaded when
-                                                // the sun is first pushed with a shadow (SunMapsReady)
+    // The sun's shadow maps and what they hold, with the fog's sun visibility (MR3D: r3d_sun_cache.h). Its `map` are
+    // sunShadowBase, or the maps of the shown variation's own (SetCache)
+    R3D_SunShadows sun;
     bool sunMapsDrop;                           // free every sun map before the next push (a setting changed)
-    // The sun's overlay maps (movable units, R3D patch 35), one per cascade: the cascade's static depth plus
-    // the units, loaded when a unit first reaches that cascade's map (never for a map without units);
-    // overlayTile: the tile it was last drawn over (-1: none, SUN_TILE_MAX: the camera-fitted map)
-    R3D_ShadowMap sunOverlay[SUN_CASCADE_MAX];
-    bool sunOverlayLoaded[SUN_CASCADE_MAX];
-    int sunOverlayTile[SUN_CASCADE_MAX];
-    SunShadowTiles tiles;
-    SunShadowCache camCache;
-    // The sun's far map (R3D patch 50, MS_RenderSettings.sunShadowFar, tiles mode only): one directional layer
-    // over the content bounds, shadowing past the cascades' range. Loaded on the first push that wants it,
-    // drawn again when the version moves on unless Restamp stamped it
-    R3D_ShadowMap sunFar;
-    bool sunFarLoaded, sunFarFailed;
-    bool sunFarValid;                           // drawn for sunFarVersion, sunFarDir, sunFarPlan
-    unsigned int sunFarVersion;
-    Vector3 sunFarDir;
-    SunFarPlan sunFarPlan;                      // what it covers, and whether it serves the last cascade too
-    bool sunFarUnitOut;                         // a unit left what it covers since it was fitted: it doesn't
-    float sunFarRange;                          // the sun's range it was fitted for
-    int sunSlots;                               // tiles per cascade of the last push (SunSlots)
-    Vector3 sunFarHalf;                         // its box in light space: half width, half height, half depth
-    Matrix sunFarViewProj;
-    unsigned int fogCacheVersion;               // scene version the fog volume was baked for, 0 = none
     unsigned int aoVersion;                     // scene version the occlusion volume was baked for, 0 = none
     unsigned int skyVersion;                    // scene version the sky-visibility volume was baked for, 0 = none
     bool skyLoaded;                             //   R3D holds one (R3D_ClearSkyVisibility to drop it)
     unsigned long long skyKey;                  //   what it was baked from (SkyKey) and its skyLight.floor
     float skyFloor, skyFull;                    //   and .full: the same again needs no new one
-    struct SkyAhead *skyAhead;                  // the volume being baked while the renderer starts (else NULL)
+    R3D_SkyBakeAhead *skyAhead;                  // the volume being baked while the renderer starts (else NULL)
     // Map code (region "Map code"): the functions, their state and what the scene keeps for them
     struct MapCode {
         const MS_MapCode *code;                 // NULL: none
@@ -1202,13 +1053,9 @@ struct MS_Private {
 #ifdef MS_PATCHED_R3D
     R3D_FogBank *bankPush;                      // this frame's fog banks for R3D (PushFogBanks)
     int bankPushCap;
-    struct ProbeState *probes;                  // region "Reflection probes": one per probe of the scene shown
-    int probeCap;
-    int probeTaking, probeFace;                 // the probe being taken (-1: none) and its next side
-    unsigned int probeGeneration;
-    double probeTime;                           // of the last MS_UpdateProbes, for the fade in
+    R3D_ProbeSet probes;                        // region "Reflection probes": of the scene shown
+    R3D_BoxLevels *probeLevels;                 // whose choice ProbeEnd brings back
 #endif
-    int probeCount;                             // of `probes`; without the R3D patches there are never any
     bool probeSettle, capturing;                // take all at once; a side is being drawn now
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
@@ -1220,9 +1067,8 @@ struct MS_Private {
     float lodScale;
     bool lodOrtho, shadowFrame;
     bool levelsOn;                              // the frame draws from levels (LodSelect in MS_DrawGeometry)
-    int drawPart;                               // which of the static draws a call queues (DRAW_*)
+    R3D_DrawPass pass;                          // which of the static draws a call queues, and the camera's view of them
 #ifdef MS_PATCHED_R3D
-    R3D_Frustum drawFrustum;                    // the camera's, for DRAW_SEEN and DRAW_LATE
     Camera3D camera;                            // of the last MS_PushLights
     struct Occlusion *occlusion;                // region "Draws behind large boxes" (NULL until its first use)
 #endif
@@ -1266,8 +1112,6 @@ static void LodFree(SceneData *d);
 #ifdef MS_PATCHED_R3D
 static void OcclusionFree(MS_Private *p);
 #endif
-struct HideGrid;
-static void HideGridFree(struct HideGrid *g);
 static void UnitsFreeOverlays(SceneData *d);
 static void UnitsFree(SceneData *d);
 
@@ -1965,16 +1809,6 @@ static const SkyKeyDef SKY_KEYS[] = {
 };
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
-#ifdef MS_PATCHED_R3D   // the shadow tiles and the occlusion volume
-// floorf(v) as an int, clamped (NaN -> 0): a camera or box far outside any sane map (e.g. a
-// player falling for hours) must not overflow a cell index (float -> int out of range is UB)
-static int CellKey(float v)
-{
-    float f = floorf(v);
-    if (f != f) return 0;
-    return f < -1e8f ? -100000000 : f > 1e8f ? 100000000 : (int)f;
-}
-#endif
 
 // How many values each enum key type has (compiled maps store the index): taken from the enums, so a
 // value added to one of them must get its name below (the asserts)
@@ -2447,21 +2281,7 @@ static inline Vector3 TurnedPoint(const MS_TurnedBox *t, float x, float y, float
 // its eight turned corners)
 static void TurnedBoxMake(BoundingBox written, Vector3 rotationDeg, MS_TurnedBox *t, BoundingBox *aabb)
 {
-    BoundingBox w = { Vector3Min(written.min, written.max), Vector3Max(written.min, written.max) };
-    t->center = Vector3Scale(Vector3Add(w.min, w.max), 0.5f);
-    t->size = Vector3Subtract(w.max, w.min);
-    t->rotationDeg = rotationDeg;
-    Matrix m = QuaternionToMatrix(RotationYpr(rotationDeg));
-    t->axis[0] = (Vector3){ m.m0, m.m1, m.m2 };
-    t->axis[1] = (Vector3){ m.m4, m.m5, m.m6 };
-    t->axis[2] = (Vector3){ m.m8, m.m9, m.m10 };
-    Vector3 h = Vector3Scale(t->size, 0.5f);
-    *aabb = (BoundingBox){ { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
-    for (int c = 0; c < 8; c++) {
-        Vector3 q = TurnedPoint(t, c & 1 ? h.x : -h.x, c & 2 ? h.y : -h.y, c & 4 ? h.z : -h.z);
-        aabb->min = Vector3Min(aabb->min, q);
-        aabb->max = Vector3Max(aabb->max, q);
-    }
+    R3D_MakeTurnedBox(written, rotationDeg, t, aabb);
 }
 
 // What is wrong with a fog bank's values (NULL: nothing), as the statement allows them (the comparisons
@@ -10564,825 +10384,54 @@ static Vector3 ShadowHome(const SceneData *d)
     return d->env.homeSet ? d->env.home : PlayCenter(d);
 }
 
-#define MS_GL_MAX_3D_TEXTURE_SIZE 0x8073
-extern void glGetIntegerv(unsigned int pname, int *data);     // (declared by hand, see glEnable below)
-
-// GL_MAX_3D_TEXTURE_SIZE of the current context (0 = unknown)
-static int Max3DTextureSize(void)
+// The scene's boxes as MR3D's volumes read them
+static R3D_BoxList BoxList(const SceneData *d)
 {
-    int v = 0;
-    if (!IsWindowReady()) return v;     // (no context: a compiled map's volume is baked without a window)
-    glGetIntegerv(MS_GL_MAX_3D_TEXTURE_SIZE, &v);
-    return v;
+    return (R3D_BoxList){ .count = d->boxCount, .bounds = d->boxes, .turnedOf = d->boxTurned, .turned = d->turned,
+                          .turnedCount = d->turnedCount, .moving = d->boxOut, .absent = d->boxGone,
+                          .material = d->boxRefs ? &d->boxRefs[0].material : NULL, .materialStride = sizeof(MS_Ref),
+                          .materialCount = d->matDefs ? d->materialCount : 0, .merges = d->matDefs ? &d->matDefs[0].merge : NULL,
+                          .occludes = d->matDefs ? &d->matDefs[0].occluder : NULL, .flagStride = sizeof(MatDef) };
 }
 
-// Shrinks r on every axis that would need more than the GPU's 3D texture size in voxels
-// (a long thin map: an object 20 km out made the occlusion volume 23153 voxels long, the
-// upload failed with GL_INVALID_VALUE and AO silently went off). The kept part is centred
-// on the play centre and stays inside r. Logs what it cut.
-static BoundingBox ClampRegionTo3DLimit(const SceneData *d, BoundingBox r, float voxel, const char *what)
-{
-    int max3D = Max3DTextureSize();
-    if (max3D <= 2) return r;
-    float maxSize = (float)(max3D - 1) * voxel;    // ceil(size / voxel) <= max3D with room for rounding
-    Vector3 c = Vector3Clamp(PlayCenter(d), r.min, r.max);
-    float3 rlo = Vector3ToFloatV(r.min), rhi = Vector3ToFloatV(r.max);
-    for (int a = 0; a < 3; a++) {
-        float *l = &rlo.v[a], *h = &rhi.v[a];
-        if (*h - *l <= maxSize) continue;
-        float rmin = *l, rmax = *h, cc = Vector3ToFloatV(c).v[a];
-        float lo = cc - maxSize * 0.5f, hi = cc + maxSize * 0.5f;
-        if (lo < rmin) { hi += rmin - lo; lo = rmin; }
-        if (hi > rmax) { lo -= hi - rmax; hi = rmax; }
-        TraceLog(LOG_WARNING, "monolith_scene: %s: %c extent %.0f m is %.0f voxels of %.2f m, over the GPU's 3D texture limit %d: "
-                 "only %.0f..%.0f is covered", what, "xyz"[a], rmax - rmin, (double)ceilf((rmax - rmin) / voxel), voxel, max3D, lo, hi);
-        *l = lo;
-        *h = hi;
-    }
-    r = (BoundingBox){ { rlo.v[0], rlo.v[1], rlo.v[2] }, { rhi.v[0], rhi.v[1], rhi.v[2] } };
-    return r;
-}
-
-// The content bounds (+2 m), cut to the GPU's 3D texture size per axis, then shrunk around
-// the play centre until they fit `budget` voxels
+// The content bounds (+2 m) around the play centre, at most `budget` voxels
 static BoundingBox BudgetRegion(const SceneData *d, float voxel, double budget, const char *what)
 {
-    BoundingBox r = ContentBounds(d);
-    r.min = Vector3SubtractValue(r.min, 2.0f);
-    r.max = Vector3AddValue(r.max, 2.0f);
-    r = ClampRegionTo3DLimit(d, r, voxel, what);
-    Vector3 size = Vector3Subtract(r.max, r.min);
-    double voxels = (double)(size.x / voxel) * (size.y / voxel) * (size.z / voxel);
-    if (voxels > budget) {
-        float s = (float)cbrt(budget / voxels);
-        Vector3 c = Vector3Clamp(PlayCenter(d), r.min, r.max), half = Vector3Scale(size, 0.5f * s);
-        float3 lo = Vector3ToFloatV(Vector3Subtract(c, half)), hi = Vector3ToFloatV(Vector3Add(c, half));
-        // keep the shrunk box inside the content bounds where it fits
-        for (int a = 0; a < 3; a++) {
-            float *l = &lo.v[a], *h = &hi.v[a];
-            float rmin = Vector3ToFloatV(r.min).v[a], rmax = Vector3ToFloatV(r.max).v[a];
-            if (*l < rmin) { *h += rmin - *l; *l = rmin; }
-            if (*h > rmax) { *l -= *h - rmax; *h = rmax; }
-        }
-        r = (BoundingBox){ { lo.v[0], lo.v[1], lo.v[2] }, { hi.v[0], hi.v[1], hi.v[2] } };
-    }
-    return r;
+    return R3D_FitVolumeRegion(ContentBounds(d), PlayCenter(d), voxel, budget, what);
 }
 
 // The fog cache region: the hint, else the content bounds (+2 m), shrunk around the play
 // centre until it fits FOG_CACHE_BUDGET voxels
 static BoundingBox FogCacheRegion(const SceneData *d, float voxel)
 {
-    return d->env.fogRegionSet ? ClampRegionTo3DLimit(d, d->env.fogRegion, voxel, "fog cache")
+    return d->env.fogRegionSet ? R3D_ClampVolumeRegion(d->env.fogRegion, PlayCenter(d), voxel, "fog cache")
                                : BudgetRegion(d, voxel, FOG_CACHE_BUDGET, "fog cache");
 }
 
-// Occlusion volume (aoVolumeVoxel, R3D patch 11): the signed distance from each voxel centre
-// to the nearest box surface (negative inside), clamped to [AO_DIST_MIN, AO_DIST_MAX] and
-// stored in a byte. Built on the CPU: every box only visits the voxels within AO_DIST_MAX of
-// it (its grown bounds), so the cost follows the boxes' volume, not boxes x voxels (default
-// map, 0.5 m: ~0.1 s). Models are not in it (their bounds are no stand-in for their shape).
-
-// The volume's region and size in voxels
+// The occlusion volume's region and size in voxels
 static BoundingBox AoLayout(const SceneData *d, float voxel, int dim[3])
 {
     BoundingBox region = BudgetRegion(d, voxel, AO_VOLUME_BUDGET, "occlusion volume");
-    int max3D = Max3DTextureSize();
-    for (int a = 0; a < 3; a++) {
-        float size = Vector3ToFloatV(region.max).v[a] - Vector3ToFloatV(region.min).v[a];
-        float n = ceilf(size / voxel);          // (checked as a float: an empty or huge region fits no int)
-        dim[a] = !(n >= 2.0f) ? 2 : n > 1e9f ? 1000000000 : (int)n;
-        if (max3D > 2 && dim[a] > max3D) dim[a] = max3D;    // (float rounding; the region is cut already)
-    }
+    R3D_GetVolumeSize(region, voxel, dim);
     return region;
 }
 
-// One box into dist[], the voxels [wlo, wlo + wdim) of the volume (x fastest): each of them within
-// AO_DIST_MAX of the box keeps the minimum of its value and its distance to the box (outside:
-// the distance, inside: minus the depth). axis: scratch of wdim[0] + wdim[1] + wdim[2] floats.
-// A voxel's value is the minimum over the boxes, whatever their order or the window.
-static void AoSplatBox(const BoundingBox *box, const float *rmin, float voxel, const int wlo[3], const int wdim[3],
-                       float *dist, float *axis)
-{
-    const float bmin[3] = { box->min.x, box->min.y, box->min.z }, bmax[3] = { box->max.x, box->max.y, box->max.z };
-    int lo[3], hi[3];
-    float *ax[3] = { axis, axis + wdim[0], axis + wdim[0] + wdim[1] };
-    for (int a = 0; a < 3; a++) {
-        // voxel centres c = rmin + (i + 0.5) * voxel within AO_DIST_MAX of the box
-        lo[a] = CellKey((bmin[a] - AO_DIST_MAX - rmin[a]) / voxel - 0.5f);
-        hi[a] = -CellKey(-((bmax[a] + AO_DIST_MAX - rmin[a]) / voxel - 0.5f));  // = ceil
-        if (lo[a] < wlo[a]) lo[a] = wlo[a];
-        if (hi[a] > wlo[a] + wdim[a] - 1) hi[a] = wlo[a] + wdim[a] - 1;
-        if (lo[a] > hi[a]) return;
-        // per axis: outside distance (> 0), or minus the distance to the nearer face (<= 0)
-        for (int i = lo[a]; i <= hi[a]; i++) {
-            float c = rmin[a] + ((float)i + 0.5f) * voxel;
-            ax[a][i - wlo[a]] = c < bmin[a] ? bmin[a] - c : c > bmax[a] ? c - bmax[a] : -fminf(c - bmin[a], bmax[a] - c);
-        }
-    }
-    for (int z = lo[2]; z <= hi[2]; z++) {
-        float dz = ax[2][z - wlo[2]];
-        for (int y = lo[1]; y <= hi[1]; y++) {
-            float dy = ax[1][y - wlo[1]];
-            float oz = fmaxf(dz, 0.0f), oy = fmaxf(dy, 0.0f), syz = oy * oy + oz * oz;
-            if (syz >= AO_DIST_MAX * AO_DIST_MAX) continue;
-            float iyz = fmaxf(dy, dz);     // <= 0 only when inside on both axes
-            float *row = dist + ((size_t)(z - wlo[2]) * wdim[1] + (y - wlo[1])) * wdim[0];
-            for (int x = lo[0]; x <= hi[0]; x++) {
-                float dx = ax[0][x - wlo[0]], e;
-                if (dx <= 0.0f && iyz <= 0.0f) e = fmaxf(dx, iyz);     // inside: minus the depth
-                else {
-                    float ox = fmaxf(dx, 0.0f);
-                    e = sqrtf(ox * ox + syz);
-                }
-                // union of boxes: the minimum (outside: the nearest box, inside: the deepest)
-                if (e < row[x - wlo[0]]) row[x - wlo[0]] = e;
-            }
-        }
-    }
-}
-
-// A turned box into dist[] the same way: the voxels within AO_DIST_MAX of its AABB `box`, each
-// centre taken into the box's own frame for its distance to the box (outside: the distance,
-// inside: minus the depth)
-static void AoSplatTurned(const MS_TurnedBox *t, const BoundingBox *box, const float *rmin, float voxel, const int wlo[3],
-                          const int wdim[3], float *dist)
-{
-    const float bmin[3] = { box->min.x, box->min.y, box->min.z }, bmax[3] = { box->max.x, box->max.y, box->max.z };
-    const float h[3] = { t->size.x * 0.5f, t->size.y * 0.5f, t->size.z * 0.5f };
-    int lo[3], hi[3];
-    for (int a = 0; a < 3; a++) {
-        lo[a] = CellKey((bmin[a] - AO_DIST_MAX - rmin[a]) / voxel - 0.5f);
-        hi[a] = -CellKey(-((bmax[a] + AO_DIST_MAX - rmin[a]) / voxel - 0.5f));
-        if (lo[a] < wlo[a]) lo[a] = wlo[a];
-        if (hi[a] > wlo[a] + wdim[a] - 1) hi[a] = wlo[a] + wdim[a] - 1;
-        if (lo[a] > hi[a]) return;
-    }
-    for (int z = lo[2]; z <= hi[2]; z++)
-        for (int y = lo[1]; y <= hi[1]; y++) {
-            float *row = dist + ((size_t)(z - wlo[2]) * wdim[1] + (y - wlo[1])) * wdim[0];
-            for (int x = lo[0]; x <= hi[0]; x++) {
-                Vector3 c = { rmin[0] + ((float)x + 0.5f) * voxel, rmin[1] + ((float)y + 0.5f) * voxel, rmin[2] + ((float)z + 0.5f) * voxel };
-                Vector3 r = Vector3Subtract(c, t->center);
-                float q[3], out = 0.0f, in = -INFINITY;
-                for (int a = 0; a < 3; a++) {
-                    q[a] = fabsf(Vector3DotProduct(r, t->axis[a])) - h[a];
-                    out += q[a] > 0.0f ? q[a] * q[a] : 0.0f;
-                    in = fmaxf(in, q[a]);
-                }
-                float e = in <= 0.0f ? in : sqrtf(out);
-                if (e < row[x - wlo[0]]) row[x - wlo[0]] = e;
-            }
-        }
-}
-
-// Box b of d into dist[] (AoSplatBox, or AoSplatTurned for a turned box)
-static void AoSplat(const SceneData *d, int b, const float *rmin, float voxel, const int wlo[3], const int wdim[3],
-                    float *dist, float *axis)
-{
-    if ((d->boxOut && d->boxOut[b]) || Gone(d->boxGone, b)) return;     // (a movable unit's box, or one left
-                                                                        //  out: in no static cache)
-    const MS_TurnedBox *t = TurnedOf(d, b);
-    if (t) AoSplatTurned(t, &d->boxes[b], rmin, voxel, wlo, wdim, dist);
-    else AoSplatBox(&d->boxes[b], rmin, voxel, wlo, wdim, dist, axis);
-}
-
-static unsigned char AoByte(float dist)
-{
-    float v = (Clamp(dist, AO_DIST_MIN, AO_DIST_MAX) - AO_DIST_MIN) / (AO_DIST_MAX - AO_DIST_MIN);
-    return (unsigned char)(v * 255.0f + 0.5f);
-}
-
-// The volume's bytes (malloc'd; NULL when out of memory, logged), its region and size
-static unsigned char *AoBake(const SceneData *d, float voxel, BoundingBox *regionOut, int dim[3])
-{
-    BoundingBox region = AoLayout(d, voxel, dim);
-    size_t count = (size_t)dim[0] * dim[1] * dim[2];
-    unsigned char *grid = malloc(count);
-    float *dist = malloc(count * sizeof(float));
-    float *axis = malloc(sizeof(float) * (dim[0] + dim[1] + dim[2]));
-    if (!grid || !dist || !axis) {
-        free(grid); free(dist); free(axis);
-        TraceLog(LOG_WARNING, "monolith_scene: occlusion volume: out of memory (%d x %d x %d)", dim[0], dim[1], dim[2]);
-        return NULL;
-    }
-    // dist > 0: distance to the nearest box outside all boxes; <= 0: minus the depth inside
-    for (size_t i = 0; i < count; i++) dist[i] = AO_DIST_MAX;
-    static const int ZERO[3] = { 0, 0, 0 };
-    const float rmin[3] = { region.min.x, region.min.y, region.min.z };
-    for (int b = 0; b < d->boxCount; b++) AoSplat(d, b, rmin, voxel, ZERO, dim, dist, axis);
-    for (size_t i = 0; i < count; i++) grid[i] = AoByte(dist[i]);
-    free(dist); free(axis);
-    *regionOut = region;
-    return grid;
-}
-
 // The occlusion volume of d, uploaded. The editor and a map with variations keep its bytes (a live edit or
-// a switch to another set recomputes only the voxels near what differs: AoUpdate)
+// a switch to another set recomputes only the voxels near what differs: R3D_UpdateBoxOcclusion)
 static bool BakeOcclusionVolume(MS_Private *p, const SceneData *d, float voxel, float intensity)
 {
-    double t0 = GetTime();
-    BoundingBox region;
     int dim[3];
-    unsigned char *grid = AoBake(d, voxel, &region, dim);
-    free(p->aoGrid);
-    p->aoGrid = NULL;
-    if (!grid) return false;
-    R3D_SetWorldOcclusion(grid, dim[0], dim[1], dim[2], region.min, voxel, AO_DIST_MIN, AO_DIST_MAX, intensity);
-    TraceLog(LOG_INFO, "monolith_scene: occlusion volume %d x %d x %d (%.1f MB, %.2f m voxels) baked in %.0f ms",
-             dim[0], dim[1], dim[2], (size_t)dim[0] * dim[1] * dim[2] / (1024.0 * 1024.0), voxel, (GetTime() - t0) * 1000.0);
+    BoundingBox region = AoLayout(d, voxel, dim);
+    R3D_BoxList boxes = BoxList(d);
+    bool ok = R3D_BakeBoxOcclusion(&p->ao, &boxes, region, dim, voxel, intensity);
 #ifndef MONOLITH_EDITOR
-    if (d->var.count == 0) {
-        free(grid);
-        return true;
-    }
+    if (d->var.count == 0) R3D_FreeBoxOcclusion(&p->ao);
 #endif
-    p->aoGrid = grid;
-    memcpy(p->aoDim, dim, sizeof(p->aoDim));
-    p->aoRegion = region;
-    p->aoVoxel = voxel;
-    p->aoIntensity = intensity;
-    return true;
+    return ok;
 }
 
-// Sky-visibility volume (env skyLight.*, R3D patch 52): how much sky each voxel sees, which the ambient
-// pass multiplies the ambient light (the sky's IBL) by, so a room no sky reaches is dark however bright
-// the sky is outside. R3D's ambient light is the same everywhere; SSAO, SSIL and the occlusion volume
-// above only darken within a few metres. Two passes over the voxels near a surface (the only ones the
-// ambient pass reads: one voxel out along the normal, trilinear), each ray tested against the boxes
-// through the colliders' BVH (models and shapes are not in it, like the occlusion volume):
-//   1. up: the share of SKY_UP_RAYS cosine-weighted rays into the upper hemisphere that hit no box
-//      within SKY_RAY_LENGTH (the sky seen directly);
-//   2. out: the mean over SKY_ALL_RAYS rays in every direction of 1 for a ray that hits nothing, else
-//      the hit surface's `up` (one bounce: a wall or a floor that sees the sky passes it on), so an
-//      outdoor street is ~1, a room with a window a fraction, a corridor deep inside a block 0.
-// Voxels inside a box take the darkest of their free neighbours (for the trilinear filter); voxels farther
-// than SKY_BAND voxels from every box are open (255). A third pass (SkyEdges) records per voxel where the
-// boxes cut the segments to its +x, +y, +z neighbours' centres, so the ambient pass (R3D patch 53) leaves
-// out of its read the voxels a wall separates from the point it reads. The rays of each voxel are turned about the
-// vertical by a hash of its index (noise instead of banding); threads take z slices, and every voxel's
-// value depends only on the boxes, so the bytes are the same however many threads run.
+// Sky-visibility volume (env skyLight.*): baked by MR3D (r3d_box_volumes.h), or read from the compiled map
 #define SKY_VOLUME_BUDGET   (32.0 * 1024.0 * 1024.0)
-#define SKY_UP_RAYS         16
-#define SKY_ALL_RAYS        32
-#define SKY_RAY_LENGTH      80.0f       // pass 1: farther than this is sky
-#define SKY_BOUNCE_LENGTH   40.0f       // pass 2: farther than this counts as open
-#define SKY_OPEN            153         // pass 1 at least this (0.6): pass 2 keeps it (outdoors)
-#define SKY_BAND            2.0f        // voxels: those within this many voxels of a box are computed
-#define SKY_THREADS         16          // at most (with the calling thread)
-#define SKY_BAKE_VERSION    1           // bump when the bake gives other values for the same boxes (a compiled
-                                        // map's stored volume then no longer fits and is baked at load)
-#define SKY_SLAB            8           // z slices a thread takes at a time for the distances
-#define SKY_GRID_MARGIN     8.0f        // m: boxes this far outside the volume still block its rays
-#define SKY_GRID_CELLS      (8.0 * 1024.0 * 1024.0)   // at most (cells grow past 2 voxels to stay under)
-
-// The boxes by cell of a uniform grid over the volume (+ SKY_GRID_MARGIN): cell c holds
-// boxes[start[c] .. start[c + 1]), the boxes whose bounds overlap it (turned ones by their AABB)
-typedef struct {
-    float gmin[3], cell;
-    int gdim[3];
-    uint32_t *start;
-    int *boxes;
-    // For the rays (SkyRay), the same boxes again: the axis-aligned ones by their bounds, four side by side,
-    // cell c's blocks[blockStart[c] .. blockStart[c + 1]); the turned ones by index, turned[turnedStart[c] ..
-    // turnedStart[c + 1]) (NULL without any)
-    struct SkyBlock *blocks;
-    uint32_t *blockStart;
-    int *turned;
-    uint32_t *turnedStart;
-    unsigned char *empty;       // per cell: 0 when a box is in it, else how many cells away (at most 255, counted
-                                // along the axis it is farthest on) the nearest cell with one is
-} SkyGrid;
-
-// Four boxes' bounds: b[0..2] their minima (x, y, z), b[3..5] their maxima. Unused places hold a box that
-// no ray reaches within its length
-typedef struct SkyBlock { float b[6][4]; } SkyBlock;
-#define SKY_NOWHERE         1e30f
-
-typedef struct {
-    const SceneData *d;
-    float *dist;                            // signed distance from each voxel centre to the boxes (pass 0)
-    unsigned char *up, *out;                // pass 1 / pass 2 results (up: solid voxels already filled)
-    uint16_t *edge;                         // pass 3: where boxes cut the segments to the +x, +y, +z
-                                            //   neighbours' centres (SkyEdges)
-    float rmin[3], voxel, band;
-    int dim[3], pass;
-    SkyGrid grid;
-    Vector3 upDir[SKY_UP_RAYS], allDir[SKY_ALL_RAYS];
-    atomic_int next;                        // the next z slice to take
-    atomic_int done;                        // pass 0: the slices finished
-    atomic_bool *cancel;                    // set: nobody wants the volume any more (NULL: never)
-} SkyJob;
-
-// The grid's cell range [lo, hi] of bounds b, false when it misses the grid
-static bool SkyGridRange(const SkyGrid *g, const BoundingBox *b, int lo[3], int hi[3])
-{
-    const float mn[3] = { b->min.x, b->min.y, b->min.z }, mx[3] = { b->max.x, b->max.y, b->max.z };
-    for (int a = 0; a < 3; a++) {
-        lo[a] = CellKey((mn[a] - g->gmin[a]) / g->cell);
-        hi[a] = CellKey((mx[a] - g->gmin[a]) / g->cell);
-        if (lo[a] < 0) lo[a] = 0;
-        if (hi[a] > g->gdim[a] - 1) hi[a] = g->gdim[a] - 1;
-        if (lo[a] > hi[a]) return false;
-    }
-    return true;
-}
-
-static void SkyGridFree(SkyGrid *g)
-{
-    free(g->start);
-    free(g->boxes);
-    free(g->blocks);
-    free(g->blockStart);
-    free(g->turned);
-    free(g->turnedStart);
-    free(g->empty);
-    memset(g, 0, sizeof(*g));
-}
-
-// The grid's second half, what SkyRay reads (blocks, turned, empty), from the box lists. False when out of
-// memory (the caller frees the grid)
-static bool SkyGridRays(SkyGrid *g, const SceneData *d, size_t cells)
-{
-    g->blockStart = malloc((cells + 1) * sizeof(uint32_t));
-    g->empty = malloc(cells);
-    if (!g->blockStart || !g->empty) return false;
-
-    // Counts first: the blocks and turned boxes of each cell
-    size_t blocks = 0, turned = 0;
-    for (size_t c = 0; c < cells; c++) {
-        uint32_t plain = 0;
-        for (uint32_t k = g->start[c]; k < g->start[c + 1]; k++) {
-            if (TurnedOf(d, g->boxes[k])) turned++;
-            else plain++;
-        }
-        g->blockStart[c] = (uint32_t)blocks;
-        blocks += (plain + 3) / 4;
-        g->empty[c] = g->start[c + 1] > g->start[c] ? 0 : 255;
-    }
-    g->blockStart[cells] = (uint32_t)blocks;
-    g->blocks = malloc(sizeof(SkyBlock) * (blocks ? blocks : 1));
-    if (!g->blocks) return false;
-    if (turned) {
-        g->turned = malloc(turned * sizeof(int));
-        g->turnedStart = malloc((cells + 1) * sizeof(uint32_t));
-        if (!g->turned || !g->turnedStart) return false;
-    }
-
-    turned = 0;
-    for (size_t c = 0; c < cells; c++) {
-        SkyBlock *B = g->blocks + g->blockStart[c];
-        int lane = 0;
-        if (g->turnedStart) g->turnedStart[c] = (uint32_t)turned;
-        for (uint32_t k = g->start[c]; k < g->start[c + 1]; k++) {
-            int i = g->boxes[k];
-            if (TurnedOf(d, i)) {
-                g->turned[turned++] = i;
-                continue;
-            }
-            for (int a = 0; a < 3; a++) {
-                B->b[a][lane] = Vector3ToFloatV(d->boxes[i].min).v[a];
-                B->b[a + 3][lane] = Vector3ToFloatV(d->boxes[i].max).v[a];
-            }
-            if (++lane == 4) { lane = 0; B++; }
-        }
-        for (; lane > 0 && lane < 4; lane++)
-            for (int a = 0; a < 6; a++) B->b[a][lane] = SKY_NOWHERE;
-    }
-    if (g->turnedStart) g->turnedStart[cells] = (uint32_t)turned;
-
-    // How far the nearest cell with a box is: the steps to it over faces, edges and corners. Two sweeps, each
-    // cell taking the least of the 13 neighbours the sweep has passed, plus one
-    const int nx = g->gdim[0], ny = g->gdim[1], nz = g->gdim[2];
-    for (int sweep = 0; sweep < 2; sweep++) {
-        const int s = sweep == 0 ? -1 : 1;      // where the passed neighbours lie
-        for (int n = 0; n < nz; n++)
-            for (int m = 0; m < ny; m++)
-                for (int l = 0; l < nx; l++) {
-                    const int z = s < 0 ? n : nz - 1 - n, y = s < 0 ? m : ny - 1 - m, x = s < 0 ? l : nx - 1 - l;
-                    unsigned char *at = &g->empty[((size_t)z * ny + y) * nx + x];
-                    int least = *at;
-                    if (least == 0) continue;
-                    for (int k = 0; k < 13; k++) {
-                        // the 9 of the plane before, the 3 of the row before, the cell before
-                        const int dz = k < 9 ? s : 0, dy = k < 9 ? k / 3 - 1 : k < 12 ? s : 0;
-                        const int dx = k < 9 ? k % 3 - 1 : k < 12 ? k - 10 : s;
-                        const int qx = x + dx, qy = y + dy, qz = z + dz;
-                        if (qx < 0 || qx >= nx || qy < 0 || qy >= ny || qz < 0 || qz >= nz) continue;
-                        const int v = g->empty[((size_t)qz * ny + qy) * nx + qx] + 1;
-                        if (v < least) least = v;
-                    }
-                    *at = (unsigned char)least;
-                }
-    }
-    return true;
-}
-
-// Builds the grid of d's boxes over region (grown by SKY_GRID_MARGIN; cells of about 2 voxels, at most
-// SKY_GRID_CELLS of them). False when out of memory
-static bool SkyGridBuild(SkyGrid *g, const SceneData *d, BoundingBox region, float voxel)
-{
-    memset(g, 0, sizeof(*g));
-    Vector3 lo = Vector3SubtractValue(region.min, SKY_GRID_MARGIN), hi = Vector3AddValue(region.max, SKY_GRID_MARGIN);
-    Vector3 size = Vector3Subtract(hi, lo);
-    g->cell = fmaxf(2.0f * voxel, (float)cbrt((double)size.x * size.y * size.z / SKY_GRID_CELLS));
-    memcpy(g->gmin, &lo, sizeof(g->gmin));
-    size_t cells = 1;
-    for (int a = 0; a < 3; a++) {
-        float n = ceilf(Vector3ToFloatV(size).v[a] / g->cell);     // (checked as a float: see AoLayout)
-        g->gdim[a] = !(n >= 1.0f) ? 1 : n > 1e9f ? 1000000000 : (int)n;
-        cells *= (size_t)g->gdim[a];
-    }
-    g->start = calloc(cells + 1, sizeof(uint32_t));
-    if (!g->start) return false;
-    // counts (in start[c + 1]), their running sums (start[c]: where cell c begins), then the boxes
-    size_t total = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        for (int b = 0; b < d->boxCount; b++) {
-            if ((d->boxOut && d->boxOut[b]) || Gone(d->boxGone, b)) continue;
-            int l[3], h[3];
-            if (!SkyGridRange(g, &d->boxes[b], l, h)) continue;
-            for (int z = l[2]; z <= h[2]; z++)
-                for (int y = l[1]; y <= h[1]; y++)
-                    for (int x = l[0]; x <= h[0]; x++) {
-                        size_t c = ((size_t)z * g->gdim[1] + y) * g->gdim[0] + x;
-                        if (pass == 0) g->start[c + 1]++;
-                        else g->boxes[g->start[c]++] = b;
-                    }
-        }
-        if (pass == 0) {
-            for (size_t c = 0; c < cells; c++) g->start[c + 1] += g->start[c];
-            total = g->start[cells];
-            g->boxes = malloc(sizeof(int) * (total ? total : 1));
-            if (!g->boxes) { SkyGridFree(g); return false; }
-        }
-    }
-    // start[c] was the write cursor of cell c, so it ends at cell c's end: shift right by one cell
-    for (size_t c = cells; c > 0; c--) g->start[c] = g->start[c - 1];
-    g->start[0] = 0;
-    if (SkyGridRays(g, d, cells)) return true;
-    SkyGridFree(g);
-    return false;
-}
-
-// Where the ray o + t dir (any t >= 0) hits the turned box T first (t >= 0; a box the origin is inside
-// doesn't count), or INFINITY: the slab test in the box's own frame
-static float SkyRayTurned(const MS_TurnedBox *T, Vector3 o, Vector3 dir)
-{
-    const Vector3 rel = Vector3Subtract(o, T->center);
-    float b0 = -INFINITY, b1 = INFINITY;
-    for (int a = 0; a < 3; a++) {
-        float dd = Vector3DotProduct(dir, T->axis[a]), to = Vector3DotProduct(rel, T->axis[a]);
-        float inv = fabsf(dd) > 1e-12f ? 1.0f / dd : (dd < 0.0f ? -1e12f : 1e12f);
-        float hi = Vector3ToFloatV(T->size).v[a] * 0.5f, lo = -hi;
-        float a1 = (lo - to) * inv, a2 = (hi - to) * inv;
-        if (a1 > a2) { float t = a1; a1 = a2; a2 = t; }
-        b0 = fmaxf(b0, a1);
-        b1 = fminf(b1, a2);
-    }
-    return b0 > b1 || b0 < 0.0f ? INFINITY : b0;
-}
-
-// The same for the four boxes of B: the nearest hit. near[a], far[a]: the rows of B->b with the planes the
-// ray meets first and last on axis a (by the direction's sign). Written as plain loops over the four, which
-// the compiler turns into vector code
-static inline float SkyRayBlock(const SkyBlock *B, const float O[3], const float inv[3], const int near[3], const int far[3])
-{
-    float b0[4], b1[4], t[4];
-    for (int k = 0; k < 4; k++) {
-        b0[k] = (B->b[near[0]][k] - O[0]) * inv[0];
-        b1[k] = (B->b[far[0]][k] - O[0]) * inv[0];
-    }
-    for (int a = 1; a < 3; a++) {
-        const float *n = B->b[near[a]], *f = B->b[far[a]];
-        const float o = O[a], i = inv[a];
-        for (int k = 0; k < 4; k++) {
-            float a1 = (n[k] - o) * i, a2 = (f[k] - o) * i;
-            b0[k] = a1 > b0[k] ? a1 : b0[k];
-            b1[k] = a2 < b1[k] ? a2 : b1[k];
-        }
-    }
-    for (int k = 0; k < 4; k++) {
-        t[k] = b0[k] > b1[k] ? INFINITY : b0[k];
-        t[k] = b0[k] < 0.0f ? INFINITY : t[k];
-    }
-    float l = t[1] < t[0] ? t[1] : t[0], r = t[3] < t[2] ? t[3] : t[2];
-    return r < l ? r : l;
-}
-
-// The nearest box hit along o + t * dir with 0 <= t <= maxT, walking the grid's cells along the ray
-// (3-D DDA) from o, which lies in the grid; INFINITY when none (also when the ray leaves the grid).
-// any: some hit is enough (pass 1), not the nearest
-static float SkyRay(const SkyJob *J, Vector3 o, Vector3 dir, float maxT, bool any)
-{
-    const SkyGrid *g = &J->grid;
-    const float O[3] = { o.x, o.y, o.z }, D[3] = { dir.x, dir.y, dir.z };
-    const long stride[3] = { 1, g->gdim[0], (long)g->gdim[0] * g->gdim[1] };
-    float inv[3], tMax[3], tDelta[3];
-    int left[3], near[3], far[3];       // left: the cells to the grid's edge along the ray
-    long move[3], c = 0;
-    for (int a = 0; a < 3; a++) {
-        inv[a] = fabsf(D[a]) > 1e-12f ? 1.0f / D[a] : (D[a] < 0.0f ? -1e12f : 1e12f);
-        float f = (O[a] - g->gmin[a]) / g->cell;
-        int cell = (int)floorf(f);
-        if (cell < 0 || cell >= g->gdim[a]) return INFINITY;
-        const bool up = D[a] >= 0.0f;
-        float edge = g->gmin[a] + (float)(cell + up) * g->cell;
-        tMax[a] = (edge - O[a]) * inv[a];
-        tDelta[a] = g->cell * fabsf(inv[a]);
-        left[a] = up ? g->gdim[a] - 1 - cell : cell;
-        move[a] = up ? stride[a] : -stride[a];
-        near[a] = inv[a] < 0.0f ? a + 3 : a;
-        far[a] = inv[a] < 0.0f ? a : a + 3;
-        c += (long)cell * stride[a];
-    }
-    float best = INFINITY;
-    for (;;) {
-        int empty = g->empty[c];
-        if (empty == 0) {
-            for (uint32_t k = g->blockStart[c]; k < g->blockStart[c + 1]; k++) {
-                float t = SkyRayBlock(&g->blocks[k], O, inv, near, far);
-                if (t < best) best = t;
-                if (any && best <= maxT) return best;
-            }
-            if (g->turnedStart)
-                for (uint32_t k = g->turnedStart[c]; k < g->turnedStart[c + 1]; k++) {
-                    float t = SkyRayTurned(TurnedOf(J->d, g->turned[k]), o, dir);
-                    if (t < best) best = t;
-                }
-            empty = 1;
-        }
-        // To the next cell; from an empty one, as many cells on as are surely empty too
-        for (; empty > 0; empty--) {
-            int a = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
-            float tExit = tMax[a];
-            if (best <= maxT && (any || best <= tExit)) return best;
-            if (tExit > maxT || left[a] == 0) return INFINITY;
-            left[a]--;
-            c += move[a];
-            tMax[a] += tDelta[a];
-        }
-    }
-}
-
-// The voxel holding world point q, or -1 outside the volume
-static long SkyVoxelAt(const SkyJob *J, Vector3 q)
-{
-    const float Q[3] = { q.x, q.y, q.z };
-    long idx = 0, stride = 1;
-    for (int a = 0; a < 3; a++) {
-        float f = floorf((Q[a] - J->rmin[a]) / J->voxel);
-        if (!(f >= 0.0f) || f >= (float)J->dim[a]) return -1;
-        idx += (long)f * stride;
-        stride *= J->dim[a];
-    }
-    return idx;
-}
-
-// Voxel (x, y, z) of the job's pass (only for voxels near a box, outside every box)
-static unsigned char SkyVoxel(const SkyJob *J, int x, int y, int z, size_t idx)
-{
-    Vector3 c = { J->rmin[0] + ((float)x + 0.5f) * J->voxel, J->rmin[1] + ((float)y + 0.5f) * J->voxel,
-                  J->rmin[2] + ((float)z + 0.5f) * J->voxel };
-    // this voxel's turn of the ray sets about the vertical (a hash of its index)
-    uint32_t h = (uint32_t)idx * 2654435761u;
-    h ^= h >> 15;
-    float ang = (float)(h & 0xffff) * (2.0f * PI / 65536.0f), cs = cosf(ang), sn = sinf(ang);
-    if (J->pass == 1) {
-        int open = 0;
-        for (int r = 0; r < SKY_UP_RAYS; r++) {
-            Vector3 v = J->upDir[r], dir = { v.x * cs - v.z * sn, v.y, v.x * sn + v.z * cs };
-            if (SkyRay(J, c, dir, SKY_RAY_LENGTH, true) == INFINITY) open++;
-        }
-        return (unsigned char)((open * 255 + SKY_UP_RAYS / 2) / SKY_UP_RAYS);
-    }
-    int sum = 0;
-    for (int r = 0; r < SKY_ALL_RAYS; r++) {
-        Vector3 v = J->allDir[r], dir = { v.x * cs - v.z * sn, v.y, v.x * sn + v.z * cs };
-        float t = SkyRay(J, c, dir, SKY_BOUNCE_LENGTH, false);
-        if (t == INFINITY) { sum += 255; continue; }
-        // the surface's own sky: the voxel half a voxel back from the hit, on the ray's side
-        long q = SkyVoxelAt(J, Vector3Add(c, Vector3Scale(dir, fmaxf(t - 0.5f * J->voxel, 0.0f))));
-        sum += q < 0 ? 255 : J->up[q];
-    }
-    return (unsigned char)((sum + SKY_ALL_RAYS / 2) / SKY_ALL_RAYS);
-}
-
-// The part [*t0, *t1] (in units of the segment, within [0, 1]) of the segment o + t * dir, t in [0, 1],
-// that lies inside box i; false when none, or none of positive length (a segment that only runs along
-// a face, or touches one, is not cut: a floor whose top is level with a row of voxel centres doesn't
-// cut the segments between them)
-static bool SkySegmentBox(const SceneData *d, int i, Vector3 o, Vector3 dir, float *t0, float *t1)
-{
-    const float3 bmn3 = Vector3ToFloatV(d->boxes[i].min), bmx3 = Vector3ToFloatV(d->boxes[i].max);
-    const float *bmn = bmn3.v, *bmx = bmx3.v;
-    float O[3] = { o.x, o.y, o.z }, D[3] = { dir.x, dir.y, dir.z }, lo[3], hi[3];
-    const MS_TurnedBox *T = TurnedOf(d, i);
-    if (T) {
-        Vector3 rel = Vector3Subtract(o, T->center);
-        for (int a = 0; a < 3; a++) {
-            O[a] = Vector3DotProduct(rel, T->axis[a]);
-            D[a] = Vector3DotProduct(dir, T->axis[a]);
-            hi[a] = Vector3ToFloatV(T->size).v[a] * 0.5f;
-            lo[a] = -hi[a];
-        }
-        bmn = lo;
-        bmx = hi;
-    }
-    float b0 = 0.0f, b1 = 1.0f;
-    for (int a = 0; a < 3; a++) {
-        if (fabsf(D[a]) < 1e-9f) {
-            if (!(O[a] > bmn[a] && O[a] < bmx[a])) return false;   // parallel: strictly inside, or not cut
-            continue;
-        }
-        float a1 = (bmn[a] - O[a]) / D[a], a2 = (bmx[a] - O[a]) / D[a];
-        if (a1 > a2) { float t = a1; a1 = a2; a2 = t; }
-        b0 = fmaxf(b0, a1);
-        b1 = fminf(b1, a2);
-    }
-    if (!(b1 - b0 > 1e-5f)) return false;
-    *t0 = b0;
-    *t1 = b1;
-    return true;
-}
-
-// Voxel (x, y, z)'s edge word (pass 3): per axis a (5 bits at 5 * a) where the boxes cut the segment from
-// its centre to the centre of its +a neighbour: 0 = not cut, else k = 1 + floor(31 * m) (at most 31),
-// m the middle of the cut part (from the first entry to the last exit). The ambient pass leaves out of
-// its trilinear read the voxels a box separates from the point it reads (R3D patch 53), so a wall or a
-// ceiling thinner than a voxel that lies between two rows of voxel centres doesn't blend the other
-// side's sky into the room (no voxel centre is inside it, so SkyFillSolid can't help there)
-static uint16_t SkyEdges(const SkyJob *J, int x, int y, int z)
-{
-    const int at[3] = { x, y, z };
-    const float c[3] = { J->rmin[0] + ((float)x + 0.5f) * J->voxel, J->rmin[1] + ((float)y + 0.5f) * J->voxel,
-                         J->rmin[2] + ((float)z + 0.5f) * J->voxel };
-    const SkyGrid *g = &J->grid;
-    uint16_t word = 0;
-    for (int a = 0; a < 3; a++) {
-        if (at[a] + 1 >= J->dim[a]) continue;
-        float e[3] = { c[0], c[1], c[2] };
-        e[a] += J->voxel;
-        BoundingBox seg = { { c[0], c[1], c[2] }, { e[0], e[1], e[2] } };
-        int lo[3], hi[3];
-        if (!SkyGridRange(g, &seg, lo, hi)) continue;
-        float dirv[3] = { 0 };
-        dirv[a] = J->voxel;
-        Vector3 o = { c[0], c[1], c[2] }, dir = { dirv[0], dirv[1], dirv[2] };
-        float first = INFINITY, last = -INFINITY;
-        for (int cz = lo[2]; cz <= hi[2]; cz++)
-            for (int cy = lo[1]; cy <= hi[1]; cy++)
-                for (int cx = lo[0]; cx <= hi[0]; cx++) {
-                    size_t cell = ((size_t)cz * g->gdim[1] + cy) * g->gdim[0] + cx;
-                    for (uint32_t k = g->start[cell]; k < g->start[cell + 1]; k++) {
-                        float t0, t1;
-                        if (!SkySegmentBox(J->d, g->boxes[k], o, dir, &t0, &t1)) continue;
-                        first = fminf(first, t0);
-                        last = fmaxf(last, t1);
-                    }
-                }
-        if (first > last) continue;
-        int q = 1 + (int)(31.0f * 0.5f * (first + last));
-        word |= (uint16_t)((q > 31 ? 31 : q) << (5 * a));
-    }
-    return word;
-}
-
-// Takes z slices until none is left: each voxel near a box and outside every box gets its value
-// (pass 3: each voxel within a voxel of a box, inside or out, its edge word)
-static void SkyDistances(SkyJob *J);
-
-static bool SkyCancelled(const SkyJob *J) { return J->cancel && atomic_load(J->cancel); }
-
-static void SkyWork(SkyJob *J)
-{
-    if (J->pass == 0) {
-        SkyDistances(J);
-        return;
-    }
-    unsigned char *dst = J->pass == 1 ? J->up : J->out;
-    for (;;) {
-        int z = atomic_fetch_add(&J->next, 1);
-        if (z >= J->dim[2] || SkyCancelled(J)) return;
-        if (J->pass == 3) {
-            for (int y = 0; y < J->dim[1]; y++)
-                for (int x = 0; x < J->dim[0]; x++) {
-                    size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
-                    // (a box that cuts a segment of length voxel from the centre is within voxel of it)
-                    J->edge[idx] = J->dist[idx] <= J->voxel * 1.001f ? SkyEdges(J, x, y, z) : 0;
-                }
-            continue;
-        }
-        for (int y = 0; y < J->dim[1]; y++)
-            for (int x = 0; x < J->dim[0]; x++) {
-                size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
-                float e = J->dist[idx];
-                if (e <= 0.0f) continue;                    // inside a box: filled afterwards
-                if (e > J->band) dst[idx] = 255;
-                else if (J->pass == 2 && J->up[idx] >= SKY_OPEN) dst[idx] = J->up[idx];   // (open: the bounce
-                                                                                       //  changes little)
-                else dst[idx] = SkyVoxel(J, x, y, z, idx);
-            }
-    }
-}
-
-static void *SkyThread(void *arg)
-{
-    SkyWork(arg);
-    return NULL;
-}
-
-// Pass 0: the signed distance to the boxes, as the occlusion volume has it (within AO_DIST_MAX of a box),
-// SKY_SLAB z slices at a time. A voxel's value doesn't depend on the slab it is worked out in (AoSplatBox)
-static void SkyDistances(SkyJob *J)
-{
-    const size_t slice = (size_t)J->dim[0] * J->dim[1];
-    float *axis = malloc(sizeof(float) * (J->dim[0] + J->dim[1] + SKY_SLAB));
-    if (!axis) return;                          // (the other threads do it, or the caller sees slices left)
-    for (;;) {
-        int z = atomic_fetch_add(&J->next, SKY_SLAB);
-        if (z >= J->dim[2] || SkyCancelled(J)) break;
-        const int lo[3] = { 0, 0, z }, dim[3] = { J->dim[0], J->dim[1], J->dim[2] - z < SKY_SLAB ? J->dim[2] - z : SKY_SLAB };
-        const float zmin = J->rmin[2] + (float)(z - 1) * J->voxel - AO_DIST_MAX;
-        const float zmax = J->rmin[2] + (float)(z + dim[2] + 1) * J->voxel + AO_DIST_MAX;
-        float *dist = J->dist + (size_t)z * slice;
-        for (size_t i = 0; i < slice * dim[2]; i++) dist[i] = AO_DIST_MAX;
-        for (int b = 0; b < J->d->boxCount; b++)
-            if (J->d->boxes[b].max.z >= zmin && J->d->boxes[b].min.z <= zmax)
-                AoSplat(J->d, b, J->rmin, J->voxel, lo, dim, dist, axis);
-        atomic_fetch_add(&J->done, dim[2]);
-    }
-    free(axis);
-}
-
-// One pass over the volume on up to SKY_THREADS threads
-static void SkyPass(SkyJob *J, int pass)
-{
-    J->pass = pass;
-    atomic_store(&J->next, 0);
-    pthread_t thread[SKY_THREADS - 1];
-    int threads = 0;
-    while (threads < SKY_THREADS - 1 && J->dim[2] > (threads + 1) * 2 && pthread_create(&thread[threads], NULL, SkyThread, J) == 0)
-        threads++;
-    SkyWork(J);
-    for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
-}
-
-// The voxels inside a box (dist <= 0) of g: the darkest of their free face neighbours (0 without any), so
-// the trilinear filter at a surface blends only values of free space. The darkest, not the mean: a wall
-// thinner than a voxel is one solid voxel between the open street and a closed room, and the mean put
-// half the street's sky into it, which the room's ceiling and floor beside the wall read (a lit strip
-// along every edge) and pass 2 bounced into the room. The darker side is the one that reads it most
-// (outdoors anything from skyLight.full up keeps all the ambient light, so the blend barely shows there).
-// Second step (2026-12-20): a solid voxel that has free neighbours takes the darkest of its solid
-// neighbours that have some too. A wall corner (the voxel where two thin walls meet, its free face
-// neighbours all on the street side) was the one voxel left with the street's sky, and the ceiling of
-// the room beside the corner read it as a lit patch (the voxels deep inside a mass have none, so a
-// thick block doesn't darken its faces).
-// scratch: a copy of g's size
-static void SkyFillSolid(const SkyJob *J, unsigned char *g, unsigned char *scratch)
-{
-    size_t count = (size_t)J->dim[0] * J->dim[1] * J->dim[2];
-    unsigned char *has = calloc(count, 1);     // solid voxels with a free face neighbour (NULL: skip the second step)
-    memcpy(scratch, g, count);
-    const long step[3] = { 1, J->dim[0], (long)J->dim[0] * J->dim[1] };
-    for (int z = 0; z < J->dim[2]; z++)
-        for (int y = 0; y < J->dim[1]; y++)
-            for (int x = 0; x < J->dim[0]; x++) {
-                size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
-                if (J->dist[idx] > 0.0f) continue;
-                const int at[3] = { x, y, z };
-                int darkest = 255, n = 0;
-                for (int a = 0; a < 3; a++)
-                    for (int s = -1; s <= 1; s += 2) {
-                        int c = at[a] + s;
-                        if (c < 0 || c >= J->dim[a]) continue;
-                        size_t q = (size_t)((long)idx + s * step[a]);
-                        if (J->dist[q] <= 0.0f) continue;
-                        if (scratch[q] < darkest) darkest = scratch[q];
-                        n++;
-                    }
-                g[idx] = (unsigned char)(n ? darkest : 0);
-                if (has && n) has[idx] = 1;
-            }
-    if (!has) return;
-    memcpy(scratch, g, count);
-    for (int z = 0; z < J->dim[2]; z++)
-        for (int y = 0; y < J->dim[1]; y++)
-            for (int x = 0; x < J->dim[0]; x++) {
-                size_t idx = ((size_t)z * J->dim[1] + y) * J->dim[0] + x;
-                if (!has[idx]) continue;
-                const int at[3] = { x, y, z };
-                for (int a = 0; a < 3; a++)
-                    for (int s = -1; s <= 1; s += 2) {
-                        int c = at[a] + s;
-                        if (c < 0 || c >= J->dim[a]) continue;
-                        size_t q = (size_t)((long)idx + s * step[a]);
-                        if (has[q] && scratch[q] < g[idx]) g[idx] = scratch[q];
-                    }
-            }
-    free(has);
-}
 
 // The volume's region: the map's skyLight.region, else the content bounds (+2 m); either cut to the
 // GPU's 3D texture size and shrunk around its centre to SKY_VOLUME_BUDGET voxels
@@ -11390,7 +10439,7 @@ static BoundingBox SkyLayout(const SceneData *d, float voxel, int dim[3])
 {
     BoundingBox r;
     if (d->env.skyLightRegionSet) {
-        r = ClampRegionTo3DLimit(d, d->env.skyLightRegion, voxel, "sky light volume");
+        r = R3D_ClampVolumeRegion(d->env.skyLightRegion, PlayCenter(d), voxel, "sky light volume");
         Vector3 size = Vector3Subtract(r.max, r.min);
         double voxels = (double)(size.x / voxel) * (size.y / voxel) * (size.z / voxel);
         if (voxels > SKY_VOLUME_BUDGET) {
@@ -11401,75 +10450,15 @@ static BoundingBox SkyLayout(const SceneData *d, float voxel, int dim[3])
             r = (BoundingBox){ Vector3Subtract(c, half), Vector3Add(c, half) };
         }
     } else r = BudgetRegion(d, voxel, SKY_VOLUME_BUDGET, "sky light volume");
-    int max3D = Max3DTextureSize();
-    for (int a = 0; a < 3; a++) {
-        float size = Vector3ToFloatV(r.max).v[a] - Vector3ToFloatV(r.min).v[a];
-        float n = ceilf(size / voxel);          // (checked as a float: an empty or huge region fits no int)
-        dim[a] = !(n >= 2.0f) ? 2 : n > 1e9f ? 1000000000 : (int)n;
-        if (max3D > 2 && dim[a] > max3D) dim[a] = max3D;
-    }
+    R3D_GetVolumeSize(r, voxel, dim);
     return r;
 }
 
-// The fingerprint of everything the bake reads: the volume's place and size, and every box it sees. Two
-// equal fingerprints mean the same volume. Never 0
+// The fingerprint of the volume's place and size and every box it sees (a compiled map stores it)
 static unsigned long long SkyKey(const SceneData *d, BoundingBox region, const int dim[3], float voxel)
 {
-    const int version = SKY_BAKE_VERSION;
-    unsigned long long h = Fnv1a64Update(FNV_OFFSET, &version, sizeof(version));
-    h = Fnv1a64Update(h, &region, sizeof(region));
-    h = Fnv1a64Update(h, dim, 3 * sizeof(int));
-    h = Fnv1a64Update(h, &voxel, sizeof(voxel));
-    for (int b = 0; b < d->boxCount; b++) {
-        if ((d->boxOut && d->boxOut[b]) || Gone(d->boxGone, b)) continue;
-        h = Fnv1a64Update(h, &d->boxes[b], sizeof(BoundingBox));
-        const MS_TurnedBox *T = TurnedOf(d, b);
-        if (!T) continue;
-        h = Fnv1a64Update(h, &T->center, sizeof(T->center));
-        h = Fnv1a64Update(h, &T->size, sizeof(T->size));
-        h = Fnv1a64Update(h, T->axis, sizeof(T->axis));
-    }
-    return h ? h : 1;
-}
-
-// Packing for a compiled map: each byte is compared with the one `stride` (a z slice) before it, 0 in the
-// first slice; the file alternates between a count of equal bytes and a count of others followed by them
-// (counts: 7 bits a byte, the lowest first, the top bit set while more follow).
-
-// Unpacks size bytes at src into the n bytes of dst. False when they aren't exactly such a packing
-static bool SkyUnpack(const unsigned char *src, size_t size, unsigned char *dst, size_t n, size_t stride)
-{
-    size_t r = 0, q = 0;
-    while (q < n) {
-        for (int part = 0; part < 2; part++) {
-            size_t run = 0;
-            for (int shift = 0;; shift += 7) {
-                if (r >= size || shift > 28) return false;
-                run |= (size_t)(src[r] & 127) << shift;
-                if (!(src[r++] & 128)) break;
-            }
-            if (run > n - q) return false;
-            if (part == 1) {
-                if (run > size - r) return false;
-                memcpy(dst + q, src + r, run);
-                r += run;
-                q += run;
-                continue;
-            }
-            for (size_t end = q + run; q < end;) {
-                size_t step = end - q;
-                if (q < stride) {
-                    if (step > stride - q) step = stride - q;
-                    memset(dst + q, 0, step);
-                } else {
-                    if (step > stride) step = stride;
-                    memcpy(dst + q, dst + q - stride, step);
-                }
-                q += step;
-            }
-        }
-    }
-    return r == size;
+    R3D_BoxList boxes = BoxList(d);
+    return R3D_GetSkyVolumeKey(&boxes, region, dim, voxel);
 }
 
 // The compiled map's stored volume of d into out and edge (count voxels, its fingerprint checked by the
@@ -11479,108 +10468,9 @@ static bool SkyStored(const SceneData *d, unsigned char *out, uint16_t *edge, co
     const size_t slice = (size_t)dim[0] * dim[1], count = slice * dim[2];
     return memcmp(d->skyPackedDim, dim, sizeof(d->skyPackedDim)) == 0 &&
            Fnv1a64Update(FNV_OFFSET, d->skyPacked, (size_t)d->skyPackedSize) == d->skyPackedHash &&
-           SkyUnpack(d->skyPacked, (size_t)d->skyPackedOut, out, count, slice) &&
-           SkyUnpack(d->skyPacked + d->skyPackedOut, (size_t)(d->skyPackedSize - d->skyPackedOut),
+           R3D_UnpackVolume(d->skyPacked, (size_t)d->skyPackedOut, out, count, slice) &&
+           R3D_UnpackVolume(d->skyPacked + d->skyPackedOut, (size_t)(d->skyPackedSize - d->skyPackedOut),
                      (unsigned char *)edge, 2 * count, 2 * slice);
-}
-
-// The sky-visibility volume of d's boxes over region (dim voxels of size voxel): each voxel's value into
-// out, its edge word into edge. False when out of memory (logged) or when *cancel (may be NULL) was set
-static bool SkyBake(const SceneData *d, BoundingBox region, const int dim[3], float voxel, unsigned char *out, uint16_t *edge,
-                    atomic_bool *cancel)
-{
-    double t0 = GetTime();
-    size_t count = (size_t)dim[0] * dim[1] * dim[2];
-    float *dist = malloc(count * sizeof(float));
-    unsigned char *up = malloc(count);
-    if (!dist || !up) {
-        free(dist); free(up);
-        TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (%d x %d x %d)", dim[0], dim[1], dim[2]);
-        return false;
-    }
-    SkyJob J = { .d = d, .cancel = cancel, .dist = dist, .up = up, .out = out, .edge = edge, .voxel = voxel,
-                 .band = fminf(SKY_BAND * voxel, AO_DIST_MAX * 0.99f) };
-    memcpy(J.rmin, &region.min, sizeof(J.rmin));
-    memcpy(J.dim, dim, sizeof(J.dim));
-    // Fibonacci sets: cosine-weighted over the upper hemisphere, and even over the sphere
-    const float golden = PI * (3.0f - sqrtf(5.0f));
-    for (int k = 0; k < SKY_UP_RAYS; k++) {
-        float u = ((float)k + 0.5f) / SKY_UP_RAYS, r = sqrtf(u), phi = (float)k * golden;
-        J.upDir[k] = (Vector3){ r * cosf(phi), sqrtf(1.0f - u), r * sinf(phi) };
-    }
-    for (int k = 0; k < SKY_ALL_RAYS; k++) {
-        float y = 1.0f - 2.0f * ((float)k + 0.5f) / SKY_ALL_RAYS, r = sqrtf(fmaxf(0.0f, 1.0f - y * y)), phi = (float)k * golden;
-        J.allDir[k] = (Vector3){ r * cosf(phi), y, r * sinf(phi) };
-    }
-    atomic_init(&J.next, 0);
-    atomic_init(&J.done, 0);
-    SkyPass(&J, 0);
-    double tDist = GetTime();
-    if (atomic_load(&J.done) < dim[2] || !SkyGridBuild(&J.grid, d, region, voxel)) {
-        free(dist); free(up);
-        if (!SkyCancelled(&J)) TraceLog(LOG_WARNING, "monolith_scene: sky light volume: out of memory (box grid)");
-        return false;
-    }
-    memset(up, 0, count);
-    memset(out, 0, count);
-    double tGrid = GetTime();
-    SkyPass(&J, 1);
-    double t1 = GetTime();
-    SkyFillSolid(&J, up, out);      // (out as scratch: pass 2 writes every free voxel of it)
-    SkyPass(&J, 2);
-    TraceLog(LOG_DEBUG, "monolith_scene: sky light volume: distances %.0f ms, grid %.0f ms, pass 1 %.0f ms, pass 2 %.0f ms",
-             (tDist - t0) * 1000.0, (tGrid - tDist) * 1000.0, (t1 - tGrid) * 1000.0, (GetTime() - t1) * 1000.0);
-    SkyFillSolid(&J, out, up);
-    SkyPass(&J, 3);
-    SkyGridFree(&J.grid);
-    free(dist); free(up);
-    return !SkyCancelled(&J);
-}
-
-// A volume baked beside the start of the renderer: a program reads the map without the GPU first, so its boxes
-// are known long before the first frame wants the volume. `d` is a copy of what the bake reads (the load goes
-// on with the scene meanwhile)
-typedef struct SkyAhead {
-    SceneData d;
-    BoundingBox region;
-    int dim[3];
-    float voxel;
-    unsigned long long key;                 // of the copy (SkyKey)
-    unsigned char *out;
-    uint16_t *edge;
-    bool ok;
-    atomic_bool cancel;
-    pthread_t thread;
-} SkyAhead;
-
-static void *SkyAheadThread(void *arg)
-{
-    SkyAhead *A = arg;
-    A->key = SkyKey(&A->d, A->region, A->dim, A->voxel);
-    A->ok = SkyBake(&A->d, A->region, A->dim, A->voxel, A->out, A->edge, &A->cancel);
-    return NULL;
-}
-
-static void SkyAheadFree(SkyAhead *A)
-{
-    if (!A) return;
-    free(A->d.boxes);
-    free(A->d.boxTurned);
-    free(A->d.turned);
-    free(A->d.boxOut);
-    free(A->d.boxGone);
-    free(A->out);
-    free(A->edge);
-    free(A);
-}
-
-// n bytes at p copied (NULL for none). *ok: false when out of memory
-static void *SkyCopy(const void *p, size_t n, bool *ok)
-{
-    void *q = p && n ? malloc(n) : NULL;
-    if (q) memcpy(q, p, n);
-    else if (p && n) *ok = false;
-    return q;
 }
 
 // Starts the bake for a scene read without the GPU (the context must exist: SkyLayout asks its limits). Does
@@ -11589,23 +10479,10 @@ static void SkyAheadStart(MS_Private *p)
 {
     const SceneData *d = p->d;
     if (p->gpu || p->skyAhead || !d || !d->env.skyLightEnabled || d->skyPacked || !IsWindowReady()) return;
-    SkyAhead *A = calloc(1, sizeof(*A));
-    if (!A) return;
-    A->voxel = d->env.skyLightVoxel;
-    A->region = SkyLayout(d, A->voxel, A->dim);
-    const size_t count = (size_t)A->dim[0] * A->dim[1] * A->dim[2], boxes = (size_t)d->boxCount;
-    bool ok = true;
-    A->d.boxCount = d->boxCount;
-    A->d.boxes = SkyCopy(d->boxes, boxes * sizeof(*d->boxes), &ok);
-    A->d.boxTurned = SkyCopy(d->boxTurned, boxes * sizeof(*d->boxTurned), &ok);
-    A->d.turned = SkyCopy(d->turned, (size_t)d->turnedCount * sizeof(*d->turned), &ok);
-    A->d.boxOut = SkyCopy(d->boxOut, boxes, &ok);
-    A->d.boxGone = SkyCopy(d->boxGone, boxes, &ok);
-    A->out = malloc(count);
-    A->edge = malloc(count * sizeof(uint16_t));
-    atomic_init(&A->cancel, false);
-    if (!ok || !A->out || !A->edge || pthread_create(&A->thread, NULL, SkyAheadThread, A) != 0) SkyAheadFree(A);
-    else p->skyAhead = A;
+    int dim[3];
+    BoundingBox region = SkyLayout(d, d->env.skyLightVoxel, dim);
+    R3D_BoxList boxes = BoxList(d);
+    p->skyAhead = R3D_StartSkyBake(&boxes, region, dim, d->env.skyLightVoxel);
 }
 
 static void ProbesFree(MS_Private *p);
@@ -11613,33 +10490,8 @@ static void ProbesFree(MS_Private *p);
 // Ends a bake nobody collected
 static void SkyAheadDrop(MS_Private *p)
 {
-    SkyAhead *A = p->skyAhead;
-    if (!A) return;
-    atomic_store(&A->cancel, true);
-    pthread_join(A->thread, NULL);
-    SkyAheadFree(A);
+    R3D_DropSkyBake(p->skyAhead);
     p->skyAhead = NULL;
-}
-
-// The volume baked ahead, when it is the one with this fingerprint: waits for its end, and *out and *edge
-// become its arrays (the caller's own are freed). It is gone afterwards either way
-static bool SkyAheadTake(MS_Private *p, unsigned long long key, unsigned char **out, uint16_t **edge)
-{
-    SkyAhead *A = p->skyAhead;
-    if (!A) return false;
-    pthread_join(A->thread, NULL);
-    bool ok = A->ok && A->key == key;
-    if (ok) {
-        free(*out);
-        free(*edge);
-        *out = A->out;
-        *edge = A->edge;
-        A->out = NULL;
-        A->edge = NULL;
-    }
-    SkyAheadFree(A);
-    p->skyAhead = NULL;
-    return ok;
 }
 
 // The sky-visibility volume of d for R3D (R3D_SetSkyVisibility): kept when R3D holds the same one, else the
@@ -11663,9 +10515,16 @@ static bool LoadSkyVisibility(MS_Private *p, const SceneData *d)
         stored = SkyStored(d, out, edge, dim);
         if (!stored) TraceLog(LOG_WARNING, "monolith_scene: %s: the stored sky light volume is damaged: baked again", d->path);
     }
-    const bool ahead = ok && !stored && SkyAheadTake(p, key, &out, &edge);
+    bool ahead = false;
+    if (ok && !stored) {
+        ahead = R3D_TakeSkyBake(p->skyAhead, key, &out, &edge);
+        p->skyAhead = NULL;
+    }
     SkyAheadDrop(p);
-    if (ok && !stored && !ahead) ok = SkyBake(d, region, dim, voxel, out, edge, NULL);
+    if (ok && !stored && !ahead) {
+        R3D_BoxList boxes = BoxList(d);
+        ok = R3D_BakeSkyVolume(&boxes, region, dim, voxel, out, edge);
+    }
     if (ok) {
         R3D_SetSkyVisibility(out, edge, dim[0], dim[1], dim[2], region.min, voxel, e->skyLightFloor, e->skyLightFull);
         p->skyKey = key;
@@ -11680,34 +10539,6 @@ static bool LoadSkyVisibility(MS_Private *p, const SceneData *d)
 }
 
 #ifdef MONOLITH_EDITOR
-// Appends a count to the packed bytes (see SkyUnpack)
-static bool SkyPutCount(CmBuf *B, size_t n)
-{
-    if (!MS_RESERVE(B->b, B->cap, B->n + 10)) return false;
-    for (; n > 127; n >>= 7) B->b[B->n++] = (unsigned char)(n | 128);
-    B->b[B->n++] = (unsigned char)n;
-    return true;
-}
-
-// Packs the n bytes at a (SkyUnpack's format) onto B. False when out of memory
-static bool SkyPack(CmBuf *B, const unsigned char *a, size_t n, size_t stride)
-{
-#define SAME(i) (a[i] == ((i) >= stride ? a[(i) - stride] : 0))
-    for (size_t i = 0; i < n;) {
-        size_t s = i;
-        while (i < n && SAME(i)) i++;
-        if (!SkyPutCount(B, i - s)) return false;
-        // The others: up to four equal ones in a row (fewer cost more to count than to repeat)
-        s = i;
-        while (i < n && !(SAME(i) && (i + 3 >= n || (SAME(i + 1) && SAME(i + 2) && SAME(i + 3))))) i++;
-        if (!SkyPutCount(B, i - s) || !MS_RESERVE(B->b, B->cap, B->n + (int)(i - s))) return false;
-        memcpy(B->b + B->n, a + s, i - s);
-        B->n += (int)(i - s);
-    }
-#undef SAME
-    return true;
-}
-
 // The compiled file *file (WriteCompiled: its two sky light sections, the last ones, empty) with the
 // sky-visibility volume of d (loaded, the variation the map opens with) baked and stored. Unchanged for a
 // map without one, or when the file would grow over its size cap. False with a message when out of memory
@@ -11722,25 +10553,28 @@ static bool CmAddSky(unsigned char **file, int *size, const SceneData *d)
         if (dim[a] > SKY_STORED_MAX) return true;
     const size_t slice = (size_t)dim[0] * dim[1], count = slice * dim[2];
     CmSky c = { .dim = { (uint32_t)dim[0], (uint32_t)dim[1], (uint32_t)dim[2] }, .key = SkyKey(d, region, dim, voxel) };
-    CmBuf B = { 0 };
-    unsigned char *out = malloc(count);
+    unsigned char *out = malloc(count), *packedOut = NULL, *packedEdge = NULL;
+    size_t outBytes = 0, edgeBytes = 0;
     uint16_t *edge = malloc(count * sizeof(uint16_t));
-    bool ok = out && edge && SkyBake(d, region, dim, voxel, out, edge, NULL) && SkyPack(&B, out, count, slice);
-    c.outBytes = (uint32_t)B.n;
-    ok = ok && SkyPack(&B, (const unsigned char *)edge, 2 * count, 2 * slice);
-    c.edgeBytes = (uint32_t)B.n - c.outBytes;
+    R3D_BoxList boxes = BoxList(d);
+    bool ok = out && edge && R3D_BakeSkyVolume(&boxes, region, dim, voxel, out, edge) &&
+              (packedOut = R3D_PackVolume(out, count, slice, &outBytes)) != NULL &&
+              (packedEdge = R3D_PackVolume((const unsigned char *)edge, 2 * count, 2 * slice, &edgeBytes)) != NULL;
+    c.outBytes = (uint32_t)outBytes;
+    c.edgeBytes = (uint32_t)edgeBytes;
     free(out);
     free(edge);
 
     const uint32_t at = ((uint32_t)*size + 7) & ~7u, bytesAt = at + (uint32_t)sizeof(c);
-    const uint64_t total = (uint64_t)bytesAt + (uint64_t)B.n;
+    const uint64_t total = (uint64_t)bytesAt + outBytes + edgeBytes;
     unsigned char *grown = ok && total <= MS_MAX_COMPILED_BYTES ? calloc(1, (size_t)total) : NULL;
     if (grown) {
-        c.hash = Fnv1a64Update(FNV_OFFSET, B.b, (size_t)B.n);
+        c.hash = Fnv1a64Update(Fnv1a64Update(FNV_OFFSET, packedOut, outBytes), packedEdge, edgeBytes);
         memcpy(grown, *file, (size_t)*size);
         memcpy(grown + at, &c, sizeof(c));
-        memcpy(grown + bytesAt, B.b, (size_t)B.n);
-        const CmSection s[2] = { { CM_SKY, at, 1, sizeof(CmSky) }, { CM_SKY_BYTES, bytesAt, (uint32_t)B.n, 1 } };
+        memcpy(grown + bytesAt, packedOut, outBytes);
+        memcpy(grown + bytesAt + outBytes, packedEdge, edgeBytes);
+        const CmSection s[2] = { { CM_SKY, at, 1, sizeof(CmSky) }, { CM_SKY_BYTES, bytesAt, (uint32_t)(outBytes + edgeBytes), 1 } };
         memcpy(grown + sizeof(CmHeader) + (CM_SKY - 1) * sizeof(CmSection), s, sizeof(s));
         CmHeader h;
         memcpy(&h, grown, sizeof(h));
@@ -11750,7 +10584,8 @@ static bool CmAddSky(unsigned char **file, int *size, const SceneData *d)
         *file = grown;
         *size = (int)total;
     } else if (ok && total > MS_MAX_COMPILED_BYTES) grown = *file;     // (left out: baked at every load)
-    free(B.b);
+    free(packedOut);
+    free(packedEdge);
     return grown || MS_SetError("%s: out of memory", d->path);
 }
 #endif
@@ -11762,273 +10597,7 @@ static bool CmAddSky(unsigned char **file, int *size, const SceneData *d)
 // #region Sun shadow: static world-fixed tiles, camera-fitted fallback (the former shadow.c)
 // ======================================================================================
 
-// R3D's light-space basis for a directional light (light_dir_view_proj in
-// r3d/src/modules/r3d_light.c): x = lightRight, y = lightUp, z = dir
-static void LightBasis(Vector3 dir, Vector3 *right, Vector3 *up)
-{
-    float ax = fabsf(dir.x), ay = fabsf(dir.y), az = fabsf(dir.z);
-    Vector3 ref = (ax <= ay && ax <= az) ? (Vector3){ 1, 0, 0 } : (ay <= az) ? (Vector3){ 0, 1, 0 } : (Vector3){ 0, 0, 1 };
-    *right = Vector3Normalize(Vector3CrossProduct(ref, dir));
-    *up = Vector3CrossProduct(dir, *right);
-}
-
-// R3D's fit radius: bounding sphere of a camera frustum out to `range`
-static float FitRadius(float range, float fovy, float aspect)
-{
-    float camNear = range / 1000.0f, camFar = range;
-    float farH = camFar * tanf(fovy * DEG2RAD * 0.5f);
-    float halfDepth = (camFar - camNear) * 0.5f;
-    return sqrtf(farH * farH * (1.0f + aspect * aspect) + halfDepth * halfDepth);
-}
-
-// Sun and boxes are static, so the shadow depth is a pure function of the map. Instead
-// of R3D's camera-fitted map (which moves with every step and turn and had to be
-// re-rendered for ~21% of the frames while turning, 1.2 ms + 0.37 ms min/max each),
-// the sun's shadow comes from world-fixed tiles: orthographic maps on a fixed grid in
-// light space, rendered once and then only sampled (R3D_PushLightFixedShadow, R3D
-// patch 7). Which tile is used depends only on the eye position, so turning never
-// re-renders anything, and the two tiles per cascade cached in R3D's directional layers cover
-// the play area around the tile home (for the monolith map: every viewpoint and
-// verification shot), so there a tile is drawn once per map load. Elsewhere a new tile is
-// drawn when the eye enters a new cell (with one cascade: every ~90 m of travel across the sun direction; the
-// nearer cascades have smaller cells, 11 m for the first at range 100 and four cascades).
-//
-// Each tile has exactly the texel size and depth range of R3D's fit for a 70 deg,
-// 16:9 view (8192 px / 100 m: 3.69 cm texels, 403 m deep), and its centre is snapped
-// to the same world-space texel lattice. So at 16:9 the texel grid, depth precision,
-// biases and PCF footprint are the ones the camera-fitted map had (wider screens used
-// a larger radius there: 1920x1006 had 3.88 cm texels, so tiles are sharper).
-//
-// Coverage: shadows are weighted only within `range` of the eye (R3D fades them by
-// distance from the eye, patch 4; the fog's march samples lie within that too), and
-// the map's own edge fade is the outer SHADOW_EDGE_FADE. A tile is used only while
-// every point within `range` of the eye stays inside that, so the fades are exactly 1
-// wherever shadows show: same result as the camera-fitted map, minus 16-bit depth
-// rounding. Casters toward the sun beyond the near plane are flattened onto it by
-// GL_DEPTH_CLAMP (pancaking, MS_InitRenderer after R3D_Init), so tall far-away
-// casters still shadow.
-//
-// Cascades (R3D_HINT_SHADOW_DIR_CASCADES, env shadow.cascades 1..4): one tile pair only resolves a 100 m
-// sun near the eye, so the sun's shadow is split into C cascades, each with its own tile pair. Cascade k
-// serves eye distances up to its end, range * 1.8^(k + 1 - C) (17, 31, 56, 100 m for C = 4 and range 100;
-// the shaders blend the last 15 % of each end into the next). Its tile is fitted to that end: an eye within
-// `reach` = (0.45 - 0.2 end / range) * end of the tile's centre is served, and the radius is
-// (end + reach) / (1 - 2 SHADOW_EDGE_FADE), so every point within `end` of such an eye lies in the tile's
-// fade-free centre, and the blend band lies in cascade k + 1's tile as well. The layers are
-// M = round16(shadow.size / sqrt(C)) texels per side: 2 C M^2 texels in all, as much as 2 layers of
-// shadow.size, with a texel of 2 R / M per cascade (near the eye much finer, far away coarser than one map).
-// Beyond CASCADE_NEAR_RANGE the split stops following the range: cascade 0 keeps the end it has at that
-// range and the ratio between the ends grows instead (range 400, C = 4: 17, 49, 140, 400 m), so a longer
-// sun.range doesn't coarsen the shadows near the eye. The biases and softness are tuned against the one map
-// of min(range, CASCADE_NEAR_RANGE) for the same reason (SunShadowMap).
-
-#define CASCADE_NEAR_RANGE  100.0f  // m: up to this sun.range the cascade ends are range * 1.8^(k + 1 - C)
-#define SHADOW_EDGE_FADE    0.01f   // SHADOW_DIR_EDGE_FADE in r3d/shaders/include/wrap/light.glsl
-#define TILE_FIT_ASPECT     (16.0f / 9.0f)
-#define TILE_FIT_FOVY       70.0f   // the cameras' fovy
-#define TILE_Z_EXTENSION    100.0f  // R3D's zExtension: depth window = 2 * radius + this
-#define TILE_HYSTERESIS     3.0f    // m: cells are this much smaller than what a tile covers
-
-// The sun's shadow cascades: R3D's hint (the layers R3D allocated), 1 without the patched R3D
-static int SunCascades(void)
-{
 #ifdef MS_PATCHED_R3D
-    int c = R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES);
-    return c < 1 ? 1 : c > SUN_CASCADE_MAX ? SUN_CASCADE_MAX : c;
-#else
-    return 1;
-#endif
-}
-
-// Tile slots in use: two per cascade
-static int SunTileCount(void)
-{
-    return 2 * SunCascades();
-}
-
-// The side in texels of a directional shadow layer: shadow.size, or a cascade layer's round16(size / sqrt(C))
-static int SunLayerSize(void)
-{
-#ifdef MS_PATCHED_R3D
-    return R3D_GetShadowLayerSize(R3D_LIGHT_DIR);
-#else
-    return R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE);
-#endif
-}
-
-// Every tile is stale and none is in use (the map, its settings or the shadow mode changed)
-static void SunTilesForget(SunShadowTiles *t)
-{
-    for (int i = 0; i < SunTileCount(); i++) t->tile[i].valid = false;
-    for (int k = 0; k < SUN_CASCADE_MAX; k++) t->current[k] = -1;
-}
-
-// No tiles, none in use (a new map or a new set: the state a load starts with)
-static void SunTilesClear(SunShadowTiles *t)
-{
-    memset(t, 0, sizeof(*t));
-    for (int k = 0; k < SUN_CASCADE_MAX; k++) t->current[k] = -1;
-}
-
-#ifdef MS_PATCHED_R3D   // the static tiles and the fog bake need the patched R3D APIs
-// Half-extents (light-space x/y and z) of the eye positions a tile can serve
-static void TileReach(float range, float *hxy, float *hz, float *radius, float *halfDepth)
-{
-    *radius = FitRadius(range, TILE_FIT_FOVY, TILE_FIT_ASPECT);
-    *halfDepth = (2.0f * *radius + TILE_Z_EXTENSION) * 0.5f;
-    *hxy = *radius * (1.0f - 2.0f * SHADOW_EDGE_FADE) - range;
-    *hz = *halfDepth * (1.0f - 2.0f * SHADOW_EDGE_FADE) - range;
-}
-
-// A cascade's fit: `end` is the eye distance up to which the shaders use it; hxy, hz, radius and halfDepth
-// are its tile (the light-space reach and the ortho box), hyst the cell hysteresis (see SunShadowTileSelect)
-typedef struct {
-    float end, hxy, hz, radius, halfDepth, hyst;
-} CascadeFit;
-
-// Cascade k of `cascades` for the sun's range. One cascade is TileReach's tile, unchanged. Cascade k ends at
-// range * 1.8^(k + 1 - cascades), so the last one ends at range (see the cascades comment above); past
-// CASCADE_NEAR_RANGE cascade 0 ends where it ends at that range and the ratio stretches to reach the range.
-static CascadeFit CascadeGeometry(float range, int cascades, int k)
-{
-    CascadeFit g = { 0 };
-    if (cascades <= 1) {
-        TileReach(range, &g.hxy, &g.hz, &g.radius, &g.halfDepth);
-        g.end = range;
-        g.hyst = TILE_HYSTERESIS;
-        return g;
-    }
-    if (range <= CASCADE_NEAR_RANGE) {
-        g.end = range * powf(1.8f, (float)(k + 1 - cascades));
-    } else {
-        float first = CASCADE_NEAR_RANGE * powf(1.8f, (float)(1 - cascades));
-        g.end = k == cascades - 1 ? range : first * powf(range / first, (float)k / (float)(cascades - 1));
-    }
-    float reach = (0.45f - 0.2f * g.end / range) * g.end;
-    g.radius = (g.end + reach) / (1.0f - 2.0f * SHADOW_EDGE_FADE);
-    g.halfDepth = g.radius + 0.5f * TILE_Z_EXTENSION;
-    g.hxy = g.radius * (1.0f - 2.0f * SHADOW_EDGE_FADE) - g.end;      // = reach
-    g.hz = g.halfDepth * (1.0f - 2.0f * SHADOW_EDGE_FADE) - g.end;
-    // (cells stay smaller than the reach: a short cascade's hysteresis must not eat its cell)
-    g.hyst = fminf(TILE_HYSTERESIS, 0.25f * g.hxy);
-    return g;
-}
-
-// The grid is laid out so `home` sits on a cell boundary in light-space y and in the
-// middle of a cell in x and z (for the monolith map, home (10, 38, 2) puts the eye positions
-// of all 7 viewpoints and all verification shots into two cells, i.e. the two cached tiles).
-// Picks the tile that covers everything within `range` of `eye` and returns its index
-// (= which of the shadow maps to push: slot 2k or 2k+1 for cascade k; slots 1: always 2k, SunSlots). *render is set when that tile must be
-// (re)drawn this frame, with t->tile[index].viewProj. Depends only on the eye position,
-// never on the view direction; tiles are dropped when `version` (or the layout) changes.
-static int SunShadowTileSelect(SunShadowTiles *t, int cascades, int k, int slots, Vector3 sunDir, float range, int mapSize,
-                               Vector3 home, Vector3 eye, unsigned int version, bool *render)
-{
-    Vector3 dir = Vector3Normalize(sunDir), right, up;
-    LightBasis(dir, &right, &up);
-    CascadeFit g = CascadeGeometry(range, cascades, k);
-    float hxy = g.hxy, hz = g.hz, radius = g.radius, halfDepth = g.halfDepth;
-    float cellXY = 2.0f * (hxy - g.hyst), cellZ = 2.0f * (hz - g.hyst);
-
-    // New map, settings or cascade count: every tile is stale (keyed on the scene version). Cascade 0 is
-    // asked first each frame, so only its call finds the state changed; the others then see it as is
-    if (t->version != version || t->range != range || t->mapSize != mapSize || t->cascades != cascades ||
-        !Vector3Equals(t->home, home)) {
-        SunTilesForget(t);
-        t->version = version;
-        t->range = range;
-        t->mapSize = mapSize;
-        t->cascades = cascades;
-        t->home = home;
-    }
-
-    Vector3 ls = { Vector3DotProduct(eye, right), Vector3DotProduct(eye, up), Vector3DotProduct(eye, dir) };
-    Vector3 origin = { Vector3DotProduct(home, right) - 0.5f * cellXY, Vector3DotProduct(home, up) - cellXY,
-                       Vector3DotProduct(home, dir) - 0.5f * cellZ };
-    float texel = 2.0f * radius / (float)mapSize;
-
-    // Keep a cached tile while the eye is within its reach (the current one first, so
-    // the eye doesn't flip between overlapping tiles)
-    int first = 2 * k, pick = -1;
-    for (int j = -1; j < slots && pick < 0; j++) {
-        int i = (j < 0) ? t->current[k] : first + j;
-        if (i < 0 || !t->tile[i].valid || i >= first + slots) continue;     // (one slot: the other is the fog bake's)
-        const int *key = t->tile[i].key;
-        float cx = origin.x + (key[0] + 0.5f) * cellXY, cy = origin.y + (key[1] + 0.5f) * cellXY;
-        float cz = origin.z + (key[2] + 0.5f) * cellZ;
-        if (fabsf(ls.x - cx) <= hxy && fabsf(ls.y - cy) <= hxy && fabsf(ls.z - cz) <= hz) pick = i;
-    }
-
-    *render = false;
-    if (pick < 0) {
-        // The eye's cell, into the least recently used slot
-        int key[3] = { CellKey((ls.x - origin.x) / cellXY), CellKey((ls.y - origin.y) / cellXY),
-                       CellKey((ls.z - origin.z) / cellZ) };
-        pick = first;
-        int other = first + 1;
-        if (slots < 2) {}       // (one tile: it moves on with the eye)
-        else if (!t->tile[other].valid && t->tile[pick].valid) pick = other;
-        else if (t->tile[other].valid == t->tile[pick].valid && t->tile[other].lastUsed < t->tile[pick].lastUsed) pick = other;
-
-        // R3D's matrix layout: ortho box around the centre, snapped to whole texels in
-        // x/y (the same lattice R3D's fit snaps to), depth window centred on the cell
-        float cx = floorf((origin.x + (key[0] + 0.5f) * cellXY) / texel) * texel;
-        float cy = floorf((origin.y + (key[1] + 0.5f) * cellXY) / texel) * texel;
-        float cz = origin.z + (key[2] + 0.5f) * cellZ;
-        Vector3 center = Vector3Add(Vector3Add(Vector3Scale(right, cx), Vector3Scale(up, cy)), Vector3Scale(dir, cz));
-        Vector3 lightEye = Vector3Subtract(center, Vector3Scale(dir, halfDepth));
-        Matrix view = MatrixLookAt(lightEye, center, up);
-        Matrix proj = MatrixOrtho(-radius, radius, -radius, radius, 0.0f, 2.0f * halfDepth);
-
-        SunShadowTile *tile = &t->tile[pick];
-        tile->valid = true;
-        memcpy(tile->key, key, sizeof(key));
-        tile->viewProj = MatrixMultiply(view, proj);
-        t->renders++;
-        *render = true;
-    }
-
-    t->tile[pick].lastUsed = ++t->useCount;
-    t->current[k] = pick;
-    return pick;
-}
-
-// Orthographic light-space matrix whose box covers `region` (plus `margin` m on every
-// side; casters toward the sun are pancaked onto its near plane), for the fog bake and the
-// far map. square: the box's width and height are made equal (square texels); halfOut (NULL:
-// not wanted): the box's half sizes across, up and along the sun. beyond: how many metres further the box
-// reaches along the sun, for shadows that fall on ground outside the region
-static Matrix SunShadowBoxMatrix(Vector3 sunDir, BoundingBox region, float margin, bool square, float beyond, Vector3 *halfOut)
-{
-    Vector3 dir = Vector3Normalize(sunDir), right, up;
-    LightBasis(dir, &right, &up);
-    Vector3 lo = { 1e30f, 1e30f, 1e30f }, hi = { -1e30f, -1e30f, -1e30f };
-    for (int i = 0; i < 8; i++) {
-        Vector3 p = { (i & 1) ? region.max.x : region.min.x, (i & 2) ? region.max.y : region.min.y,
-                      (i & 4) ? region.max.z : region.min.z };
-        Vector3 l = { Vector3DotProduct(p, right), Vector3DotProduct(p, up), Vector3DotProduct(p, dir) };
-        lo = Vector3Min(lo, l);
-        hi = Vector3Max(hi, l);
-    }
-    hi.z += beyond;
-    Vector3 half = Vector3Add(Vector3Scale(Vector3Subtract(hi, lo), 0.5f), (Vector3){ margin, margin, margin });
-    if (square) half.x = half.y = fmaxf(half.x, half.y);
-    if (halfOut) *halfOut = half;
-    Vector3 mid = Vector3Scale(Vector3Add(hi, lo), 0.5f);
-    Vector3 center = Vector3Add(Vector3Add(Vector3Scale(right, mid.x), Vector3Scale(up, mid.y)), Vector3Scale(dir, mid.z));
-    Matrix view = MatrixLookAt(Vector3Subtract(center, Vector3Scale(dir, half.z)), center, up);
-    Matrix proj = MatrixOrtho(-half.x, half.x, -half.y, half.y, 0.0f, 2.0f * half.z);
-    return MatrixMultiply(view, proj);
-}
-#endif
-
-#ifdef MS_PATCHED_R3D
-#define SUN_FAR_MARGIN      2.0f    // m around the content bounds
-// The far map serves the last cascade too while its texels are at most SUN_FAR_TAKEOVER times that cascade's
-// and SUN_FAR_TEXEL metres, and a step of its 16-bit depth is at most SUN_FAR_STEP metres
-#define SUN_FAR_TAKEOVER    2.1f
-#define SUN_FAR_TEXEL       0.15f
-#define SUN_FAR_STEP        0.02f
 #define SUN_FAR_SLAB        0.01f   // m the top of a ground-like object rises above the lowest ground to count as a caster
 
 // The compact layout of the sun's maps (MS_RenderSettings.sunShadowCompact): one tile per cascade instead of
@@ -12038,11 +10607,6 @@ static Matrix SunShadowBoxMatrix(Vector3 sunDir, BoundingBox region, float margi
 static bool SunCompact(const MS_Private *p)
 {
     return p->rs.sunShadowCompact && p->rs.shadowMode == MS_SHADOW_TILES;
-}
-
-static Matrix SunFarMatrix(Vector3 sunDir, const SunFarPlan *plan, Vector3 *half)
-{
-    return SunShadowBoxMatrix(sunDir, plan->box, SUN_FAR_MARGIN, true, plan->beyond, half);
 }
 
 // One object for SunFarPlanMake: the lowest top of the ground-like ones, or (raise) the box grown by one that
@@ -12062,14 +10626,12 @@ static void SunFarSlab(BoundingBox b, bool level, float ground, bool raise, floa
 // last cascade too it must hold every caster whose shadow can fall near the eye: also a ground-like object that
 // rises above the lowest ground (a wide roof, a plateau), and in depth all the way down to the lowest ground, however low the sun. Where
 // that makes it too coarse the last cascade keeps its tiles
-static SunFarPlan SunFarPlanMake(const MS_Private *p, const SceneData *d, Vector3 sunDir, float range)
+static R3D_SunFarPlan SunFarPlanMake(const MS_Private *p, const SceneData *d, Vector3 sunDir, float range)
 {
-    SunFarPlan own = { .box = ContentBounds(d) };
-    int c = SunCascades();
-    float fall = fabsf(Vector3Normalize(sunDir).y);
-    if (!SunCompact(p) || !p->rs.sunShadowFar || c < 2 || !(range > 0.0f) || !(fall > 0.001f)) return own;
+    R3D_SunFarPlan own = { .box = ContentBounds(d) };
+    if (!SunCompact(p) || !p->rs.sunShadowFar) return own;
 
-    SunFarPlan all = own;
+    R3D_SunFarPlan all = own;
     float ground = INFINITY;
     for (int raise = 0; raise < 2; raise++) {
         for (int i = 0; i < d->boxCount; i++)
@@ -12078,132 +10640,11 @@ static SunFarPlan SunFarPlanMake(const MS_Private *p, const SceneData *d, Vector
         for (int i = 0; i < d->shapeCount; i++)
             if (!Gone(d->shapeGone, i)) SunFarSlab(d->shapes[i].box, false, ground, raise, &ground, &all.box);
     }
-    all.low = fminf(all.box.min.y, ground);
-    all.beyond = (all.box.max.y - all.low) / fall;
-
-    Vector3 half;
-    SunFarMatrix(sunDir, &all, &half);
-    all.takes = half.x <= SUN_FAR_TAKEOVER * CascadeGeometry(range, c, c - 1).radius &&
-                2.0f * half.x <= SUN_FAR_TEXEL * (float)SunLayerSize() && 2.0f * half.z <= SUN_FAR_STEP * 65536.0f;
+    R3D_FitSunFarPlan(&all, sunDir, range, ground);
     return all.takes ? all : own;
 }
 
-// Tiles per cascade; takes: the far map serves the last one. A probe's picture has its own eye and would evict
-// the camera's only tile, so it is lit through the far map (MS_PushLights): where that can't be, two
-static int SunSlots(const MS_Private *p, const SceneData *d, bool takes)
-{
-    return SunCompact(p) && (takes || d->probeCount == 0) ? 1 : 2;
-}
 #endif
-
-// Whether tile slot i has a map of its own when `near` cascades have `slots` tiles each. With one tile per
-// cascade the fog bake has no spare slot to draw its map in: it gets slot 1
-static bool SunSlotWanted(const MS_Private *p, int slots, int near, int i)
-{
-    if (slots == 1 && i == 1) return p->rs.fogCacheVoxel > 0.0f;
-    return i / 2 < near && (slots == 2 || i % 2 == 0);
-}
-
-static void SunMapsUnload(R3D_ShadowMap maps[SUN_TILE_MAX])
-{
-    for (int i = 0; i < SUN_TILE_MAX; i++)
-        if (maps[i].handle) R3D_UnloadShadowMap(maps[i]);
-    memset(maps, 0, SUN_TILE_MAX * sizeof(maps[0]));
-}
-
-// Camera-fitted map, re-rendered only when the cached one no longer covers the view
-// (MS_SHADOW_CAMERA; the path before the static tiles, and the only one with upstream R3D).
-// R3D keeps the light-space matrix next to the cached map (R3D_PushLightEx(...,
-// updateShadow = false)), so a reused map is always sampled consistently; the only risk
-// is coverage. R3D's fit (light_dir_view_proj) uses a radius that depends only on range,
-// fov and aspect and snaps the centre to whole texels, so every fit lays the same
-// world-space texel grid. Shadow results can only differ through R3D's fades: edgeFade
-// (outer SHADOW_EDGE_FADE of the map; 5% upstream, before R3D patch 7) times distFade
-// (distance from the eye 75%..100% of range; R3D patch 4, view depth upstream). So the
-// map is reused while, at every point of the view frustum within range, the cached map's
-// fade is within SHADOW_REUSE_EPS of what a freshly fitted map would give. With upstream
-// R3D the checks are slightly off (edge fade and depth-based distFade), which only costs
-// image accuracy at the map edge, never correctness of the cached matrix.
-
-#define SHADOW_REUSE_EPS    (1.0f / 255.0f)   // below 8-bit visibility
-
-// Replicates R3D's light_dir_view_proj(): ortho box around the bounding sphere
-// of the camera frustum out to `range`, centre snapped to texels.
-static Matrix SunShadowFit(Vector3 dir, float range, Camera3D cam, float aspect, int mapSize)
-{
-    float camNear = range / 1000.0f, camFar = range;
-    float radius = FitRadius(range, cam.fovy, aspect);
-
-    Vector3 forward = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
-    Vector3 center = Vector3Add(cam.position, Vector3Scale(forward, (camNear + camFar) * 0.5f));
-
-    Vector3 lightRight, lightUp;
-    LightBasis(dir, &lightRight, &lightUp);
-
-    float texel = radius * 2.0f / (float)mapSize;
-    float cx = floorf(Vector3DotProduct(center, lightRight) / texel) * texel;
-    float cy = floorf(Vector3DotProduct(center, lightUp) / texel) * texel;
-    float cz = Vector3DotProduct(center, dir);
-    Vector3 snapped = Vector3Add(Vector3Add(Vector3Scale(lightRight, cx), Vector3Scale(lightUp, cy)), Vector3Scale(dir, cz));
-
-    const float zExtension = 100.0f;
-    Vector3 eye = Vector3Subtract(snapped, Vector3Scale(dir, radius + zExtension));
-    Matrix view = MatrixLookAt(eye, snapped, lightUp);
-    Matrix proj = MatrixOrtho(-radius, radius, -radius, radius, 0.0f, zExtension + radius * 2.0f);
-    return MatrixMultiply(view, proj);
-}
-
-// GLSL smoothstep, also valid for edge0 > edge1 as R3D uses it
-static float SmoothStep(float e0, float e1, float x)
-{
-    float t = Clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
-    return t * t * (3.0f - 2.0f * t);
-}
-
-// R3D's edgeFade (L_SampleShadowDir in r3d/shaders/include/wrap/light.glsl)
-static float ShadowEdgeFade(Matrix viewProj, Vector3 p)
-{
-    Vector3 c = Vector3Transform(p, viewProj);   // ortho: w = 1
-    Vector3 uv = { c.x * 0.5f + 0.5f, c.y * 0.5f + 0.5f, c.z * 0.5f + 0.5f };
-    float d = fminf(fminf(fminf(uv.x, 1.0f - uv.x), fminf(uv.y, 1.0f - uv.y)), fminf(uv.z, 1.0f - uv.z));
-    return SmoothStep(0.0f, SHADOW_EDGE_FADE, d);
-}
-
-// Decides whether the camera-fitted sun shadow map must be re-rendered this frame
-static bool SunShadowNeedsUpdate(SunShadowCache *c, Vector3 sunDir, float range, Camera3D cam, float aspect,
-                                 int mapSize, unsigned int version)
-{
-    Matrix fresh = SunShadowFit(sunDir, range, cam, aspect, mapSize);
-    bool update = !c->valid || c->aspect != aspect || c->range != range || c->version != version;
-
-    // Sample the view frustum out to range: depth slices x a grid across each slice
-    // (every point within `range` of the eye has a view depth below `range`)
-    Vector3 f = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
-    Vector3 r = Vector3Normalize(Vector3CrossProduct(f, cam.up));
-    Vector3 u = Vector3CrossProduct(r, f);
-    float tanH = tanf(cam.fovy * DEG2RAD * 0.5f);
-    enum { SLICES = 48, GX = 33, GY = 17 };
-    for (int k = 0; k <= SLICES && !update; k++) {
-        float camNear = (float)rlGetCullDistanceNear();   // the near plane R3D_CameraFromRL uses
-        float z = camNear + (range - camNear) * k / SLICES;
-        if (z >= range) continue;
-        Vector3 sliceCenter = Vector3Add(cam.position, Vector3Scale(f, z));
-        for (int j = 0; j < GY && !update; j++)
-            for (int i = 0; i < GX; i++) {
-                float x = (2.0f * i / (GX - 1) - 1.0f) * z * tanH * aspect;
-                float y = (2.0f * j / (GY - 1) - 1.0f) * z * tanH;
-                Vector3 p = Vector3Add(sliceCenter, Vector3Add(Vector3Scale(r, x), Vector3Scale(u, y)));
-                // R3D's distFade (by distance from the eye, see above)
-                float distFade = SmoothStep(range, range * 0.75f, Vector3Distance(p, cam.position));
-                if (distFade <= 0.0f) continue;
-                float loss = ShadowEdgeFade(fresh, p) - ShadowEdgeFade(c->viewProj, p);
-                if (distFade * loss > SHADOW_REUSE_EPS) { update = true; break; }
-            }
-    }
-
-    if (update) *c = (SunShadowCache){ true, fresh, aspect, range, version };
-    return update;
-}
 
 // #endregion
 
@@ -12222,7 +10663,7 @@ static bool FinishParse(SceneData *d, const MS_LoadOptions *opt)
     sun->fileShadowSize = sun->shadowSize;
     if (opt->shadowSizeOverride > 0) sun->shadowSize = opt->shadowSizeOverride;
     if (opt->shadowCascadesOverride > 0)
-        sun->shadowCascades = opt->shadowCascadesOverride > SUN_CASCADE_MAX ? SUN_CASCADE_MAX : opt->shadowCascadesOverride;
+        sun->shadowCascades = opt->shadowCascadesOverride > R3D_SUN_CASCADE_MAX ? R3D_SUN_CASCADE_MAX : opt->shadowCascadesOverride;
     // (rounded up to the disks R3D has, as its hint does; unset: 16, as ultra, since R3D patch 47's quad mean
     // makes 16 taps as smooth as 32 were)
     sun->shadowTaps = opt->shadowTaps <= 0 ? 16 : opt->shadowTaps <= 8 ? 8 : opt->shadowTaps <= 16 ? 16 : 32;
@@ -13250,7 +11691,7 @@ static int PackFind(SceneData *d, const char *key, bool isColor)
 static int PackFirst(const SceneData *d, int entry)
 {
     const TPK_Entry *e = &d->pack->file.entries[entry];
-    return d->texSmall ? TXS_Top(e->width, e->height, e->levels) : 0;
+    return d->texSmall ? R3D_GetTextureStreamTop(e->width, e->height, e->levels) : 0;
 }
 
 // The levels of an entry from PackFirst on (heap), NULL when they can't be read. From any thread
@@ -13935,7 +12376,7 @@ static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool surface)
 
 #define MODEL_LOD_THREADS 8         // at most (with the calling thread)
 
-typedef struct { int file, mesh, levels; float ms, uvDensity; ML_Level level[MODEL_LEVELS]; } LodJob;
+typedef struct { int file, mesh, levels; float ms, uvDensity; R3D_LodLevel level[MODEL_LEVELS]; } LodJob;
 typedef struct { const SceneData *d; LodJob *jobs; int count; atomic_int next; } LodJobs;
 
 // How little the texture coordinates of these triangles change per metre: per triangle the direction they change most
@@ -13980,11 +12421,11 @@ static void ModelLodJob(const SceneData *d, LodJob *J)
             normals[v] = R3D_UnpackNormal(md->vertices[v].normal);
             uvs[v] = R3D_UnpackTexCoord(md->vertices[v].texcoord);
         }
-        ML_Mesh mesh = { .positions = &md->vertices[0].position.x, .positionStride = sizeof(R3D_Vertex),
+        R3D_LodMesh mesh = { .positions = &md->vertices[0].position.x, .positionStride = sizeof(R3D_Vertex),
                          .normals = &normals->x, .normalStride = sizeof(Vector3), .uvs = &uvs->x,
                          .uvStride = sizeof(Vector2), .vertexCount = md->vertexCount, .indices = md->indices,
                          .indexCount = md->indexCount };
-        J->levels = ML_BuildLevels(&mesh, NULL, J->level, MODEL_LEVELS);
+        J->levels = R3D_BuildLodLevels(&mesh, NULL, J->level, MODEL_LEVELS);
     }
     if (d->pack) {
         J->uvDensity = MeshUvDensity(md, md->indices, md->indexCount);
@@ -14106,7 +12547,7 @@ static void ModelLevelsBuild(SceneData *d)
             }
     }
     for (int j = 0; j < count; j++)
-        if (jobs[j].levels > 0) ML_FreeLevels(jobs[j].level, jobs[j].levels);
+        if (jobs[j].levels > 0) R3D_FreeLodLevels(jobs[j].level, jobs[j].levels);
     free(jobs);
 }
 
@@ -14339,131 +12780,6 @@ static bool ResolveModels(SceneData *d)
     return true;
 }
 
-static CellItem MakeCellItem(int group, int index, BoundingBox b, float cell)
-{
-    CellItem it = { .group = group, .index = index, .bounds = b };
-    it.big = b.max.x - b.min.x > cell || b.max.z - b.min.z > cell;
-    if (!it.big) {
-        // (clamped as floats: a far-off box's cell fits no int)
-        float cx = floorf((b.min.x + b.max.x) * 0.5f / cell), cz = floorf((b.min.z + b.max.z) * 0.5f / cell);
-        it.cx = cx < -1e9f ? -1000000000 : cx > 1e9f ? 1000000000 : (int)cx;
-        it.cz = cz < -1e9f ? -1000000000 : cz > 1e9f ? 1000000000 : (int)cz;
-    }
-    return it;
-}
-
-// By everything but the index, in squares of 1 << shift cells a side
-static int CompareCells(const CellItem *a, const CellItem *b, int shift)
-{
-    if (a->group != b->group) return a->group < b->group ? -1 : 1;
-    if (a->big != b->big) return a->big < b->big ? -1 : 1;
-    if (a->turned != b->turned) return a->turned < b->turned ? -1 : 1;
-    int ax = a->cx >> shift, bx = b->cx >> shift, az = a->cz >> shift, bz = b->cz >> shift;
-    if (ax != bx) return ax < bx ? -1 : 1;
-    if (az != bz) return az < bz ? -1 : 1;
-    return 0;
-}
-
-static int CompareCellOrder(const void *pa, const void *pb, int shift)
-{
-    const CellItem *a = pa, *b = pb;
-    int c = CompareCells(a, b, shift);
-    return c ? c : a->index < b->index ? -1 : a->index > b->index;
-}
-
-static int CompareCellItems(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 0); }
-static int CompareCellSquares2(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 1); }
-static int CompareCellSquares4(const void *pa, const void *pb) { return CompareCellOrder(pa, pb, 2); }
-
-// Sorts items like qsort with cmp (one of the total orders below: no two items are equal), many of them on
-// several threads: pieces sorted apart, then merged two by two
-#define SORT_THREADED_MIN   32768
-#define SORT_PIECES         16          // (a power of two)
-
-typedef struct { CellItem *from, *to; int count, width;    // width: of a sorted run, in pieces
-                 int (*cmp)(const void *, const void *); } SortJob;
-
-static int SortAt(const SortJob *J, int piece)
-{
-    return (int)((long long)J->count * piece / SORT_PIECES);
-}
-
-static void SortWork(void *ctx, int i)
-{
-    SortJob *J = ctx;
-    qsort(J->from + SortAt(J, i), (size_t)(SortAt(J, i + 1) - SortAt(J, i)), sizeof(CellItem), J->cmp);
-}
-
-static void MergeWork(void *ctx, int i)
-{
-    SortJob *J = ctx;
-    int a = SortAt(J, 2 * i * J->width), mid = SortAt(J, (2 * i + 1) * J->width), end = SortAt(J, (2 * i + 2) * J->width);
-    for (int b = mid, k = a; k < end; k++)
-        J->to[k] = a < mid && (b >= end || J->cmp(&J->from[a], &J->from[b]) < 0) ? J->from[a++] : J->from[b++];
-}
-
-static void SortItems(CellItem *items, int n, int (*cmp)(const void *, const void *))
-{
-    CellItem *tmp = n >= SORT_THREADED_MIN ? malloc(sizeof(CellItem) * (size_t)n) : NULL;
-    if (!tmp) {
-        qsort(items, (size_t)n, sizeof(CellItem), cmp);
-        return;
-    }
-    SortJob J = { .from = items, .to = tmp, .count = n, .width = 1, .cmp = cmp };
-    WorkRun(SORT_PIECES, 1, SortWork, &J);
-    for (; J.width < SORT_PIECES; J.width *= 2) {       // (four rounds: the result is in items again)
-        WorkRun(SORT_PIECES / (2 * J.width), 1, MergeWork, &J);
-        CellItem *s = J.from;
-        J.from = J.to;
-        J.to = s;
-    }
-    free(tmp);
-}
-
-// Appends the ranges of items[0..count) (one group, sorted): a new one wherever the cell changes
-// Sparse cells drawn as one: where the items of one kind (group, turned) in a square of 4 x 4 cells
-// (a level 1 node) or else 2 x 2 are at most CELL_JOIN, they all get the square's first cell. A draw
-// call costs more than the few boxes that culling by the smaller cells would save. `items` come out
-// sorted by CompareCellItems
-#define CELL_JOIN           1024
-
-static void SortCellItems(CellItem *items, int n)
-{
-    static int (*const compare[3])(const void *, const void *) = { CompareCellItems, CompareCellSquares2, CompareCellSquares4 };
-    for (int shift = 2; shift > 0; shift--) {
-        SortItems(items, n, compare[shift]);
-        for (int k = 0, end; k < n; k = end) {
-            const CellItem *a = &items[k];
-            for (end = k + 1; end < n && CompareCells(a, &items[end], shift) == 0;) end++;
-            if (a->big || end - k > CELL_JOIN) continue;
-            int x = (a->cx >> shift) * (1 << shift), z = (a->cz >> shift) * (1 << shift);
-            for (int j = k; j < end; j++) {
-                items[j].cx = x;
-                items[j].cz = z;
-            }
-        }
-    }
-    SortItems(items, n, compare[0]);
-}
-
-static bool AddRanges(DrawRange **ranges, int *n, int *cap, int group, const CellItem *items, int count)
-{
-    for (int k = 0; k < count; k++) {
-        const CellItem *it = &items[k];
-        if (k == 0 || it->big != items[k - 1].big || it->turned != items[k - 1].turned || it->cx != items[k - 1].cx ||
-            it->cz != items[k - 1].cz) {
-            DrawRange *r = MS_PUSH(*ranges, *n, *cap);
-            if (!r) return false;
-            *r = (DrawRange){ .group = group, .first = k, .bounds = it->bounds, .cx = it->cx, .cz = it->cz };
-        }
-        DrawRange *r = &(*ranges)[*n - 1];
-        r->count++;
-        r->bounds.min = Vector3Min(r->bounds.min, it->bounds.min);
-        r->bounds.max = Vector3Max(r->bounds.max, it->bounds.max);
-    }
-    return true;
-}
-
 static void FreeModelGroups(SceneData *d)
 {
     for (int g = 0; g < d->modelGroupCount; g++) {
@@ -14619,8 +12935,8 @@ static bool BuildModelGroups(SceneData *d)
     }
     int ni = 0;
     for (int i = 0; i < d->modelCount; i++)
-        if (groupOf[i] >= 0) items[ni++] = MakeCellItem(groupOf[i], i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
-    qsort(items, (size_t)ni, sizeof(CellItem), CompareCellItems);
+        if (groupOf[i] >= 0) items[ni++] = R3D_MakeCellItem(groupOf[i], i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
+    qsort(items, (size_t)ni, sizeof(CellItem), R3D_CompareCellItems);
     // (the draw index: where each instance sits, for the units and the preview; out of memory: none;
     // -1: in no draw)
     if (KeepDrawIndex(d)) {
@@ -14706,7 +13022,7 @@ static bool BuildModelGroups(SceneData *d)
             R3D_UnmapInstances(G->inst, (pos ? R3D_INSTANCE_POSITION : 0) | (rot ? R3D_INSTANCE_ROTATION : 0) | (scl ? R3D_INSTANCE_SCALE : 0));
         }
         int rangesBefore = d->modelRangeCount;
-        if (ok && !AddRanges(&d->modelRanges, &d->modelRangeCount, &d->modelRangeCap, g, items + at, count)) ok = false;
+        if (ok && !R3D_AddDrawRanges(&d->modelRanges, &d->modelRangeCount, &d->modelRangeCap, g, items + at, count)) ok = false;
         for (int r = rangesBefore; r < d->modelRangeCount; r++) {
             DrawRange *R = &d->modelRanges[r];
             for (int k = R->first; k < R->first + R->count; k++)
@@ -14782,10 +13098,10 @@ static bool BuildShapeGroups(SceneData *d)
                 d->shapeGroups[*g] = (ShapeGroup){ .piece = pc[k].piece, .material = m, .painted = d->matDefs[m].painted };
             }
             d->shapeGroups[*g].count++;
-            items[n++] = MakeCellItem(*g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
+            items[n++] = R3D_MakeCellItem(*g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
         }
     }
-    if (ok) SortCellItems(items, n);
+    if (ok) R3D_SortCellItems(items, n);
 
     // Per group its buffer and its ranges
     for (int g = 0, at = 0; ok && g < d->shapeGroupCount; at += d->shapeGroups[g++].count) {
@@ -14812,7 +13128,7 @@ static bool BuildShapeGroups(SceneData *d)
                                         (scl ? R3D_INSTANCE_SCALE : 0) | (cus ? R3D_INSTANCE_CUSTOM : 0));
         }
         int rangesBefore = d->shapeRangeCount;
-        if (ok && !AddRanges(&d->shapeRanges, &d->shapeRangeCount, &d->shapeRangeCap, g, items + at, G->count)) ok = false;
+        if (ok && !R3D_AddDrawRanges(&d->shapeRanges, &d->shapeRangeCount, &d->shapeRangeCap, g, items + at, G->count)) ok = false;
         if (ok) ShapeIndexFill(d, items + at, rangesBefore);
     }
     free(items);
@@ -14873,7 +13189,7 @@ static void FreeGpu(SceneData *d)
     LodFree(d);
     free(d->lodHidden);
     if (d->lodGrid) {
-        HideGridFree(d->lodGrid);
+        R3D_FreeFaceGrid(d->lodGrid);
         free(d->lodGrid);
     }
     d->lodHidden = NULL;
@@ -14965,442 +13281,40 @@ static void FreeGpu(SceneData *d)
     d->gpu = false;
 }
 
-// --- Hidden box faces
-// A face of box i is hidden when its rectangle lies inside the union of the rectangles (on its
-// plane) of the occluders: opaque boxes B != i that occupy the space right outside it (a face
-// toward +a at plane p: B.min[a] <= p < B.max[a]; toward -a: B.min[a] < p <= B.max[a]). Exact
-// float compares, no epsilon (touching boxes come from identical arithmetic), and a face stays
-// whenever it isn't proven covered. The occluders are looked up in a grid of HIDE_CELL cells
-// (a hash of the occupied cells); boxes in too many cells are tested against every face.
-#define HIDE_CELL           4.0f
-#define HIDE_CELLS_MAX      1024        // a box in more cells goes to the "big" list; a face over more cells stays
-#define HIDE_ENTRIES_MAX    (1 << 22)   // grid entries (~60 B each with the hash): more and nothing is hidden (a map of huge overlapping boxes)
-#define HIDE_PIECES         64          // a face the occluders leave in more pieces stays
-// An occluder must reach this far (m) beyond the face's plane. 0: every covered face goes (25 % of
-// maps/monolith's box triangles), but a face lying only a few cm behind its covering surface shows
-// through the 24-bit depth buffer at some pixels past ~30 m (z-fighting), so the image changes
-// there (0.03 % of the pixels). 0.25 keeps such faces: 9 % of the triangles go, and the image of
-// maps/monolith stays the same within its render noise (0.05: 13 %, a few pixels differ)
-#define HIDE_MIN_COVER      0.0f
-
-typedef struct { float mn[3], mx[3]; } Box6;
-typedef struct { float x0, y0, x1, y1; } Rect;                  // on the two axes other than the face's
-
-static int HideCell(float v)
+// --- Hidden box faces (MR3D: r3d_box_faces.h)
+// hidden[b] bit f: face f of box b (R3D's cube face order) is hidden; only for boxes of merged materials.
+// False when out of memory. keep: the grid, for LodBuild (else freed; NULL: not wanted)
+static bool FindHiddenFaces(const SceneData *d, const R3D_MeshData *cube, unsigned char *hidden, R3D_FaceGrid **keep)
 {
-    float c = floorf(v / HIDE_CELL);
-    return c < -1e9f ? -1000000000 : c > 1e9f ? 1000000000 : (int)c;
-}
-
-// Cell range of a box; false when it covers more than HIDE_CELLS_MAX cells
-static bool HideCells(const Box6 *b, int lo[3], int hi[3])
-{
-    double n = 1.0;
-    for (int a = 0; a < 3; a++) {
-        lo[a] = HideCell(b->mn[a]);
-        hi[a] = HideCell(b->mx[a]);
-        n *= (double)hi[a] - lo[a] + 1.0;
-    }
-    return n <= HIDE_CELLS_MAX;
-}
-
-static unsigned long long HideKey(const int cell[3])
-{
-    unsigned long long k = 0;
-    for (int a = 0; a < 3; a++) {
-        long long c = (long long)cell[a] + (1 << 20);           // (clamped: far cells share a key, the exact test follows)
-        k = k << 21 | (unsigned long long)(c < 0 ? 0 : c > 0x1FFFFF ? 0x1FFFFF : c);
-    }
-    return k;
-}
-
-// Does B occupy the space right outside the face (axis a, plane p, toward dir) and overlap its rect?
-static inline bool Covers(const Box6 *B, int a, int dir, float p, int u, int v, const Rect *face)
-{
-    return (dir > 0 ? B->mn[a] <= p && p + HIDE_MIN_COVER < B->mx[a] : B->mn[a] + HIDE_MIN_COVER < p && p <= B->mx[a]) &&
-           B->mn[u] < face->x1 && B->mx[u] > face->x0 && B->mn[v] < face->y1 && B->mx[v] > face->y0;
-}
-
-// Takes B's rectangle out of the pieces; false when that leaves too many pieces
-static bool CoverPieces(Rect *piece, int *n, const Box6 *B, int u, int v)
-{
-    for (int k = 0; k < *n; ) {
-        Rect P = piece[k];
-        float x0 = P.x0 > B->mn[u] ? P.x0 : B->mn[u], y0 = P.y0 > B->mn[v] ? P.y0 : B->mn[v];
-        float x1 = P.x1 < B->mx[u] ? P.x1 : B->mx[u], y1 = P.y1 < B->mx[v] ? P.y1 : B->mx[v];
-        if (x0 >= x1 || y0 >= y1) { k++; continue; }
-        if (*n + 3 >= HIDE_PIECES) return false;
-        piece[k] = piece[--*n];                                 // P is replaced by what B leaves of it
-        if (P.x0 < x0) piece[(*n)++] = (Rect){ P.x0, P.y0, x0, P.y1 };
-        if (x1 < P.x1) piece[(*n)++] = (Rect){ x1, P.y0, P.x1, P.y1 };
-        if (P.y0 < y0) piece[(*n)++] = (Rect){ x0, P.y0, x1, y0 };
-        if (y1 < P.y1) piece[(*n)++] = (Rect){ x0, y1, x1, P.y1 };
-    }
-    return true;
-}
-
-// nb: the boxes that touch or overlap box i (the only ones that can cover its faces)
-static bool FaceHidden(const Box6 *bx, const int *nb, int nbCount, int i, int a, int dir, Rect *piece)
-{
-    const Box6 *A = &bx[i];
-    int u = a == 0 ? 1 : 0, v = a == 2 ? 1 : 2;
-    float p = dir > 0 ? A->mx[a] : A->mn[a];
-    Rect face = { A->mn[u], A->mn[v], A->mx[u], A->mx[v] };
-    if (face.x0 >= face.x1 || face.y0 >= face.y1) return true;     // no area: nothing to see
-    int n = 1;
-    piece[0] = face;
-    for (int k = 0; k < nbCount; k++) {
-        if (!Covers(&bx[nb[k]], a, dir, p, u, v, &face)) continue;
-        if (!CoverPieces(piece, &n, &bx[nb[k]], u, v)) return false;
-        if (n == 0) return true;
-    }
-    return false;
-}
-
-// The occluder grid: per occupied cell (open-addressed hash of HideKey), its occluders in
-// ascending box order (as sorted entries were), so neighbours come in the same order as before
-typedef struct { unsigned long long key; int first, count; } HideSlot;
-
-typedef struct {
-    const SceneData *d;
-    const Box6 *bx;
-    const int *big;
-    int bigCount;
-    const HideSlot *slots;
-    unsigned int slotMask;
-    const int *ids;                     // the cells' occluders, slot by slot
-    const Box6 *gbox;                   // their boxes, in the same order
-    int axis[6], dir[6];
-    unsigned char *hidden;
-    // Levels (level > 0): only the boxes level keeps, hidden by the ones it keeps in the same node
-    // (or kept at every level). pin: no hidden faces are written, the occluders of the hidden0 faces
-    // in another node are marked instead. node: per box its node, -1 in none
-    int level;
-    const unsigned char *keep, *hidden0;
-    const int *node;
-    atomic_uchar *pin;
-    atomic_int next;                    // first box of the next chunk to take
-} HideJob;
-
-static unsigned int HideHash(unsigned long long key, unsigned int mask)
-{
-    return (unsigned int)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
-}
-
-static const HideSlot *HideFind(const HideJob *J, unsigned long long key)
-{
-    for (unsigned int h = HideHash(key, J->slotMask); ; h = (h + 1) & J->slotMask) {
-        const HideSlot *S = &J->slots[h];
-        if (S->count == 0 || S->key == key) return S->count ? S : NULL;
-    }
-}
-
-// The faces of boxes [from, to) (scratch: nb and stamp per box, piece HIDE_PIECES)
-static void HideRange(HideJob *J, int from, int to, int *nb, int *stamp, Rect *piece)
-{
-    const SceneData *d = J->d;
-    for (int i = from; i < to; i++) {
-        int m = d->boxRefs[i].material, nbCount = 0, lo[3], hi[3], cell[3];
-        if (m < 0 || m >= d->materialCount || !d->matDefs[m].merge || TurnedOf(d, i)) continue;   // (a turned box shows every face)
-        if (J->level > 0 && (J->keep[i] < J->level || J->node[i] < 0)) continue;
-        if (J->pin && (!J->hidden0[i] || Gone(d->boxGone, i) || (d->boxOut && d->boxOut[i]))) continue;
-        const Box6 *A = &J->bx[i];
-        // Neighbours: the occluders in A's cells (a touching box shares a cell with A), once
-        // each, and the big ones. A box in too many cells only has the big ones.
-        if (HideCells(A, lo, hi)) {
-            for (cell[0] = lo[0]; cell[0] <= hi[0]; cell[0]++)
-                for (cell[1] = lo[1]; cell[1] <= hi[1]; cell[1]++)
-                    for (cell[2] = lo[2]; cell[2] <= hi[2]; cell[2]++) {
-                        const HideSlot *S = HideFind(J, HideKey(cell));
-                        for (int e = S ? S->first : 0, end = S ? S->first + S->count : 0; e < end; e++) {
-                            const Box6 *B = &J->gbox[e];
-                            if (!((B->mn[0] <= A->mx[0]) & (B->mx[0] >= A->mn[0]) & (B->mn[1] <= A->mx[1]) &
-                                  (B->mx[1] >= A->mn[1]) & (B->mn[2] <= A->mx[2]) & (B->mx[2] >= A->mn[2]))) continue;
-                            int id = J->ids[e];
-                            if (id == i || stamp[id] == i) continue;
-                            stamp[id] = i;
-                            nb[nbCount++] = id;
-                        }
-                    }
-        }
-        for (int k = 0; k < J->bigCount; k++) {
-            const Box6 *B = &J->bx[J->big[k]];
-            if (J->big[k] == i || B->mn[0] > A->mx[0] || B->mx[0] < A->mn[0] || B->mn[1] > A->mx[1] || B->mx[1] < A->mn[1] ||
-                B->mn[2] > A->mx[2] || B->mx[2] < A->mn[2]) continue;
-            nb[nbCount++] = J->big[k];
-        }
-        if (J->pin) {
-            for (int k = 0; k < nbCount; k++) {
-                if (J->node[i] >= 0 && J->node[nb[k]] == J->node[i]) continue;
-                for (int f = 0; f < 6; f++) {
-                    if (!(J->hidden0[i] >> f & 1)) continue;
-                    int a = J->axis[f], u = a == 0 ? 1 : 0, v = a == 2 ? 1 : 2;
-                    float at = J->dir[f] > 0 ? A->mx[a] : A->mn[a];
-                    Rect face = { A->mn[u], A->mn[v], A->mx[u], A->mx[v] };
-                    if (Covers(&J->bx[nb[k]], a, J->dir[f], at, u, v, &face))
-                        atomic_store_explicit(&J->pin[nb[k]], 1, memory_order_relaxed);
-                }
-            }
-            continue;
-        }
-        if (J->level > 0) {
-            int n = 0;
-            for (int k = 0; k < nbCount; k++)
-                if (J->keep[nb[k]] == 2 || (J->keep[nb[k]] >= J->level && J->node[nb[k]] == J->node[i])) nb[n++] = nb[k];
-            nbCount = n;
-        }
-        for (int f = 0; f < 6; f++)
-            if (FaceHidden(J->bx, nb, nbCount, i, J->axis[f], J->dir[f], piece)) J->hidden[i] |= (unsigned char)(1u << f);
-    }
-}
-
-#define HIDE_CHUNK          512         // boxes a thread takes at a time
-#define HIDE_THREADS        8           // at most (with the calling thread)
-
-// A worker: chunks of boxes until none are left (out of memory: it takes none)
-static void HideWork(HideJob *J)
-{
-    int count = J->d->boxCount;
-    int *nb = malloc(sizeof(int) * (size_t)count), *stamp = malloc(sizeof(int) * (size_t)count);
-    Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
-    bool ok = nb && stamp && piece;
-    for (int i = 0; ok && i < count; i++) stamp[i] = -1;
-    for (int from; ok && (from = atomic_fetch_add(&J->next, HIDE_CHUNK)) < count; )
-        HideRange(J, from, from + HIDE_CHUNK < count ? from + HIDE_CHUNK : count, nb, stamp, piece);
-    free(piece);
-    free(stamp);
-    free(nb);
-}
-
-static void *HideThread(void *job)
-{
-    HideWork(job);
-    return NULL;
-}
-
-// The occluder grid of FindHiddenFaces: the boxes as Box6, the big ones, and per occupied cell its
-// occluders. slots is NULL when there are more than HIDE_ENTRIES_MAX entries (then nothing is hidden)
-typedef struct HideGrid {
-    Box6 *bx;
-    int *big, bigCount;
-    HideSlot *slots;
-    unsigned int slotMask;
-    int *ids;
-    Box6 *gbox;
-} HideGrid;
-
-static void HideGridFree(HideGrid *g)
-{
-    free(g->gbox);
-    free(g->ids);
-    free(g->slots);
-    free(g->big);
-    free(g->bx);
-    memset(g, 0, sizeof(*g));
-}
-
-// Builds the grid of d's occluders (skip, may be NULL: boxes left out as occluders). False when
-// out of memory (g freed)
-static bool HideGridBuild(const SceneData *d, const unsigned char *skip, HideGrid *g)
-{
-    memset(g, 0, sizeof(*g));
-    int count = d->boxCount;
-    size_t cap = count > 0 ? (size_t)count : 1;
-    g->bx = malloc(sizeof(Box6) * cap);
-    g->big = malloc(sizeof(int) * cap);
-    bool ok = g->bx && g->big;
-    long long total = 0;
-    for (int i = 0; i < count && ok; i++) {
-        const BoundingBox *B = &d->boxes[i];
-        g->bx[i] = (Box6){ { B->min.x, B->min.y, B->min.z }, { B->max.x, B->max.y, B->max.z } };
-        int m = d->boxRefs[i].material, lo[3], hi[3];
-        // (a turned box hides nothing: its AABB is not its shape)
-        if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || (skip && skip[i]) || TurnedOf(d, i) ||
-            Gone(d->boxGone, i))
-            continue;
-        if (!HideCells(&g->bx[i], lo, hi)) g->big[g->bigCount++] = i;
-        else total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
-    }
-    if (ok && total <= HIDE_ENTRIES_MAX) {
-        // Two passes over the occluders' cells: count per cell, then place each box after the
-        // cell's earlier ones (ascending box order within a cell)
-        unsigned int nslots = 2;
-        while (nslots < 2 * (unsigned long long)total) nslots <<= 1;
-        g->slotMask = nslots - 1;
-        g->slots = calloc(nslots, sizeof(HideSlot));
-        g->ids = malloc(sizeof(int) * (total > 0 ? (size_t)total : 1));
-        g->gbox = malloc(sizeof(Box6) * (total > 0 ? (size_t)total : 1));
-        ok = g->slots && g->ids && g->gbox;
-        HideSlot *slots = g->slots;
-        for (int pass = 0; pass < 2 && ok; pass++) {
-            for (unsigned int h = 0, at = 0; pass == 1 && h < nslots; h++) {
-                slots[h].first = (int)at;           // (advanced while filling, set back below)
-                at += (unsigned int)slots[h].count;
-            }
-            for (int i = 0; i < count; i++) {
-                int m = d->boxRefs[i].material, lo[3], hi[3], cell[3];
-                if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || (skip && skip[i]) || TurnedOf(d, i) ||
-                    Gone(d->boxGone, i) || !HideCells(&g->bx[i], lo, hi))
-                    continue;
-                for (cell[0] = lo[0]; cell[0] <= hi[0]; cell[0]++)
-                    for (cell[1] = lo[1]; cell[1] <= hi[1]; cell[1]++)
-                        for (cell[2] = lo[2]; cell[2] <= hi[2]; cell[2]++) {
-                            unsigned long long key = HideKey(cell);
-                            unsigned int h = HideHash(key, g->slotMask);
-                            while (slots[h].count && slots[h].key != key) h = (h + 1) & g->slotMask;
-                            if (pass == 0) {
-                                slots[h].key = key;
-                                slots[h].count++;
-                            } else {
-                                int e = slots[h].first++;
-                                g->ids[e] = i;
-                                g->gbox[e] = g->bx[i];
-                            }
-                        }
-            }
-        }
-        for (unsigned int h = 0; ok && h < nslots; h++) slots[h].first -= slots[h].count;
-    }
-    if (!ok) HideGridFree(g);
+    R3D_FaceGrid g;
+    R3D_BoxList boxes = BoxList(d);
+    bool ok = R3D_BuildFaceGrid(&boxes, NULL, &g) && R3D_FindHiddenFaces(&boxes, &g, cube, hidden);
+    if (keep && ok && (*keep = malloc(sizeof(R3D_FaceGrid)))) **keep = g;
+    else R3D_FreeFaceGrid(&g);
     return ok;
 }
 
-// The job over grid g: the face axes and directions from R3D's cube (its face order)
-static void HideJobInit(HideJob *J, const SceneData *d, const HideGrid *g, const R3D_MeshData *cube, unsigned char *hidden)
+// A painted box's vertex: its face's paint key and corner UV in the bone channels (docs/painting.md 4.4);
+// every other vertex keeps the cube's (zero: key 0, no paint)
+static void PaintBoxVertex(R3D_Vertex *v, int key, int face, Vector3 corner)
 {
-    memset(J, 0, sizeof(*J));
-    J->d = d;
-    J->bx = g->bx;
-    J->big = g->big;
-    J->bigCount = g->bigCount;
-    J->slots = g->slots;
-    J->slotMask = g->slotMask;
-    J->ids = g->ids;
-    J->gbox = g->gbox;
-    J->hidden = hidden;
-    atomic_init(&J->next, 0);
-    for (int f = 0; f < 6; f++) {
-        Vector3 nrm = R3D_UnpackNormal(cube->vertices[f * 4].normal);
-        J->axis[f] = fabsf(nrm.x) > 0.5f ? 0 : fabsf(nrm.y) > 0.5f ? 1 : 2;
-        J->dir[f] = (J->axis[f] == 0 ? nrm.x : J->axis[f] == 1 ? nrm.y : nrm.z) > 0.0f ? 1 : -1;
-    }
+    PaintBones(v, (unsigned int)(key + face), CubeFaceUv(face, corner));
 }
 
-// J over every box, on up to HIDE_THREADS threads. Done when every chunk was taken: a worker does
-// each chunk it takes, and one that is out of memory takes none
-static bool HideRun(HideJob *J)
+// The paint keys material m's boxes are drawn with (NULL: none)
+static const int *BoxPaintKeys(const SceneData *d, int m)
 {
-    int count = J->d->boxCount;
-    atomic_store(&J->next, 0);
-    pthread_t thread[HIDE_THREADS - 1];
-    int threads = 0;
-    while (threads < HIDE_THREADS - 1 && count > (threads + 1) * HIDE_CHUNK &&
-           pthread_create(&thread[threads], NULL, HideThread, J) == 0) threads++;
-    HideWork(J);
-    for (int t = 0; t < threads; t++) pthread_join(thread[t], NULL);
-    return atomic_load(&J->next) >= count;
+    return d->matDefs[m].painted ? d->boxPaintKey : NULL;
 }
 
-// hidden[b] bit f: face f of box b (R3D's cube face order) is hidden; only for boxes of merged
-// materials. Each box's faces depend only on the boxes, so threads take boxes in chunks and the
-// result is the same as one thread's. False when out of memory.
-// keep: the grid, for LodBuild (else freed; NULL: not wanted)
-static bool FindHiddenFaces(const SceneData *d, const R3D_MeshData *cube, unsigned char *hidden, HideGrid **keep)
-{
-    HideGrid g;
-    bool ok = HideGridBuild(d, NULL, &g);
-    if (ok && g.slots) {
-        HideJob J;
-        HideJobInit(&J, d, &g, cube, hidden);
-        ok = HideRun(&J);
-    }
-    if (keep && ok && (*keep = malloc(sizeof(HideGrid)))) **keep = g;
-    else HideGridFree(&g);
-    return ok;
-}
-
-// The six faces of turned box t appended to md (room for 24 vertices, 36 indices): the cube scaled
-// by its size, turned, moved to its centre (the arithmetic of an instanced cube's rotation, so it
-// lies where its instance would); normals and tangents turned with it (UVs as the cube's: the box
-// is textured in its own frame)
-static void TurnedFaces(R3D_MeshData *md, const MS_TurnedBox *t, const R3D_MeshData *cube)
-{
-    Quaternion q = RotationYpr(t->rotationDeg);
-    Vector3 qv = { q.x, q.y, q.z };
-    for (int f = 0; f < 6; f++) {
-        unsigned int base = (unsigned int)md->vertexCount;
-        for (int c = 0; c < 4; c++) {
-            R3D_Vertex vx = cube->vertices[f * 4 + c];
-            Vector3 v = { vx.position.x * t->size.x, vx.position.y * t->size.y, vx.position.z * t->size.z };
-            Vector3 tv = Vector3Scale(Vector3CrossProduct(qv, v), 2.0f);
-            vx.position = Vector3Add(Vector3Add(Vector3Add(v, Vector3Scale(tv, q.w)), Vector3CrossProduct(qv, tv)), t->center);
-            Vector3 n = R3D_UnpackNormal(vx.normal);
-            Vector4 tg = R3D_UnpackTangent(vx.tangent);
-            Vector3 tn = TurnedDir(t, tg.x, tg.y, tg.z);
-            R3D_PackNormal(vx.normal, TurnedDir(t, n.x, n.y, n.z));
-            R3D_PackTangent(vx.tangent, (Vector4){ tn.x, tn.y, tn.z, tg.w });
-            md->vertices[md->vertexCount++] = vx;
-        }
-        for (int j = 0; j < 6; j++) md->indices[md->indexCount++] = base + cube->indices[f * 6 + j] - (unsigned int)(f * 4);
-    }
-}
-
-// One mesh of the visible faces of the boxes items[0..R->count): R3D's own unit-cube faces (vertex
-// format, UVs, normals, winding), each corner placed the way the GPU placed an instanced cube's,
-// local * scale + position with the same position and scale floats. A material with a face layout
-// uses its own cube (the same, UVs in their cells: MaterialCube). *visible: how many faces that is (none:
-// no mesh data). CPU only and the same for every caller, so worker threads may make them. False when out of
-// memory.
+// One mesh of the visible faces of the boxes items[0..R->count) (r3d/r3d_box_mesh.h). A material with a face layout
+// uses its own cube (the same, UVs in their cells: MaterialCube). Worker threads may make them
 static bool MakeBoxMesh(const SceneData *d, const DrawRange *R, const CellItem *items, const unsigned char *hidden,
                         const R3D_MeshData *cubeData, R3D_MeshData *out, int *visibleFaces)
 {
-    const R3D_MeshData *cube = MaterialCube(d, R->group, cubeData);
-    int visible = 0;
-    for (int k = 0; k < R->count; k++)
-        for (int f = 0; f < 6; f++) visible += !(hidden[items[k].index] >> f & 1);
-    *visibleFaces = visible;
-    *out = (R3D_MeshData){ 0 };
-    if (visible == 0) return true;
-    R3D_MeshData md = R3D_LoadMeshData(4 * visible, 6 * visible);
-    if (!md.vertices || !md.indices) {
-        R3D_UnloadMeshData(md);
-        return false;
-    }
-    // A painted material's painted boxes: each face's paint key and corner UV in the bone channels
-    // (docs/painting.md 4.4); every other vertex keeps the cube's (zero: key 0, no paint)
-    const int *paintKey = d->matDefs[R->group].painted ? d->boxPaintKey : NULL;
-    for (int k = 0; k < R->count; k++) {
-        const BoundingBox *B = &d->boxes[items[k].index];
-        const MS_TurnedBox *t = TurnedOf(d, items[k].index);
-        int key = paintKey ? paintKey[items[k].index] : 0;
-        if (t) {
-            int first = md.vertexCount;
-            TurnedFaces(&md, t, cube);
-            for (int v = 0; key > 0 && v < 24; v++) {
-                const R3D_Vertex *cv = &cube->vertices[v];
-                int face = FaceOfNormal(R3D_UnpackNormal(cv->normal));
-                PaintBones(&md.vertices[first + v], (unsigned int)(key + face), CubeFaceUv(face, cv->position));
-            }
-            continue;
-        }
-        Vector3 pos = Vector3Scale(Vector3Add(B->min, B->max), 0.5f), scl = Vector3Subtract(B->max, B->min);
-        for (int f = 0; f < 6; f++) {
-            if (hidden[items[k].index] >> f & 1) continue;
-            unsigned int base = (unsigned int)md.vertexCount;
-            for (int c = 0; c < 4; c++) {
-                R3D_Vertex vx = cube->vertices[f * 4 + c];
-                if (key > 0) {
-                    int face = FaceOfNormal(R3D_UnpackNormal(vx.normal));
-                    PaintBones(&vx, (unsigned int)(key + face), CubeFaceUv(face, vx.position));
-                }
-                vx.position = (Vector3){ pos.x + vx.position.x * scl.x, pos.y + vx.position.y * scl.y, pos.z + vx.position.z * scl.z };
-                md.vertices[md.vertexCount++] = vx;
-            }
-            for (int j = 0; j < 6; j++) md.indices[md.indexCount++] = base + cube->indices[f * 6 + j] - (unsigned int)(f * 4);
-        }
-    }
-    *out = md;
-    return true;
+    R3D_BoxList boxes = BoxList(d);
+    return R3D_MakeBoxMeshData(&boxes, items, R->count, hidden, MaterialCube(d, R->group, cubeData), BoxPaintKeys(d, R->group),
+                               PaintBoxVertex, out, visibleFaces);
 }
 
 // Uploads what MakeBoxMesh made (and frees it). False when out of memory
@@ -15440,42 +13354,12 @@ static void MeshWork(void *ctx, int i)
     M->ok = MakeBoxMesh(J->d, &J->d->boxRanges[J->range[i]], J->items + J->first[i], J->hidden, J->cube, &M->md, &M->visible);
 }
 
-// The instance buffer of material m's boxes items[0..count): unit cubes at the boxes' centres,
-// scaled by their sizes; a material with a turned box also gets the rotations (identity for its
-// axis-aligned boxes), the others keep a buffer without them. False when out of memory.
+// The instance buffer of material m's boxes items[0..count). A painted material's boxes carry their first paint key
+// and the draw kind 1 in the custom attribute (docs/painting.md 4.4). False when out of memory
 static bool LoadBoxInstances(SceneData *d, int m, const CellItem *items, int count)
 {
-    bool turned = false;
-    for (int k = 0; k < count && !turned; k++) turned = items[k].turned;
-    // A painted material's boxes carry their first paint key (x; 0: none) and the draw kind 1 (y) in
-    // the custom attribute (docs/painting.md 4.4); other buffers have none
-    bool painted = d->matDefs[m].painted && d->boxPaintKey;
-    R3D_InstanceFlags flags = R3D_INSTANCE_POSITION | R3D_INSTANCE_SCALE | (turned ? R3D_INSTANCE_ROTATION : 0) |
-                              (painted ? R3D_INSTANCE_CUSTOM : 0);
-    d->inst[m] = R3D_LoadInstanceBuffer(count, flags);
-    if (d->inst[m].capacity < count) return false;
-    Vector3 *pos = R3D_MapInstances(d->inst[m], R3D_INSTANCE_POSITION, false);
-    Vector3 *scl = R3D_MapInstances(d->inst[m], R3D_INSTANCE_SCALE, false);
-    Quaternion *rot = turned ? R3D_MapInstances(d->inst[m], R3D_INSTANCE_ROTATION, false) : NULL;
-    Vector4 *cus = painted ? R3D_MapInstances(d->inst[m], R3D_INSTANCE_CUSTOM, false) : NULL;
-    bool ok = pos && scl && (!turned || rot) && (!painted || cus);
-    for (int k = 0; k < count && ok && cus; k++) cus[k] = (Vector4){ (float)d->boxPaintKey[items[k].index], 1.0f, 0.0f, 0.0f };
-    if (cus) R3D_UnmapInstances(d->inst[m], R3D_INSTANCE_CUSTOM);
-    for (int k = 0; k < count && ok; k++) {
-        const MS_TurnedBox *t = TurnedOf(d, items[k].index);
-        if (t) {
-            pos[k] = t->center;
-            scl[k] = t->size;
-            rot[k] = RotationYpr(t->rotationDeg);
-            continue;
-        }
-        const BoundingBox *B = &d->boxes[items[k].index];
-        pos[k] = Vector3Scale(Vector3Add(B->min, B->max), 0.5f);
-        scl[k] = Vector3Subtract(B->max, B->min);
-        if (rot) rot[k] = QuaternionIdentity();
-    }
-    R3D_UnmapInstances(d->inst[m], (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0) | (rot ? R3D_INSTANCE_ROTATION : 0));
-    return ok;
+    R3D_BoxList boxes = BoxList(d);
+    return R3D_LoadBoxInstances(&boxes, items, count, BoxPaintKeys(d, m), &d->inst[m]);
 }
 
 // The boxes' draw index (SceneData.boxOrder ...; what the movable units and the editor's preview and
@@ -15515,11 +13399,11 @@ static int BoxCellItems(const SceneData *d, CellItem *items, bool *anyMerge)
     for (int b = 0; b < d->boxCount; b++) {
         int m = d->boxRefs[b].material;
         if (m < 0 || m >= d->materialCount || Gone(d->boxGone, b)) continue;
-        items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
+        items[n] = R3D_MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
         items[n++].turned = TurnedOf(d, b) != NULL;
         *anyMerge |= d->matDefs[m].merge;
     }
-    SortCellItems(items, n);
+    R3D_SortCellItems(items, n);
     return n;
 }
 
@@ -15568,7 +13452,7 @@ static bool UploadBoxes(SceneData *d)
     for (int m = 0, at = 0; m < d->materialCount && ok; at += d->instCount[m++]) {
         int count = d->instCount[m], first = d->boxRangeCount;
         if (count == 0) continue;
-        ok = AddRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count);
+        ok = R3D_AddDrawRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count);
         if (!ok || !d->matDefs[m].merge) continue;
         ok = MS_RESERVE(J.range, meshCap, meshes + d->boxRangeCount - first) &&
              MS_RESERVE(J.first, firstCap, meshes + d->boxRangeCount - first);
@@ -15634,50 +13518,20 @@ static bool UploadBoxes(SceneData *d)
 
 // #region Levels of the merged box meshes
 //
-// Far from the camera a small box can't be seen, but it still costs its vertices and, with its
-// neighbours, its cell's draw call. So the merged materials' boxes also get two coarser levels: per
-// 128 m node (level 1) and 512 m node (level 2) and material one mesh of the boxes level keeps, with
-// the hidden faces searched again without the dropped ones. A level drops a box whose second largest
-// size is under LOD_SIZE_1 / LOD_SIZE_2, unless it touches others under that size and together they
-// reach it (LodClusters). A level is drawn from the distance where that size is under
-// MS_RenderSettings.lodPixels on screen. Boxes wider than a cell and instanced materials are only in
-// level 0. A box that hides a face of a box outside its level 1 node is kept at every level (nodes
-// are selected one by one: a neighbour's mesh must not rely on a box this node leaves out). Shadows
-// are cast by level 0 always (MS_DrawGeometry), so no cached shadow map depends on the selection.
+// Small boxes far from the camera are left out: MR3D builds and chooses the levels (r3d/r3d_box_levels.h), from
+// the merged materials' box ranges here (instanced materials are only in level 0). A level is drawn from the
+// distance where what it leaves out is under MS_RenderSettings.lodPixels on screen. Shadows are cast by level 0
+// always (MS_DrawGeometry), so no cached shadow map depends on the selection.
 
-#define LOD_SIZE_1          0.18f
-#define LOD_SIZE_2          0.70f
-#define LOD_HYSTERESIS      0.9f        // a node drawn coarse stays so down to this x its distance
+#define LOD_SIZE_1          R3D_BOX_LEVEL_SIZE_1
+#define LOD_HYSTERESIS      R3D_BOX_LEVEL_HYSTERESIS
 
 // Drops d's reference to its levels; the last one frees them
 static void LodFree(SceneData *d)
 {
-    BoxLevels *L = d->lod;
+    R3D_UnloadBoxLevels(d->lod);
     d->lod = NULL;
     d->lodTried = false;
-    if (!L || --L->refs > 0) return;
-    // (instance buffers are their own GL buffers: unlike a mesh's range in R3D's shared one, a freed
-    // one is not handed out again while a draw of it may be pending)
-    for (int k = 0; k < 2; k++) {
-        if (L->faces[k].capacity > 0) R3D_UnloadInstanceBuffer(L->faces[k]);
-        if (L->turned[k].capacity > 0) R3D_UnloadInstanceBuffer(L->turned[k]);
-    }
-    free(L->nodes);
-    free(L->meshes);
-    free(L->boxes);
-    free(L->keep);
-    for (int k = 0; k < 3; k++) free(L->hidden[k]);
-    for (int r = 0; L->l0 && r < L->rangeCount; r++) if (L->l0[r].vertexCapacity > 0) R3D_UnloadMesh(L->l0[r]);
-    free(L->l0);
-    free(L->taken);
-    free(L->nodeStart);
-    free(L->nodeRanges);
-    free(L->l0At);
-    free(L->drawOrder);
-    R3D_UnloadMeshData(L->cube);
-    free(L->rangeNode);
-    free(L->order);
-    free(L);
 }
 
 // A set built from another, whose box draws are all its base's (the same boxes, hidden faces and
@@ -15707,255 +13561,8 @@ static void LodShare(SceneData *d, const SceneData *base)
     TraceLog(LOG_INFO, "monolith_scene: mesh levels: the same as the first variation's (the same boxes and faces)");
 }
 
-typedef struct { int x2, z2, x1, z1, group, range; } LodRef;    // a box range in the levels
-
-static int FloorDiv4(int v) { return v >= 0 ? v / 4 : -((3 - v) / 4); }
-
-static int CompareLodRefs1(const void *pa, const void *pb)
-{
-    const LodRef *a = pa, *b = pb;
-    if (a->x2 != b->x2) return a->x2 < b->x2 ? -1 : 1;
-    if (a->z2 != b->z2) return a->z2 < b->z2 ? -1 : 1;
-    if (a->x1 != b->x1) return a->x1 < b->x1 ? -1 : 1;
-    if (a->z1 != b->z1) return a->z1 < b->z1 ? -1 : 1;
-    if (a->group != b->group) return a->group < b->group ? -1 : 1;
-    return a->range - b->range;
-}
-
-static int CompareLodRefs2(const void *pa, const void *pb)
-{
-    const LodRef *a = pa, *b = pb;
-    if (a->x2 != b->x2) return a->x2 < b->x2 ? -1 : 1;
-    if (a->z2 != b->z2) return a->z2 < b->z2 ? -1 : 1;
-    if (a->group != b->group) return a->group < b->group ? -1 : 1;
-    return a->range - b->range;
-}
-
-// What LodBuild works from: the boxes in draw order and each material's first one in it
-typedef struct { const int *order, *at; } LodSource;
-
-// The mesh of node n and one material at level, from the ranges refs[0..count) (in range order)
-static bool LodMeshBuild(SceneData *d, BoxLevels *L, const LodSource *src, int level, int n, const LodRef *refs, int count)
-{
-    int group = refs[0].group, kept = 0, first = L->boxTotal;
-    BoundingBox bounds = { 0 };
-    for (int k = 0; k < count; k++) {
-        const DrawRange *R = &d->boxRanges[refs[k].range];
-        for (int j = 0; j < R->count; j++) {
-            int b = src->order[src->at[group] + R->first + j];
-            if (d->boxOut && d->boxOut[b]) continue;
-            if (L->keep[b] < level) { L->dropped[level - 1]++; continue; }
-            int *slot = MS_PUSH(L->boxes, L->boxTotal, L->boxCap);
-            if (!slot) return false;
-            *slot = b;
-            bounds.min = kept ? Vector3Min(bounds.min, d->boxes[b].min) : d->boxes[b].min;
-            bounds.max = kept ? Vector3Max(bounds.max, d->boxes[b].max) : d->boxes[b].max;
-            kept++;
-        }
-    }
-    LodMesh *M = MS_PUSH(L->meshes, L->meshCount, L->meshCap);
-    if (!M) return false;
-    *M = (LodMesh){ .group = group, .node = n, .first = first, .count = kept, .bounds = bounds };
-    if (L->nodes[n].meshCount++ == 0) L->nodes[n].meshFirst = L->meshCount - 1;
-    return true;
-}
-
-typedef struct { int level, group, node, mesh; } LodSlot;
-
-static int CompareLodSlots(const void *pa, const void *pb)
-{
-    const LodSlot *a = pa, *b = pb;
-    if (a->group != b->group) return a->group - b->group;
-    if (a->level != b->level) return a->level - b->level;
-    return a->node - b->node;
-}
-
-// The level meshes' instances: per level one buffer of the visible faces (by cube face, then
-// material, then node, so what is drawn together lies together) and one of the turned boxes
-static bool LodUpload(SceneData *d, BoxLevels *L, const R3D_MeshData *cube)
-{
-    for (int f = 0; f < 6; f++) L->faceDir[f] = FaceOfNormal(R3D_UnpackNormal(cube->vertices[4 * f].normal));
-    size_t count = L->meshCount > 0 ? (size_t)L->meshCount : 1;
-    LodSlot *slots = malloc(sizeof(LodSlot) * count);
-    L->order = malloc(sizeof(int) * count);
-    if (!slots || !L->order) {
-        free(slots);
-        return false;
-    }
-    bool painted = false;
-    for (int i = 0; i < L->meshCount; i++) {
-        LodMesh *M = &L->meshes[i];
-        slots[i] = (LodSlot){ L->nodes[M->node].level, M->group, M->node, i };
-        painted |= d->matDefs[M->group].painted && d->boxPaintKey;
-        const unsigned char *hidden = L->hidden[L->nodes[M->node].level];
-        for (int j = 0; j < M->count; j++) {
-            int b = L->boxes[M->first + j];
-            if (TurnedOf(d, b)) M->n[6]++;
-            else for (int f = 0; f < 6; f++) M->n[f] += !(hidden[b] >> f & 1);
-        }
-    }
-    qsort(slots, (size_t)L->meshCount, sizeof(LodSlot), CompareLodSlots);
-    for (int i = 0; i < L->meshCount; i++) L->order[i] = slots[i].mesh;
-    free(slots);
-    bool ok = true;
-    for (int level = 1; ok && level <= 2; level++)
-        for (int turn = 0; ok && turn < 2; turn++) {
-            int total = 0;
-            for (int dir = turn ? 6 : 0; dir < (turn ? 7 : 6); dir++)
-                for (int i = 0; i < L->meshCount; i++) {
-                    LodMesh *M = &L->meshes[L->order[i]];
-                    if (L->nodes[M->node].level != level) continue;
-                    M->at[dir] = total;
-                    total += M->n[dir];
-                }
-            if (total == 0) continue;
-            R3D_InstanceFlags flags = R3D_INSTANCE_POSITION | R3D_INSTANCE_SCALE | (turn ? R3D_INSTANCE_ROTATION : 0) |
-                                      (painted ? R3D_INSTANCE_CUSTOM : 0);
-            R3D_InstanceBuffer B = R3D_LoadInstanceBuffer(total, flags);
-            *(turn ? &L->turned[level - 1] : &L->faces[level - 1]) = B;
-            if (B.capacity < total) return false;
-            Vector3 *pos = R3D_MapInstances(B, R3D_INSTANCE_POSITION, false);
-            Vector3 *scl = R3D_MapInstances(B, R3D_INSTANCE_SCALE, false);
-            Quaternion *rot = turn ? R3D_MapInstances(B, R3D_INSTANCE_ROTATION, false) : NULL;
-            Vector4 *cus = painted ? R3D_MapInstances(B, R3D_INSTANCE_CUSTOM, false) : NULL;
-            ok = pos && scl && (!turn || rot) && (!painted || cus);
-            for (int i = 0; ok && i < L->meshCount; i++) {
-                const LodMesh *M = &L->meshes[L->order[i]];
-                if (L->nodes[M->node].level != level) continue;
-                // (a painted material's boxes: their paint key and draw kind, as LoadBoxInstances)
-                bool paint = d->matDefs[M->group].painted && d->boxPaintKey;
-                int fill[7] = { 0 };
-                for (int j = 0; j < M->count; j++) {
-                    int b = L->boxes[M->first + j];
-                    const MS_TurnedBox *t = TurnedOf(d, b);
-                    if ((t != NULL) != (turn != 0)) continue;
-                    Vector4 c = { paint ? (float)d->boxPaintKey[b] : 0.0f, paint ? 1.0f : 0.0f, 0.0f, 0.0f };
-                    if (t) {
-                        int k = M->at[6] + fill[6]++;
-                        pos[k] = t->center;
-                        scl[k] = t->size;
-                        rot[k] = RotationYpr(t->rotationDeg);
-                        if (cus) cus[k] = c;
-                        continue;
-                    }
-                    Vector3 mid = Vector3Scale(Vector3Add(d->boxes[b].min, d->boxes[b].max), 0.5f);
-                    Vector3 size = Vector3Subtract(d->boxes[b].max, d->boxes[b].min);
-                    for (int f = 0; f < 6; f++) {
-                        if (L->hidden[level][b] >> f & 1) continue;
-                        int k = M->at[f] + fill[f]++;
-                        pos[k] = mid;
-                        scl[k] = size;
-                        if (cus) cus[k] = c;
-                    }
-                }
-            }
-            R3D_UnmapInstances(B, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0) |
-                                  (rot ? R3D_INSTANCE_ROTATION : 0) | (cus ? R3D_INSTANCE_CUSTOM : 0));
-        }
-    return ok;
-}
-
-static float SecondExtent(Vector3 e)
-{
-    return fmaxf(fminf(e.x, e.y), fminf(fmaxf(e.x, e.y), e.z));
-}
-
-static int LodRoot(int *up, int i)
-{
-    while (up[i] != i) i = up[i] = up[up[i]];
-    return i;
-}
-
-typedef struct { unsigned long long key; int head; } LodCell;   // head: its last entry, -1 free
-typedef struct { int box, next; } LodEntry;
-
-// The cells of box B grown by margin
-static void LodCells(const BoundingBox *B, float cell, float margin, int lo[3], int hi[3])
-{
-    const float mn[3] = { B->min.x, B->min.y, B->min.z }, mx[3] = { B->max.x, B->max.y, B->max.z };
-    for (int a = 0; a < 3; a++) {
-        lo[a] = (int)floorf(Clamp((mn[a] - margin) / cell, -1e9f, 1e9f));
-        hi[a] = (int)floorf(Clamp((mx[a] + margin) / cell, -1e9f, 1e9f));
-    }
-}
-
-// A box under a level's size may be a part of something bigger (a wall of small voxels): the boxes
-// under size that touch each other, or leave gaps under a quarter of it (under a quarter pixel
-// where the level is drawn), count as one thing by their union's second largest extent. Raises
-// keep to level for the boxes of a thing that reaches size. False when out of memory
-static bool LodClusters(const SceneData *d, unsigned char *keep, int level, float size)
-{
-    float cell = fmaxf(4.0f * size, 1.0f), gap = 0.25f * size;
-    int count = d->boxCount, lo[3], hi[3], c[3];
-    long long total = 0;
-    for (int i = 0; i < count && total <= HIDE_ENTRIES_MAX; i++) {
-        if (keep[i] >= level) continue;
-        LodCells(&d->boxes[i], cell, 0.5f * gap, lo, hi);
-        total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
-    }
-    if (total == 0) return true;
-    if (total > HIDE_ENTRIES_MAX) {                             // too many to tell: kept
-        for (int i = 0; i < count; i++) if (keep[i] < level) keep[i] = (unsigned char)level;
-        return true;
-    }
-    unsigned int slots = 2;
-    while (slots < 2 * (unsigned long long)total) slots <<= 1;
-    LodCell *table = malloc(sizeof(LodCell) * slots);
-    LodEntry *entries = malloc(sizeof(LodEntry) * (size_t)total);
-    int *up = malloc(sizeof(int) * (size_t)count);
-    BoundingBox *whole = malloc(sizeof(BoundingBox) * (size_t)count);
-    unsigned char *joined = calloc((size_t)count, 1);
-    bool ok = table && entries && up && whole && joined;
-    for (unsigned int h = 0; ok && h < slots; h++) table[h].head = -1;
-    int n = 0;
-    for (int i = 0; ok && i < count; i++) {
-        if (keep[i] >= level) continue;
-        const BoundingBox *A = &d->boxes[i];
-        up[i] = i;
-        whole[i] = *A;
-        LodCells(A, cell, 0.5f * gap, lo, hi);
-        for (c[0] = lo[0]; c[0] <= hi[0]; c[0]++)
-            for (c[1] = lo[1]; c[1] <= hi[1]; c[1]++)
-                for (c[2] = lo[2]; c[2] <= hi[2]; c[2]++) {
-                    unsigned long long key = HideKey(c);
-                    unsigned int h = HideHash(key, slots - 1);
-                    while (table[h].head >= 0 && table[h].key != key) h = (h + 1) & (slots - 1);
-                    for (int e = table[h].head; e >= 0; e = entries[e].next) {
-                        int other = LodRoot(up, entries[e].box), mine = LodRoot(up, i);
-                        if (other == mine) continue;
-                        const BoundingBox *B = &d->boxes[entries[e].box];
-                        if (A->min.x - gap <= B->max.x && A->max.x + gap >= B->min.x && A->min.y - gap <= B->max.y &&
-                            A->max.y + gap >= B->min.y && A->min.z - gap <= B->max.z && A->max.z + gap >= B->min.z)
-                            up[other] = mine;
-                    }
-                    table[h].key = key;
-                    entries[n] = (LodEntry){ i, table[h].head };
-                    table[h].head = n++;
-                }
-    }
-    for (int i = 0; ok && i < count; i++) {
-        if (keep[i] >= level) continue;
-        int r = LodRoot(up, i);
-        if (r == i) continue;
-        joined[r] = 1;
-        whole[r].min = Vector3Min(whole[r].min, d->boxes[i].min);
-        whole[r].max = Vector3Max(whole[r].max, d->boxes[i].max);
-    }
-    for (int i = 0; ok && i < count; i++) {
-        if (keep[i] >= level) continue;
-        int r = LodRoot(up, i);             // (a box on its own goes by its own size, turned or not)
-        if (joined[r] && SecondExtent(Vector3Subtract(whole[r].max, whole[r].min)) >= size) keep[i] = (unsigned char)level;
-    }
-    free(joined);
-    free(whole);
-    free(up);
-    free(entries);
-    free(table);
-    return ok;
-}
-
-// Builds d's levels (the GL thread) from its box draws as they are; logs what it built. Out of
-// memory: no levels (everything stays level 0)
+// Builds d's levels (the GL thread) from its box draws as they are. Out of memory: no levels
+// (everything stays level 0)
 static void LodBuild(SceneData *d)
 {
     LodFree(d);
@@ -15963,197 +13570,57 @@ static void LodBuild(SceneData *d)
     bool anyMerge = false;
     for (int r = 0; r < d->boxRangeCount && !anyMerge; r++) anyMerge = d->matDefs[d->boxRanges[r].group].merge;
     if (!anyMerge || (!d->hidden && !d->lodHidden)) return;
-    double t0 = GetTime();
-    size_t nb = d->boxCount > 0 ? (size_t)d->boxCount : 1, nr = (size_t)d->boxRangeCount;
-    BoxLevels *L = calloc(1, sizeof(BoxLevels));
-    int *at = calloc((size_t)d->materialCount + 1, sizeof(int)), *order = NULL, *node[2] = { NULL, NULL };
-    CellItem *items = malloc(sizeof(CellItem) * nb);
-    LodRef *refs = malloc(sizeof(LodRef) * nr);
-    atomic_uchar *pin = calloc(nb, sizeof(atomic_uchar));
-    R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-    HideGrid g = { 0 };
-    bool ok = L && at && items && refs && pin && cube.vertexCount == 24;
-    if (ok) {
-        L->refs = 1;
-        d->lod = L;
-        L->keep = malloc(nb);
-        for (int k = 0; k < 3; k++) ok &= (L->hidden[k] = calloc(nb, 1)) != NULL;
-        L->rangeNode = malloc(sizeof(int) * nr);
-        L->rangeCount = d->boxRangeCount;
-        node[0] = malloc(sizeof(int) * nb);
-        node[1] = malloc(sizeof(int) * nb);
-        ok &= L->keep && L->rangeNode && node[0] && node[1];
+    size_t nb = d->boxCount > 0 ? (size_t)d->boxCount : 1;
+    int *at = calloc((size_t)d->materialCount + 1, sizeof(int)), *order = NULL;
+    R3D_BoxRange *ranges = malloc(sizeof(R3D_BoxRange) * (size_t)d->boxRangeCount);
+    bool ok = at && ranges;
+    // the draw order: the draw index's, else the upload's sort again (nothing changed since)
+    if (ok && !d->boxOrder) {
+        bool merge;
+        CellItem *items = malloc(sizeof(CellItem) * nb);
+        order = malloc(sizeof(int) * nb);
+        ok = items && order;
+        int n = ok ? BoxCellItems(d, items, &merge) : 0;
+        for (int k = 0; k < n; k++) order[k] = items[k].index;
+        free(items);
     }
     if (ok) {
-        memcpy(L->hidden[0], d->hidden ? d->hidden : d->lodHidden, (size_t)d->boxCount);
         for (int m = 0; m < d->materialCount; m++) at[m + 1] = at[m] + d->instCount[m];
-        // the draw order: the draw index's, else the upload's sort again (nothing changed since)
-        const int *drawn = d->boxOrder;
-        if (!drawn) {
-            bool merge;
-            int n = BoxCellItems(d, items, &merge);
-            ok = (order = malloc(sizeof(int) * nb)) != NULL;
-            for (int k = 0; ok && k < n; k++) order[k] = items[k].index;
-            drawn = order;
-        }
-        LodSource src = { .order = drawn, .at = at };
-
-        // The ranges in the levels (merged, no box wider than a cell) and their nodes' keys
-        int refCount = 0;
-        for (int b = 0; b < d->boxCount; b++) { node[0][b] = node[1][b] = -1; L->keep[b] = 2; }
-        for (int r = 0; ok && r < d->boxRangeCount; r++) {
+        for (int r = 0; r < d->boxRangeCount; r++) {
             const DrawRange *R = &d->boxRanges[r];
-            L->rangeNode[r] = -1;
-            if (!d->matDefs[R->group].merge || R->count == 0) continue;
-            CellItem it = MakeCellItem(R->group, 0, d->boxes[drawn[at[R->group] + R->first]], MS_CELL_SIZE);
-            if (it.big) continue;
-            LodRef *f = &refs[refCount++];
-            *f = (LodRef){ .x1 = FloorDiv4(it.cx), .z1 = FloorDiv4(it.cz), .group = R->group, .range = r };
-            f->x2 = FloorDiv4(f->x1);
-            f->z2 = FloorDiv4(f->z1);
+            ranges[r] = (R3D_BoxRange){ R->group, at[R->group] + R->first, R->count };
         }
-        qsort(refs, (size_t)refCount, sizeof(LodRef), CompareLodRefs1);
-
-        // Nodes: level 2 first, then level 1 in the same order
-        for (int level = 2; ok && level >= 1; level--) {
-            int parent = -1, n = -1;
-            for (int k = 0; ok && k < refCount; k++) {
-                const LodRef *f = &refs[k], *prev = k ? &refs[k - 1] : NULL;
-                bool new2 = !prev || f->x2 != prev->x2 || f->z2 != prev->z2;
-                parent += level == 1 && new2;
-                if (new2 || (level == 1 && (f->x1 != prev->x1 || f->z1 != prev->z1))) {
-                    LodNode *N = MS_PUSH(L->nodes, L->nodeCount, L->nodeCap);
-                    if (!(ok = N != NULL)) break;
-                    *N = (LodNode){ .level = level, .parent = level == 1 ? parent : -1,
-                                    .bounds = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } } };
-                    n = L->nodeCount - 1;
-                }
-                const DrawRange *R = &d->boxRanges[f->range];
-                if (level == 1) L->rangeNode[f->range] = n;
-                for (int j = 0; j < R->count; j++) {
-                    int b = drawn[at[R->group] + R->first + j];
-                    node[level - 1][b] = n;
-                    if (d->boxOut && d->boxOut[b]) continue;
-                    L->nodes[n].bounds.min = Vector3Min(L->nodes[n].bounds.min, d->boxes[b].min);
-                    L->nodes[n].bounds.max = Vector3Max(L->nodes[n].bounds.max, d->boxes[b].max);
-                    if (level != 1) continue;
-                    // its second largest size decides which levels keep it (LodClusters adds
-                    // the small boxes that are parts of bigger things)
-                    const MS_TurnedBox *t = TurnedOf(d, b);
-                    float second = SecondExtent(t ? t->size : Vector3Subtract(d->boxes[b].max, d->boxes[b].min));
-                    L->keep[b] = second >= LOD_SIZE_2 ? 2 : second >= LOD_SIZE_1 ? 1 : 0;
-                }
-            }
-        }
-
-        for (int level = 1; ok && level <= 2; level++)
-            ok = LodClusters(d, L->keep, level, level == 1 ? LOD_SIZE_1 : LOD_SIZE_2);
-
-        // Kept everywhere: what hides a face across nodes. Then each level's hidden faces
-        if (ok && d->lodGrid && !d->boxOut) {      // (the upload's grid: the same boxes)
-            g = *d->lodGrid;
-            free(d->lodGrid);
-            d->lodGrid = NULL;
-        } else ok = ok && HideGridBuild(d, d->boxOut, &g);
-        if (ok && g.slots) {
-            HideJob J;
-            HideJobInit(&J, d, &g, &cube, L->hidden[0]);
-            J.pin = pin;
-            J.hidden0 = L->hidden[0];
-            J.node = node[0];
-            ok = HideRun(&J);
-            for (int b = 0; b < d->boxCount; b++) if (atomic_load(&pin[b])) L->keep[b] = 2;
-            for (int level = 1; ok && level <= 2; level++) {
-                HideJobInit(&J, d, &g, &cube, L->hidden[level]);
-                J.level = level;
-                J.keep = L->keep;
-                J.node = node[level - 1];
-                ok = HideRun(&J);
-            }
-        }
-
-        // The meshes, node by node
-        for (int level = 1; ok && level <= 2; level++) {
-            if (level == 2) qsort(refs, (size_t)refCount, sizeof(LodRef), CompareLodRefs2);
-            for (int k = 0, end; ok && k < refCount; k = end) {
-                int r = refs[k].range;
-                int n = level == 1 ? L->rangeNode[r] : L->nodes[L->rangeNode[r]].parent;
-                for (end = k + 1; end < refCount && refs[end].group == refs[k].group; end++) {
-                    int q = L->rangeNode[refs[end].range];
-                    if ((level == 1 ? q : L->nodes[q].parent) != n) break;
-                }
-                ok = LodMeshBuild(d, L, &src, level, n, refs + k, end - k);
-            }
-        }
-        ok = ok && LodUpload(d, L, &cube);
-        // What streaming builds level 0 from (region "Streaming of level 0")
-        if (ok) {
-            L->l0 = calloc(nr, sizeof(R3D_Mesh));
-            L->taken = calloc(nr, 1);
-            L->l0At = malloc(sizeof(int) * nr);
-            L->drawOrder = malloc(sizeof(int) * nb);
-            L->nodeStart = calloc((size_t)L->nodeCount + 1, sizeof(int));
-            L->nodeRanges = malloc(sizeof(int) * nr);
-            ok = L->l0 && L->taken && L->l0At && L->drawOrder && L->nodeStart && L->nodeRanges;
-        }
-        if (ok) {
-            memcpy(L->drawOrder, drawn, sizeof(int) * (size_t)at[d->materialCount]);     // (the boxes drawn)
-            for (int r = 0; r < d->boxRangeCount; r++) {
-                L->l0At[r] = at[d->boxRanges[r].group] + d->boxRanges[r].first;
-                if (L->rangeNode[r] >= 0) L->nodeStart[L->rangeNode[r] + 1]++;
-            }
-            for (int n = 0; n < L->nodeCount; n++) L->nodeStart[n + 1] += L->nodeStart[n];
-            for (int r = 0; r < d->boxRangeCount; r++)
-                if (L->rangeNode[r] >= 0) L->nodeRanges[L->nodeStart[L->rangeNode[r]]++] = r;
-            for (int n = L->nodeCount; n > 0; n--) L->nodeStart[n] = L->nodeStart[n - 1];
-            L->nodeStart[0] = 0;
-            L->cube = cube;
-            cube = (R3D_MeshData){ 0 };
-        }
+        d->lod = R3D_LoadBoxLevels(&(R3D_BoxLevelSource){
+            .boxes = BoxList(d), .order = d->boxOrder ? d->boxOrder : order, .orderCount = at[d->materialCount],
+            .ranges = ranges, .rangeCount = d->boxRangeCount, .cellSize = MS_CELL_SIZE,
+            .hidden = d->hidden ? d->hidden : d->lodHidden, .grid = d->lodGrid,
+            .keys = d->boxPaintKey, .keyed = &d->matDefs[0].painted });
     }
-    HideGridFree(&g);
-    R3D_UnloadMeshData(cube);
-    free(pin); free(refs); free(items); free(order); free(at); free(node[0]); free(node[1]);
+    free(ranges);
+    free(order);
+    free(at);
     free(d->lodHidden);
     d->lodHidden = NULL;
     if (d->lodGrid) {
-        HideGridFree(d->lodGrid);
+        R3D_FreeFaceGrid(d->lodGrid);
         free(d->lodGrid);
         d->lodGrid = NULL;
     }
-    if (!ok) {
-        LodFree(d);
-        d->lodTried = true;
-        TraceLog(LOG_WARNING, "monolith_scene: %s: out of memory: no mesh levels", d->path);
-        return;
-    }
-    int nodes[2] = { 0 }, meshes[2] = { 0 };
-    long long faces[2] = { 0 }, turned[2] = { 0 };
-    for (int i = 0; i < L->nodeCount; i++) nodes[L->nodes[i].level - 1]++;
-    for (int i = 0; i < L->meshCount; i++) {
-        const LodMesh *M = &L->meshes[i];
-        int k = L->nodes[M->node].level - 1;
-        if (M->count == 0) continue;
-        meshes[k]++;
-        for (int f = 0; f < 6; f++) faces[k] += M->n[f];
-        turned[k] += M->n[6];
-    }
-    double mb[2], paint = 0.0;     // (a painted level's instances carry 16 B more)
-    for (int i = 0; i < L->meshCount; i++) if (d->matDefs[L->meshes[i].group].painted && d->boxPaintKey) paint = 16.0;
-    for (int k = 0; k < 2; k++) mb[k] = L->mb[k] = (faces[k] * (24.0 + paint) + turned[k] * (40.0 + paint)) / 1048576.0;
-    TraceLog(LOG_INFO, "monolith_scene: mesh levels: level 1 %d nodes, %d meshes, %lld faces, %lld turned boxes, %.1f MB, "
-             "%d boxes dropped; level 2 %d nodes, %d meshes, %lld faces, %lld turned boxes, %.1f MB, %d boxes dropped; %.0f ms",
-             nodes[0], meshes[0], faces[0], turned[0], mb[0], L->dropped[0],
-             nodes[1], meshes[1], faces[1], turned[1], mb[1], L->dropped[1], (GetTime() - t0) * 1000.0);
+    if (!d->lod) TraceLog(LOG_WARNING, "monolith_scene: %s: out of memory: no mesh levels", d->path);
 }
 
 // Level selection's scale for this camera at a render height: pixels per metre of size at 1 m
 // (orthographic: at any distance) over lodPixels
 static void LodCamera(MS_Private *p, Camera3D camera, int renderHeight)
 {
-    p->lodOrtho = camera.projection == CAMERA_ORTHOGRAPHIC;
-    float view = p->lodOrtho ? camera.fovy : 2.0f * tanf(camera.fovy * DEG2RAD * 0.5f);
-    p->lodScale = p->rs.lodPixels > 0.0f && view > 0.0f ? (float)renderHeight / (view * p->rs.lodPixels) : 0.0f;
+    R3D_LevelView v = R3D_GetLevelView(camera, renderHeight, p->rs.lodPixels);
+    p->lodOrtho = v.ortho;
+    p->lodScale = v.scale;
+}
+
+static R3D_LevelView LodView(const MS_Private *p)
+{
+    return (R3D_LevelView){ p->viewPos, p->lodScale, p->lodOrtho };
 }
 
 // The nodes this frame draws from their levels, by the camera of the last MS_PushLights; false: all
@@ -16161,21 +13628,11 @@ static void LodCamera(MS_Private *p, Camera3D camera, int renderHeight)
 // ready: streaming (a level 1 node whose level 0 isn't resident is drawn from its level)
 static bool LodSelect(const MS_Private *p, BoxLevels *L, bool streamed)
 {
-    if (!L || L->nodeCount == 0) return false;
-    bool lod = p->lodScale > 0.0f, pending = false;
-    for (int n = 0; streamed && !pending && n < L->nodeCount; n++) pending = L->nodes[n].level == 1 && !L->nodes[n].ready;
-    if (!lod && !pending) return false;
 #ifdef MONOLITH_EDITOR
     if (p->filterOn || p->clipOn || p->pv) return false;
 #endif
-    for (int n = 0; n < L->nodeCount; n++) {            // (parents come first)
-        LodNode *N = &L->nodes[n];
-        float from = (N->level == 2 ? LOD_SIZE_2 : LOD_SIZE_1) * p->lodScale;
-        float dist = p->lodOrtho ? 1.0f : Vector3Distance(p->viewPos, Vector3Clamp(p->viewPos, N->bounds.min, N->bounds.max));
-        N->far = lod && dist >= (N->far ? LOD_HYSTERESIS * from : from);
-        N->shown = (N->far || (N->level == 1 && streamed && !N->ready)) && (N->parent < 0 || !L->nodes[N->parent].shown);
-    }
-    return true;
+    R3D_LevelView view = LodView(p);
+    return R3D_SelectBoxLevels(L, &view, streamed);
 }
 
 // Whether model ranges draw levels now, and the distance theirs are chosen at from the eye
@@ -16187,9 +13644,11 @@ static bool ModelLevelsOn(const MS_Private *p)
     return p->lodScale > 0.0f;
 }
 
+#ifdef MONOLITH_EDITOR
 static float ModelLevelDistance(const MS_Private *p, const DrawRange *R)
 {
-    return p->lodOrtho ? 1.0f : Vector3Distance(p->viewPos, Vector3Clamp(p->viewPos, R->bounds.min, R->bounds.max));
+    R3D_LevelView view = LodView(p);
+    return R3D_GetLevelDistance(&view, R->bounds);
 }
 
 // The meshes range R draws seen from distance `dist`, into the file's scratch array: each mesh's
@@ -16200,72 +13659,11 @@ static R3D_Mesh *ModelLevelMeshes(const MS_Private *p, const SceneData *d, const
     const ModelGroup *G = &d->modelGroups[R->group];
     const ModelPick *mp = &d->modelPick[G->file];
     if (!mp->lod || G->moves || G->painted) return NULL;
-    const R3D_Mesh *file = d->modelFiles[G->file].model.meshes;
-    bool any = false;
-    for (int i = 0; i < G->model.meshCount; i++) {
-        R3D_Mesh *m = &mp->lodScratch[i];
-        const MeshLod *L = &mp->lod[i];
-        *m = G->model.meshes[i];
-        if (m->vertexOffset != file[i].vertexOffset) continue;
-        for (int k = L->levels - 1; k >= 0; k--) {
-            if (L->error[k] * R->scale * p->lodScale > dist) continue;
-            m->indexOffset += L->at[k];
-            m->indexCount = L->count[k];
-            if (L->count[k] == 0) m->layerMask = 0;      // (nothing left of it at this level)
-            any = true;
-            break;
-        }
-    }
-    return any ? mp->lodScratch : NULL;
+    R3D_LevelView view = LodView(p);
+    return R3D_PickMeshLevels(G->model.meshes, d->modelFiles[G->file].model.meshes, mp->lod, G->model.meshCount, R->scale,
+                              &view, dist, mp->lodScratch) ? mp->lodScratch : NULL;
 }
-
-// Level meshes' faces that follow each other in a level's buffer, drawn as one
-typedef struct {
-    int level, face, group, at, count;      // face 6: turned boxes (whole cubes)
-    BoundingBox bounds;
-} LodRun;
-
-// Whether the eye can be on the front side of a face looking dir of a box within b
-static bool FaceCanShow(int dir, BoundingBox b, Vector3 eye)
-{
-    int axis = dir / 2;
-    float v = axis == 0 ? eye.x : axis == 1 ? eye.y : eye.z;
-    float lo = axis == 0 ? b.min.x : axis == 1 ? b.min.y : b.min.z, hi = axis == 0 ? b.max.x : axis == 1 ? b.max.y : b.max.z;
-    return dir & 1 ? v < hi : v > lo;
-}
-
-// What the shown nodes draw of the level meshes order[from .. to), per level, cube face and
-// material: each run of instances to fn (merged materials are opaque and cull back faces, so faces
-// turned away from the eye are left out)
-// cast: instead, what casts for level 0 that isn't resident (streaming): every face of the level 1
-// meshes of the nodes that aren't ready
-static void LodRuns(const MS_Private *p, const BoxLevels *L, int from, int to, bool cast,
-                    void (*fn)(void *ctx, const LodRun *run), void *ctx)
-{
-    // Where a top and a side meet (the edges of voxel steps), the two are at the same depth and the
-    // later draw shows: tops first gives the merged meshes' picture best (their faces are box by box)
-    static const int order[7] = { 4, 2, 3, 0, 1, 5, 6 };
-    for (int level = 1; level <= (cast ? 1 : 2); level++)
-        for (int k = 0; k < 7; k++) {
-            int face = order[k];
-            LodRun run = { 0 };
-            for (int i = from; i < to; i++) {
-                const LodMesh *M = &L->meshes[L->order[i]];
-                const LodNode *N = &L->nodes[M->node];
-                if (M->n[face] == 0 || N->level != level || (cast ? N->ready : !N->shown)) continue;
-                if (!cast && face < 6 && !p->lodOrtho && !FaceCanShow(L->faceDir[face], M->bounds, p->viewPos)) continue;
-                if (run.count > 0 && run.group == M->group && run.at + run.count == M->at[face]) {
-                    run.count += M->n[face];
-                    run.bounds.min = Vector3Min(run.bounds.min, M->bounds.min);
-                    run.bounds.max = Vector3Max(run.bounds.max, M->bounds.max);
-                    continue;
-                }
-                if (run.count > 0) fn(ctx, &run);
-                run = (LodRun){ level, face, M->group, M->at[face], M->n[face], M->bounds };
-            }
-            if (run.count > 0) fn(ctx, &run);
-        }
-}
+#endif
 
 void MS_DrawKeptAgain(MS_Scene *s)
 {
@@ -16281,51 +13679,17 @@ void MS_DrawKeptAgain(MS_Scene *s)
 
 // #region Draws behind large boxes
 // A static draw that stands completely behind the map's large boxes isn't drawn for the camera
-// (MS_RenderSettings.occlusion). Nothing is written in the map: the occluders are the large boxes that are
-// solid (MatDef.solid, a texture without holes) and drawn where they stand. Each frame those covering the most
-// of the picture go into a small depth buffer on the CPU, and every draw in view is tested against it by its
-// bounds (monolith_occlusion.h). The rest of the draws, their shadows, their levels and what is streamed stay
-// as they are. A new way of taking a box out of the static draws must be seen by OccluderFaces.
+// (MS_RenderSettings.occlusion). MR3D picks the boxes and answers (r3d/r3d_box_occluders.h); here is what it can't
+// know: which materials are solid (MatDef.solid, a texture without holes) and which draws can leave their bounds.
+// Nothing is written in the map. The rest of the draws, their shadows, their levels and what is streamed stay as they
+// are. A new way of taking a box out of the static draws must be seen by OcclusionBegin.
 
 #ifdef MS_PATCHED_R3D
 
-#define OCCLUSION_WIDTH     256         // the buffer over the whole picture
-#define OCCLUSION_HEIGHT    128
-#define OCCLUSION_BOXES     256         // occluders a frame, those that cover the most first
-#define OCCLUSION_MIN_AREA  1.0f        // m2 of an occluder's largest side
-#define OCCLUSION_MIN_COVER 48.0        // pixels of the buffer an occluder has to cover, roughly
-
-#define OCCLUSION_PAYS      200         // draws a frame has to hide, and one more for every 8 asked about, to be worth it
-#define OCCLUSION_PAUSE     15          // frames drawn without the test after one that wasn't
-#define OCCLUSION_BLOCK     64          // neighbouring boxes looked at, or passed over, together
-
-#define OCCLUSION_TURNS     8           // the candidates are looked through in as many frames, unless the view jumps
-
-typedef struct { float cover; int at; } OccluderPick;     // at: in Occlusion.boxes
-
-typedef struct { BoundingBox bounds; int box; } OccluderBox;
-
-// Boxes [first, first + count) of Occlusion.boxes; side: the largest side of any of them across each axis (m2)
-typedef struct { BoundingBox bounds; float side[3]; int first, count; } OccluderBlock;
-
-typedef struct { int cell[3], box; } OccluderKey;
-
 struct Occlusion {
-    bool on;                            // the buffer holds this frame's view
-    int asked, hidden;                  // the draws since OcclusionBegin
-    int pause;                          // frames left to draw without it (OcclusionPays)
-    MO_Buffer buffer;
-    OccluderBox *boxes;                 // the boxes that can be occluders, neighbours together
-    int boxCount;
-    OccluderBlock *blocks;
-    int blockCount;
-    OccluderPick picks[OCCLUSION_BOXES];    // the last frame's: a heap, the one that covers the least first
-    int pickCount;
-    int turn;                           // of OCCLUSION_TURNS
-    MO_View view;                       // the last frame's
+    R3D_BoxOccluders boxes;
     unsigned char *moves;               // per material, then per model group: its vertices can leave the bounds
     int materialCount, groupCount;
-    int faceBit[6];                     // the unit cube's face f as a bit of MO_AddBox's faces
     const SceneData *d;                 // what the lists are of (NULL: none yet)
     unsigned int version;
 };
@@ -16334,9 +13698,7 @@ static void OcclusionFree(MS_Private *p)
 {
     struct Occlusion *O = p->occlusion;
     if (!O) return;
-    MO_Free(&O->buffer);
-    free(O->boxes);
-    free(O->blocks);
+    R3D_FreeBoxOccluders(&O->boxes);
     free(O->moves);
     free(O);
     p->occlusion = NULL;
@@ -16359,20 +13721,6 @@ static bool MaterialMoves(SceneData *d, int m)
     return d->materials[m].material.billboardMode != R3D_BILLBOARD_DISABLED || MaterialReadsPosition(d, m);
 }
 
-static int OccluderCell(float twice)
-{
-    float c = floorf(twice / 32.0f);
-    return c < -1e6f ? -1000000 : c > 1e6f ? 1000000 : (int)c;
-}
-
-static int CompareOccluderKeys(const void *a, const void *b)
-{
-    const OccluderKey *x = a, *y = b;
-    for (int k = 0; k < 3; k++)
-        if (x->cell[k] != y->cell[k]) return x->cell[k] < y->cell[k] ? -1 : 1;
-    return (x->box > y->box) - (x->box < y->box);
-}
-
 // The lists for the scene as it is now; false when out of memory (everything is drawn then)
 static bool OcclusionLists(struct Occlusion *O, SceneData *d)
 {
@@ -16380,10 +13728,7 @@ static bool OcclusionLists(struct Occlusion *O, SceneData *d)
     free(O->moves);
     O->moves = calloc(kinds > 0 ? kinds : 1, 1);
     unsigned char *solid = calloc(d->materialCount > 0 ? (size_t)d->materialCount : 1, 1);
-    R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-    bool ok = O->moves && solid && cube.vertexCount == 24;
-    for (int f = 0; ok && f < 6; f++) O->faceBit[f] = FaceOfNormal(R3D_UnpackNormal(cube.vertices[4 * f].normal));
-    R3D_UnloadMeshData(cube);
+    bool ok = O->moves && solid;
     O->materialCount = d->materialCount;
     O->groupCount = d->modelGroupCount;
     for (int m = 0; ok && m < d->materialCount; m++) {
@@ -16397,251 +13742,46 @@ static bool OcclusionLists(struct Occlusion *O, SceneData *d)
         O->moves[d->materialCount + g] = moves;
     }
 
-    // The occluders, sorted by 16 m cells, in blocks
-    OccluderKey *keys = NULL;
-    int count = 0, cap = 0;
-    for (int b = 0; ok && b < d->boxCount; b++) {
-        int m = d->boxRefs[b].material;
-        if (m < 0 || m >= d->materialCount || !solid[m] || TurnedOf(d, b)) continue;
-        // (a level leaves out no box this large: LOD_SIZE_2)
-        BoundingBox x = d->boxes[b];
-        Vector3 s = Vector3Subtract(x.max, x.min);
-        float largest = fmaxf(s.x, fmaxf(s.y, s.z)), second = SecondExtent(s);
-        if (second < LOD_SIZE_2 || largest * second < OCCLUSION_MIN_AREA) continue;
-        OccluderKey *k = MS_PUSH(keys, count, cap);
-        ok = k != NULL;
-        if (ok) *k = (OccluderKey){ { OccluderCell(x.min.x + x.max.x), OccluderCell(x.min.z + x.max.z), OccluderCell(x.min.y + x.max.y) }, b };
-    }
-    if (count > 0) qsort(keys, (size_t)count, sizeof(OccluderKey), CompareOccluderKeys);
-    free(O->boxes);
-    free(O->blocks);
-    O->boxCount = count;
-    O->blockCount = (count + OCCLUSION_BLOCK - 1) / OCCLUSION_BLOCK;
-    O->boxes = malloc(sizeof(OccluderBox) * (count > 0 ? (size_t)count : 1));
-    O->blocks = calloc(O->blockCount > 0 ? (size_t)O->blockCount : 1, sizeof(OccluderBlock));
-    ok = ok && O->boxes && O->blocks;
-    for (int i = 0; ok && i < count; i++) {
-        OccluderBlock *B = &O->blocks[i / OCCLUSION_BLOCK];
-        BoundingBox x = d->boxes[keys[i].box];
-        Vector3 s = Vector3Subtract(x.max, x.min);
-        O->boxes[i] = (OccluderBox){ x, keys[i].box };
-        if (B->count == 0) *B = (OccluderBlock){ .bounds = x, .first = i };
-        B->bounds = BoundsUnion(B->bounds, x);
-        B->side[0] = fmaxf(B->side[0], s.y * s.z);
-        B->side[1] = fmaxf(B->side[1], s.z * s.x);
-        B->side[2] = fmaxf(B->side[2], s.x * s.y);
-        B->count++;
-    }
-    free(keys);
+    R3D_BoxList list = BoxList(d);
+    ok = ok && R3D_SetBoxOccluders(&O->boxes, &list, solid);
     free(solid);
     return ok;
 }
 
-// The faces of box b that are drawn in every level, as MO_AddBox takes them. 0: the box isn't in the static
-// draws (left out by only / except, moved by a unit), or nothing says which faces were built
-static unsigned OccluderFaces(const struct Occlusion *O, const SceneData *d, int b)
-{
-    if (Gone(d->boxGone, b) || Gone(d->boxOut, b)) return 0;
-    const unsigned char *built = d->hidden ? d->hidden : d->lodHidden;
-    const BoxLevels *L = d->lod;
-    if (!built && !L) return 0;
-    unsigned hidden = built ? built[b] : 0, faces = 0;
-    for (int k = 0; L && k < 3; k++) hidden |= L->hidden[k][b];
-    for (int f = 0; f < 6; f++) faces |= (hidden >> f & 1u) ? 0u : 1u << O->faceBit[f];
-    return faces;
-}
-
-// About how many pixels of the buffer a box covers, `side` m2 across each axis; 0: out of view. For a block:
-// at least as many as any of its boxes (block: it can be seen from any direction)
-static float OccluderCover(const MO_View *v, BoundingBox box, const float side[3], bool block)
-{
-    const double mn[3] = { box.min.x, box.min.y, box.min.z }, mx[3] = { box.max.x, box.max.y, box.max.z };
-    double to[3], d2 = 0.0, area = 0.0;
-    for (int a = 0; a < 3; a++) {
-        to[a] = v->eye[a] < mn[a] ? mn[a] - v->eye[a] : v->eye[a] > mx[a] ? v->eye[a] - mx[a] : 0.0;
-        d2 += to[a] * to[a];
-    }
-    double dist2 = v->orthographic ? 1.0 : d2 > 0.01 ? d2 : 0.01, dist = sqrt(dist2);
-    for (int a = 0; a < 3; a++) area += side[a] * (block ? 1.0 : v->orthographic ? fabs(v->forward[a]) : to[a] / dist);
-    float cover = (float)(area / (dist2 * 4.0 * v->halfWidth * v->halfHeight) * OCCLUSION_WIDTH * OCCLUSION_HEIGHT);
-    if (cover < (float)OCCLUSION_MIN_COVER) return 0.0f;
-    // In view: its farthest corner inward of each side
-    for (int k = 0; k < 5; k++) {
-        double in = k == 4 ? -v->nearPlane : v->orthographic ? (k < 2 ? v->halfWidth : v->halfHeight) : 0.0;
-        for (int a = 0; a < 3; a++) {
-            double s = k < 2 ? v->right[a] : v->up[a], n = k == 4 ? v->forward[a] : k & 1 ? -s : s;
-            if (k < 4 && !v->orthographic) n += v->forward[a] * (k < 2 ? v->halfWidth : v->halfHeight);
-            in += n * ((n > 0.0 ? mx[a] : mn[a]) - v->eye[a]);
-        }
-        if (in <= 0.0) return 0.0f;
-    }
-    return cover;
-}
-
-// Does pick a cover less than b? (as much: the later one)
-static inline bool PickLess(OccluderPick a, OccluderPick b)
-{
-    return a.cover < b.cover || (a.cover == b.cover && a.at > b.at);
-}
-
-// Puts a pick into the heap of n: at its end, or in place of the least one when it is full
-static void PickAdd(OccluderPick *h, int *n, OccluderPick pick)
-{
-    int i;
-    if (*n < OCCLUSION_BOXES) {
-        for (i = (*n)++; i > 0 && PickLess(pick, h[(i - 1) / 2]); i = (i - 1) / 2) h[i] = h[(i - 1) / 2];
-    } else {
-        if (!PickLess(h[0], pick)) return;
-        for (i = 0; 2 * i + 1 < *n; ) {
-            int c = 2 * i + 1;
-            if (c + 1 < *n && PickLess(h[c + 1], h[c])) c++;
-            if (!PickLess(h[c], pick)) break;
-            h[i] = h[c];
-            i = c;
-        }
-    }
-    h[i] = pick;
-}
-
-// Adds box `at` to the picks when it covers enough of the view
-static void PickBox(struct Occlusion *O, const SceneData *d, const MO_View *view, int at)
-{
-    BoundingBox b = O->boxes[at].bounds;
-    Vector3 s = Vector3Subtract(b.max, b.min);
-    OccluderPick pick = { OccluderCover(view, b, (float[3]){ s.y * s.z, s.z * s.x, s.x * s.y }, false), at };
-    if (pick.cover == 0.0f || (O->pickCount == OCCLUSION_BOXES && !PickLess(O->picks[0], pick))) return;
-    if (OccluderFaces(O, d, O->boxes[at].box)) PickAdd(O->picks, &O->pickCount, pick);
-}
-
-// This view's picks. Any choice is right, a better one only hides more: so the last frame's are kept and one
-// eighth of the candidates looked through again, all of them after a jump (or without a last frame)
-static void PickBoxes(struct Occlusion *O, const SceneData *d, const MO_View *view)
-{
-    const MO_View *w = &O->view;
-    double moved = 0.0, along = 0.0;
-    for (int a = 0; a < 3; a++) {
-        moved += (view->eye[a] - w->eye[a]) * (view->eye[a] - w->eye[a]);
-        along += view->forward[a] * w->forward[a];
-    }
-    bool all = O->pickCount == 0 || moved > 1.0 || along < 0.99 || view->orthographic != w->orthographic;
-    OccluderPick last[OCCLUSION_BOXES];
-    int count = all ? 0 : O->pickCount;
-    memcpy(last, O->picks, sizeof(OccluderPick) * (size_t)count);
-    O->view = *view;
-    O->turn = (O->turn + 1) % OCCLUSION_TURNS;
-    O->pickCount = 0;
-    for (int i = 0; i < count; i++)
-        if (last[i].at / OCCLUSION_BLOCK % OCCLUSION_TURNS != O->turn) PickBox(O, d, view, last[i].at);
-    for (int k = all ? 0 : O->turn; k < O->blockCount; k += all ? 1 : OCCLUSION_TURNS) {
-        const OccluderBlock *B = &O->blocks[k];
-        float most = OccluderCover(view, B->bounds, B->side, true);
-        if (most == 0.0f || (O->pickCount == OCCLUSION_BOXES && most < O->picks[0].cover)) continue;
-        for (int i = B->first; i < B->first + B->count; i++) PickBox(O, d, view, i);
-    }
-}
-
 // Fills the buffer for a view; from here to `on` = false OcclusionHides answers for it. False: it doesn't
-static bool OcclusionBegin(MS_Private *p, SceneData *d, unsigned int version, const MO_View *view)
+static bool OcclusionBegin(MS_Private *p, SceneData *d, unsigned int version, const R3D_OcclusionView *view)
 {
     if (!p->occlusion && !(p->occlusion = calloc(1, sizeof(struct Occlusion)))) return false;
     struct Occlusion *O = p->occlusion;
-    O->on = false;
-    O->asked = O->hidden = 0;
+    O->boxes.on = false;
     if (O->d != d || O->version != version) {
         O->d = NULL;
-        O->pickCount = 0;
         if (!OcclusionLists(O, d)) return false;
         O->d = d;
         O->version = version;
     }
-    PickBoxes(O, d, view);
-    if (O->pickCount == 0 || !MO_Begin(&O->buffer, OCCLUSION_WIDTH, OCCLUSION_HEIGHT, view)) return false;
-    for (int i = 0; i < O->pickCount; i++) {
-        const OccluderBox *B = &O->boxes[O->picks[i].at];
-        BoundingBox b = B->bounds;
-        MO_AddBox(&O->buffer, (float[3]){ b.min.x, b.min.y, b.min.z }, (float[3]){ b.max.x, b.max.y, b.max.z }, OccluderFaces(O, d, B->box));
-    }
-    MO_Finish(&O->buffer);
-    return O->on = true;
+    return R3D_BeginBoxOccluders(&O->boxes, &(R3D_BoxOccluderFaces){ d->boxGone, d->boxOut, d->hidden ? d->hidden : d->lodHidden, d->lod }, view);
 }
 
-// A camera's place, direction and height (halfWidth: the caller's, from the picture's shape)
-static MO_View OcclusionCamera(Camera3D camera)
-{
-    Vector3 f = Vector3Normalize(Vector3Subtract(camera.target, camera.position));
-    Vector3 r = Vector3Normalize(Vector3CrossProduct(f, camera.up)), u = Vector3CrossProduct(r, f);
-    MO_View v = { .eye = { camera.position.x, camera.position.y, camera.position.z }, .right = { r.x, r.y, r.z },
-                  .up = { u.x, u.y, u.z }, .forward = { f.x, f.y, f.z },
-                  .nearPlane = rlGetCullDistanceNear(), .farPlane = rlGetCullDistanceFar(),
-                  .orthographic = camera.projection == CAMERA_ORTHOGRAPHIC };
-    v.halfHeight = v.orthographic ? camera.fovy * 0.5 : tan(camera.fovy * DEG2RAD * 0.5);
-    return v;
-}
-
-// The view this frame is drawn with: the camera of the last MS_PushLights, in the frustum R3D draws. False when
-// the two don't belong together (a program that began the frame with another camera)
-static bool OcclusionView(const MS_Private *p, MO_View *out)
-{
-    MO_View v = OcclusionCamera(p->camera);
-    static const int SIDE[4] = { R3D_PLANE_LEFT, R3D_PLANE_RIGHT, R3D_PLANE_BOTTOM, R3D_PLANE_TOP };
-    double half[4];
-    for (int k = 0; k < 4; k++) {
-        Vector4 P = p->drawFrustum.planes[SIDE[k]];
-        const double n[3] = { P.x, P.y, P.z };
-        double side = 0.0, other = 0.0, ahead = 0.0, off = P.w;
-        for (int a = 0; a < 3; a++) {
-            side += n[a] * (k < 2 ? v.right[a] : v.up[a]) * (k & 1 ? -1.0 : 1.0);
-            other += n[a] * (k < 2 ? v.up[a] : v.right[a]);
-            ahead += n[a] * v.forward[a];
-            off += n[a] * v.eye[a];
-        }
-        // (not a number: false too)
-        if (!(side > 0.01 && fabs(other) < 1e-3)) return false;
-        if (v.orthographic ? !(fabs(ahead) < 1e-3) : !(fabs(off) < 2e-3)) return false;
-        half[k] = v.orthographic ? off / side : ahead / side;
-    }
-    if (!(half[0] > 0.0 && fabs(half[1] - half[0]) < 1e-3 * half[0])) return false;
-    if (!(fabs(half[2] - v.halfHeight) < 1e-3 * v.halfHeight && fabs(half[3] - v.halfHeight) < 1e-3 * v.halfHeight)) return false;
-    v.halfWidth = 0.5 * (half[0] + half[1]);
-    // The near plane too is the frustum's: the clip distances may be the next frame's by now (1 mm for its float)
-    Vector4 N = p->drawFrustum.planes[R3D_PLANE_FRONT];
-    double near = -(N.x * v.eye[0] + N.y * v.eye[1] + N.z * v.eye[2] + N.w);
-    if (!(near > 0.0 && near < v.farPlane)) return false;
-    v.nearPlane = near + 1e-3;
-    *out = v;
-    return true;
-}
-
+#ifdef MONOLITH_EDITOR
 // Whether a draw within b certainly stands behind the large boxes
 static inline bool OcclusionHides(const MS_Private *p, BoundingBox b, bool moves)
 {
-    struct Occlusion *O = p->occlusion;
-    if (!O || !O->on || moves) return false;
-    bool hidden = MO_Hidden(&O->buffer, (float[3]){ b.min.x, b.min.y, b.min.z }, (float[3]){ b.max.x, b.max.y, b.max.z });
-    O->asked++;
-    O->hidden += hidden;
-    return hidden;
+    return p->occlusion && !moves && R3D_IsBehindBoxes(&p->occlusion->boxes, b);
 }
-
-// After a frame's draws: where next to nothing stands behind the boxes (an open place, a small map) the test costs
-// more than it saves, so the next frames are drawn without it and then it is tried again
-static void OcclusionPays(MS_Private *p)
-{
-    struct Occlusion *O = p->occlusion;
-    if (O && O->on && O->hidden < OCCLUSION_PAYS + O->asked / 8) O->pause = OCCLUSION_PAUSE;
-}
+#endif
 
 // Can the vertices of a material's boxes and shapes, or of a model group, leave a draw's bounds?
 static inline bool OcclusionMoves(const MS_Private *p, int material)
 {
     const struct Occlusion *O = p->occlusion;
-    return !O || !O->on || material < 0 || material >= O->materialCount || O->moves[material];
+    return !O || !O->boxes.on || material < 0 || material >= O->materialCount || O->moves[material];
 }
 
 static inline bool OcclusionModelMoves(const MS_Private *p, int group)
 {
     const struct Occlusion *O = p->occlusion;
-    return !O || !O->on || group < 0 || group >= O->groupCount || O->moves[O->materialCount + group];
+    return !O || !O->boxes.on || group < 0 || group >= O->groupCount || O->moves[O->materialCount + group];
 }
 
 #else
@@ -16667,15 +13807,7 @@ static inline bool OcclusionModelMoves(const MS_Private *p, int group) { (void)p
 // MS_StreamSettle build all that is wanted at once. Anything that reads or edits these meshes calls
 // StreamAll first: everything resident, in the ranges, until the next load.
 
-#define STREAM_MS           1.0         // build time of a frame (at least one mesh)
-#define STREAM_LOAD         1.25f
-#define STREAM_RELEASE      1.5f
 #define STREAM_LIGHTS       2           // static light shadows drawn again per frame
-
-static double StreamMeshBytes(const R3D_Mesh *m)
-{
-    return (double)m->vertexCount * sizeof(R3D_Vertex) + 4.0 * m->indexCount;
-}
 
 // Builds range R of set d from its boxes (order: its first in the draw order) into *out, as the upload
 // would have. False when out of memory
@@ -16783,27 +13915,6 @@ static void StreamAll(MS_Private *p)
     p->streamFrozen = true;
 }
 
-typedef struct { float dist, key; int node; } StreamNode;
-
-static int CompareStreamNodes(const void *pa, const void *pb)
-{
-    const StreamNode *a = pa, *b = pb;
-    if (a->key != b->key) return a->key < b->key ? -1 : 1;
-    return a->node - b->node;
-}
-
-static bool StreamMissing(const SceneData *d, const BoxLevels *L, int r)
-{
-    return d->boxRanges[r].streamed && L->l0[r].vertexCount == 0;
-}
-
-static bool StreamNodeReady(const SceneData *d, const BoxLevels *L, int n)
-{
-    for (int k = L->nodeStart[n]; k < L->nodeStart[n + 1]; k++)
-        if (StreamMissing(d, L, L->nodeRanges[k])) return false;
-    return true;
-}
-
 // Level 0 came into the reach of lights whose shadows are drawn: they are drawn again
 static void StreamLights(SceneData *d, BoundingBox b)
 {
@@ -16816,8 +13927,20 @@ static void StreamLights(SceneData *d, BoundingBox b)
     }
 }
 
-// The frame's residency, from the camera of this MS_PushLights (after LodCamera). sunRange: the sun
-// shadows' range (0 without them), sunNear: the reach of their first cascade
+typedef struct { MS_Private *p; SceneData *d; } StreamOf;
+
+static bool StreamBuild(void *ctx, int r, R3D_Mesh *out)
+{
+    SceneData *d = ((StreamOf *)ctx)->d;
+    const BoxLevels *L = d->lod;
+    return StreamMesh(d, &d->boxRanges[r], L->drawOrder + L->l0At[r], L->hidden[0], &L->cube, out);
+}
+
+static void StreamRelease(void *ctx, R3D_Mesh *m) { StreamRetire(((StreamOf *)ctx)->p, m); }
+static void StreamReady(void *ctx, BoundingBox b) { StreamLights(((StreamOf *)ctx)->d, b); }
+
+// The frame's residency (r3d/r3d_box_stream.h), from the camera of this MS_PushLights (after LodCamera). sunRange: the
+// sun shadows' range (0 without them), sunNear: the reach of their first cascade
 static void StreamUpdate(MS_Private *p, SceneData *d, float sunRange, float sunNear, bool settle)
 {
     MS_StreamStats *st = &p->stream;
@@ -16829,9 +13952,7 @@ static void StreamUpdate(MS_Private *p, SceneData *d, float sunRange, float sunN
     for (int r = 0; r < d->boxRangeCount && !streamed; r++) streamed = d->boxRanges[r].streamed;
     if (streamed && !d->lodTried) LodBuild(d);      // (a set built since the load)
     BoxLevels *L = d->lod;
-    if (L && L->l0)
-        for (int n = 0; n < L->nodeCount; n++)
-            if (L->nodes[n].level == 1) L->nodes[n].ready = StreamNodeReady(d, L, n);
+    if (L && L->l0) R3D_MarkBoxStream(L, d->boxRanges);
     if (p->warming) return;
     if (p->streamFrozen || !L || !L->l0) {
         if (streamed) {
@@ -16841,79 +13962,26 @@ static void StreamUpdate(MS_Private *p, SceneData *d, float sunRange, float sunN
         }
         for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].ready = true;
     } else {
-        bool on = p->rs.streaming;
-        float level1 = p->lodScale > 0.0f ? LOD_SIZE_1 * p->lodScale : INFINITY;
-        float load = on ? fmaxf(STREAM_LOAD * level1, sunRange) : INFINITY;
-        float release = fmaxf(STREAM_RELEASE * level1, 1.2f * load);
-        settle |= !on;          // (off: everything, now)
-        st->on = on;
-        StreamNode *nodes = malloc(sizeof(StreamNode) * (L->nodeCount > 0 ? (size_t)L->nodeCount : 1));
-        int count = 0;
-        for (int n = 0; nodes && n < L->nodeCount; n++) {
-            const LodNode *N = &L->nodes[n];
-            if (N->level != 1) continue;
-            float dist = p->lodOrtho ? 0.0f : Vector3Distance(p->viewPos, Vector3Clamp(p->viewPos, N->bounds.min, N->bounds.max));
-            Vector3 to = Vector3Subtract(Vector3Scale(Vector3Add(N->bounds.min, N->bounds.max), 0.5f), p->viewPos);
-            // (nearest first, what is ahead before what is behind)
-            nodes[count++] = (StreamNode){ dist, dist * (Vector3DotProduct(to, p->viewDir) > 0.0f ? 1.0f : 1.5f), n };
+        st->on = p->rs.streaming;
+        StreamOf of = { p, d };
+        // (what casts into the sun's near tiles is built now; a probe's picture releases nothing the camera uses)
+        R3D_BoxStreamResult got = R3D_UpdateBoxStream(L, d->boxRanges, &(R3D_BoxStreamView){
+            .view = LodView(p), .forward = p->viewDir, .on = st->on, .settle = settle, .keep = p->capturing, .range = sunRange,
+            .now = sunNear, .budget = p->rs.streamBudgetMB > 0 ? p->rs.streamBudgetMB * 1048576.0 : 0.0 },
+            &(R3D_BoxStreamCalls){ StreamBuild, StreamRelease, StreamReady, &of });
+        st->built = got.built;
+        st->released = got.released;
+        st->pending = got.pending;
+        st->ms = got.ms;
+        if (got.overBudget && !p->streamBudgetLogged) {
+            p->streamBudgetLogged = true;
+            TraceLog(LOG_INFO, "monolith_scene: stream budget of %d MB: level 1 is drawn closer than its distance",
+                     p->rs.streamBudgetMB);
         }
-        if (count > 0) qsort(nodes, (size_t)count, sizeof(StreamNode), CompareStreamNodes);
-        double budget = on && p->rs.streamBudgetMB > 0 && !p->capturing ? p->rs.streamBudgetMB * 1048576.0 : INFINITY, used = 0.0;
-        double t0 = GetTime();
-        for (int i = 0; i < count; i++) {
-            int n = nodes[i].node;
-            LodNode *N = &L->nodes[n];
-            float dist = nodes[i].dist;
-            double bytes = 0.0;
-            bool resident = false;
-            for (int k = L->nodeStart[n]; k < L->nodeStart[n + 1]; k++) {
-                const DrawRange *R = &d->boxRanges[L->nodeRanges[k]];
-                if (R->streamed) bytes += R->tris * (2.0 * sizeof(R3D_Vertex) + 12.0);
-                resident |= L->l0[L->nodeRanges[k]].vertexCount > 0;
-            }
-            bool wanted = dist < load || (resident && dist < release);
-            if (wanted && used + bytes > budget) {
-                wanted = false;
-                if (dist < level1 && !p->streamBudgetLogged) {
-                    p->streamBudgetLogged = true;
-                    TraceLog(LOG_INFO, "monolith_scene: stream budget of %d MB: level 1 is drawn closer than its distance",
-                             p->rs.streamBudgetMB);
-                }
-            }
-            if (!wanted && p->capturing) continue;      // (a probe's picture releases nothing the camera uses)
-            if (!wanted) {
-                for (int k = L->nodeStart[n]; k < L->nodeStart[n + 1]; k++) {
-                    R3D_Mesh *m = &L->l0[L->nodeRanges[k]];
-                    if (m->vertexCapacity <= 0) continue;
-                    StreamRetire(p, m);
-                    st->released++;
-                }
-                N->ready = StreamNodeReady(d, L, n);
-                continue;
-            }
-            used += bytes;
-            if (N->ready) continue;
-            for (int k = L->nodeStart[n]; k < L->nodeStart[n + 1]; k++) {
-                int r = L->nodeRanges[k];
-                if (!StreamMissing(d, L, r)) continue;
-                // (what casts into the sun's near tiles is built now, whatever it takes)
-                if (!settle && dist >= sunNear && st->built > 0 && (GetTime() - t0) * 1000.0 >= STREAM_MS) {
-                    st->pending++;
-                    continue;
-                }
-                DrawRange *R = &d->boxRanges[r];
-                // (out of memory: the range stays missing, so level 1 stays; tried again next frame)
-                if (StreamMesh(d, R, L->drawOrder + L->l0At[r], L->hidden[0], &L->cube, &L->l0[r])) st->built++;
-                else if (!p->streamFailLogged) {
-                    p->streamFailLogged = true;
-                    TraceLog(LOG_WARNING, "monolith_scene: %s: a box mesh could not be built: level 1 stays", d->path);
-                }
-            }
-            N->ready = StreamNodeReady(d, L, n);
-            if (N->ready) StreamLights(d, N->bounds);
+        if (got.failed && !p->streamFailLogged) {
+            p->streamFailLogged = true;
+            TraceLog(LOG_WARNING, "monolith_scene: %s: a box mesh could not be built: level 1 stays", d->path);
         }
-        free(nodes);
-        st->ms = (GetTime() - t0) * 1000.0;
         if (st->built + st->released > 0) st->generation++;
     }
     bool first = !p->streamLogged;
@@ -16927,7 +13995,7 @@ static void StreamUpdate(MS_Private *p, SceneData *d, float sunRange, float sunN
     }
     for (int r = 0; r < d->boxRangeCount; r++) {
         const DrawRange *R = &d->boxRanges[r];
-        st->residentMB[0] += StreamMeshBytes(R->streamed && L && L->l0 ? &L->l0[r] : &R->mesh) / 1048576.0;
+        st->residentMB[0] += R3D_GetMeshBytes(R->streamed && L && L->l0 ? &L->l0[r] : &R->mesh) / 1048576.0;
     }
     if (first && L) {       // (once per load: what the first frame has in video memory)
         p->streamLogged = true;
@@ -16955,7 +14023,7 @@ void MS_StreamSettle(MS_Scene *s)
 // #region Texture streaming
 // ======================================================================================
 // With MS_RenderSettings.textureStreaming the textures of the map's pack have only the levels something on screen can
-// ask for: monolith_texstream.c decides from where they are used, this region tells it (TexCollect), loads and drops.
+// ask for: MR3D's r3d_texture_stream.c decides from where they are used, this region tells it (TexCollect), loads and drops.
 // A texture keeps its OpenGL name, so nothing that holds it notices.
 //
 // The rule is that a settled picture equals one with everything loaded. So a use counts with the least its texture
@@ -16965,129 +14033,49 @@ void MS_StreamSettle(MS_Scene *s)
 //   - movable units, and what the program draws itself (MS_KeepTexturesWhole)
 //   - colour textures with transparent texels under an alpha test: shadow maps sample them at a size of their own
 //
-// A worker thread reads the pack into mapped staging buffers; this thread uploads from them, TEX_JOB_BYTES a frame.
+// MR3D's r3d_texture_streamer.c has a worker thread call TexRead, and uploads a few MiB a frame.
 // What needs a finished picture (the first frame, MS_StreamSettle, a probe) loads all that is wanted at once.
 
 #ifdef MS_PATCHED_R3D
-#define TEX_JOB_BYTES       (4 << 20)   // of an upload, a frame at most one (one larger texture alone)
-#define TEX_JOBS            2
-#define TEX_JOB_KEEP        (24 << 20)  // the size a staging buffer keeps: a texture of 4096 x 4096 with its levels
-#define TEX_SYNC_BYTES      (64 << 20)  // read at a time when everything is loaded at once
 #define TEX_BUDGET_MB       1024        // the automatic limit when the driver doesn't say how much memory there is
-#define TEX_MARGIN          0.98f       // of a density: what the graphics card's rounding may add
-
-typedef struct { struct TexturePack *pack; int loaded; } TexItem;       // the stream's texture: T->loaded[loaded]
-typedef struct { unsigned int id; int item; } TexName;
-
-// New levels for a texture: from `first` on, at `at` in the buffer
-typedef struct { int item, first; size_t at; bool ok; } TexPart;
-
-enum { TEX_FREE = 0, TEX_READING, TEX_READ, TEX_UPLOADED };     // TEX_UPLOADED: the graphics card may still read it
-
-typedef struct {
-    int state;                          // (the worker's: under the lock)
-    R3D_StagingBuffer buffer;
-    unsigned char *to;
-    TexPart *parts;
-    int count, cap;
-} TexJob;
 
 struct TexStreamer {
-    TXS_Stream s;
-    TexItem *items;                     // per texture of s
-    int itemCap;
-    TexName *names;                     // sorted by id
-    int nameCap;
-    TexPart *parts;                     // of a load of everything at once
-    int partCount, partCap;
+    R3D_TextureStreamer *r;             // its textures' owner: the TexturePack, index: in its loaded[]
     unsigned long long key;             // what was collected (TexKey)
-    bool collected, whole, known;       // whole: collected to load everything; known: a round is complete for `seen`
-    TXS_Camera round, seen;
+    bool collected, whole;              // whole: collected to load everything
     int autoMB;
-    TXS_Change carry;                   // a change that didn't fit into the last job
-    bool carried;
-    TexJob job[TEX_JOBS];               // used in turn
-    int fill, take;                     // the next one to fill, to upload
-    pthread_t thread;
-    pthread_mutex_t lock;
-    pthread_cond_t work, done;
-    bool running, stop;
 };
 
-static const TPK_Entry *TexEntryOf(const struct TexStreamer *t, int item)
+static bool TexRead(void *ctx, void *pack, int i, int first, unsigned char *to)
 {
-    const TexItem *I = &t->items[item];
-    return &I->pack->file.entries[I->pack->loaded[I->loaded].entry];
+    (void)ctx;
+    const struct TexturePack *T = pack;
+    int entry = T->loaded[i].entry;
+    return TPK_Read(&T->file, entry, first, T->file.entries[entry].levels - 1, to);
 }
 
-static bool TexRead(const struct TexStreamer *t, const TexPart *P, unsigned char *to)
+static void TexLoaded(void *ctx, void *pack, int i, int first, size_t bytes, bool ok)
 {
-    const TexItem *I = &t->items[P->item];
-    return TPK_Read(&I->pack->file, I->pack->loaded[I->loaded].entry, P->first, TexEntryOf(t, P->item)->levels - 1, to + P->at);
-}
-
-static void *TexThread(void *arg)
-{
-    struct TexStreamer *t = arg;
-    int next = 0;
-    pthread_mutex_lock(&t->lock);
-    while (!t->stop) {
-        TexJob *J = &t->job[next];
-        if (J->state != TEX_READING) {
-            pthread_cond_wait(&t->work, &t->lock);
-            continue;
-        }
-        pthread_mutex_unlock(&t->lock);
-        for (int i = 0; i < J->count; i++) J->parts[i].ok = TexRead(t, &J->parts[i], J->to);
-        pthread_mutex_lock(&t->lock);
-        J->state = TEX_READ;
-        next = (next + 1) % TEX_JOBS;
-        pthread_cond_signal(&t->done);
+    MS_Private *p = ctx;
+    struct TexturePack *T = pack;
+    if (!ok) {
+        if (!T->readFailed)
+            TraceLog(LOG_WARNING, "monolith_scene: texture pack %s: cannot be read any more: textures stay as they are", T->path);
+        T->readFailed = true;
+        return;
     }
-    pthread_mutex_unlock(&t->lock);
-    return NULL;
-}
-
-static bool TexStart(struct TexStreamer *t)
-{
-    if (t->running) return true;
-    t->stop = false;
-    t->fill = t->take = 0;
-    pthread_mutex_init(&t->lock, NULL);
-    pthread_cond_init(&t->work, NULL);
-    pthread_cond_init(&t->done, NULL);
-    t->running = pthread_create(&t->thread, NULL, TexThread, t) == 0;
-    if (!t->running) {
-        pthread_mutex_destroy(&t->lock);
-        pthread_cond_destroy(&t->work);
-        pthread_cond_destroy(&t->done);
-    }
-    return t->running;
+    T->loaded[i].first = first;
+    p->stream.textureUploadMB += (double)bytes / 1048576.0;
 }
 
 // Ends the worker and forgets what was collected: before any of the packs or textures goes. What was read and not
 // uploaded is dropped: PackTexture.first says what each texture has
 static void TexForget(struct TexStreamer *t)
 {
-    if (t->running) {
-        pthread_mutex_lock(&t->lock);
-        t->stop = true;
-        pthread_cond_signal(&t->work);
-        pthread_mutex_unlock(&t->lock);
-        pthread_join(t->thread, NULL);
-        pthread_mutex_destroy(&t->lock);
-        pthread_cond_destroy(&t->work);
-        pthread_cond_destroy(&t->done);
-        t->running = false;
-    }
-    for (int k = 0; k < TEX_JOBS; k++) {
-        R3D_UnloadStagingBuffer(&t->job[k].buffer);
-        t->job[k].state = TEX_FREE;
-        t->job[k].count = 0;
-    }
-    for (int i = 0; i < t->s.textureCount; i++) t->items[i].pack->streamer = NULL;
-    TXS_Free(&t->s);
-    t->collected = t->known = t->carried = false;
+    for (int i = 0; i < R3D_GetTextureStreamerState(t->r)->textureCount; i++)
+        ((struct TexturePack *)R3D_GetStreamedTextureOwner(t->r, i))->streamer = NULL;
+    R3D_ClearTextureStreamer(t->r);
+    t->collected = false;
 }
 
 static void TexFree(MS_Private *p)
@@ -17095,10 +14083,7 @@ static void TexFree(MS_Private *p)
     struct TexStreamer *t = p->tex;
     if (!t) return;
     TexForget(t);
-    for (int k = 0; k < TEX_JOBS; k++) free(t->job[k].parts);
-    free(t->items);
-    free(t->names);
-    free(t->parts);
+    R3D_UnloadTextureStreamer(t->r);
     free(t);
     p->tex = NULL;
 }
@@ -17127,132 +14112,32 @@ static unsigned long long TexKey(const MS_Private *p)
     return key;
 }
 
-static int CompareTexNames(const void *pa, const void *pb)
-{
-    const TexName *a = pa, *b = pb;
-    return a->id < b->id ? -1 : a->id > b->id;
-}
-
-// The stream's texture with this name, -1: not from a pack
-static int TexOf(const struct TexStreamer *t, unsigned int id)
-{
-    const TexName key = { .id = id };
-    const TexName *n = id && t->s.textureCount > 0 ? bsearch(&key, t->names, (size_t)t->s.textureCount, sizeof(TexName), CompareTexNames) : NULL;
-    return n ? n->item : -1;
-}
-
-static void TexWholeId(struct TexStreamer *t, unsigned int id)
-{
-    int i = TexOf(t, id);
-    if (i >= 0) TXS_KeepWhole(&t->s, i, 1);
-}
-
-static void TexWholeMaterial(struct TexStreamer *t, const R3D_Material *m)
-{
-    TexWholeId(t, m->albedo.texture.id);
-    TexWholeId(t, m->normal.texture.id);
-    TexWholeId(t, m->orm.texture.id);
-    TexWholeId(t, m->emission.texture.id);
-}
-
-// Material m is drawn within these bounds, its texture coordinates changing by at least uvDensity per metre before
-// its uv_scale. False when out of memory
-static bool TexUse(struct TexStreamer *t, const R3D_Material *m, BoundingBox bounds, float uvDensity)
-{
-    if (m->shader || m->billboardMode != R3D_BILLBOARD_DISABLED) {
-        TexWholeMaterial(t, m);
-        return true;
-    }
-    const unsigned int id[4] = { m->albedo.texture.id, m->normal.texture.id, m->orm.texture.id, m->emission.texture.id };
-    for (int k = 0; k < 4; k++) {
-        int i = TexOf(t, id[k]);
-        if (i < 0) continue;
-        const TPK_Entry *e = TexEntryOf(t, i);
-        if (k == 0 && !e->solid && m->alphaCutoff > 0.0f) {
-            TXS_KeepWhole(&t->s, i, 1);
-            continue;
-        }
-        // (a level is chosen by the longer of the pixel's two sides in the texture: at least 1 / sqrt(2) of its diagonal)
-        float texels = fminf((float)e->width * fabsf(m->uvScale.x), (float)e->height * fabsf(m->uvScale.y));
-        if (!TXS_AddUser(&t->s, i, bounds, uvDensity * texels * TEX_MARGIN * 0.70710678f)) return false;
-    }
-    return true;
-}
-
-// Per face of the unit cube `md` and axis: how much its texture coordinates change over the cube's side
-static void TexCubeFaces(const R3D_MeshData *md, float change[6][3])
-{
-    memset(change, 0, sizeof(float) * 18);
-    for (int f = 0; f < 6; f++)
-        for (int i = 0; i < 4; i++)
-            for (int j = i + 1; j < 4; j++) {
-                const R3D_Vertex *a = &md->vertices[4 * f + i], *b = &md->vertices[4 * f + j];
-                Vector3 to = Vector3Subtract(b->position, a->position);
-                Vector2 u = R3D_UnpackTexCoord(a->texcoord), w = R3D_UnpackTexCoord(b->texcoord);
-                float side[3] = { fabsf(to.x), fabsf(to.y), fabsf(to.z) };
-                for (int k = 0; k < 3; k++)
-                    if (side[k] > 0.5f && side[(k + 1) % 3] < 0.5f && side[(k + 2) % 3] < 0.5f)
-                        change[f][k] = fmaxf(fabsf(w.x - u.x), fabsf(w.y - u.y));
-            }
-}
-
-// The boxes of set x: per draw range, those of about the same density together. False when out of memory
+// The boxes of set x, per draw range. False when out of memory
 static bool TexCollectBoxes(struct TexStreamer *t, const SceneData *x)
 {
     if (x->boxCount == 0 || x->boxRangeCount == 0) return true;
-    bool ok = false;
     const BoxLevels *L = x->lod && x->lod->l0 ? x->lod : NULL;
     CellItem *items = L ? NULL : malloc(sizeof(CellItem) * (size_t)x->boxCount);
-    int *at = calloc((size_t)x->materialCount + 1, sizeof(int));
+    int *order = L ? NULL : malloc(sizeof(int) * (size_t)x->boxCount), *at = calloc((size_t)x->materialCount + 1, sizeof(int));
     R3D_MeshData cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-    if ((!L && !items) || !at || cube.vertexCount != 24) goto done;
-    if (!L) {
+    bool ok = (L || (items && order)) && at && cube.vertexCount == 24;
+    if (ok && !L) {
         bool merge;
-        BoxCellItems(x, items, &merge);
+        int n = BoxCellItems(x, items, &merge);
+        for (int k = 0; k < n; k++) order[k] = items[k].index;
     }
-    for (int m = 0; m < x->materialCount; m++) at[m + 1] = at[m] + x->instCount[m];
-    for (int r = 0; r < x->boxRangeCount; r++) {
+    for (int m = 0; ok && m < x->materialCount; m++) at[m + 1] = at[m] + x->instCount[m];
+    R3D_BoxList boxes = BoxList(x);
+    for (int r = 0; ok && r < x->boxRangeCount; r++) {
         const DrawRange *R = &x->boxRanges[r];
-        const R3D_Material *M = &x->materials[R->group].material;
-        if (TexOf(t, M->albedo.texture.id) < 0 && TexOf(t, M->normal.texture.id) < 0 && TexOf(t, M->orm.texture.id) < 0 &&
-            TexOf(t, M->emission.texture.id) < 0) continue;
-        float change[6][3];
-        TexCubeFaces(MaterialCube(x, R->group, &cube), change);
-        struct { BoundingBox bounds; float density; int step; } near[8];
-        int nearCount = 0;
         Vector3 size = Vector3Subtract(R->bounds.max, R->bounds.min);
         bool wide = fmaxf(size.x, size.z) > 2.0f * MS_CELL_SIZE;    // (the boxes larger than a cell: each on its own)
-        for (int k = 0; k < R->count; k++) {
-            int b = L ? L->drawOrder[L->l0At[r] + k] : items[at[R->group] + R->first + k].index;
-            const MS_TurnedBox *turned = TurnedOf(x, b);
-            float3 s = Vector3ToFloatV(turned ? turned->size : Vector3Subtract(x->boxes[b].max, x->boxes[b].min));
-            float density = INFINITY;
-            for (int f = 0; f < 6; f++) {
-                float most = 0.0f;
-                for (int a = 0; a < 3; a++) if (change[f][a] > 0.0f) most = fmaxf(most, change[f][a] / s.v[a]);
-                density = fminf(density, most);
-            }
-            if (wide) {
-                if (!TexUse(t, M, x->boxes[b], density)) goto done;
-                continue;
-            }
-            int step = density > 0.0f ? (int)Clamp(floorf(log2f(density)), -100.0f, 100.0f) : -101, n = 0;
-            while (n < nearCount && near[n].step != step) n++;
-            if (n == nearCount && n == (int)COUNT(near)) n--;       // (more kinds than places: the last takes them)
-            else if (n == nearCount) {
-                near[nearCount].bounds = x->boxes[b];
-                near[nearCount].density = density;
-                near[nearCount++].step = step;
-            }
-            near[n].bounds = BoundsUnion(near[n].bounds, x->boxes[b]);
-            near[n].density = fminf(near[n].density, density);
-        }
-        for (int n = 0; n < nearCount; n++) if (!TexUse(t, M, near[n].bounds, near[n].density)) goto done;
+        ok = R3D_UseStreamedBoxes(t->r, &x->materials[R->group].material, &boxes, L ? L->drawOrder + L->l0At[r] : order + at[R->group] + R->first,
+                                  R->count, MaterialCube(x, R->group, &cube), wide);
     }
-    ok = true;
-done:
     R3D_UnloadMeshData(cube);
     free(items);
+    free(order);
     free(at);
     return ok;
 }
@@ -17270,8 +14155,8 @@ static bool TexCollectModels(struct TexStreamer *t, const SceneData *x)
             for (int k = 0; k < m->meshCount; k++)
                 if (m->meshMaterials[k] == slot) least = fminf(least, uvDensity ? uvDensity[k] : 0.0f);
             if (!(least < INFINITY)) continue;
-            if (OwnAtlasFind(x, G->file, slot) >= 0 && G->slotMat[slot] < 0) TexWholeMaterial(t, &m->materials[slot]);
-            else if (!TexUse(t, &m->materials[slot], R->bounds, R->scale > 0.0f ? least / R->scale : 0.0f)) return false;
+            if (OwnAtlasFind(x, G->file, slot) >= 0 && G->slotMat[slot] < 0) R3D_KeepStreamedMaterial(t->r, &m->materials[slot]);
+            else if (!R3D_UseStreamedMaterial(t->r, &m->materials[slot], R->bounds, R->scale > 0.0f ? least / R->scale : 0.0f)) return false;
         }
     }
     return true;
@@ -17292,7 +14177,7 @@ static bool TexCollectShapes(struct TexStreamer *t, const SceneData *x)
         ShapePiece pc[SHAPE_PIECES_MAX];
         float density = INFINITY;
         for (int k = ShapePieces(S, pc) - 1; k >= 0; k--) density = fminf(density, unit[pc[k].piece] / MaxAbsComponent(pc[k].scale));
-        if (!TexUse(t, &x->materials[S->ref.material].material, S->box, density)) return false;
+        if (!R3D_UseStreamedMaterial(t->r, &x->materials[S->ref.material].material, S->box, density)) return false;
     }
     return true;
 }
@@ -17304,8 +14189,8 @@ static void TexWholeModel(struct TexStreamer *t, const SceneData *x, int i)
     const R3D_Model *m = &x->modelFiles[M->file].model;
     for (int s = 0; s < m->materialCount; s++) {
         int mi = SlotMaterial(x, M, s);
-        TexWholeMaterial(t, &m->materials[s]);
-        if (mi >= 0) TexWholeMaterial(t, &x->materials[mi].material);
+        R3D_KeepStreamedMaterial(t->r, &m->materials[s]);
+        if (mi >= 0) R3D_KeepStreamedMaterial(t->r, &x->materials[mi].material);
     }
 }
 
@@ -17320,29 +14205,29 @@ static void TexCollectWhole(const MS_Private *p, struct TexStreamer *t, const Sc
             map = M->albedo.texture.id == e->tex.id || M->normal.texture.id == e->tex.id || M->orm.texture.id == e->tex.id ||
                   M->emission.texture.id == e->tex.id;
         }
-        if (!map) TexWholeId(t, e->tex.id);
+        if (!map) R3D_KeepStreamedTexture(t->r, e->tex.id);
     }
     size_t root = strlen(x->root);
     for (int m = 0; m < x->materialCount; m++) {
         const MatDef *D = &x->matDefs[m];
         if (!x->materials[m].shader && !D->painted) continue;
-        TexWholeMaterial(t, &x->materials[m].material);
+        R3D_KeepStreamedMaterial(t->r, &x->materials[m].material);
         for (int s = 0; s < D->samplerCount; s++)
             for (int i = 0; i < x->textureCount; i++)
-                if (strcmp(x->textures[i].path + root, D->samplers[s].path) == 0) TexWholeId(t, x->textures[i].tex.id);
+                if (strcmp(x->textures[i].path + root, D->samplers[s].path) == 0) R3D_KeepStreamedTexture(t->r, x->textures[i].tex.id);
     }
     for (int k = 0; x->units && k < x->movableEntityCount; k++) {
         MS_ObjRef o = x->entityObjects[x->movableEntityList[k]];
         int m = o.kind == MS_OBJ_BOX ? x->boxRefs[o.index].material : o.kind == MS_OBJ_SHAPE ? x->shapes[o.index].ref.material : -1;
-        if (m >= 0) TexWholeMaterial(t, &x->materials[m].material);
+        if (m >= 0) R3D_KeepStreamedMaterial(t->r, &x->materials[m].material);
         else if (o.kind == MS_OBJ_MODEL) TexWholeModel(t, x, o.index);
     }
     for (int k = 0; k < p->texKeepCount; k++) {
         for (int m = 0; m < x->materialCount; m++)
-            if (strcmp(x->materials[m].name, p->texKeep[k]) == 0) TexWholeMaterial(t, &x->materials[m].material);
+            if (strcmp(x->materials[m].name, p->texKeep[k]) == 0) R3D_KeepStreamedMaterial(t->r, &x->materials[m].material);
         for (int f = 0; f < x->modelFileCount; f++)
             for (int s = 0; strcmp(x->modelFiles[f].path, p->texKeep[k]) == 0 && s < x->modelFiles[f].model.materialCount; s++)
-                TexWholeMaterial(t, &x->modelFiles[f].model.materials[s]);
+                R3D_KeepStreamedMaterial(t->r, &x->modelFiles[f].model.materials[s]);
     }
 }
 
@@ -17350,7 +14235,15 @@ static void TexCollectWhole(const MS_Private *p, struct TexStreamer *t, const Sc
 // nothing is collected then
 static bool TexCollect(MS_Private *p, bool whole)
 {
-    if (!p->tex && !(p->tex = calloc(1, sizeof(struct TexStreamer)))) return false;
+    if (!p->tex) {
+        struct TexStreamer *made = calloc(1, sizeof(struct TexStreamer));
+        if (made) made->r = R3D_LoadTextureStreamer((R3D_TextureStreamerCalls){ TexRead, TexLoaded, p });
+        if (!made || !made->r) {
+            free(made);
+            return false;
+        }
+        p->tex = made;
+    }
     struct TexStreamer *t = p->tex;
     TexForget(t);
     t->key = TexKey(p);
@@ -17363,19 +14256,14 @@ static bool TexCollect(MS_Private *p, bool whole)
             const PackTexture *of = &T->loaded[i];
             const TPK_Entry *e = &T->file.entries[of->entry];
             if (of->replaced) continue;
-            int n = t->s.textureCount;
-            ok = MS_RESERVE(t->items, t->itemCap, n + 1) && MS_RESERVE(t->names, t->nameCap, n + 1);
-            if (!ok) break;
-            t->items[n] = (TexItem){ T, i };
-            t->names[n] = (TexName){ of->tex.id, n };
-            ok = TXS_AddTexture(&t->s, e->width, e->height, e->levels, of->first) == n;
-            if (!ok) break;
             T->streamer = t;
-            // (sampled without smaller levels, or by a filter not reckoned with)
-            if (whole || of->filter != TEXTURE_FILTER_TRILINEAR) TXS_KeepWhole(&t->s, n, 1);
+            // (sampled without smaller levels, or by a filter not reckoned with: whole)
+            ok = R3D_AddStreamedTexture(t->r, &(R3D_StreamedTexture){ .texture = of->tex, .width = e->width, .height = e->height,
+                .levels = e->levels, .first = of->first, .color = e->isColor, .solid = e->solid,
+                .whole = whole || of->filter != TEXTURE_FILTER_TRILINEAR, .owner = T, .index = i });
         }
+        if (!ok && T) T->streamer = NULL;       // (TexForget knows only the packs of textures that were added)
     }
-    if (ok && t->s.textureCount > 0) qsort(t->names, (size_t)t->s.textureCount, sizeof(TexName), CompareTexNames);
     for (int k = 0; ok && !whole && k < TexSetCount(p); k++) {
         const SceneData *x = TexSet(p, k);
         if (!x || !x->gpu) continue;
@@ -17391,132 +14279,6 @@ static bool TexCollect(MS_Private *p, bool whole)
     return true;
 }
 
-// One part's levels are in the bound staging buffer (data NULL) or at `data`: they become the texture's
-static void TexUpload(MS_Private *p, struct TexStreamer *t, const TexPart *P, const unsigned char *data)
-{
-    const TexItem *I = &t->items[P->item];
-    PackTexture *of = &I->pack->loaded[I->loaded];
-    const TPK_Entry *e = TexEntryOf(t, P->item);
-    if (t->s.textures[P->item].stuck) return;
-    if (!P->ok) {
-        TXS_Failed(&t->s, P->item, of->first);
-        if (!I->pack->readFailed)
-            TraceLog(LOG_WARNING, "monolith_scene: texture pack %s: cannot be read any more: textures stay as they are", I->pack->path);
-        I->pack->readFailed = true;
-        return;
-    }
-    size_t offsets[TPK_LEVELS_MAX] = { 0 };
-    for (int l = P->first; l < e->levels; l++) offsets[l] = P->at + (size_t)(e->offset[l] - e->offset[e->levels - 1]);
-    R3D_UpdateTextureBC7(of->tex, P->first, e->levels, data, offsets, e->isColor);
-    of->first = P->first;
-    p->stream.textureUploadMB += (double)TPK_RangeSize(e, P->first, e->levels - 1) / 1048576.0;
-}
-
-static size_t TexPartSize(const struct TexStreamer *t, TXS_Change c)
-{
-    const TPK_Entry *e = TexEntryOf(t, c.texture);
-    return TPK_RangeSize(e, c.first, e->levels - 1);
-}
-
-// Uploads the oldest job if it is read (wait: when it is). False: there is none to upload
-static bool TexUploadJob(MS_Private *p, struct TexStreamer *t, bool wait)
-{
-    TexJob *J = &t->job[t->take];
-    if (!t->running) return false;
-    pthread_mutex_lock(&t->lock);
-    while (wait && J->state == TEX_READING) pthread_cond_wait(&t->done, &t->lock);
-    bool ready = J->state == TEX_READ;
-    pthread_mutex_unlock(&t->lock);
-    if (!ready) return false;
-    if (R3D_BindStagingBuffer(&J->buffer)) {
-        for (int i = 0; i < J->count; i++) TexUpload(p, t, &J->parts[i], NULL);
-    } else {        // (the driver lost it: asked for again)
-        for (int i = 0; i < J->count; i++) {
-            const TexItem *I = &t->items[J->parts[i].item];
-            TXS_Failed(&t->s, J->parts[i].item, I->pack->loaded[I->loaded].first);
-            t->s.textures[J->parts[i].item].stuck = false;
-        }
-    }
-    R3D_ReleaseStagingBuffer(&J->buffer);
-    J->count = 0;
-    J->state = TEX_UPLOADED;        // (the worker looks only for TEX_READING)
-    t->take = (t->take + 1) % TEX_JOBS;
-    return true;
-}
-
-// Fills free staging buffers with the next changes
-static void TexFillJobs(struct TexStreamer *t)
-{
-    for (;;) {
-        TexJob *J = &t->job[t->fill];
-        if (J->state == TEX_UPLOADED && R3D_IsStagingBufferFree(&J->buffer)) J->state = TEX_FREE;
-        // (the state is the worker's only from TEX_READING on, and then this thread's again at TEX_READ)
-        if (J->count > 0 || J->state != TEX_FREE) return;
-        size_t bytes = 0;
-        for (;;) {
-            TXS_Change c = t->carry;
-            if (!t->carried && !TXS_Next(&t->s, true, &c)) break;
-            size_t size = TexPartSize(t, c);
-            TexPart *P = bytes == 0 || bytes + size <= TEX_JOB_BYTES ? MS_PUSH(J->parts, J->count, J->cap) : NULL;
-            t->carried = P == NULL;
-            t->carry = c;
-            if (!P) break;
-            *P = (TexPart){ .item = c.texture, .first = c.first, .at = bytes };
-            bytes += size;
-        }
-        if (J->count == 0) return;
-        J->to = TexStart(t) ? R3D_MapStagingBuffer(&J->buffer, bytes, TEX_JOB_KEEP) : NULL;
-        if (!J->to) {       // (no memory or no thread: these stay as they are)
-            for (int i = 0; i < J->count; i++) {
-                const TexItem *I = &t->items[J->parts[i].item];
-                TXS_Failed(&t->s, J->parts[i].item, I->pack->loaded[I->loaded].first);
-            }
-            J->count = 0;
-            return;
-        }
-        pthread_mutex_lock(&t->lock);
-        J->state = TEX_READING;
-        pthread_cond_signal(&t->work);
-        pthread_mutex_unlock(&t->lock);
-        t->fill = (t->fill + 1) % TEX_JOBS;
-    }
-}
-
-typedef struct { struct TexStreamer *t; unsigned char *data; } TexSyncJob;
-
-static void TexSyncRead(void *ctx, int i)
-{
-    TexSyncJob *J = ctx;
-    J->t->parts[i].ok = J->data && TexRead(J->t, &J->t->parts[i], J->data);
-}
-
-// Everything wanted, now. drops: textures may lose levels
-static void TexSync(MS_Private *p, struct TexStreamer *t, bool drops)
-{
-    while (TexUploadJob(p, t, true)) {}
-    for (bool more = true; more;) {
-        size_t bytes = 0;
-        t->partCount = 0;
-        for (;;) {
-            TXS_Change c = t->carry;
-            if (!t->carried && !(more = TXS_Next(&t->s, drops, &c))) break;
-            size_t size = TexPartSize(t, c);
-            TexPart *P = bytes == 0 || bytes + size <= TEX_SYNC_BYTES ? MS_PUSH(t->parts, t->partCount, t->partCap) : NULL;
-            t->carried = P == NULL && t->partCount > 0;
-            t->carry = c;
-            if (!P && !t->carried) TXS_Failed(&t->s, c.texture, t->items[c.texture].pack->loaded[t->items[c.texture].loaded].first);
-            if (!P) break;
-            *P = (TexPart){ .item = c.texture, .first = c.first, .at = bytes };
-            bytes += size;
-        }
-        if (t->partCount == 0) continue;
-        TexSyncJob J = { t, malloc(bytes) };
-        WorkRun(t->partCount, 1, TexSyncRead, &J);
-        for (int i = 0; i < t->partCount; i++) TexUpload(p, t, &t->parts[i], J.data);
-        free(J.data);
-    }
-}
-
 // Every texture whole, and the worker ended
 static void TexAllWhole(MS_Private *p)
 {
@@ -17526,10 +14288,7 @@ static void TexAllWhole(MS_Private *p)
         for (int i = 0; x && x->pack && i < x->pack->loadedCount; i++) any |= x->pack->loaded[i].first > 0 && !x->pack->loaded[i].replaced;
     }
     if (any && !(p->tex && p->tex->collected && p->tex->whole && p->tex->key == TexKey(p)) && TexCollect(p, true)) {
-        struct TexStreamer *t = p->tex;
-        t->s.limit = INFINITY;
-        TXS_Look(&t->s, &(TXS_Camera){ .pixels = 1.0f }, true);
-        TexSync(p, t, false);
+        R3D_LoadStreamedTextures(p->tex->r);
         p->stream.generation++;
         return;                 // (kept: a texture that couldn't be read isn't tried every frame)
     }
@@ -17570,53 +14329,17 @@ static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int 
     if (!on) TexAllWhole(p);
     else if (!(p->tex && p->tex->collected && !p->tex->whole && p->tex->key == TexKey(p)))
         on = TexCollect(p, false);
-    if (on && p->tex->s.textureCount > 0) {
+    const R3D_TextureStream *all = on ? R3D_GetTextureStreamerState(p->tex->r) : NULL;
+    if (on && all->textureCount > 0) {
         struct TexStreamer *t = p->tex;
         if (t->autoMB == 0) {
-            int all = R3D_GetVideoMemory();
-            t->autoMB = all > 0 ? all / 2 : TEX_BUDGET_MB;
+            int mb = R3D_GetVideoMemory();
+            t->autoMB = mb > 0 ? mb / 2 : TEX_BUDGET_MB;
         }
         double limit = (p->rs.textureBudgetMB > 0 ? p->rs.textureBudgetMB : t->autoMB) * 1048576.0;
-        if (t->s.limit != limit) t->known = false;      // (looked at again, also for a camera that stands)
-        t->s.limit = limit;
-        bool flat = camera.projection == CAMERA_ORTHOGRAPHIC;
-        float half = flat ? camera.fovy * 0.5f : tanf(camera.fovy * DEG2RAD * 0.5f);
-        aspect = aspect > 0.0f ? aspect : 1.0f;
-        float pixels = fmaxf((float)rh, (float)rw / aspect) / (2.0f * half);
-        // (towards a corner of the picture a pixel covers a smaller angle)
-        if (!flat) pixels *= 1.0f + half * half * (1.0f + aspect * aspect);
-        TXS_Camera c = { camera.position, Vector3Normalize(Vector3Subtract(camera.target, camera.position)), pixels, flat };
-        if (settle) {
-            TexSync(p, t, false);       // (what is under way)
-            TXS_Look(&t->s, &c, true);
-            TexSync(p, t, !p->capturing);
-            // (the staging buffers now: a new one takes the driver up to 18 ms)
-            for (int k = 0; k < TEX_JOBS; k++) {
-                TexJob *J = &t->job[k];
-                if (J->buffer.id || J->state != TEX_FREE || !R3D_MapStagingBuffer(&J->buffer, TEX_JOB_KEEP, TEX_JOB_KEEP)) continue;
-                R3D_BindStagingBuffer(&J->buffer);
-                R3D_ReleaseStagingBuffer(&J->buffer);
-                J->state = TEX_UPLOADED;
-            }
-            t->known = !p->capturing;
-            t->seen = c;
-            if (p->capturing) {         // (what a probe wants isn't what the camera does)
-                t->s.at = 0;
-                t->s.looked = false;
-            }
-        } else {
-            if (t->s.at == 0) t->round = c;
-            if (!t->known || t->s.at != 0 || memcmp(&t->seen, &c, sizeof(c)) != 0) {
-                t->known = TXS_Look(&t->s, &c, false);
-                if (t->known) t->seen = t->round;
-            }
-            TexUploadJob(p, t, false);
-            TexFillJobs(t);
-        }
-        for (int k = 0; k < TEX_JOBS; k++) st->texturesPending += t->job[k].count;
-        st->texturesPending += TXS_Pending(&t->s) + t->carried;
-        // (not known yet what this camera wants: something may be)
-        if (st->texturesPending == 0 && (!t->known || memcmp(&t->seen, &c, sizeof(c)) != 0)) st->texturesPending = 1;
+        R3D_TextureStreamCamera c = R3D_GetTextureStreamCamera(camera, aspect, rw, rh);
+        // (a probe's picture drops nothing the camera wants)
+        st->texturesPending = R3D_UpdateTextureStreamer(t->r, &c, limit, settle, p->capturing);
         st->pending += st->texturesPending;
     }
     if (st->textureUploadMB > 0.0) st->generation++;
@@ -17633,15 +14356,15 @@ static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int 
         }
     }
     int whole = 0;
-    for (int i = 0; on && i < p->tex->s.textureCount; i++) {
-        const TXS_Texture *x = &p->tex->s.textures[i];
+    for (int i = 0; on && i < all->textureCount; i++) {
+        const R3D_TextureStreamEntry *x = &all->textures[i];
         st->texturesStreamed += x->whole == 0 && x->top > 0;
         whole += x->whole > 0;
     }
     if (on && settle && !p->capturing && !p->texLogged && st->textureFullMB > 0.0) {
         p->texLogged = true;
         TraceLog(LOG_INFO, "monolith_scene: texture streaming: %.1f of %.1f MB for the first frame, limit %.0f MB; %d textures, %d kept whole, %d uses",
-                 st->textureMB, st->textureFullMB, p->tex->s.limit / 1048576.0, p->tex->s.textureCount, whole, p->tex->s.userCount);
+                 st->textureMB, st->textureFullMB, all->limit / 1048576.0, all->textureCount, whole, all->userCount);
     }
 }
 #else
@@ -18679,80 +15402,27 @@ static void ReserveLightShadows(const SceneData *d, const int *sizes, const bool
 #endif
 }
 
-// Point-light shadow cubes (R3D patch 34: four sizes, R3D_HINT_SHADOW_OMNI_SIZE and its 1/2,
-// 1/4 and 1/8). While every shadowed point light's full-size cube fits in OMNI_SHADOW_BUDGET,
-// each gets the full size (48 MiB at 2048). Past it, each gets the size that gives
-// OMNI_SHADOW_TEXEL metres per texel at the farthest point it lights (its range, or its clip
-// box's farthest corner when nearer), and while that is still over the budget the largest
-// cubes are halved, down to the smallest size; what still doesn't fit is logged once per load.
-// The map maker only writes `shadow on`. One size per light, 0 for every other light;
-// a heap array (NULL when out of memory: every light then gets R3D's size).
-#ifdef MS_PATCHED_R3D
-#define OMNI_SHADOW_BUDGET ((size_t)512 << 20)
-#define OMNI_SHADOW_TEXEL 0.02f
-#define OMNI_SHADOW_TIERS 4
-
-static size_t OmniCubeBytes(int size) { return (size_t)6 * (size_t)size * (size_t)size * 2; }   // DEPTH16
-
-static int OmniTierSize(int full, int want)     // R3D's choice: the tier nearest to want
-{
-    int tier = 0;
-    while (tier + 1 < OMNI_SHADOW_TIERS && want > 0 && want * 4 <= (full >> tier) * 3) tier++;
-    return full >> tier;
-}
-#endif
-
+// Each shadowed point light's cube size (R3D_FitOmniShadowSizes: all of them within a budget), 0 for every other light;
+// a heap array (NULL when out of memory: every light then gets R3D's size). The map maker only writes `shadow on`.
 static int *OmniShadowSizes(const SceneData *d)
 {
-    int *sizes = calloc(d->lightCount > 0 ? (size_t)d->lightCount : 1, sizeof(int));
-    if (!sizes) return NULL;
+    size_t n = d->lightCount > 0 ? (size_t)d->lightCount : 1;
+    int *sizes = calloc(n, sizeof(int));
 #ifdef MS_PATCHED_R3D
-    int full = R3D_GetHint(R3D_HINT_SHADOW_OMNI_SIZE);
-    int smallest = full >> (OMNI_SHADOW_TIERS - 1);
-    size_t total = 0;
-    int count = 0;
-    for (int i = 0; i < d->lightCount; i++) {
-        const MS_LightDef *L = &d->lights[i];
-        if (!L->shadow || L->light.type != R3D_LIGHT_OMNI || Gone(d->lightGone, i)) continue;
-        sizes[i] = full;
-        total += OmniCubeBytes(full);
-        count++;
-    }
-    if (total <= OMNI_SHADOW_BUDGET) return sizes;
-
-    total = 0;
-    for (int i = 0; i < d->lightCount; i++) {
-        if (!sizes[i]) continue;
-        const MS_LightDef *L = &d->lights[i];
-        float reach = L->light.range;
-        if (L->clip) {      // the clip box's farthest corner from the light
-            Vector3 p = L->light.position, lo = L->clipBox.min, hi = L->clipBox.max;
-            float dx = fmaxf(fabsf(p.x - lo.x), fabsf(p.x - hi.x));
-            float dy = fmaxf(fabsf(p.y - lo.y), fabsf(p.y - hi.y));
-            float dz = fmaxf(fabsf(p.z - lo.z), fabsf(p.z - hi.z));
-            reach = fminf(reach, sqrtf(dx * dx + dy * dy + dz * dz));
+    float *reach = calloc(n, sizeof(float));
+    if (sizes && reach) {
+        for (int i = 0; i < d->lightCount; i++) {
+            const MS_LightDef *L = &d->lights[i];
+            if (!L->shadow || L->light.type != R3D_LIGHT_OMNI || Gone(d->lightGone, i)) continue;
+            sizes[i] = 1;
+            reach[i] = R3D_GetLampReach(L->light.position, L->light.range, L->clip ? &L->clipBox : NULL);
         }
-        // A cube face spans 90 degrees: 2 * reach metres across at the distance reach
-        float want = 2.0f * reach / OMNI_SHADOW_TEXEL;
-        // (a negative or NaN range converts to no int: 0, the full size like every want <= 0)
-        sizes[i] = OmniTierSize(full, want >= (float)full ? full : want > 0.0f ? (int)want : 0);
-        total += OmniCubeBytes(sizes[i]);
+        R3D_FitOmniShadowSizes(reach, sizes, d->lightCount);
+    } else {
+        free(sizes);
+        sizes = NULL;
     }
-    while (total > OMNI_SHADOW_BUDGET) {        // halve the largest cube (the first of them)
-        int big = -1;
-        for (int i = 0; i < d->lightCount; i++)
-            if (sizes[i] > smallest && (big < 0 || sizes[i] > sizes[big])) big = i;
-        if (big < 0) break;
-        total -= OmniCubeBytes(sizes[big]) - OmniCubeBytes(sizes[big] / 2);
-        sizes[big] /= 2;
-    }
-    if (total > OMNI_SHADOW_BUDGET)
-        TraceLog(LOG_WARNING, "monolith_scene: %s: %d shadowed point lights need %d MiB of shadow cubes at the "
-                 "smallest size (%d px), over the %d MiB budget", d->path, count, (int)(total >> 20), smallest,
-                 (int)(OMNI_SHADOW_BUDGET >> 20));
-    else
-        TraceLog(LOG_INFO, "monolith_scene: %s: %d shadowed point lights sized to fit %d MiB of shadow cubes (%d MiB)",
-                 d->path, count, (int)(OMNI_SHADOW_BUDGET >> 20), (int)(total >> 20));
+    free(reach);
 #endif
     return sizes;
 }
@@ -18971,7 +15641,7 @@ static void FreeData(SceneData *d)
         free((char *)d->modelFiles[i].path);
     }
     if (d->cache && d->cache->own && !d->cacheShared)
-        SunMapsUnload(d->cache->maps);
+        R3D_UnloadSunMaps(d->cache->sun.map);
     if (!d->cacheShared) free(d->cache);
     free(d->instShared);
     free(d->matShared);
@@ -20079,14 +16749,14 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->streamSettle = true;
     p->texFrozen = p->texLogged = false;
     p->texLoads++;
-    p->probeSettle = p->probeSettle || p->probeCount == 0;      // (a new map starts with its probes; a reload keeps the pictures it has until the new ones are there)
+    p->probeSettle = p->probeSettle || p->probes.count == 0;      // (a new map starts with its probes; a reload keeps the pictures it has until the new ones are there)
     s->version++;
 #ifdef MONOLITH_EDITOR
     s->loadVersion++;
 #endif
     p->stats = (MS_CacheStats){ 0 };    // (MS_GetCacheStats counts from the load)
     Publish(s, d);
-    for (int i = 0; i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i];   // (a set's own maps go with it)
+    for (int i = 0; i < R3D_GetSunTileCount(); i++) p->sun.map[i] = p->sunShadowBase[i];   // (a set's own maps go with it)
     if (prev.ref) VarSetsFree(&prev, NULL);
     else FreeData(old);
     for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
@@ -20134,11 +16804,9 @@ static void GpuBegin(MS_Private *p)
 static void GpuEnd(MS_Scene *s)
 {
     MS_Private *p = s->priv;
-    int mapSize = SunLayerSize(), cascades = SunCascades();
+    int mapSize = R3D_GetShadowLayerSize(R3D_LIGHT_DIR), cascades = R3D_GetSunCascadeCount();
 #ifdef MS_PATCHED_R3D
-    float fitRadius = CascadeGeometry(s->sun.light.range, cascades, 0).radius;   // (the finest cascade)
-#else
-    float fitRadius = FitRadius(s->sun.light.range, TILE_FIT_FOVY, TILE_FIT_ASPECT);
+    float fitRadius = R3D_GetSunCascade(s->sun.light.range, cascades, 0).radius;   // (the finest cascade)
 #endif
     TraceLog(LOG_INFO, "monolith_scene: %s: %d boxes (%d draws, %d merged meshes: %lld of %lld triangles drawn, %.0f ms), %d models (%d files, %d draws), %d groups, %d materials, %d lights; sun shadow %d px, %d cascade(s), %.2f cm texels (cascade 0)",
              s->path, s->boxCount, p->d->boxRangeCount, p->d->boxMeshCount, p->d->boxTrisDrawn, 12LL * s->boxCount, p->d->mergeMs,
@@ -20146,7 +16814,7 @@ static void GpuEnd(MS_Scene *s)
              cascades, 100.0f * 2.0f * fitRadius / (float)mapSize);
 #ifdef MS_PATCHED_R3D
     for (int k = 1; k < cascades; k++) {
-        CascadeFit g = CascadeGeometry(s->sun.light.range, cascades, k);
+        R3D_SunCascade g = R3D_GetSunCascade(s->sun.light.range, cascades, k);
         TraceLog(LOG_INFO, "monolith_scene: sun cascade %d: to %.1f m, %.2f cm texels", k, g.end,
                  100.0f * 2.0f * g.radius / (float)mapSize);
     }
@@ -20176,13 +16844,10 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
                                  .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18,
                                  .occlusion = true };
 #endif
-#ifdef MONOLITH_EDITOR
-    p->rs.sunOn = true;
-#endif
 #ifdef MS_PATCHED_R3D
     p->rs.textureStreaming = p->opt.textureStreaming;
 #endif
-    SunTilesClear(&p->tiles);
+    R3D_InitSunShadows(&p->sun);
     if (p->gpu) GpuBegin(p);
     if (!LoadPath(s, path)) {
         MS_Unload(s);
@@ -20288,7 +16953,7 @@ void MS_Unload(MS_Scene *s)
         for (int i = 0; i < p->texKeepCount; i++) free(p->texKeep[i]);
         free(p->texKeep);
         free(p->dirty);
-        free(p->aoGrid);
+        R3D_FreeBoxOcclusion(&p->ao);
         VarAssignFree(&p->assign);
         for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
         free(p->madeGroups);
@@ -20302,17 +16967,15 @@ void MS_Unload(MS_Scene *s)
         SkyAheadDrop(p);
         // The fog bake is R3D-global: without this, the next scene drawn in this R3D context
         // would sample this scene's sun visibility (R3D frees the volume itself at R3D_Close)
-        if (p->gpu && p->fogCacheVersion) R3D_ClearFogSunVisibility();
+        if (p->gpu) R3D_ClearSunFog(&p->sun);
 #endif
         if (p->gpu) {
 #ifdef MS_PATCHED_R3D
             if (p->aoVersion) R3D_ClearWorldOcclusion();
             if (p->skyLoaded) R3D_ClearSkyVisibility();
 #endif
-            SunMapsUnload(p->sunShadowBase);
-            for (int c = 0; c < SUN_CASCADE_MAX; c++)
-                if (p->sunOverlayLoaded[c]) R3D_UnloadShadowMap(p->sunOverlay[c]);
-            if (p->sunFarLoaded) R3D_UnloadShadowMap(p->sunFar);
+            R3D_UnloadSunMaps(p->sunShadowBase);
+            R3D_UnloadSunShadows(&p->sun);
             R3D_UnloadMesh(p->cube);
             for (int k = 0; p->shapeMeshLoaded && k < SHAPE_PIECE_COUNT; k++) R3D_UnloadMesh(p->shapeMesh[k]);
         }
@@ -20549,233 +17212,15 @@ bool MS_Compile(const char *mapPath, const char *outPath)
 }
 #endif
 
-// Declared by hand rather than via <GL/gl.h> / <windows.h> (which clash with raylib). On
-// Windows x64 there is a single calling convention, so these match opengl32.dll (which exports
-// the GL 1.1 functions; newer ones come from the window library's loader: MS_BeginGLDebugOutput).
-#define MS_GL_DEPTH_CLAMP 0x864F
-#define MS_GL_SAMPLES 0x80A9
+// Declared by hand rather than via <GL/gl.h> / <windows.h> (which clash with raylib); opengl32.dll exports them too
 extern void glEnable(unsigned int cap);
 extern void glDisable(unsigned int cap);
-extern unsigned int glGetError(void);
 extern void glGetIntegerv(unsigned int pname, int *data);
 
-// OpenGL ES 3.0 instead of desktop OpenGL: in a browser (WebGL 2) and on Android
-#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
-#define MS_GLES
-#endif
-
-#ifdef MS_GLES
-extern const unsigned char *glGetStringi(unsigned int name, unsigned int index);
-
-// Whether the driver has an OpenGL ES extension (a browser lists WebGL's with the prefix "GL_" too)
-static bool EsExtension(const char *name)
-{
-    int count = 0;
-    glGetIntegerv(0x821D, &count);      // GL_NUM_EXTENSIONS
-    for (int i = 0; i < count; i++) {
-        const char *e = (const char *)glGetStringi(0x1F03, (unsigned int)i);    // GL_EXTENSIONS
-        if (e && strcmp(e, name) == 0) return true;
-    }
-    return false;
-}
-#endif
-
-void MS_InitRenderer(void)
-{
-#ifdef MS_GLES
-    // Without it R3D's shadow shader writes the clamped depth itself (R3D patch 38)
-    if (EsExtension("GL_EXT_depth_clamp"))
-#endif
-    glEnable(MS_GL_DEPTH_CLAMP);
-    // What the window's framebuffer is (a multisampled one is resolved by the driver at the
-    // swap), and whether opening it or R3D_Init left a GL error: for logs from other machines
-    int samples = 0;
-    glGetIntegerv(MS_GL_SAMPLES, &samples);
-    if (samples > 1) TraceLog(LOG_INFO, "monolith_scene: window framebuffer: %dx multisampled", samples);
-    else TraceLog(LOG_INFO, "monolith_scene: window framebuffer: single-sampled");
-    MS_LogGLErrors(LOG_INFO, "after the window and R3D_Init");
-}
-
-// The name of a glGetError code
-static const char *GLErrorName(unsigned int e)
-{
-    switch (e) {
-    case 0x0500: return "GL_INVALID_ENUM";
-    case 0x0501: return "GL_INVALID_VALUE";
-    case 0x0502: return "GL_INVALID_OPERATION";
-    case 0x0503: return "GL_STACK_OVERFLOW";
-    case 0x0504: return "GL_STACK_UNDERFLOW";
-    case 0x0505: return "GL_OUT_OF_MEMORY";
-    case 0x0506: return "GL_INVALID_FRAMEBUFFER_OPERATION";
-    case 0x0507: return "GL_CONTEXT_LOST";
-    default:     return "unknown GL error";
-    }
-}
-
-int MS_LogGLErrors(int logLevel, const char *where)
-{
-    // GL holds one flag per kind of error, so a handful of reads empties it; the cap stops a
-    // lost or missing context, where some drivers return an error on every call
-    enum { MAX_READS = 16 };
-    int n = 0;
-    unsigned int e;
-    while (n < MAX_READS && (e = glGetError()) != 0) {
-        TraceLog(logLevel, "monolith_scene: GL error %s: %s (0x%04X)", where, GLErrorName(e), e);
-        n++;
-    }
-    if (n == MAX_READS) TraceLog(logLevel, "monolith_scene: GL errors %s: stopped reading after %d", where, n);
-    if (n == 0) TraceLog(LOG_INFO, "monolith_scene: GL errors %s: none", where);
-    return n;
-}
-
-// #region GL debug output
-
-// GL_KHR_debug / GL_ARB_debug_output, loaded through the caller's getProc. The callback has
-// GLAPIENTRY's convention, which on Windows x64 (the only Windows target) is the plain one.
-typedef void (*MS_GLDebugProc)(unsigned int source, unsigned int type, unsigned int id, unsigned int severity,
-                               int length, const char *message, const void *user);
-typedef void (*MS_GLDebugCallbackFn)(MS_GLDebugProc callback, const void *user);
-typedef void (*MS_GLDebugControlFn)(unsigned int source, unsigned int type, unsigned int severity, int count,
-                                    const unsigned int *ids, unsigned char enabled);
-typedef const unsigned char *(*MS_GLGetStringiFn)(unsigned int name, unsigned int index);
-
-// The ids seen so far (a message is logged its first MS_GL_DEBUG_REPEATS times), and the
-// loaded entry point MS_EndGLDebugOutput unhooks with. GL runs on one thread: plain statics.
-#define MS_GL_DEBUG_REPEATS 3
-typedef struct { unsigned int id, source, type; int count; } GLDebugSeen;
-typedef struct {
-    GLDebugSeen *seen; int seenCount, seenCap;
-    MS_GLDebugCallbackFn callback;
-    bool khr;                           // GL_KHR_debug (else ARB: no GL_DEBUG_OUTPUT switch)
-} GLDebugState;
-static GLDebugState glDebug;
-
-static const char *GLDebugSourceName(unsigned int s)
-{
-    switch (s) {
-    case 0x8246: return "api";
-    case 0x8247: return "window system";
-    case 0x8248: return "shader compiler";
-    case 0x8249: return "third party";
-    case 0x824A: return "application";
-    default:     return "other source";
-    }
-}
-
-static const char *GLDebugTypeName(unsigned int t)
-{
-    switch (t) {
-    case 0x824C: return "error";
-    case 0x824D: return "deprecated";
-    case 0x824E: return "undefined behaviour";
-    case 0x824F: return "portability";
-    case 0x8250: return "performance";
-    case 0x8268: return "marker";
-    case 0x8269: return "push group";
-    case 0x826A: return "pop group";
-    default:     return "other";
-    }
-}
-
-static const char *GLDebugSeverityName(unsigned int s)
-{
-    switch (s) {
-    case 0x9146: return "high";
-    case 0x9147: return "medium";
-    case 0x9148: return "low";
-    default:     return "notification";
-    }
-}
-
-// The driver's message: logged (errors as warnings) unless its id was already logged
-// MS_GL_DEBUG_REPEATS times. Runs inside the GL call that caused it (synchronous output).
-static void GLDebugMessage(unsigned int source, unsigned int type, unsigned int id, unsigned int severity,
-                           int length, const char *message, const void *user)
-{
-    (void)length; (void)user;
-    if (severity == 0x826B) return;     // notifications (ARB has no switch for them)
-    GLDebugSeen *seen = NULL;
-    for (int i = 0; i < glDebug.seenCount && !seen; i++) {
-        GLDebugSeen *s = &glDebug.seen[i];
-        if (s->id == id && s->source == source && s->type == type) seen = s;
-    }
-    if (!seen) {
-        seen = MS_PUSH(glDebug.seen, glDebug.seenCount, glDebug.seenCap);
-        if (!seen) return;              // out of memory: drop the message
-        *seen = (GLDebugSeen){ .id = id, .source = source, .type = type };
-    }
-    if (seen->count >= MS_GL_DEBUG_REPEATS) return;
-    seen->count++;
-    TraceLog(type == 0x824C ? LOG_WARNING : LOG_INFO, "monolith_scene: GL debug: %s, %s, %s, id %u: %s%s",
-             GLDebugTypeName(type), GLDebugSeverityName(severity), GLDebugSourceName(source), id,
-             message ? message : "",
-             seen->count == MS_GL_DEBUG_REPEATS ? " (further messages with this id are not logged)" : "");
-}
-
-// Whether the context lists the extension (core profiles list them one by one with glGetStringi)
-static bool GLHasExtension(MS_GLGetStringiFn getStringi, const char *name)
-{
-    int count = 0;
-    glGetIntegerv(0x821D, &count);      // GL_NUM_EXTENSIONS
-    for (int i = 0; i < count; i++) {
-        const unsigned char *ext = getStringi(0x1F03, (unsigned int)i);     // GL_EXTENSIONS
-        if (ext && strcmp((const char *)ext, name) == 0) return true;
-    }
-    return false;
-}
-
-unsigned char MS_BeginGLDebugOutput(void *(*getProc)(const char *name))
-{
-    MS_EndGLDebugOutput();
-    // Entry points are only trusted when the context names the extension (or GL 4.3, where
-    // KHR_debug is core): wglGetProcAddress can return a pointer for functions it lacks
-    int major = 0, minor = 0;
-    glGetIntegerv(0x821B, &major);      // GL_MAJOR_VERSION
-    glGetIntegerv(0x821C, &minor);      // GL_MINOR_VERSION
-    MS_GLGetStringiFn getStringi = getProc ? (MS_GLGetStringiFn)getProc("glGetStringi") : NULL;
-    bool khr = getStringi && (major > 4 || (major == 4 && minor >= 3) || GLHasExtension(getStringi, "GL_KHR_debug"));
-    bool arb = !khr && getStringi && GLHasExtension(getStringi, "GL_ARB_debug_output");
-    MS_GLDebugCallbackFn callback = NULL;
-    MS_GLDebugControlFn control = NULL;
-    if (khr) {
-        callback = (MS_GLDebugCallbackFn)getProc("glDebugMessageCallback");
-        control = (MS_GLDebugControlFn)getProc("glDebugMessageControl");
-        // (OpenGL ES before 3.2 has them only with the extension's suffix)
-        if (!callback) callback = (MS_GLDebugCallbackFn)getProc("glDebugMessageCallbackKHR");
-        if (!control) control = (MS_GLDebugControlFn)getProc("glDebugMessageControlKHR");
-    } else if (arb) {
-        callback = (MS_GLDebugCallbackFn)getProc("glDebugMessageCallbackARB");
-        control = (MS_GLDebugControlFn)getProc("glDebugMessageControlARB");
-    }
-    if (!callback) {
-        TraceLog(LOG_INFO, "monolith_scene: GL debug output: not available (the driver has neither GL_KHR_debug "
-                           "nor GL_ARB_debug_output)");
-        return 2;
-    }
-
-    if (khr) glEnable(0x92E0);          // GL_DEBUG_OUTPUT (off by default in a non-debug context)
-    glEnable(0x8242);                   // GL_DEBUG_OUTPUT_SYNCHRONOUS: the callback runs in the failing call
-    callback(GLDebugMessage, NULL);
-    if (control && khr) control(0x1100, 0x1100, 0x826B, 0, NULL, 0);    // (any source, any type) notifications off
-    glDebug.callback = callback;
-    glDebug.khr = khr;
-    TraceLog(LOG_INFO, "monolith_scene: GL debug output: on (%s, GL %d.%d)", khr ? "GL_KHR_debug" : "GL_ARB_debug_output",
-             major, minor);
-    return khr ? 0 : 1;
-}
-
-void MS_EndGLDebugOutput(void)
-{
-    if (glDebug.callback) {
-        glDebug.callback(NULL, NULL);
-        if (glDebug.khr) glDisable(0x92E0);
-        glDisable(0x8242);
-    }
-    free(glDebug.seen);
-    glDebug = (GLDebugState){ 0 };
-}
-
-// #endregion
+void MS_InitRenderer(void) { R3D_EnableShadowPancaking(); }
+int MS_LogGLErrors(int logLevel, const char *where) { return R3D_LogGLErrors(logLevel, where); }
+unsigned char MS_BeginGLDebugOutput(void *(*getProc)(const char *name)) { return R3D_BeginGLDebugOutput(getProc); }
+void MS_EndGLDebugOutput(void) { R3D_EndGLDebugOutput(); }
 
 void MS_SetInitHints(const MS_Scene *s)
 {
@@ -20796,7 +17241,7 @@ void MS_SetInitHints(const MS_Scene *s)
 // buffers (DrawOutTake: the merged ranges they were in are built again without them and their
 // neighbours' hidden faces searched again; an instanced one gets a zero scale in its buffer), its model
 // instances and shape pieces get a zero scale in their groups' buffers, and the units draw them from
-// buffers of their own: the boxes as instanced cubes with their rotation (BoxDraw), models and shapes
+// buffers of their own: the boxes as instanced cubes with their rotation (R3D_LooseBoxes), models and shapes
 // per static group (UnitDraw), on R3D_LAYER_02, so a shadow map can leave them out (the fog cache's
 // bake does: units are in no static cache). The editor's transform preview takes its selection out of
 // the static draws and draws it through the same functions.
@@ -20826,21 +17271,6 @@ static inline bool BoxesTouch(BoundingBox a, BoundingBox b)
            a.max.z >= b.min.z;
 }
 
-// Does box b reach the light-space square of an orthographic shadow map (its viewProj; depth ignored:
-// casters toward the light are pancaked onto the near plane)?
-static bool BoxHitsMap(BoundingBox b, Matrix viewProj)
-{
-    const float m = 1.01f;      // a little margin for float rounding
-    float x0 = INFINITY, x1 = -INFINITY, y0 = INFINITY, y1 = -INFINITY;
-    for (int c = 0; c < 8; c++) {
-        Vector3 q = { (c & 1) ? b.max.x : b.min.x, (c & 2) ? b.max.y : b.min.y, (c & 4) ? b.max.z : b.min.z };
-        Vector3 n = Vector3Transform(q, viewProj);
-        x0 = fminf(x0, n.x); x1 = fmaxf(x1, n.x);
-        y0 = fminf(y0, n.y); y1 = fmaxf(y1, n.y);
-    }
-    return x1 >= -m && x0 <= m && y1 >= -m && y0 <= m;
-}
-
 // Does box b reach the sphere (a point or spot light's range)?
 static bool BoxHitsSphere(BoundingBox b, Vector3 c, float r)
 {
@@ -20867,306 +17297,86 @@ static Vector3 YprOf(Quaternion q)
     return (Vector3){ yaw * RAD2DEG, asinf(sp) * RAD2DEG, roll * RAD2DEG };
 }
 
-// --- Boxes drawn as instanced cubes (struct BoxDraw)
+// --- Boxes drawn on their own (r3d/r3d_loose_boxes.h) and taken out of the static draws (r3d/r3d_box_cut.h)
 
-static void BoxDrawFree(struct BoxDraw *b)
+static bool BoxDrawBuild(const SceneData *d, R3D_LooseBoxes *b, const int *boxes, int count, bool turnMeshes)
 {
-    if (b->buf.capacity > 0) R3D_UnloadInstanceBuffer(b->buf);
-    for (int r = 0; b->turnMesh && r < b->drawRanges; r++) R3D_UnloadMesh(b->turnMesh[r]);
-    R3D_UnloadMeshData(b->cube);
-    free(b->box); free(b->drawMat); free(b->drawFirst); free(b->drawCount); free(b->drawBounds);
-    free(b->turnMesh); free(b->turnBounds);
-    memset(b, 0, sizeof(*b));
+    R3D_BoxList list = BoxList(d);
+    return R3D_LoadLooseBoxes(&list, boxes, count, turnMeshes, b);
 }
 
-static int CompareKeys(const void *pa, const void *pb)
+// A box with a rotation stands where its entity's transform says, else where its AABB is
+static R3D_BoxPose LooseBoxPose(void *ctx, int box)
 {
-    long long a = *(const long long *)pa, b = *(const long long *)pb;
-    return (a > b) - (a < b);
+    const SceneData *d = ctx;
+    const MS_Transform *et = &d->entityTransforms[d->objEntities[box]];
+    if (et->rotationDeg.x != 0.0f || et->rotationDeg.y != 0.0f || et->rotationDeg.z != 0.0f)
+        return (R3D_BoxPose){ et->position, et->scale, et->rotationDeg };
+    const BoundingBox *B = &d->boxes[box];
+    return (R3D_BoxPose){ Vector3Scale(Vector3Add(B->min, B->max), 0.5f), Vector3Subtract(B->max, B->min), { 0 } };
 }
 
-// The draw of boxes[0..count) (those with a material): sorted by material, then box, one range per
-// material, the buffer (not written yet: BoxDrawWrite). False when out of memory (b freed).
-static bool BoxDrawBuild(const SceneData *d, struct BoxDraw *b, const int *boxes, int count, bool turnMeshes)
+static const R3D_MeshData *LooseBoxCube(void *ctx, int m, const R3D_MeshData *cube) { return MaterialCube(ctx, m, cube); }
+
+static void BoxDrawWrite(const SceneData *d, R3D_LooseBoxes *b, const unsigned char *hide)
 {
-    memset(b, 0, sizeof(*b));
-    b->turnMeshes = turnMeshes;
-    size_t nc = count > 0 ? (size_t)count : 1;
-    long long *key = malloc(sizeof(long long) * nc);
-    b->box = malloc(sizeof(int) * nc);
-    b->drawMat = malloc(sizeof(int) * nc);
-    b->drawFirst = malloc(sizeof(int) * nc);
-    b->drawCount = malloc(sizeof(int) * nc);
-    b->drawBounds = malloc(sizeof(BoundingBox) * nc);
-    if (turnMeshes) {
-        b->turnMesh = calloc(nc, sizeof(R3D_Mesh));
-        b->turnBounds = calloc(nc, sizeof(BoundingBox));
-    }
-    if (!key || !b->box || !b->drawMat || !b->drawFirst || !b->drawCount || !b->drawBounds ||
-        (turnMeshes && (!b->turnMesh || !b->turnBounds))) {
-        free(key);
-        BoxDrawFree(b);
-        return false;
-    }
-    int n = 0;
-    for (int k = 0; k < count; k++)
-        if (d->boxRefs[boxes[k]].material >= 0) key[n++] = (long long)d->boxRefs[boxes[k]].material << 32 | boxes[k];
-    qsort(key, (size_t)n, sizeof(long long), CompareKeys);
-    for (int k = 0; k < n; k++) {
-        int m = (int)(key[k] >> 32);
-        b->box[b->count++] = (int)(key[k] & 0xFFFFFFFF);
-        if (b->drawRanges == 0 || b->drawMat[b->drawRanges - 1] != m) {
-            b->drawMat[b->drawRanges] = m;
-            b->drawFirst[b->drawRanges] = k;
-            b->drawCount[b->drawRanges++] = 0;
-        }
-        b->drawCount[b->drawRanges - 1]++;
-    }
-    free(key);
-    if (b->count > 0) {
-        // (with rotations: a box may turn; identity draws as without them)
-        b->buf = R3D_LoadInstanceBuffer(b->count, R3D_INSTANCE_POSITION | R3D_INSTANCE_ROTATION | R3D_INSTANCE_SCALE);
-        if (turnMeshes) b->cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-        if (b->buf.capacity < b->count) {
-            BoxDrawFree(b);
-            return false;
-        }
-    }
-    return true;
+    R3D_BoxList list = BoxList(d);
+    R3D_LooseCalls calls = { LooseBoxPose, LooseBoxCube, (void *)d };
+    R3D_UpdateLooseBoxes(b, &list, &calls, hide);
 }
 
-// The slots from the boxes' records (a box with a rotation: its entity transform; else its AABB) and
-// the ranges' bounds. hide (per box, may be NULL): those get a zero scale. turnMeshes: the turned boxes
-// of a merged material are drawn as one mesh per range, built here (as UploadBoxes builds them), and
-// their cubes get a zero scale
-static void BoxDrawWrite(const SceneData *d, struct BoxDraw *b, const unsigned char *hide)
+// (needs the draw index: d->boxOrder ...)
+static R3D_BoxDraws StaticBoxDraws(SceneData *d)
 {
-    if (b->count == 0) return;
-    Vector3 *pos = R3D_MapInstances(b->buf, R3D_INSTANCE_POSITION, false);
-    Vector3 *scl = R3D_MapInstances(b->buf, R3D_INSTANCE_SCALE, false);
-    Quaternion *rot = R3D_MapInstances(b->buf, R3D_INSTANCE_ROTATION, false);
-    for (int k = 0; pos && scl && rot && k < b->count; k++) {
-        int box = b->box[k];
-        const MS_Transform *et = &d->entityTransforms[d->objEntities[box]];
-        if (et->rotationDeg.x != 0.0f || et->rotationDeg.y != 0.0f || et->rotationDeg.z != 0.0f) {
-            pos[k] = et->position;
-            scl[k] = b->turnMeshes && d->matDefs[d->boxRefs[box].material].merge ? Vector3Zero() : et->scale;
-            rot[k] = RotationYpr(et->rotationDeg);
-        } else {
-            const BoundingBox *B = &d->boxes[box];
-            pos[k] = Vector3Scale(Vector3Add(B->min, B->max), 0.5f);
-            scl[k] = Vector3Subtract(B->max, B->min);
-            rot[k] = QuaternionIdentity();
-        }
-        if (hide && hide[box]) scl[k] = Vector3Zero();
-    }
-    R3D_UnmapInstances(b->buf, (pos ? R3D_INSTANCE_POSITION : 0) | (scl ? R3D_INSTANCE_SCALE : 0) | (rot ? R3D_INSTANCE_ROTATION : 0));
-    for (int r = 0; r < b->drawRanges; r++) {
-        BoundingBox bb = d->boxes[b->box[b->drawFirst[r]]];
-        for (int k = 1; k < b->drawCount[r]; k++) bb = BoundsUnion(bb, d->boxes[b->box[b->drawFirst[r] + k]]);
-        b->drawBounds[r] = bb;
-        if (!b->turnMeshes) continue;
-        // the turned boxes of a merged material: one mesh of their faces, built as UploadBoxes does
-        R3D_UnloadMesh(b->turnMesh[r]);
-        b->turnMesh[r] = (R3D_Mesh){ 0 };
-        if (!d->matDefs[b->drawMat[r]].merge || b->cube.vertexCount != 24) continue;
-        int n = 0;
-        for (int k = 0; k < b->drawCount[r]; k++) {
-            Vector3 deg = d->entityTransforms[d->objEntities[b->box[b->drawFirst[r] + k]]].rotationDeg;
-            n += deg.x != 0.0f || deg.y != 0.0f || deg.z != 0.0f;
-        }
-        if (n == 0) continue;
-        R3D_MeshData md = R3D_LoadMeshData(24 * n, 36 * n);
-        BoundingBox tb = { { INFINITY, INFINITY, INFINITY }, { -INFINITY, -INFINITY, -INFINITY } };
-        for (int k = 0; md.vertices && md.indices && k < b->drawCount[r]; k++) {
-            int box = b->box[b->drawFirst[r] + k];
-            const MS_Transform *et = &d->entityTransforms[d->objEntities[box]];
-            if (et->rotationDeg.x == 0.0f && et->rotationDeg.y == 0.0f && et->rotationDeg.z == 0.0f) continue;
-            Vector3 h = Vector3Scale(et->scale, 0.5f);
-            MS_TurnedBox t;
-            BoundingBox a;
-            TurnedBoxMake((BoundingBox){ Vector3Subtract(et->position, h), Vector3Add(et->position, h) }, et->rotationDeg, &t, &a);
-            TurnedFaces(&md, &t, MaterialCube(d, b->drawMat[r], &b->cube));
-            tb = BoundsUnion(tb, d->boxes[box]);
-        }
-        if (md.vertices && md.indices) {
-            b->turnBounds[r] = tb;
-            b->turnMesh[r] = R3D_LoadMesh(R3D_PRIMITIVE_TRIANGLES, md, &b->turnBounds[r]);
-        }
-        R3D_UnloadMeshData(md);
-    }
+    return (R3D_BoxDraws){ .boxes = BoxList(d), .ranges = d->boxRanges, .rangeOf = d->boxRangeOf, .order = d->boxOrder,
+                           .counts = d->instCount, .instances = d->inst, .hidden = d->hidden };
 }
 
-// --- Taking boxes out of the static draws (struct DrawOut)
-
-static void DrawOutFree(struct DrawOut *o)
+static bool CutRangeMesh(void *ctx, DrawRange *R, const CellItem *items, const R3D_MeshData *cube)
 {
-    free(o->hiddenOrig); free(o->ranges); free(o->meshOrig); free(o->sharedOrig);
-    free(o->instMat); free(o->instSlot); free(o->instScaleOrig);
-    memset(o, 0, sizeof(*o));
+    SceneData *d = ctx;
+    return BuildBoxMesh(d, R, items, d->hidden, cube);
 }
 
-// The merged meshes of the ranges in o->ranges built again from their boxes minus those in skip
-// (hidden faces as they are in d->hidden); the meshes they had stay in o->meshOrig
-static bool RebuildRanges(SceneData *d, const struct DrawOut *o, const unsigned char *skip, const R3D_MeshData *cube)
+// (a set of a map with variations retires the others: LiveRetire)
+static void CutMeshUnload(void *ctx, R3D_Mesh mesh)
 {
-    bool ok = true;
-    CellItem *tmp = malloc(sizeof(CellItem) * (d->boxCount > 0 ? (size_t)d->boxCount : 1));
-    if (!tmp) return false;
-    for (int k = 0; k < o->rangeCount && ok; k++) {
-        DrawRange *R = &d->boxRanges[o->ranges[k]];
-        int at = 0;
-        for (int m = 0; m < R->group; m++) at += d->instCount[m];
-        DrawRange t = *R;
-        t.mesh = (R3D_Mesh){ 0 };
-        t.count = 0;
-        for (int j = 0; j < R->count; j++) {
-            int b = d->boxOrder[at + R->first + j];
-            if (!skip[b]) tmp[t.count++] = (CellItem){ .group = R->group, .index = b, .bounds = d->boxes[b] };
-        }
-        ok = t.count == 0 || BuildBoxMesh(d, &t, tmp, d->hidden, cube);
-        R->mesh = t.mesh;
-        R->shared = false;              // (its own mesh now)
-    }
-    free(tmp);
-    return ok;
+    SceneData *d = ctx;
+    R3D_Mesh *slot = d->retireTo && mesh.vertexCapacity > 0
+                   ? MS_PUSH(d->retireTo->retired, d->retireTo->retiredCount, d->retireTo->retiredCap) : NULL;
+    if (slot) *slot = mesh;
+    else R3D_UnloadMesh(mesh);
 }
 
-// Takes boxes[0..count) out of the static draws: one of an instanced material gets a zero scale in its
-// buffer; the merged boxes that touch one of them get their hidden faces searched again without the
-// boxes in skip (per box: those out of the static draws, these included, which hide nothing), and the
-// merged ranges of the boxes and of every box whose faces changed are built again without the boxes in
-// skip. Needs the draw index (d->boxOrder ...). False when out of memory; o holds what it changed either
-// way (DrawOutUndo puts it back, DrawOutKeep keeps it)
+static R3D_BoxCutCalls CutCalls(SceneData *d) { return (R3D_BoxCutCalls){ CutRangeMesh, CutMeshUnload, d }; }
+
+// Takes boxes[0..count) out of the static draws (R3D_CutBoxes). o holds what it changed also when it fails
+// (DrawOutUndo puts it back, DrawOutKeep keeps it)
 static bool DrawOutTake(SceneData *d, const int *boxes, int count, const unsigned char *skip, struct DrawOut *o)
 {
-    memset(o, 0, sizeof(*o));
     o->trisDrawn = d->boxTrisDrawn;
     o->meshCount = d->boxMeshCount;
-    size_t nc = count > 0 ? (size_t)count : 1;
-    o->instMat = malloc(sizeof(int) * nc);
-    o->instSlot = malloc(sizeof(int) * nc);
-    o->instScaleOrig = malloc(sizeof(Vector3) * nc);
-    int *matAt = calloc((size_t)d->materialCount + 1, sizeof(int));
-    bool ok = o->instMat && o->instSlot && o->instScaleOrig && matAt;
-    for (int m = 0, at = 0; ok && m < d->materialCount; m++) { matAt[m] = at; at += d->instCount[m]; }
-
-    // Instanced: a zero scale in its slot of its material's buffer
-    bool anyMerged = false;
-    for (int i = 0; ok && i < count; i++) {
-        int b = boxes[i], m = d->boxRefs[b].material;
-        if (m < 0 || m >= d->materialCount) continue;
-        if (d->matDefs[m].merge) { anyMerged = true; continue; }
-        int slot = -1;
-        for (int k = 0; k < d->instCount[m] && slot < 0; k++) if (d->boxOrder[matAt[m] + k] == b) slot = k;
-        if (slot < 0) continue;
-        Vector3 *scl = R3D_MapInstances(d->inst[m], R3D_INSTANCE_SCALE, false);
-        if (scl) {
-            o->instMat[o->instCount] = m;
-            o->instSlot[o->instCount] = slot;
-            o->instScaleOrig[o->instCount++] = scl[slot];
-            scl[slot] = Vector3Zero();
-            R3D_UnmapInstances(d->inst[m], R3D_INSTANCE_SCALE);
-        }
-    }
-
-    // Merged: the faces of the boxes that touch them searched again, the ranges built again
-    R3D_MeshData cube = { 0 };
-    int *touch = NULL, touchCount = 0, touchCap = 0;
-    if (ok && anyMerged && d->hidden) {
-        cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
-        o->hiddenOrig = malloc((size_t)d->boxCount);
-        ok = o->hiddenOrig && cube.vertexCount == 24;
-        if (o->hiddenOrig) memcpy(o->hiddenOrig, d->hidden, (size_t)d->boxCount);     // (the undo copies it back)
-        for (int b = 0; ok && b < d->boxCount; b++) {
-            int m = d->boxRefs[b].material;
-            if (skip[b] || m < 0 || m >= d->materialCount || !d->matDefs[m].merge) continue;
-            bool near = false;
-            for (int i = 0; i < count && !near; i++) near = BoxesTouch(d->boxes[b], d->boxes[boxes[i]]);
-            if (!near) continue;
-            int *slot = MS_PUSH(touch, touchCount, touchCap);
-            if (slot) *slot = b;
-            else ok = false;
-        }
-        HideGrid g;
-        if (ok && touchCount > 0 && (ok = HideGridBuild(d, skip, &g))) {
-            if (g.slots) {
-                HideJob J;
-                HideJobInit(&J, d, &g, &cube, d->hidden);
-                int *nb = malloc(sizeof(int) * (size_t)d->boxCount), *stamp = malloc(sizeof(int) * (size_t)d->boxCount);
-                Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
-                ok = nb && stamp && piece;
-                for (int i = 0; ok && i < d->boxCount; i++) stamp[i] = -1;
-                for (int k = 0; ok && k < touchCount; k++) {
-                    d->hidden[touch[k]] = 0;
-                    HideRange(&J, touch[k], touch[k] + 1, nb, stamp, piece);
-                }
-                free(nb); free(stamp); free(piece);
-            }
-            HideGridFree(&g);
-        }
-        // the ranges of the boxes and of every box whose faces changed
-        o->ranges = malloc(sizeof(int) * (size_t)(count + touchCount));
-        o->meshOrig = malloc(sizeof(R3D_Mesh) * (size_t)(count + touchCount));
-        o->sharedOrig = malloc(sizeof(bool) * (size_t)(count + touchCount));
-        ok = ok && o->ranges && o->meshOrig && o->sharedOrig;
-        for (int k = 0; ok && k < count + touchCount; k++) {
-            int b = k < count ? boxes[k] : touch[k - count];
-            if (d->boxRangeOf[b] < 0 || !d->matDefs[d->boxRefs[b].material].merge) continue;
-            if (k >= count && d->hidden[b] == o->hiddenOrig[b]) continue;
-            int r = d->boxRangeOf[b];
-            bool seen = false;
-            for (int j = 0; j < o->rangeCount && !seen; j++) seen = o->ranges[j] == r;
-            if (seen) continue;
-            o->meshOrig[o->rangeCount] = d->boxRanges[r].mesh;
-            o->sharedOrig[o->rangeCount] = d->boxRanges[r].shared;
-            o->ranges[o->rangeCount++] = r;
-        }
-        if (ok) ok = RebuildRanges(d, o, skip, &cube);
-    }
-    free(touch);
-    free(matAt);
-    R3D_UnloadMeshData(cube);
-    return ok;
+    R3D_BoxDraws draws = StaticBoxDraws(d);
+    R3D_BoxCutCalls calls = CutCalls(d);
+    return R3D_CutBoxes(&draws, boxes, count, skip, &calls, &o->cut);
 }
 
-// The static draws as they were before DrawOutTake: merged meshes, hidden faces, instanced slots
 static void DrawOutUndo(SceneData *d, const struct DrawOut *o)
 {
-    for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++) {
-        DrawRange *R = &d->boxRanges[o->ranges[k]];
-        if (memcmp(&R->mesh, &o->meshOrig[k], sizeof(R3D_Mesh)) != 0) R3D_UnloadMesh(R->mesh);  // (not rebuilt: it is the original)
-        R->mesh = o->meshOrig[k];
-        R->shared = o->sharedOrig && o->sharedOrig[k];
-    }
-    if (o->hiddenOrig && d->hidden) memcpy(d->hidden, o->hiddenOrig, (size_t)d->boxCount);
-    for (int k = 0; k < o->instCount; k++) {
-        Vector3 *scl = R3D_MapInstances(d->inst[o->instMat[k]], R3D_INSTANCE_SCALE, false);
-        if (scl) {
-            scl[o->instSlot[k]] = o->instScaleOrig[k];
-            R3D_UnmapInstances(d->inst[o->instMat[k]], R3D_INSTANCE_SCALE);
-        }
-    }
+    R3D_BoxDraws draws = StaticBoxDraws(d);
+    R3D_UndoBoxCut(&draws, &o->cut);
     d->boxTrisDrawn = o->trisDrawn;
     d->boxMeshCount = o->meshCount;
 }
 
-// The change stays: the meshes it replaced are unloaded (so it is made between frames), o freed;
-// the mesh levels, which have the boxes taken out, are built again before the next draw
+// The change stays (made between frames); the mesh levels, which have the boxes taken out, are built again before the
+// next draw
 static void DrawOutKeep(SceneData *d, struct DrawOut *o)
 {
     LodFree(d);
-    // (a mesh that was another set's stays: that set frees it; a set of a map with variations retires the
-    // others: LiveRetire)
-    for (int k = 0; o->ranges && o->meshOrig && k < o->rangeCount; k++) {
-        if (memcmp(&d->boxRanges[o->ranges[k]].mesh, &o->meshOrig[k], sizeof(R3D_Mesh)) == 0 || (o->sharedOrig && o->sharedOrig[k]))
-            continue;
-        R3D_Mesh *slot = d->retireTo && o->meshOrig[k].vertexCapacity > 0
-                       ? MS_PUSH(d->retireTo->retired, d->retireTo->retiredCount, d->retireTo->retiredCap) : NULL;
-        if (slot) *slot = o->meshOrig[k];
-        else R3D_UnloadMesh(o->meshOrig[k]);
-    }
-    DrawOutFree(o);
+    R3D_BoxDraws draws = StaticBoxDraws(d);
+    R3D_BoxCutCalls calls = CutCalls(d);
+    R3D_KeepBoxCut(&draws, &calls, &o->cut);
 }
 
 // --- The draw index on demand (game builds: a map without units at load doesn't keep it)
@@ -21207,9 +17417,9 @@ static bool DrawIndexBuild(SceneData *d)
             if (Gone(d->modelGone, i)) continue;    // (left out by only / except: in no draw)
             int g = ModelGroupOf(d, i);
             ok = g >= 0;
-            items[ni++] = MakeCellItem(g, i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
+            items[ni++] = R3D_MakeCellItem(g, i, d->models[i].bounds, MS_MODEL_CELL_SIZE);
         }
-        if (ok) qsort(items, (size_t)ni, sizeof(CellItem), CompareCellItems);
+        if (ok) qsort(items, (size_t)ni, sizeof(CellItem), R3D_CompareCellItems);
         for (int g = 0; ok && g < d->modelGroupCount; g++) at[g + 1] = at[g] + d->modelGroups[g].count;
         for (int r = 0; ok && r < d->modelRangeCount; r++) {
             const DrawRange *R = &d->modelRanges[r];
@@ -21241,10 +17451,10 @@ static bool DrawIndexBuild(SceneData *d)
             for (int k = 0; k < count; k++) {
                 int g = 0;
                 while (g < d->shapeGroupCount && (d->shapeGroups[g].piece != pc[k].piece || d->shapeGroups[g].material != S->ref.material)) g++;
-                items[n++] = MakeCellItem(g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
+                items[n++] = R3D_MakeCellItem(g, i * SHAPE_PIECES_MAX + k, S->box, MS_CELL_SIZE);
             }
         }
-        if (ok) SortCellItems(items, n);
+        if (ok) R3D_SortCellItems(items, n);
         for (int g = 0; ok && g < d->shapeGroupCount; g++) at[g + 1] = at[g] + d->shapeGroups[g].count;
         for (int r = 0; ok && r < d->shapeRangeCount; r++) {
             const DrawRange *R = &d->shapeRanges[r];
@@ -21351,7 +17561,7 @@ struct Units {
     // objects in unit order: modelObj, shapeObj with per object its draw and slot), written by
     // UnitsWrite when dirty
     bool gpu, dirty, warnedPaint;
-    struct BoxDraw boxes;
+    R3D_LooseBoxes boxes;
     UnitDraw *models, *shapes;
     int modelDrawCount, shapeDrawCount;
     int *modelObj, *modelDraw, *modelSlot, modelObjCount;
@@ -21485,7 +17695,7 @@ static void UnitsFreeGpu(SceneData *d)
 {
     struct Units *u = d->units;
     if (!u) return;
-    BoxDrawFree(&u->boxes);
+    R3D_UnloadLooseBoxes(&u->boxes);
     UnitDrawsFree(u->models, u->modelDrawCount);
     UnitDrawsFree(u->shapes, u->shapeDrawCount);
     free(u->modelObj); free(u->modelDraw); free(u->modelSlot);
@@ -21629,7 +17839,7 @@ static bool UnitsGpu(SceneData *d, int first)
         if (ok) DrawOutKeep(d, &out);
         else {
             DrawOutUndo(d, &out);
-            DrawOutFree(&out);
+            R3D_FreeBoxCut(&out.cut);
         }
     }
     free(list);
@@ -22013,17 +18223,7 @@ static void UnitPose(SceneData *d, int m, Quaternion q, Vector3 t)
     mv->translation = t;
 }
 
-// Whether a unit moved since the last frame reaches the shadow map of this light-space matrix / of this
-// light's sphere
-#ifndef MS_PATCHED_R3D   // (the patched path: UnitsMovedRect)
-static bool UnitsHitMap(const SceneData *d, Matrix viewProj)
-{
-    for (int m = 0; m < d->movableCount; m++)
-        if (d->units->moved[m] && BoxHitsMap(d->units->movedBounds[m], viewProj)) return true;
-    return false;
-}
-#endif
-
+// Whether a unit moved since the last frame reaches this light's sphere
 static bool UnitsHitSphere(const SceneData *d, Vector3 c, float r)
 {
     for (int m = 0; m < d->movableCount; m++)
@@ -22061,7 +18261,6 @@ static void UnitsMovedClear(SceneData *d)
 // replaced in memory (region "Live edits").
 
 #define LIVE_HIDE_PARTIAL_MAX   256     // more changed boxes: the hidden faces are searched again in full
-#define LIVE_AO_WINDOWS_MAX     16      // more changed boxes: one window around all of them
 
 // What a build from another scene kept and did again (UploadBoxesLive, Restamp)
 typedef struct {
@@ -22368,15 +18567,6 @@ static void DirtyAdd(MS_Private *p, BoundingBox b)
 
 static bool DirtyAll(const MS_Private *p) { return p->dirtyCount < 0; }
 
-// Does a dirty box reach the light-space square of an orthographic shadow map (its viewProj; depth
-// ignored: casters toward the light are pancaked onto the near plane)?
-static bool DirtyHitsMap(const MS_Private *p, int from, int to, Matrix viewProj)
-{
-    if (DirtyAll(p)) return true;
-    for (int i = from; i < to; i++) if (BoxHitsMap(p->dirty[i], viewProj)) return true;
-    return false;
-}
-
 static bool DirtyHitsSphere(const MS_Private *p, int from, int to, Vector3 c, float r)
 {
     if (DirtyAll(p)) return true;
@@ -22414,19 +18604,6 @@ static void LiveBorrowFree(LiveBorrow *B)
 
 // --- Boxes: the draws of d, keeping old's meshes and instance buffers where nothing changed
 
-// The entries FindHiddenFaces' occluder grid would have (HideGridBuild's count)
-static long long HideTotal(const SceneData *d)
-{
-    long long total = 0;
-    for (int b = 0; b < d->boxCount; b++) {
-        int m = d->boxRefs[b].material, lo[3], hi[3];
-        if (m < 0 || m >= d->materialCount || !d->matDefs[m].occluder || TurnedOf(d, b) || Gone(d->boxGone, b)) continue;
-        Box6 bx = { { d->boxes[b].min.x, d->boxes[b].min.y, d->boxes[b].min.z }, { d->boxes[b].max.x, d->boxes[b].max.y, d->boxes[b].max.z } };
-        if (HideCells(&bx, lo, hi)) total += (long long)(hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
-    }
-    return total;
-}
-
 // The paint key a box of material m is drawn with in x (0: none; a material without paint draws none)
 static inline int BoxPaintKey(const SceneData *x, int m, int b)
 {
@@ -22462,12 +18639,12 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
     for (int b = 0; b < d->boxCount; b++) {
         int m = d->boxRefs[b].material;
         if (m < 0 || m >= mc || Gone(d->boxGone, b)) continue;
-        items[n] = MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
+        items[n] = R3D_MakeCellItem(m, b, d->boxes[b], MS_CELL_SIZE);
         items[n++].turned = TurnedOf(d, b) != NULL;
         d->instCount[m]++;
         anyMerge |= d->matDefs[m].merge;
     }
-    SortCellItems(items, n);
+    R3D_SortCellItems(items, n);
     // what old drew: per material its ranges and where its items start
     // (the old draws without the boxes of movable units: never kept, the new ones may have them)
     bool canKeep = old->boxOrder && old->instCount && old->boxOrderCount > 0 && (set || !old->boxOut);
@@ -22505,11 +18682,12 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
         cube = R3D_GenMeshDataCube(1.0f, 1.0f, 1.0f);
         hidden = calloc(d->boxCount > 0 ? d->boxCount : 1, 1);
         ok = cube.vertexCount == 24 && cube.indexCount == 36 && hidden;
-        // (over HIDE_ENTRIES_MAX a full search hides nothing: as it, or the copied faces would not be a search's)
-        long long total = ok ? HideTotal(d) : 0, oldTotal = ok && old->hidden ? HideTotal(old) : 0;
+        // (over R3D_FACE_GRID_MAX a full search hides nothing: as it, or the copied faces would not be a search's)
+        R3D_BoxList list = BoxList(d), oldList = BoxList(old);
+        long long total = ok ? R3D_CountFaceGridEntries(&list) : 0, oldTotal = ok && old->hidden ? R3D_CountFaceGridEntries(&oldList) : 0;
         bool partial = ok && old->hidden && dirtyBoxes + outCount <= LIVE_HIDE_PARTIAL_MAX && !DirtyAll(p) &&
-                       oldTotal <= HIDE_ENTRIES_MAX && (set || !old->boxOut);
-        if (ok && total > HIDE_ENTRIES_MAX) memset(hidden, 0, (size_t)d->boxCount);
+                       oldTotal <= R3D_FACE_GRID_MAX && (set || !old->boxOut);
+        if (ok && total > R3D_FACE_GRID_MAX) memset(hidden, 0, (size_t)d->boxCount);
         else if (partial) {
             // A box's faces depend only on the boxes that touch it: copied for an unchanged box
             // that touches no changed one, searched again for the rest (in the same grid, so with
@@ -22542,23 +18720,11 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
                 for (int k = 0; k < affectedCount && far[b]; k++) far[b] = !BoxesTouch(d->boxes[b], d->boxes[affected[k]]);
             }
             if (ok && affectedCount > 0 && !far) ok = false;
-            HideGrid g;
-            if (ok && affectedCount > 0 && (ok = HideGridBuild(d, far, &g))) {
+            R3D_FaceGrid g;
+            if (ok && affectedCount > 0 && (ok = R3D_BuildFaceGrid(&list, far, &g))) {
                 if (!g.slots) memset(hidden, 0, (size_t)d->boxCount);
-                else {
-                    HideJob J;
-                    HideJobInit(&J, d, &g, &cube, hidden);
-                    int *nb = malloc(sizeof(int) * (size_t)d->boxCount), *stamp = malloc(sizeof(int) * (size_t)d->boxCount);
-                    Rect *piece = malloc(sizeof(Rect) * HIDE_PIECES);
-                    ok = nb && stamp && piece;
-                    for (int i = 0; ok && i < d->boxCount; i++) stamp[i] = -1;
-                    for (int k = 0; ok && k < affectedCount; k++) {
-                        hidden[affected[k]] = 0;
-                        HideRange(&J, affected[k], affected[k] + 1, nb, stamp, piece);
-                    }
-                    free(nb); free(stamp); free(piece);
-                }
-                HideGridFree(&g);
+                else ok = R3D_FindHiddenFacesOf(&list, &g, &cube, affected, affectedCount, hidden);
+                R3D_FreeFaceGrid(&g);
             }
             free(far);
             free(affected);
@@ -22615,7 +18781,7 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
             } else st->instanceBuffersRebuilt++;
             d->boxTrisDrawn += 12LL * count;
         }
-        if (ok && !AddRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count)) ok = false;
+        if (ok && !R3D_AddDrawRanges(&d->boxRanges, &d->boxRangeCount, &d->boxRangeCap, m, items + at, count)) ok = false;
         if (ok && !MS_RESERVE(B->meshFrom, B->meshFromCap, d->boxRangeCount)) ok = false;
         for (int r = first; ok && r < d->boxRangeCount; r++) B->meshFrom[r] = -1;
         if (!ok || !d->matDefs[m].merge) continue;
@@ -22641,7 +18807,7 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
             while (o < oEnd) {
                 const DrawRange *O = &old->boxRanges[o];
                 int oi = old->boxOrder[oat + O->first];
-                CellItem oc = MakeCellItem(m, oi, old->boxes[oi], MS_CELL_SIZE);
+                CellItem oc = R3D_MakeCellItem(m, oi, old->boxes[oi], MS_CELL_SIZE);
                 oc.cx = O->cx;
                 oc.cz = O->cz;
                 oc.turned = TurnedOf(old, oi) != NULL;
@@ -22689,69 +18855,6 @@ static bool UploadBoxesLive(MS_Private *p, SceneData *old, SceneData *d, const i
     return ok;
 }
 
-// --- The occlusion volume: the voxels near the changed boxes again
-#ifdef MS_PATCHED_R3D
-
-// The voxels within AO_DIST_MAX of box b (AoSplatBox's range), clipped to the volume; false if none
-static bool AoWindow(const MS_Private *p, BoundingBox b, int lo[3], int hi[3])
-{
-    const float rmin[3] = { p->aoRegion.min.x, p->aoRegion.min.y, p->aoRegion.min.z };
-    const float bmin[3] = { b.min.x, b.min.y, b.min.z }, bmax[3] = { b.max.x, b.max.y, b.max.z };
-    for (int a = 0; a < 3; a++) {
-        lo[a] = CellKey((bmin[a] - AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f);
-        hi[a] = -CellKey(-((bmax[a] + AO_DIST_MAX - rmin[a]) / p->aoVoxel - 0.5f));
-        if (lo[a] < 0) lo[a] = 0;
-        if (hi[a] > p->aoDim[a] - 1) hi[a] = p->aoDim[a] - 1;
-        if (lo[a] > hi[a]) return false;
-    }
-    return true;
-}
-
-// Recomputes the voxels near p->dirty[0..count) from every box of d (each voxel the same minimum
-// over the same boxes as a full bake: identical bytes) and uploads the volume. False when out of memory.
-static bool AoUpdate(MS_Private *p, const SceneData *d, int count)
-{
-    int wins = count <= LIVE_AO_WINDOWS_MAX ? count : 1;
-    for (int w = 0; w < wins; w++) {
-        int lo[3], hi[3], wdim[3];
-        bool any = false;
-        if (wins == count) any = AoWindow(p, p->dirty[w], lo, hi);
-        else {
-            // one window around every changed box
-            for (int k = 0; k < count; k++) {
-                int l[3], h[3];
-                if (!AoWindow(p, p->dirty[k], l, h)) continue;
-                for (int a = 0; a < 3; a++) {
-                    lo[a] = any && lo[a] < l[a] ? lo[a] : l[a];
-                    hi[a] = any && hi[a] > h[a] ? hi[a] : h[a];
-                }
-                any = true;
-            }
-        }
-        if (!any) continue;
-        for (int a = 0; a < 3; a++) wdim[a] = hi[a] - lo[a] + 1;
-        size_t vol = (size_t)wdim[0] * wdim[1] * wdim[2];
-        float *dist = malloc(vol * sizeof(float)), *axis = malloc(sizeof(float) * (wdim[0] + wdim[1] + wdim[2]));
-        if (!dist || !axis) { free(dist); free(axis); return false; }
-        for (size_t i = 0; i < vol; i++) dist[i] = AO_DIST_MAX;
-        const float rmin[3] = { p->aoRegion.min.x, p->aoRegion.min.y, p->aoRegion.min.z };
-        for (int b = 0; b < d->boxCount; b++)
-            AoSplat(d, b, rmin, p->aoVoxel, lo, wdim, dist, axis);
-        for (int z = 0; z < wdim[2]; z++)
-            for (int y = 0; y < wdim[1]; y++) {
-                unsigned char *row = p->aoGrid + ((size_t)(z + lo[2]) * p->aoDim[1] + (y + lo[1])) * p->aoDim[0] + lo[0];
-                const float *src = dist + ((size_t)z * wdim[1] + y) * wdim[0];
-                for (int x = 0; x < wdim[0]; x++) row[x] = AoByte(src[x]);
-            }
-        free(dist);
-        free(axis);
-    }
-    R3D_SetWorldOcclusion(p->aoGrid, p->aoDim[0], p->aoDim[1], p->aoDim[2], p->aoRegion.min, p->aoVoxel, AO_DIST_MIN,
-                          AO_DIST_MAX, p->aoIntensity);
-    return true;
-}
-#endif
-
 // --- The caches after a change: what the dirty regions reach is drawn again, the rest is stamped
 // with the new version (as if drawn for it). dirtyBoxes: p->dirty[0..dirtyBoxes) are boxes (the
 // occlusion volume holds boxes only). fogAo false: the fog cache and the occlusion volume keep what
@@ -22764,29 +18867,11 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
     SceneData *d = p->d;
     int nd = DirtyAll(p) ? 0 : p->dirtyCount;
     if (p->frameVersion == oldVersion) p->frameVersion = s->version;   // (not a load: no first-frame log)
-#ifdef MS_PATCHED_R3D
-    if (p->tiles.version == oldVersion) {
-        for (int i = 0; i < SunTileCount(); i++)
-            if (p->tiles.tile[i].valid && DirtyHitsMap(p, 0, nd, p->tiles.tile[i].viewProj)) {
-                p->tiles.tile[i].valid = false;
-                st->tilesDirty++;
-            }
-        p->tiles.version = s->version;
-    }
-    if (p->sunFarValid && p->sunFarVersion == oldVersion) {
-        // (also drawn again when the content grew out of the bounds it covers)
-        SunFarPlan n = SunFarPlanMake(p, d, p->sunFarDir, p->sunFarRange);
-        BoundingBox b = n.box, f = p->sunFarPlan.box;
-        bool inside = b.min.x >= f.min.x && b.min.y >= f.min.y && b.min.z >= f.min.z &&
-                      b.max.x <= f.max.x && b.max.y <= f.max.y && b.max.z <= f.max.z &&
-                      n.takes == p->sunFarPlan.takes && n.beyond <= p->sunFarPlan.beyond && n.low >= p->sunFarPlan.low;
-        if (!inside || DirtyHitsMap(p, 0, nd, p->sunFarViewProj)) { p->sunFarValid = false; st->tilesDirty++; }
-        else p->sunFarVersion = s->version;
-    }
-#endif
-    if (p->camCache.valid && p->camCache.version == oldVersion) {
-        if (DirtyHitsMap(p, 0, nd, p->camCache.viewProj)) { p->camCache.valid = false; st->tilesDirty++; }
-        else p->camCache.version = s->version;
+    {
+        // (the far map is also drawn again when the content grew out of the bounds it covers)
+        bool far = p->sun.farValid && p->sun.farVersion == oldVersion;
+        R3D_SunFarPlan plan = far ? SunFarPlanMake(p, d, p->sun.farDir, p->sun.farRange) : (R3D_SunFarPlan){ 0 };
+        st->tilesDirty += R3D_CarrySunShadows(&p->sun, oldVersion, s->version, p->dirty, DirtyAll(p) ? -1 : nd, far ? &plan : NULL);
     }
     for (int i = 0; lights && d->lightShadowDrawn && i < d->lightCount; i++) {
         const R3D_Light *L = &d->lights[i].light;
@@ -22797,24 +18882,25 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
         }
     }
 #ifdef MS_PATCHED_R3D
-    if (p->fogCacheVersion && p->fogCacheVersion == oldVersion) {
+    if (p->sun.fogVersion && p->sun.fogVersion == oldVersion) {
         bool keep = !fogAo;
         if (fogAo) {
             BoundingBox ro = FogCacheRegion(old, p->rs.fogCacheVoxel), rn = FogCacheRegion(d, p->rs.fogCacheVoxel);
             keep = memcmp(&ro, &rn, sizeof(BoundingBox)) == 0 &&
-                   !DirtyHitsMap(p, 0, nd, SunShadowBoxMatrix(d->sunLight.direction, rn, 2.0f, false, 0.0f, NULL));
+                   R3D_IsSunFogKept(d->sunLight.direction, rn, p->dirty, DirtyAll(p) ? -1 : nd);
         }
-        if (keep) p->fogCacheVersion = s->version;
+        if (keep) p->sun.fogVersion = s->version;
         else st->fogDirty = true;           // baked again by the next MS_DrawGeometry
     }
     if (p->aoVersion && p->aoVersion == oldVersion) {
         bool keep = !fogAo || (!DirtyAll(p) && dirtyBoxes == 0);
-        if (!keep && p->aoGrid && p->rs.aoVolumeVoxel == p->aoVoxel && p->rs.aoVolumeIntensity == p->aoIntensity && !DirtyAll(p)) {
+        if (!keep && p->ao.grid && p->rs.aoVolumeVoxel == p->ao.voxel && p->rs.aoVolumeIntensity == p->ao.intensity && !DirtyAll(p)) {
             int dim[3];
-            BoundingBox region = AoLayout(d, p->aoVoxel, dim);
-            if (memcmp(&region, &p->aoRegion, sizeof(BoundingBox)) == 0 && memcmp(dim, p->aoDim, sizeof(dim)) == 0) {
+            BoundingBox region = AoLayout(d, p->ao.voxel, dim);
+            if (memcmp(&region, &p->ao.region, sizeof(BoundingBox)) == 0 && memcmp(dim, p->ao.dim, sizeof(dim)) == 0) {
                 double t0 = GetTime();
-                keep = AoUpdate(p, d, dirtyBoxes);
+                R3D_BoxList list = BoxList(d);
+                keep = R3D_UpdateBoxOcclusion(&p->ao, &list, p->dirty, dirtyBoxes);
                 st->aoMs = (GetTime() - t0) * 1000.0;
             }
         }
@@ -23565,7 +19651,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     unsigned int oldVersion = s->version;
     VarSets prev = p->vs;
     p->vs = (VarSets){ 0 };
-    for (int i = 0; prev.ref && i < SunTileCount(); i++) p->sunShadow[i] = p->sunShadowBase[i];
+    for (int i = 0; prev.ref && i < R3D_GetSunTileCount(); i++) p->sun.map[i] = p->sunShadowBase[i];
     p->d = d;
     p->fresh = false;
     s->version++;
@@ -23616,14 +19702,14 @@ void MS_EditMarkSaved(MS_Scene *s)
 }
 
 // --- Preview: objects follow a transform without a new text. Begin takes the selection out of the
-// static draws and draws its boxes as the movable units' boxes are drawn (DrawOutTake, struct BoxDraw:
+// static draws and draws its boxes as the movable units' boxes are drawn (DrawOutTake, R3D_LooseBoxes:
 // region "Movable units"); End puts the static draws back (DrawOutUndo)
 
 static void PreviewFree(struct EditPreview *v)
 {
     if (!v) return;
-    BoxDrawFree(&v->draw);
-    DrawOutFree(&v->out);
+    R3D_UnloadLooseBoxes(&v->draw);
+    R3D_FreeBoxCut(&v->out.cut);
     free(v->objs); free(v->boxOrig); free(v->turnOrig); free(v->modelOrig); free(v->localFirst); free(v->colliderOrig); free(v->colliderAt);
     free(v->lightOrig); free(v->barrierOrig); free(v->fogBankOrig); free(v->probeOrig); free(v->shapeOrig); free(v->shapeRangeOrig); free(v->entityOrig); free(v->reach); free(v->boxSel);
     free(v->modelRangeOrig);
@@ -24120,7 +20206,7 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
     for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].shown = false;
     bool lod = LodSelect(p, L, false);
 #ifdef MS_PATCHED_R3D
-    MO_View view = OcclusionCamera(camera);
+    R3D_OcclusionView view = R3D_GetCameraOcclusionView(camera);
     view.halfWidth = view.halfHeight * aspect;
     bool shown = OcclusionBegin(p, d, s->version, &view);
 #endif
@@ -24129,11 +20215,7 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
         bool merged = d->matDefs[R->group].merge, seen = InView(&f, R->bounds);
         long long tris = merged ? R->streamed ? R->tris : R->mesh.indexCount / 3 : 12LL * R->count;
         if (seen && tris > 0) { c.draws++; c.triangles += tris; }
-        bool far = false;
-        if (lod && r < L->rangeCount && L->rangeNode[r] >= 0) {
-            const LodNode *N = &L->nodes[L->rangeNode[r]];
-            far = N->shown || L->nodes[N->parent].shown;
-        }
+        bool far = lod && R3D_IsRangeInLevel(L, r);
         if (!far && seen && tris > 0) {
             c.levelDraws++;
             c.levelTriangles += tris;
@@ -24142,7 +20224,8 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
     }
     if (lod) {
         LodCount count = { &f, &c, p };
-        LodRuns(p, L, 0, L->meshCount, false, CountLodRun, &count);
+        R3D_LevelView from = LodView(p);
+        R3D_ForBoxLevelRuns(L, &from, 0, L->meshCount, false, CountLodRun, &count);
     }
     long long draws = 0, tris = 0, levelTris = 0;       // the models and shapes (the same draws at every level)
     for (int r = 0; r < d->modelRangeCount; r++) {
@@ -24170,7 +20253,7 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
         CountHidden(p, &c, R->bounds, OcclusionMoves(p, d->shapeGroups[R->group].material), n);
     }
 #ifdef MS_PATCHED_R3D
-    if (shown) p->occlusion->on = false;
+    if (shown) p->occlusion->boxes.on = false;
 #endif
     c.draws += draws;
     c.triangles += tris;
@@ -24220,9 +20303,9 @@ bool MS_GetDrawRange(const MS_Scene *s, int range, MS_DrawRangeInfo *out)
 // point / spot shadow (the fog cache and the occlusion volume keep the whole scene)
 static void FilterInvalidate(MS_Private *p)
 {
-    SunTilesForget(&p->tiles);
-    p->sunFarValid = false;
-    p->camCache.valid = false;
+    R3D_ForgetSunTiles(&p->sun.tiles);
+    p->sun.farValid = false;
+    p->sun.fit.valid = false;
     for (int i = 0; p->d->lightShadowDrawn && i < p->d->lightCount; i++) p->d->lightShadowDrawn[i] = false;
 }
 
@@ -24431,12 +20514,7 @@ static void TextureShadowsInvalidate(MS_Private *p, const char *full)
     }
     int nd = DirtyAll(p) ? 0 : p->dirtyCount;
     if (nd == 0 && !DirtyAll(p)) return;
-#ifdef MS_PATCHED_R3D
-    for (int i = 0; i < SunTileCount(); i++)
-        if (p->tiles.tile[i].valid && (DirtyAll(p) || DirtyHitsMap(p, 0, nd, p->tiles.tile[i].viewProj))) p->tiles.tile[i].valid = false;
-    if (p->sunFarValid && (DirtyAll(p) || DirtyHitsMap(p, 0, nd, p->sunFarViewProj))) p->sunFarValid = false;
-#endif
-    if (p->camCache.valid && (DirtyAll(p) || DirtyHitsMap(p, 0, nd, p->camCache.viewProj))) p->camCache.valid = false;
+    R3D_TouchSunShadows(&p->sun, p->dirty, DirtyAll(p) ? -1 : nd);
     for (int i = 0; d->lightShadowDrawn && i < d->lightCount; i++) {
         const R3D_Light *L = &d->lights[i].light;
         if (!d->lights[i].shadow || !d->lightShadowDrawn[i] || L->type == R3D_LIGHT_DIR) continue;
@@ -25306,40 +21384,23 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
     rs.fogCacheVoxel = 0.0f;
     rs.aoVolumeVoxel = 0.0f;
 #endif
-    if (rs.fogCacheVoxel > 0.0f) {
-        rs.fogCacheVoxel = Clamp(rs.fogCacheVoxel, 0.25f, 8.0f);
-        rs.fogCacheSub = (int)Clamp((float)rs.fogCacheSub, 1.0f, 4.0f);
-    } else rs.fogCacheVoxel = 0.0f;
-    rs.renderScale = (rs.renderScale > 0.0f) ? Clamp(rs.renderScale, 0.25f, 1.0f) : 1.0f;
-    rs.aoVolumeVoxel = rs.aoVolumeVoxel > 0.0f ? Clamp(rs.aoVolumeVoxel, 0.25f, 4.0f) : 0.0f;
-    if (!(rs.aoVolumeIntensity >= 0.0f)) rs.aoVolumeIntensity = 1.0f;
-    rs.shadowRange = rs.shadowRange > 0.0f ? Clamp(rs.shadowRange, 10.0f, 2000.0f) : 0.0f;
-    rs.shadowSoftness = rs.shadowSoftness > 0.0f ? rs.shadowSoftness : 0.0f;
-    rs.lodPixels = rs.lodPixels > 0.0f ? Clamp(rs.lodPixels, 0.1f, 100.0f) : 0.0f;   // (NaN: off)
-    if (rs.streamBudgetMB < 0) rs.streamBudgetMB = 0;
-    if (rs.textureBudgetMB < 0) rs.textureBudgetMB = 0;
+    rs = R3D_CheckRenderSettings(rs);
 #ifndef MS_PATCHED_R3D
     rs.textureStreaming = false;
 #endif
     p->opt.textureStreaming = rs.textureStreaming;      // (what the next load of the scene starts with)
-    if (rs.effectDetail < 1 || rs.effectDetail > 3) rs.effectDetail = 3;
-    rs.fogBankSteps = rs.fogBankSteps > 0 ? (int)Clamp((float)rs.fogBankSteps, 4.0f, 128.0f) : 18;
-    if ((int)rs.upscale < (int)R3D_UPSCALE_NEAREST || (int)rs.upscale > (int)R3D_UPSCALE_LANCZOS) rs.upscale = R3D_UPSCALE_BICUBIC;
     MS_RenderSettings old = p->rs;
     p->rs = rs;
     // Another layout of the sun's maps, or no sun shadow: their memory is freed (at the next push, no frame reads them there)
     if (p->gpu && (rs.sunShadowCompact != old.sunShadowCompact || (!rs.sunShadow && old.sunShadow))) p->sunMapsDrop = true;
     if (rs.shadowMode != old.shadowMode) {
         // the other path rendered something else into the layers
-        SunTilesForget(&p->tiles);
-        p->camCache.valid = false;
+        R3D_ForgetSunShadows(&p->sun);
     }
 #ifdef MS_PATCHED_R3D
     if (p->gpu && rs.depthPrepass != old.depthPrepass) R3D_SetDepthPrepass(rs.depthPrepass);
-    if (p->gpu && (rs.fogCacheVoxel != old.fogCacheVoxel || rs.fogCacheSub != old.fogCacheSub)) {
-        if (p->fogCacheVersion) R3D_ClearFogSunVisibility();
-        p->fogCacheVersion = 0;
-    }
+    if (p->gpu && (rs.fogCacheVoxel != old.fogCacheVoxel || rs.fogCacheSub != old.fogCacheSub))
+        R3D_ClearSunFog(&p->sun);
     if (p->gpu && (rs.aoVolumeVoxel != old.aoVolumeVoxel || rs.aoVolumeIntensity != old.aoVolumeIntensity)) {
         if (p->aoVersion) R3D_ClearWorldOcclusion();
         p->aoVersion = 0;   // re-baked by the next MS_DrawGeometry
@@ -25349,155 +21410,16 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
 
 void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
 {
-    const MS_RenderSettings *rs = &s->priv->rs;
-    // Rounded to the nearest pixel; renderScale 1 gives exactly the output size
-    int w = (int)((float)outW * rs->renderScale + 0.5f), h = (int)((float)outH * rs->renderScale + 0.5f);
-    if (w < 1) w = 1;
-    if (h < 1) h = 1;
-    int cw = 0, ch = 0;
-    R3D_GetResolution(&cw, &ch);
-    if (cw != w || ch != h) R3D_SetResolution(w, h);
-    if (R3D_GetUpscaleMode() != rs->upscale) R3D_SetUpscaleMode(rs->upscale);
+    R3D_ApplyRenderResolution(&s->priv->rs, outW, outH);
 }
 
-// --- Graphics quality (MS_Quality, monolith_scene.h)
-// Presets from the measured trade-off knobs (.claude/skills/benchmarking/measurements.md "Trade-off knobs" and
-// docs/user-guide.md "Graphics settings"): ultra is the map exactly (but for the mesh levels and the
-// sun's far shadow map past its range (R3D patch 50), on in every preset); high trades SSAO + SSIL for the baked
-// occlusion volume and bakes the fog's sun visibility; medium also halves the fog march steps
-// with a 4096 shadow map; low has no AO (SSAO turned back on takes 8 samples), bloom or SSR
-// and a 2048 shadow map; potato is low without volumetric fog and reflection probes, with one 1024 shadow map
-// and coarser far geometry. The sun's
-// cascades and wide-edge taps scale too (R3D patch 44, measured 2026-12-13): ultra the map's
-// cascades and 16 taps (R3D patch 47), high 3 cascades and 16 taps, medium 2 and 16, low 2 and 8 (one map would bring back
-// the penumbra stripes near the camera for ~3 % of low's GPU time: the developer's choice). Every preset
-// renders at full resolution: the render scale is never a preset's trade (the developer's
-// choice, 2026-11-15), only a manual setting.
-
-MS_Quality MS_QualityPreset(MS_QualityLevel level)
-{
-    MS_Quality q = {
-        .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .antiAliasing = R3D_ANTI_ALIASING_MODE_FXAA,
-        .sunShadow = true, .sunShadowFar = true, .shadowTaps = 16, .shadowMode = MS_SHADOW_TILES,     // 16: R3D patch 47
-        .ao = MS_AO_FULL,
-        .volumetricFog = true, .fogStepScale = 1.0f, .fogLengthScale = 1.0f, .fogCacheSub = 2, .distanceFog = true,
-        .bloom = true, .bloomIntensityScale = 1.0f,
-        .exposure = 1.0f, .brightness = 1.0f, .contrast = 1.0f, .saturation = 1.0f,
-        .depthPrepass = true,
-        .lodPixels = 1.0f,          // (ultra too: under a pixel nothing visible is lost)
-        .streaming = true,
-        .effectDetail = 3,
-        .fogBankSteps = 18,
-        .probes = true,
-    };
-    switch (level) {
-    case MS_QUALITY_POTATO:
-        q = MS_QualityPreset(MS_QUALITY_LOW);
-        q.volumetricFog = false;    // the most expensive pass of low
-        q.probes = false;
-        q.lodPixels = 4.0f;
-        q.shadowSize = 1024;
-        q.shadowCascades = 1;
-        q.sunShadowFar = false;
-        q.fogBankSteps = 6;
-        break;
-    case MS_QUALITY_LOW:
-        q.lodPixels = 2.0f;
-        q.ao = MS_AO_OFF;
-        q.ssaoSamples = 8;          // only when SSAO is turned back on: half the taps of full-res SSAO (patch 48)
-        q.bloom = false;
-        q.ssr = -1;                 // off even where the map has it (~-14% on an integrated GPU)
-        q.shadowSize = 2048;
-        q.shadowCascades = 2;       // 8 taps: not one map (its penumbra stripes near the camera)
-        q.shadowTaps = 8;
-        q.fogCacheVoxel = 0.5f;
-        q.fogStepScale = 2.0f;
-        q.effectDetail = 1;
-        q.fogBankSteps = 8;
-        break;
-    case MS_QUALITY_MEDIUM:
-        q.lodPixels = 1.5f;
-        q.ao = MS_AO_BAKED;
-        q.aoVolumeVoxel = 0.5f;
-        q.aoVolumeIntensity = 0.6f;
-        q.shadowSize = 4096;
-        q.shadowCascades = 2;
-        q.shadowTaps = 16;
-        q.fogCacheVoxel = 0.5f;
-        q.fogStepScale = 2.0f;
-        q.effectDetail = 2;
-        q.fogBankSteps = 10;
-        break;
-    case MS_QUALITY_HIGH:
-        q.ao = MS_AO_BAKED;
-        q.aoVolumeVoxel = 0.5f;
-        q.aoVolumeIntensity = 0.6f;
-        q.shadowCascades = 3;
-        q.shadowTaps = 16;
-        q.fogCacheVoxel = 0.5f;
-        q.fogBankSteps = 14;
-        break;
-    default: break;     // ultra, custom
-    }
-    return q;
-}
-
-// Phones: the computer's presets one or two steps further down, plus the render scale, which helps most there: a
-// frame's time follows the pixels it fills (a Mali-G52 at 2400 x 1080: 121 ms at potato, 47 ms at half the size;
-// measured 2026-12-30)
-MS_Quality MS_QualityPresetMobile(MS_QualityLevel level)
-{
-    static const struct { MS_QualityLevel base; float renderScale; } STEPS[] = {
-        [MS_QUALITY_POTATO] = { MS_QUALITY_POTATO, 0.4f },
-        [MS_QUALITY_LOW]    = { MS_QUALITY_POTATO, 0.5f },
-        [MS_QUALITY_MEDIUM] = { MS_QUALITY_LOW,    0.5f },     // (the volumetric fog, reflection probes)
-        [MS_QUALITY_HIGH]   = { MS_QUALITY_MEDIUM, 0.67f },
-        [MS_QUALITY_ULTRA]  = { MS_QUALITY_HIGH,   1.0f },
-        [MS_QUALITY_CUSTOM] = { MS_QUALITY_HIGH,   1.0f },
-    };
-    assert(level >= MS_QUALITY_POTATO && level <= MS_QUALITY_CUSTOM);
-    MS_Quality q = MS_QualityPreset(STEPS[level].base);
-    q.renderScale = STEPS[level].renderScale;
-    // (bicubic would take a fifth of the two lowest presets' frame, for a difference hard to see on a small screen)
-    if (level <= MS_QUALITY_MEDIUM) q.upscale = R3D_UPSCALE_LINEAR;
-    if (level < MS_QUALITY_ULTRA) q.ssr = -1;      // (a third of medium's frame)
-    return q;
-}
-
-// One name per MS_QualityLevel, in enum order: a level added without a name fails the assert
-static const char *const QUALITY_NAMES[] = { "potato", "low", "medium", "high", "ultra", "custom" };
-_Static_assert(sizeof(QUALITY_NAMES) / sizeof(QUALITY_NAMES[0]) == MS_QUALITY_CUSTOM + 1,
-               "QUALITY_NAMES must name every MS_QualityLevel");
-
-// A level outside the enum is the caller's bug: it stops at the assert, and returns NULL where
-// asserts are compiled out (NDEBUG), never another level's name
-const char *MS_QualityName(MS_QualityLevel level)
-{
-    assert((int)level >= MS_QUALITY_POTATO && level <= MS_QUALITY_CUSTOM);
-    if ((int)level < MS_QUALITY_POTATO || level > MS_QUALITY_CUSTOM) return NULL;
-    return QUALITY_NAMES[level];
-}
-
-bool MS_QualityFromName(const char *name, MS_QualityLevel *level)
-{
-    for (int i = MS_QUALITY_POTATO; i <= MS_QUALITY_CUSTOM; i++)
-        if (strcmp(name, QUALITY_NAMES[i]) == 0) { *level = (MS_QualityLevel)i; return true; }
-    return false;
-}
-
-bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b)
-{
-#define EQ(f) (a->f == b->f)
-    return EQ(renderScale) && EQ(upscale) && EQ(antiAliasing) && EQ(sunShadow) && EQ(sunShadowFar) && EQ(sunShadowCompact) && EQ(shadowSize) &&
-           EQ(shadowCascades) && EQ(shadowTaps) &&
-           EQ(shadowRange) && EQ(shadowSoftness) && EQ(shadowMode) && EQ(ao) && EQ(aoVolumeVoxel) &&
-           EQ(aoVolumeIntensity) && EQ(ssaoSamples) && EQ(ssilSamples) && EQ(ssaoRadius) && EQ(ssaoIntensity) &&
-           EQ(ssilRadius) && EQ(volumetricFog) && EQ(fogStepScale) && EQ(fogLengthScale) && EQ(fogCacheVoxel) &&
-           EQ(fogCacheSub) && EQ(distanceFog) && EQ(bloom) && EQ(bloomIntensityScale) && EQ(ssr) && EQ(ssgi) &&
-           EQ(exposure) && EQ(brightness) && EQ(contrast) && EQ(saturation) && EQ(depthPrepass) && EQ(lodPixels) &&
-           EQ(streaming) && EQ(streamBudgetMB) && EQ(textureStreaming) && EQ(textureBudgetMB) && EQ(effectDetail) && EQ(fogBankSteps) && EQ(probes);
-#undef EQ
-}
+// --- Graphics quality (MR3D's r3d_quality.h)
+MS_Quality MS_QualityPreset(MS_QualityLevel level) { return R3D_GetQualityPreset(level); }
+MS_Quality MS_QualityPresetMobile(MS_QualityLevel level) { return R3D_GetQualityPresetMobile(level); }
+const char *MS_QualityName(MS_QualityLevel level) { return R3D_GetQualityName(level); }
+bool MS_QualityFromName(const char *name, MS_QualityLevel *level) { return R3D_GetQualityFromName(name, level); }
+bool MS_QualityEqual(const MS_Quality *a, const MS_Quality *b) { return R3D_IsQualityEqual(a, b); }
+MS_QualityLevel MS_QualityMatch(const MS_Quality *q) { return R3D_MatchQuality(q); }
 
 void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt)
 {
@@ -25507,199 +21429,25 @@ void MS_QualityLoadOptions(const MS_Quality *q, MS_LoadOptions *opt)
     opt->textureStreaming = q->textureStreaming;
 }
 
-MS_QualityLevel MS_QualityMatch(const MS_Quality *q)
+void MS_ApplyQuality(MS_Scene *s, const MS_Quality *q)
 {
-    for (int i = MS_QUALITY_POTATO; i < MS_QUALITY_CUSTOM; i++) {
-        MS_Quality p = MS_QualityPreset((MS_QualityLevel)i);
-        if (MS_QualityEqual(q, &p)) return (MS_QualityLevel)i;
-    }
-    return MS_QUALITY_CUSTOM;
-}
-
-// A non-finite float in MS_Quality (a NaN from a bad settings file or an app bug) would
-// pass every clamp and black out the frame: such a field takes ultra's value (the map's
-// own) instead, with a warning. Returns how many fields it replaced.
-static int QualitySanitize(MS_Quality *q)
-{
-    const MS_Quality ultra = MS_QualityPreset(MS_QUALITY_ULTRA);
-    struct { const char *name; float *f; float def; } fields[] = {
-        { "renderScale", &q->renderScale, ultra.renderScale },
-        { "shadowRange", &q->shadowRange, ultra.shadowRange },
-        { "shadowSoftness", &q->shadowSoftness, ultra.shadowSoftness },
-        { "aoVolumeVoxel", &q->aoVolumeVoxel, ultra.aoVolumeVoxel },
-        { "aoVolumeIntensity", &q->aoVolumeIntensity, ultra.aoVolumeIntensity },
-        { "ssaoRadius", &q->ssaoRadius, ultra.ssaoRadius },
-        { "ssaoIntensity", &q->ssaoIntensity, ultra.ssaoIntensity },
-        { "ssilRadius", &q->ssilRadius, ultra.ssilRadius },
-        { "fogStepScale", &q->fogStepScale, ultra.fogStepScale },
-        { "fogLengthScale", &q->fogLengthScale, ultra.fogLengthScale },
-        { "fogCacheVoxel", &q->fogCacheVoxel, ultra.fogCacheVoxel },
-        { "bloomIntensityScale", &q->bloomIntensityScale, ultra.bloomIntensityScale },
-        { "exposure", &q->exposure, ultra.exposure },
-        { "brightness", &q->brightness, ultra.brightness },
-        { "contrast", &q->contrast, ultra.contrast },
-        { "saturation", &q->saturation, ultra.saturation },
-        { "lodPixels", &q->lodPixels, ultra.lodPixels },
-    };
-    int n = 0;
-    for (int i = 0; i < (int)(sizeof(fields) / sizeof(fields[0])); i++) {
-        if (isfinite(*fields[i].f)) continue;
-        TraceLog(LOG_WARNING, "monolith_scene: quality %s is not a finite number, using %g", fields[i].name, fields[i].def);
-        *fields[i].f = fields[i].def;
-        n++;
-    }
-    return n;
-}
-
-void MS_ApplyQuality(MS_Scene *s, const MS_Quality *qIn)
-{
-    MS_Quality qs = *qIn;
-    QualitySanitize(&qs);
-    const MS_Quality *q = &qs;
-    MS_RenderSettings rs = MS_GetRenderSettings(s);
-    rs.renderScale = q->renderScale;
-    rs.upscale = q->upscale;
-    rs.sunShadow = q->sunShadow;
-    rs.sunShadowFar = q->sunShadowFar;
-    rs.sunShadowCompact = q->sunShadowCompact;
-    rs.shadowRange = q->shadowRange;
-    rs.shadowSoftness = q->shadowSoftness;
-    rs.shadowMode = q->shadowMode;
-    rs.fogCacheVoxel = q->fogCacheVoxel;
-    rs.fogCacheSub = q->fogCacheSub;
-    rs.depthPrepass = q->depthPrepass;
-    rs.lodPixels = q->lodPixels;
-    rs.streaming = q->streaming;
-    rs.streamBudgetMB = q->streamBudgetMB;
-    rs.textureStreaming = q->textureStreaming;
-    rs.textureBudgetMB = q->textureBudgetMB;
-    rs.effectDetail = q->effectDetail;
-    rs.fogBankSteps = q->fogBankSteps;
-    rs.probesOff = !q->probes;
-    if (q->ao == MS_AO_BAKED) {
-        // 0.6 matched the mean brightness of full SSAO + SSIL in views 1-3 within 1.3/255
-        rs.aoVolumeVoxel = q->aoVolumeVoxel > 0.0f ? q->aoVolumeVoxel : 0.5f;
-        rs.aoVolumeIntensity = q->aoVolumeIntensity > 0.0f ? q->aoVolumeIntensity : 0.6f;
-    } else {
-        rs.aoVolumeVoxel = q->aoVolumeVoxel;
-        rs.aoVolumeIntensity = q->aoVolumeIntensity > 0.0f ? q->aoVolumeIntensity : 1.0f;
-    }
+    MS_RenderSettings rs = R3D_ApplyQuality(q, MS_GetRenderSettings(s), s->priv->d ? s->priv->d->env.bloomOffExposure : 1.19f,
+                                            s->priv->gpu);
     MS_SetRenderSettings(s, rs);
-    if (s->priv->gpu && R3D_GetAntiAliasingMode() != q->antiAliasing) R3D_SetAntiAliasingMode(q->antiAliasing);
-
-    // The environment: relative to the map's, which MS_ApplyEnvironment just wrote
-    R3D_Environment *env = R3D_GetEnvironment();
-    switch (q->ao) {
-    case MS_AO_SSAO: env->ssil.enabled = false; break;
-    case MS_AO_LITE: env->ssil.enabled = false; env->ssao.sampleCount = 8; break;
-    case MS_AO_BAKED:
-    case MS_AO_OFF: env->ssil.enabled = false; env->ssao.enabled = false; break;
-    default: break;
-    }
-    if (q->ssaoSamples > 0) env->ssao.sampleCount = q->ssaoSamples;
-    if (q->ssaoRadius > 0.0f) env->ssao.radius = q->ssaoRadius;
-    if (q->ssaoIntensity > 0.0f) env->ssao.intensity = q->ssaoIntensity;
-    if (q->ssilSamples > 0) env->ssil.sampleCount = q->ssilSamples;
-    if (q->ssilRadius > 0.0f) env->ssil.radius = q->ssilRadius;
-    if (!q->volumetricFog) env->volumetricFog.enabled = false;
-    if (q->fogStepScale > 0.0f && q->fogStepScale != 1.0f) env->volumetricFog.stepSize *= q->fogStepScale;
-    if (q->fogLengthScale > 0.0f && q->fogLengthScale != 1.0f) env->volumetricFog.length *= q->fogLengthScale;
-    if (!q->distanceFog) env->fog.mode = R3D_FOG_DISABLED;
-    // Without bloom the map's env bloom.offExposure keeps the mean brightness (bloom with
-    // threshold 0 is mostly a uniform lift; default 1.19, matched on the monolith map)
-    if (!q->bloom && env->bloom.mode != R3D_BLOOM_DISABLED) {
-        env->bloom.mode = R3D_BLOOM_DISABLED;
-        env->tonemap.exposure *= s->priv->d ? s->priv->d->env.bloomOffExposure : 1.19f;
-    }
-    if (q->bloomIntensityScale != 1.0f) env->bloom.intensity *= q->bloomIntensityScale;
-    if (q->ssr) env->ssr.enabled = q->ssr > 0;
-    if (q->ssgi) env->ssgi.enabled = q->ssgi > 0;
-    if (q->exposure != 1.0f) env->tonemap.exposure *= q->exposure;
-    if (q->brightness != 1.0f) env->color.brightness *= q->brightness;
-    if (q->contrast != 1.0f) env->color.contrast *= q->contrast;
-    if (q->saturation != 1.0f) env->color.saturation *= q->saturation;
 }
 
-// The sun's shadow map for a slot. cascade: the cascade a tile slot belongs to, or -1 for a single map (the
-// camera-fitted one, the always mode, the fog bake's box), whose biases are the one-map ones.
-static R3D_ShadowMap SunShadowMap(const MS_Private *p, int slot, int cascade, float range)
+// What the map's softness and biases are tuned for
+static R3D_SunTuning SunTuning(const MS_Private *p)
 {
-    R3D_ShadowMap m = p->sunShadow[slot];
-#ifdef MS_PATCHED_R3D
-    if (p->d->units) m.cullMask = R3D_LAYER_01;     // (the static casters: the movable units go into the overlay)
-#endif
-    m.softness = p->rs.shadowSoftness > 0.0f ? p->rs.shadowSoftness : p->d->env.sun.softness;
-    m.depthBias = p->d->env.sun.depthBias;
-    m.slopeBias = p->d->env.sun.slopeBias;
-    int size = SunLayerSize();
-    int fileSize = p->d->env.sun.fileShadowSize;
-#ifdef MS_PATCHED_R3D
-    int cascades = SunCascades();
-    if (cascade >= 0 && cascades >= 2 && size > 0) {
-        // The biases are tuned for fileSize texels over 2 Rref (the one-map fit of range) and a depth window
-        // Wref = 2 Rref + zExtension. A cascade's texels are 2 R / size, its window 2 R + zExtension, and the
-        // bias is metres scaled to the window: all three ratios multiply
-        // (past CASCADE_NEAR_RANGE the reference stays the one map of that range: a longer range keeps the
-        // near penumbra and biases in metres)
-        float rRef = FitRadius(fminf(range, CASCADE_NEAR_RANGE), TILE_FIT_FOVY, TILE_FIT_ASPECT);
-        float wRef = 2.0f * rRef + TILE_Z_EXTENSION;
-        float rk = CascadeGeometry(range, cascades, cascade).radius, wk = 2.0f * rk + TILE_Z_EXTENSION;
-        float texelRatio = (rk / rRef) * ((float)fileSize / (float)size);      // cascade texel / the one map's
-        // sun.softness counts texels of the one map of fileSize over 2 Rref: the cascade's PCF radius is the
-        // same width in metres, so the soft edge doesn't change with the eye distance or the cascade count
-        m.softness /= texelRatio;
-        // The bias covers the receiver's depth change across a texel and across the PCF radius: in metres
-        // never below the one map's (the radius is as wide), larger where the cascade's texels are larger.
-        // Scaled down with the texels, a near cascade's wide radius shadowed its own sunlit floor
-        float scale = fmaxf(1.0f, texelRatio) * (wRef / wk);
-        m.depthBias *= scale;
-        m.slopeBias *= scale;
-        return m;
-    }
-#else
-    (void)cascade;      // (one cascade without the patched R3D: the one-map biases below)
-    (void)range;
-#endif
-    // The map's biases are tuned for its shadow.size. A smaller map (a quality preset, an override)
-    // has larger texels and so larger depth steps across a texel on sloped receivers: scale
-    // both biases with the texel size, or low sun angles show acne stripes on flat tops.
-    if (size > 0 && size < fileSize) {
-        float k = (float)fileSize / (float)size;
-        m.depthBias *= k;
-        m.slopeBias *= k;
-    }
-    return m;
+    const SunDef *sun = &p->d->env.sun;
+    return (R3D_SunTuning){ .softness = p->rs.shadowSoftness > 0.0f ? p->rs.shadowSoftness : sun->softness,
+                            .depthBias = sun->depthBias, .slopeBias = sun->slopeBias, .mapSize = sun->fileShadowSize };
 }
-
-#ifdef MS_PATCHED_R3D
-// The far map's settings: the cascades' rules (SunShadowMap) for its texels over 2 half.x and its depth
-// window 2 half.z, with a PCF radius of at least SUN_FAR_MIN_SOFTNESS of its texels (the map's
-// softness in metres would be a fraction of one)
-#define SUN_FAR_MIN_SOFTNESS 1.5f
-
-static R3D_ShadowMap SunFarShadowMap(const MS_Private *p, float range)
-{
-    R3D_ShadowMap m = p->sunFar;
-    if (p->d->units) m.cullMask = R3D_LAYER_01;     // (static casters only: the units have no far overlay)
-    float softness = p->rs.shadowSoftness > 0.0f ? p->rs.shadowSoftness : p->d->env.sun.softness;
-    int size = SunLayerSize(), fileSize = p->d->env.sun.fileShadowSize;
-    float rRef = FitRadius(fminf(range, CASCADE_NEAR_RANGE), TILE_FIT_FOVY, TILE_FIT_ASPECT);
-    float wRef = 2.0f * rRef + TILE_Z_EXTENSION, wFar = fmaxf(2.0f * p->sunFarHalf.z, 1.0f);
-    float texelRatio = size > 0 ? (p->sunFarHalf.x / rRef) * ((float)fileSize / (float)size) : 1.0f;
-    m.softness = fmaxf(softness / texelRatio, SUN_FAR_MIN_SOFTNESS);
-    float scale = fmaxf(1.0f, texelRatio) * (wRef / wFar);
-    m.depthBias = p->d->env.sun.depthBias * scale;
-    m.slopeBias = p->d->env.sun.slopeBias * scale;
-    return m;
-}
-#endif
 
 // The sun is pushed (and its fog visibility baked)
 static bool SunOn(const MS_Private *p)
 {
-#ifdef MONOLITH_EDITOR
-    if (!p->rs.sunOn) return false;     // the editor's sun toggle
-#endif
+    if (p->rs.sunOff) return false;     // the editor's sun toggle
     return p->d->env.sun.enabled;
 }
 
@@ -25793,112 +21541,24 @@ static void ApplyFogZones(MS_Private *p, Vector3 eye)
 // static depth (`base`, drawn from the static casters as before: R3D_LAYER_01) plus the units' draws
 // (UNIT_LAYER) on top. The overlay is drawn again only when a unit in that map moved, the base was drawn,
 // or it was last drawn over another map; else it is sampled as it is. A map no unit reaches is pushed as
-// before, so a map without units has no overlay, no extra pass and no extra memory.
+// before, so a map without units has no overlay, no extra pass and no extra memory. The sun's: MR3D's
+// R3D_PushSunShadows; the lamps': below.
 
-// Whether a unit, where it stands now, reaches the square of this orthographic map / this sphere
-static bool UnitsReachMap(const SceneData *d, Matrix viewProj)
-{
-    for (int m = 0; m < d->movableCount; m++) if (BoxHitsMap(d->movables[m].bounds, viewProj)) return true;
-    return false;
-}
-
+// Whether a unit, where it stands now, reaches this sphere
 static bool UnitsReachSphere(const SceneData *d, Vector3 c, float r)
 {
     for (int m = 0; m < d->movableCount; m++) if (BoxHitsSphere(d->movables[m].bounds, c, r)) return true;
     return false;
 }
 
-// The part of an orthographic shadow map (uv 0..1, its lower left corner first) the units that moved since
-// the last frame cover, before and after (their light-space boxes, clamped to the map); false when none of
-// them reaches it
-static bool UnitsMovedRect(const SceneData *d, Matrix viewProj, Rectangle *r)
+// The units as the sun's shadow maps see them (none: NULL)
+static const R3D_ShadowMovers *SunMovers(const SceneData *d, R3D_ShadowMovers *v)
 {
-    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
-    for (int m = 0; m < d->movableCount; m++) {
-        if (!d->units->moved[m] || !BoxHitsMap(d->units->movedBounds[m], viewProj)) continue;
-        const BoundingBox *b = &d->units->movedBounds[m];
-        for (int c = 0; c < 8; c++) {
-            Vector3 q = { (c & 1) ? b->max.x : b->min.x, (c & 2) ? b->max.y : b->min.y, (c & 4) ? b->max.z : b->min.z };
-            Vector3 n = Vector3Transform(q, viewProj);
-            x0 = fminf(x0, n.x); x1 = fmaxf(x1, n.x);
-            y0 = fminf(y0, n.y); y1 = fmaxf(y1, n.y);
-        }
-    }
-    if (!(x0 <= x1)) return false;
-    x0 = Clamp(x0 * 0.5f + 0.5f, 0.0f, 1.0f);
-    y0 = Clamp(y0 * 0.5f + 0.5f, 0.0f, 1.0f);
-    x1 = Clamp(x1 * 0.5f + 0.5f, 0.0f, 1.0f);
-    y1 = Clamp(y1 * 0.5f + 0.5f, 0.0f, 1.0f);
-    *r = (Rectangle){ x0, y0, x1 - x0, y1 - y0 };
-    return true;
-}
-
-// The sun with its static map `base` (fixedViewProj: a tile's matrix, NULL: R3D's camera fit; viewProj:
-// the matrix the map is sampled with, for the reach test; key: which map it is), or with the overlay
-// while a unit stands in it. True when the overlay was drawn this frame.
-// c: the cascade (its overlay; 0 for the camera-fitted map). Each call makes exactly one push, the one the caller
-// names the cascade for (R3D_SetPushCascade).
-static bool SunPushUnits(MS_Private *p, int c, R3D_Light sun, R3D_ShadowMap base, const Matrix *fixedViewProj, Matrix viewProj,
-                         int key, bool update)
-{
-    const SceneData *d = p->d;
-    bool reach = d->units && d->units->gpu && UnitsReachMap(d, viewProj);
-    if (reach && !p->sunOverlayLoaded[c]) {
-        // (once per scene and cascade, when a unit first reaches its map: one more directional layer)
-        p->sunOverlay[c] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
-        p->sunOverlayLoaded[c] = R3D_IsShadowMapValid(p->sunOverlay[c]);
-        p->sunOverlayTile[c] = -1;
-    }
-    if (!reach || !p->sunOverlayLoaded[c]) {
-        p->sunOverlayTile[c] = -1;
-        if (fixedViewProj) R3D_PushLightFixedShadow(sun, base, *fixedViewProj, update);
-        else R3D_PushLightEx(sun, base, update);
-        return false;
-    }
-    R3D_ShadowMap over = base;
-    over.handle = p->sunOverlay[c].handle;
-    over.cullMask = UNIT_LAYER;
-    Rectangle rect;
-    if (update || p->sunOverlayTile[c] != key) {
-        // all of it: the base was drawn, or the overlay holds another map
-        R3D_PushLightShadowOver(sun, over, base, fixedViewProj, update);
-        p->sunOverlayTile[c] = key;
-        return true;
-    }
-    if (d->units->anyMoved && UnitsMovedRect(d, viewProj, &rect)) {
-        // only where the units that moved were and are (the rest of the overlay holds the others as they stand)
-        R3D_PushLightShadowOverRect(sun, over, base, fixedViewProj, false, rect);
-        return true;
-    }
-    if (fixedViewProj) R3D_PushLightFixedShadow(sun, over, *fixedViewProj, false);
-    else R3D_PushLightEx(sun, over, false);
-    return false;
-}
-
-#ifdef MS_PATCHED_R3D
-// The sun's maps this push needs and doesn't have yet, in one allocation (R3D_ReserveShadowMaps: each later
-// growth of the array would hold the old and the new one at once). A set with maps of its own gets them there
-static void SunMapsReady(MS_Private *p, int slots, int near, bool far)
-{
-    SceneData *d = p->d;
-    bool own = d->cache && d->cache->own;
-    int missing = far && !p->sunFarLoaded && !p->sunFarFailed;
-    for (int i = 0; i < SunTileCount(); i++) missing += !p->sunShadow[i].handle && SunSlotWanted(p, slots, near, i);
-    if (missing == 0) return;
-    R3D_ReserveShadowMaps(R3D_LIGHT_DIR, missing);
-    for (int i = 0; i < SunTileCount(); i++) {
-        if (p->sunShadow[i].handle || !SunSlotWanted(p, slots, near, i)) continue;
-        p->sunShadow[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
-        *(own ? &d->cache->maps[i] : &p->sunShadowBase[i]) = p->sunShadow[i];
-        p->tiles.tile[i].valid = false;
-    }
-    if (!far || p->sunFarLoaded || p->sunFarFailed) return;
-    p->sunFar = R3D_LoadShadowMap(R3D_LIGHT_DIR);
-    p->sunFarLoaded = R3D_IsShadowMapValid(p->sunFar);
-    if (!p->sunFarLoaded) {
-        TraceLog(LOG_WARNING, "monolith_scene: no layer for the sun's far shadow map: no shadows past the range");
-        p->sunFarFailed = true;
-    }
+    if (!d->units) return NULL;
+    *v = (R3D_ShadowMovers){ .count = d->movableCount, .bounds = d->movableCount ? &d->movables[0].bounds : NULL,
+                             .boundsStride = sizeof(MS_Movable), .swept = d->units->movedBounds, .moved = d->units->moved,
+                             .anyMoved = d->units->anyMoved, .drawn = d->units->gpu, .layer = UNIT_LAYER };
+    return v;
 }
 
 // Frees every map of the sun, those of the variations' sets too: the next push with a shadow loads what it
@@ -25909,88 +21569,16 @@ static void SunMapsDrop(MS_Private *p)
     for (int k = 0; k < p->vs.count + 2; k++) {
         SceneData *x = k < p->vs.count ? p->vs.sets[k] : k == p->vs.count ? p->vs.mix : p->vs.ref;
         if (!x || !x->cache || x->cacheShared) continue;
-        if (x->cache->own) SunMapsUnload(x->cache->maps);
-        else memset(x->cache->maps, 0, sizeof(x->cache->maps));
-        SunTilesClear(&x->cache->tiles);
-        x->cache->camCache.valid = false;
-        x->cache->saved = false;
+        if (x->cache->own) R3D_UnloadSunMaps(x->cache->sun.map);
+        else memset(x->cache->sun.map, 0, sizeof(x->cache->sun.map));
+        R3D_ClearSunTiles(&x->cache->sun.tiles);
+        x->cache->sun.fit.valid = false;
+        x->cache->sun.saved = false;
     }
-    SunMapsUnload(p->sunShadowBase);
-    memset(p->sunShadow, 0, sizeof(p->sunShadow));
-    for (int c = 0; c < SUN_CASCADE_MAX; c++) {
-        if (p->sunOverlayLoaded[c]) R3D_UnloadShadowMap(p->sunOverlay[c]);
-        p->sunOverlayLoaded[c] = false;
-        p->sunOverlayTile[c] = -1;
-    }
-    if (p->sunFarLoaded) R3D_UnloadShadowMap(p->sunFar);
-    p->sunFarLoaded = p->sunFarFailed = p->sunFarValid = false;
-    SunTilesForget(&p->tiles);
-    p->camCache.valid = false;
+    R3D_UnloadSunMaps(p->sunShadowBase);
+    R3D_UnloadSunShadows(&p->sun);
     R3D_TrimShadowMaps(R3D_LIGHT_DIR);
 }
-
-// Fits the sun's far map to the content bounds when the scene's version, the sun's direction or a missing draw
-// asks for it. True when it has to be drawn this frame
-static bool SunFarFit(MS_Scene *s, R3D_Light sun)
-{
-    MS_Private *p = s->priv;
-    if (p->sunFarLoaded && p->sunFarValid && p->sunFarVersion == s->version && p->sunFarRange == sun.range &&
-        memcmp(&p->sunFarDir, &sun.direction, sizeof(Vector3)) == 0) return false;
-    p->sunFarPlan = SunFarPlanMake(p, p->d, sun.direction, sun.range);
-    p->sunFarDir = sun.direction;
-    p->sunFarRange = sun.range;
-    p->sunFarViewProj = SunFarMatrix(sun.direction, &p->sunFarPlan, &p->sunFarHalf);
-    p->sunFarUnitOut = false;
-    p->sunFarValid = true;
-    p->sunFarVersion = s->version;
-    return true;
-}
-
-// Whether the far map serves the last cascade in this push: not once a unit was moved to where the map doesn't
-// hold it or its shadow down to the lowest ground (until the map is fitted anew, so nothing flips at a border)
-static bool SunFarTakes(MS_Private *p)
-{
-    const SceneData *d = p->d;
-    if (!p->sunFarPlan.takes || p->sunFarUnitOut) return false;
-    Vector3 dir = Vector3Normalize(p->sunFarDir);
-    for (int m = 0; d->units && m < d->movableCount; m++) {
-        BoundingBox b = d->movables[m].bounds;
-        for (int c = 0; b.min.x <= b.max.x && c < 16; c++) {
-            Vector3 q = { (c & 1) ? b.max.x : b.min.x, (c & 2) ? b.max.y : b.min.y, (c & 4) ? b.max.z : b.min.z };
-            if (c & 8) q = Vector3Add(q, Vector3Scale(dir, fmaxf(q.y - p->sunFarPlan.low, 0.0f) / fabsf(dir.y)));
-            Vector3 n = Vector3Transform(q, p->sunFarViewProj);
-            if (fabsf(n.x) <= 1.0f && fabsf(n.y) <= 1.0f && fabsf(n.z) <= 1.0f) continue;
-            TraceLog(LOG_INFO, "monolith_scene: a movable unit left the sun's far shadow map: the last cascade has its own");
-            p->sunFarUnitOut = true;
-            return false;
-        }
-    }
-    return true;
-}
-
-#define SUN_OVERLAY_FAR     (SUN_TILE_MAX + 1)      // sunOverlayTile of an overlay drawn over the far map
-
-// The far map, pushed after the cascades that have tiles: as the cascades from `from` on (compact), then as the
-// sun's far map (R3D_SetPushSunFar). draw: SunFarFit's. True when an overlay of the units was drawn
-static bool SunPushFar(MS_Private *p, R3D_Light sun, int from, bool draw)
-{
-    R3D_ShadowMap map = SunFarShadowMap(p, sun.range);
-    bool over = false;
-    // (a probe's picture draws the map without the overlays that hold its old depth)
-    for (int k = 0; p->capturing && draw && k < SUN_CASCADE_MAX; k++)
-        if (p->sunOverlayTile[k] == SUN_OVERLAY_FAR) p->sunOverlayTile[k] = -1;
-    for (int k = from; k < SunCascades(); k++) {
-        R3D_SetPushCascade(k, CascadeGeometry(sun.range, SunCascades(), k).end);
-        // (a probe's picture is of what stands still: no units, and their overlays stay the camera's)
-        if (p->capturing) R3D_PushLightFixedShadow(sun, map, p->sunFarViewProj, draw);
-        else over |= SunPushUnits(p, k, sun, map, &p->sunFarViewProj, p->sunFarViewProj, SUN_OVERLAY_FAR, draw);
-        draw = false;
-    }
-    R3D_SetPushSunFar();
-    R3D_PushLightFixedShadow(sun, map, p->sunFarViewProj, draw);
-    return over;
-}
-#endif
 
 // Point / spot light i with its static map `base` (draw: it is stale) or its overlay while a unit is in its
 // range (loaded the first time one is, at the static map's size). A light that moved with its own unit
@@ -26127,300 +21715,98 @@ static void PushFogBanks(const MS_Scene *s)
 
 #ifdef MS_PATCHED_R3D
 
-#define PROBE_FACE      256         // px, one side of a picture
-#define PROBE_ACTIVE    16          // most the renderer takes at once
-#define PROBE_KEPT      32          // most pictures in video memory (about 4 MB each): the nearest probes'
-#define PROBE_FADE_IN   0.25f       // s, after the first picture
+// MR3D takes and shows the pictures (r3d/r3d_probe_set.h); here is what it asks of the scene
 
-// What a picture shows besides the map itself: another key means it is out of date
-typedef struct {
-    unsigned int version;
-    int sun, sunShadow, fog, volumetricFog;
-} ProbeKey;
-
-// One probe of the scene shown
-struct ProbeState {
-    uint32_t handle;            // R3D's
-    bool taken;                 // has a picture (maybe an old one)
-    ProbeKey key;               // what it was taken of
-    float shown;                // 0 .. 1, the fade in
-    BoundingBox walls;          // from the box's middle along its axes (ProbeWalls)
-};
-
-static ProbeKey ProbeKeyNow(const MS_Scene *s)
+// What a picture shows besides the map itself
+static R3D_ProbeKey ProbeKeyNow(const MS_Scene *s)
 {
     const MS_Private *p = s->priv;
     const R3D_Environment *env = R3D_GetEnvironment();
-    ProbeKey k = { .version = s->version, .sun = SunOn(p), .sunShadow = p->rs.sunShadow, .fog = (int)env->fog.mode,
-                   .volumetricFog = env->volumetricFog.enabled };
-    return k;
+    return (R3D_ProbeKey){ s->version, (SunOn(p) ? 1u : 0u) | (p->rs.sunShadow ? 2u : 0u) | (env->volumetricFog.enabled ? 4u : 0u) |
+                                       (unsigned)env->fog.mode << 3 };
 }
 
-static bool ProbeKeySame(ProbeKey a, ProbeKey b)
+static R3D_ProbePlace ProbePlace(void *ctx, int i)
 {
-    return a.version == b.version && a.sun == b.sun && a.sunShadow == b.sunShadow && a.fog == b.fog &&
-           a.volumetricFog == b.volumetricFog;
+    const SceneData *d = ((MS_Private *)((MS_Scene *)ctx)->priv)->d;
+    const MS_Probe *b = &d->probes[i];
+    return (R3D_ProbePlace){ b->position, b->size, b->eye, RotationYpr(b->rotationDeg), b->fade, Gone(d->probeGone, i) };
 }
 
-static void ProbesDrop(MS_Private *p)
+static float ProbeRay(void *ctx, Vector3 from, Vector3 dir, float far)
 {
-    for (int i = 0; p->gpu && i < p->probeCount; i++) R3D_UnloadProbeBoxes(&p->probes[i].handle, 1);
-    p->probeCount = 0;
-    p->probeTaking = -1;
+    MS_Hit hit = MS_Raycast(ctx, from, dir, far);
+    return hit.obj.kind == MS_OBJ_NONE ? far : hit.dist;
 }
 
-static void ProbesFree(MS_Private *p)
+// (the camera's choice of levels waits while a side is drawn)
+static void ProbeBegin(void *ctx, Camera3D camera)
 {
-    ProbesDrop(p);
-    free(p->probes);
-    p->probes = NULL;
-    p->probeCap = 0;
-}
-
-// A picture reserved per probe of the scene shown, at most PROBE_KEPT (ProbeFarthest then says whose goes). The same
-// number of probes keeps the old pictures until their successors are there
-static void ProbesReserve(MS_Private *p, int count)
-{
-    if (p->probeCount == count) return;
-    ProbesDrop(p);
-    p->probeGeneration++;
-    if (count == 0) return;
-    uint32_t handles[PROBE_KEPT] = { 0 };
-    int kept = count < PROBE_KEPT ? count : PROBE_KEPT;
-    if (MS_RESERVE(p->probes, p->probeCap, count) && R3D_LoadProbeBoxes(handles, kept, PROBE_FACE)) {
-        for (int i = 0; i < count; i++) p->probes[i] = (struct ProbeState){ .handle = i < kept ? handles[i] : 0 };
-        p->probeCount = count;
-    }
-}
-
-static Vector3 ProbeEye(const MS_Probe *b)
-{
-    return Vector3Add(b->position, Vector3RotateByQuaternion(b->eye, RotationYpr(b->rotationDeg)));
-}
-
-// Where a probe's walls are, from its box's middle along the box's axes: the box's sides, but where most rays from
-// the eye through a side meet nothing there, the side is open (the end of a box in the middle of a street) and the
-// wall is what they do meet farther out. Without it a reflection would show what is behind an open side too near
-static BoundingBox ProbeWalls(const MS_Scene *s, const MS_Probe *b)
-{
-    enum { RAYS = 5 };
-    const float far = 2000.0f;
-    Quaternion q = RotationYpr(b->rotationDeg);
-    // (arrays, to go by the axis: an index past a Vector3's x reads something else in a WebAssembly build)
-    float3 half = Vector3ToFloatV(Vector3Scale(b->size, 0.5f));
-    float3 eye = Vector3ToFloatV(Vector3Subtract(b->eye, (Vector3){ 0.0f, half.v[1], 0.0f }));
-    float3 walls[2] = { { { -half.v[0], -half.v[1], -half.v[2] } }, half };     // toward - and +
-    for (int side = 0; side < 6; side++) {
-        int a = side / 2, u = (a + 1) % 3, v = (a + 2) % 3;
-        float sign = side % 2 ? -1.0f : 1.0f;
-        float at[RAYS * RAYS];
-        for (int k = 0; k < RAYS * RAYS; k++) {
-            float3 to;
-            to.v[a] = sign * half.v[a];
-            to.v[u] = half.v[u] * 0.8f * ((float)(k % RAYS) / (RAYS - 1) * 2.0f - 1.0f);
-            to.v[v] = half.v[v] * 0.8f * ((float)(k / RAYS) / (RAYS - 1) * 2.0f - 1.0f);
-            Vector3 dir = Vector3Normalize((Vector3){ to.v[0] - eye.v[0], to.v[1] - eye.v[1], to.v[2] - eye.v[2] });
-            MS_Hit hit = MS_Raycast(s, ProbeEye(b), Vector3RotateByQuaternion(dir, q), far);
-            float d = hit.obj.kind == MS_OBJ_NONE ? far : fabsf(eye.v[a] + Vector3ToFloatV(dir).v[a] * hit.dist);
-            int i = k;                                  // (sorted as they come: the median counts)
-            for (; i > 0 && at[i - 1] > d; i--) at[i] = at[i - 1];
-            at[i] = d;
-        }
-        walls[side % 2 ? 0 : 1].v[a] = sign * fmaxf(at[RAYS * RAYS / 2], half.v[a]);
-    }
-    return (BoundingBox){ { walls[0].v[0], walls[0].v[1], walls[0].v[2] }, { walls[1].v[0], walls[1].v[1], walls[1].v[2] } };
-}
-
-// How far a point is outside a probe's box (0: inside)
-static float ProbeDistance(const MS_Probe *b, Vector3 at)
-{
-    Vector3 q = Vector3RotateByQuaternion(Vector3Subtract(at, b->position), QuaternionInvert(RotationYpr(b->rotationDeg)));
-    Vector3 in = { Clamp(q.x, -0.5f * b->size.x, 0.5f * b->size.x), Clamp(q.y, 0.0f, b->size.y),
-                   Clamp(q.z, -0.5f * b->size.z, 0.5f * b->size.z) };
-    return Vector3Distance(q, in);
-}
-
-// How little a probe matters from a place: how far it is, in box sizes. A small box is only worth its picture
-// nearby; the large one of a street is still in view from afar
-static float ProbeRank(const MS_Probe *b, Vector3 at)
-{
-    return ProbeDistance(b, at) / Vector3Length(b->size);
-}
-
-// One side of probe i's picture: a frame of the scene from its eye. Without the effects that only know what is on
-// the screen: they would show the borders between the sides
-static void ProbeTakeFace(MS_Scene *s, int i, int face)
-{
-    MS_Private *p = s->priv;
-    SceneData *d = p->d;
-    R3D_Environment *env = R3D_GetEnvironment();
-    bool ssao = env->ssao.enabled, ssil = env->ssil.enabled, ssgi = env->ssgi.enabled, ssr = env->ssr.enabled;
-    env->ssao.enabled = env->ssil.enabled = env->ssgi.enabled = env->ssr.enabled = false;
-    BoxLevels *L = d->lod;
+    MS_Private *p = ((MS_Scene *)ctx)->priv;
+    BoxLevels *L = p->probeLevels = p->d->lod;
     for (int n = 0; L && n < L->nodeCount; n++) {
         L->nodes[n].farKept = L->nodes[n].far;
         L->nodes[n].far = false;
     }
-
     p->capturing = true;
-    Camera3D camera = R3D_GetProbeFaceCamera(ProbeEye(&d->probes[i]), face);
-    MS_FitClipPlanes(s, camera);
-    R3D_BeginProbeFace(p->probes[i].handle, face, R3D_CameraFromRL(camera));
-        MS_PushLights(s, camera, 1.0f);
-        MS_DrawGeometry(s);
-    R3D_End();
-    p->capturing = false;
-
-    if (L == d->lod) for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].farKept;
-    env->ssao.enabled = ssao;
-    env->ssil.enabled = ssil;
-    env->ssgi.enabled = ssgi;
-    env->ssr.enabled = ssr;
+    MS_FitClipPlanes(ctx, camera);
 }
 
-// The probe with a picture's place that matters least from the eye, *dist its ProbeRank; -1 when every probe has one
-static int ProbeFarthest(const MS_Private *p, const SceneData *d, Vector3 eye, float *dist)
+static void ProbeDraw(void *ctx, Camera3D camera)
 {
-    int from = -1;
-    *dist = 0.0f;
-    if (p->probeCount <= PROBE_KEPT) return -1;
-    for (int i = 0; i < p->probeCount; i++) {
-        if (p->probes[i].handle == 0) continue;
-        float at = Gone(d->probeGone, i) ? INFINITY : ProbeRank(&d->probes[i], eye);
-        if (from >= 0 && at <= *dist) continue;
-        *dist = at;
-        from = i;
-    }
-    return from;
+    MS_PushLights(ctx, camera, 1.0f);
+    MS_DrawGeometry(ctx);
+}
+
+static void ProbeEnd(void *ctx)
+{
+    MS_Private *p = ((MS_Scene *)ctx)->priv;
+    BoxLevels *L = p->probeLevels;
+    p->capturing = false;
+    if (L == p->d->lod) for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].farKept;
+}
+
+static R3D_ProbeCalls ProbeCalls(const MS_Scene *s)
+{
+    return (R3D_ProbeCalls){ ProbePlace, ProbeRay, ProbeBegin, ProbeDraw, ProbeEnd, (void *)s };
+}
+
+static void ProbesFree(MS_Private *p)
+{
+    if (!p->gpu) p->probes.count = 0;       // (no context: nothing of them is left)
+    R3D_UnloadProbeSet(&p->probes);
 }
 
 int MS_UpdateProbes(MS_Scene *s, Camera3D camera)
 {
     MS_Private *p = s ? s->priv : NULL;
     if (!p || !p->d || !p->gpu) return 0;
-    const SceneData *d = p->d;
     bool settle = p->probeSettle;
     p->probeSettle = false;
-    if (d->probeCount == 0 && p->probeCount == 0) return 0;
+    if (p->d->probeCount == 0 && p->probes.count == 0) return 0;
 #ifdef MONOLITH_EDITOR
     if (p->filterOn || p->clipOn || p->pv) return 0;    // (not the whole map is drawn now: the pictures stay)
 #endif
     if (p->rs.probesOff) return 0;
-    ProbesReserve(p, d->probeCount);
-
-    double now = GetTime();
-    float step = p->probeTime > 0.0 ? (float)(now - p->probeTime) : 0.0f;
-    p->probeTime = now;
-    for (int i = 0; i < p->probeCount; i++) {
-        struct ProbeState *b = &p->probes[i];
-        if (!b->taken || b->shown >= 1.0f) continue;
-        b->shown = settle ? 1.0f : fminf(1.0f, b->shown + step / PROBE_FADE_IN);
-        p->probeGeneration++;
-    }
-
-    ProbeKey key = ProbeKeyNow(s);
+    R3D_ProbeCalls calls = ProbeCalls(s);
     double t0 = GetTime();
-    int waiting, done = 0;
-    do {
-        // The nearest one that needs a picture, unless one is half done
-        waiting = 0;
-        int next = -1;
-        float nearest = INFINITY, farthest;
-        int from = ProbeFarthest(p, d, camera.position, &farthest);
-        for (int i = 0; i < p->probeCount; i++) {
-            if (Gone(d->probeGone, i) || (p->probes[i].taken && ProbeKeySame(p->probes[i].key, key))) continue;
-            float dist = ProbeRank(&d->probes[i], camera.position);
-            // (without a place: only in that of one clearly farther away, or two alike would take turns)
-            if (p->probes[i].handle == 0 && dist * 1.1f + 0.1f >= farthest) continue;
-            waiting++;
-            if (dist < nearest) {
-                nearest = dist;
-                next = i;
-            }
-        }
-        if (next < 0) break;
-        if (p->probeTaking < 0 || p->probeTaking >= p->probeCount || !ProbeKeySame(p->probes[p->probeTaking].key, key)) {
-            if (p->probes[next].handle == 0) {
-                p->probes[next].handle = p->probes[from].handle;
-                p->probes[from] = (struct ProbeState){ 0 };
-            }
-            p->probeTaking = next;
-            p->probeFace = 0;
-            p->probes[next].key = key;
-            p->probes[next].walls = ProbeWalls(s, &d->probes[next]);
-        }
-        int i = p->probeTaking;
-        do ProbeTakeFace(s, i, p->probeFace++); while (settle && p->probeFace < 6);
-        if (p->probeFace >= 6) {
-            if (settle) p->probes[i].shown = 1.0f;
-            p->probes[i].taken = true;
-            p->probeTaking = -1;
-            p->probeGeneration++;
-            waiting--;
-            done++;
-        }
-    } while (settle && waiting > 0 && done < PROBE_ACTIVE);     // (no more than count at once; the rest follow frame by frame)
-    if (settle && done > 0)
-        TraceLog(LOG_INFO, "monolith_scene: reflection probes: %d taken in %.1f ms", done, (GetTime() - t0) * 1000.0);
-    for (int i = 0; i < p->probeCount; i++) waiting += p->probes[i].taken && p->probes[i].shown < 1.0f;
+    int taken, waiting = R3D_UpdateProbeSet(&p->probes, &calls, p->d->probeCount, ProbeKeyNow(s), camera.position, settle, &taken);
+    if (settle && taken > 0)
+        TraceLog(LOG_INFO, "monolith_scene: reflection probes: %d taken in %.1f ms", taken, (GetTime() - t0) * 1000.0);
     return waiting;
 }
 
-// The probes that count in this frame. Which ones depends on where the eye is, not on where it looks: the
-// PROBE_ACTIVE first by ProbeRank, the last of them fading out before another takes its place
 static void PushProbes(const MS_Scene *s, Vector3 eye)
 {
-    MS_Private *p = s->priv;
-    const SceneData *d = p->d;
-    if (p->probeCount == 0 || p->probeCount != d->probeCount || p->capturing || p->rs.probesOff) return;
-    int near[PROBE_ACTIVE], n = 0;      // sorted by distance
-    float dist[PROBE_ACTIVE], next = INFINITY;
-    for (int i = 0; i < p->probeCount; i++) {
-        if (Gone(d->probeGone, i) || !p->probes[i].taken || p->probes[i].shown <= 0.0f) continue;
-        float at = ProbeRank(&d->probes[i], eye);
-        if (n == PROBE_ACTIVE && at >= dist[n - 1]) {
-            next = fminf(next, at);
-            continue;
-        }
-        if (n == PROBE_ACTIVE) next = fminf(next, dist[--n]);
-        int k = n++;
-        for (; k > 0 && dist[k - 1] > at; k--) {
-            dist[k] = dist[k - 1];
-            near[k] = near[k - 1];
-        }
-        dist[k] = at;
-        near[k] = i;
-    }
-    // The smallest box first: it covers the larger ones around it (of equal ones the first in the map)
-    int order[PROBE_ACTIVE];
-    for (int k = 0; k < n; k++) {
-        int j = k;
-        for (; j > 0; j--) {
-            const MS_Probe *a = &d->probes[near[order[j - 1]]], *b = &d->probes[near[k]];
-            float va = a->size.x * a->size.y * a->size.z, vb = b->size.x * b->size.y * b->size.z;
-            if (va < vb || (va == vb && near[order[j - 1]] < near[k])) break;
-            order[j] = order[j - 1];
-        }
-        order[j] = k;
-    }
-    R3D_ProbeBox boxes[PROBE_ACTIVE];
-    for (int o = 0; o < n; o++) {
-        int k = order[o];
-        const MS_Probe *b = &d->probes[near[k]];
-        Quaternion q = RotationYpr(b->rotationDeg);
-        boxes[o] = (R3D_ProbeBox){
-            .handle = p->probes[near[k]].handle, .eye = ProbeEye(b), .rotation = q, .size = b->size, .fade = b->fade,
-            .walls = p->probes[near[k]].walls,
-            .center = Vector3Add(b->position, Vector3RotateByQuaternion((Vector3){ 0.0f, 0.5f * b->size.y, 0.0f }, q)),
-            .strength = p->probes[near[k]].shown * (isfinite(next) && next > 0.0f ? Clamp((next - dist[k]) / (0.25f * next), 0.0f, 1.0f) : 1.0f),
-        };
-    }
-    R3D_PushProbeBoxes(boxes, n);
+    const MS_Private *p = s->priv;
+    if (p->probes.count != p->d->probeCount || p->capturing || p->rs.probesOff) return;
+    R3D_ProbeCalls calls = ProbeCalls(s);
+    R3D_PushProbeSet(&p->probes, &calls, eye);
 }
 
 unsigned int MS_ProbeGeneration(const MS_Scene *s)
 {
-    return s && s->priv ? ((const MS_Private *)s->priv)->probeGeneration : 0;
+    return s && s->priv ? ((const MS_Private *)s->priv)->probes.generation : 0;
 }
 
 #else
@@ -26485,7 +21871,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         float range = 0.0f, near = 0.0f;
         if (SunOn(p) && d->env.sun.shadow && p->rs.sunShadow) {
             range = p->rs.shadowRange > 0.0f ? p->rs.shadowRange : d->sunLight.range;
-            near = CascadeGeometry(range, SunCascades(), 0).end;
+            near = R3D_GetSunCascade(range, R3D_GetSunCascadeCount(), 0).end;
         }
         bool settle = p->streamSettle || p->capturing;
         if (!p->warming && !p->capturing) p->streamSettle = false;
@@ -26512,82 +21898,29 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         ApplySunZones(d, camera.position, &sun);     // (a fog zone's sun.color / sun.energy)
         // (the tiles and the camera-fitted cache key on the range, so a new one redraws them)
         if (p->rs.shadowRange > 0.0f) sun.range = p->rs.shadowRange;
-        int mapSize = SunLayerSize();
-        bool byUnits = false, over = false, cascaded = false;
-#ifdef MS_PATCHED_R3D
         if (p->sunMapsDrop) SunMapsDrop(p);
-#else
-        if (!p->sunShadow[0].handle) p->sunShadow[0] = p->sunShadowBase[0] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
-#endif
         if (!d->env.sun.shadow || !p->rs.sunShadow) R3D_PushLight(sun);
-#ifdef MS_PATCHED_R3D
-        else if (p->rs.shadowMode == MS_SHADOW_TILES) {
-            // Static tiles: drawn once per map load (per tile), chosen by eye position only. Cascade k is pushed
-            // after cascade k - 1: R3D_SetPushCascade names it for its one push (cascade 0 adds the sun)
-            // (the compact layout: the far map takes the place of the last one, and of all in a probe's picture)
-            int cascades = SunCascades();
-            cascaded = true;
-            bool far = p->rs.sunShadowFar && sun.range > 0.0f && !p->sunFarFailed;
-            bool farDraw = far && SunFarFit(s, sun);
-            bool takes = far && SunFarTakes(p);
-            int near = takes ? cascades - 1 : cascades, slots = SunSlots(p, d, takes);
-            SunMapsReady(p, slots, near, far);
-            if (far && !p->sunFarLoaded) {      // (no layer left for it)
-                far = farDraw = false;
-                takes = false;
-                near = cascades;
-                slots = SunSlots(p, d, false);
-                SunMapsReady(p, slots, near, false);
-            }
-            p->sunSlots = slots;
-            if (takes && p->capturing) near = 0;
-            for (int k = 0; k < near; k++) {
-                CascadeFit g = CascadeGeometry(sun.range, cascades, k);
-                bool drawn = false;
-                int tile = SunShadowTileSelect(&p->tiles, cascades, k, slots, sun.direction, sun.range, mapSize, ShadowHome(d),
-                                               camera.position, s->version, &drawn);
-                if (drawn) {
-                    TraceLog(LOG_INFO, "monolith_scene: sun shadow tile %d (cascade %d) drawn (%d so far)", tile, k, p->tiles.renders);
-                    p->stats.sunTileRenders++;
-                    update = p->shadowFrame = true;
-                }
-                Matrix vp = p->tiles.tile[tile].viewProj;
-                R3D_SetPushCascade(k, g.end);
-                over |= SunPushUnits(p, k, sun, SunShadowMap(p, tile, k, sun.range), &vp, vp, tile, drawn);
-            }
-            if (far) over |= SunPushFar(p, sun, near, farDraw);
-            if (farDraw) {
-                TraceLog(LOG_INFO, "monolith_scene: sun far shadow drawn: %.0f m square, %.1f cm texels",
-                         2.0f * p->sunFarHalf.x, 200.0f * p->sunFarHalf.x / (float)mapSize);
-                p->stats.sunTileRenders++;
-                update = p->shadowFrame = true;
-            }
-        }
         else {
-            p->sunSlots = 2;
-            SunMapsReady(p, 2, SunCascades(), false);
-            // Only re-render the shadow map when the cached one no longer covers the view. One map of the layer
-            // size M: with cascades it has quarter-area texels (or less), and it is pushed as one map without a cascade call
-            update = p->rs.shadowMode == MS_SHADOW_ALWAYS ||
-                SunShadowNeedsUpdate(&p->camCache, sun.direction, sun.range, camera, aspect, mapSize, s->version);
-            over = SunPushUnits(p, 0, sun, SunShadowMap(p, 0, -1, sun.range), NULL, p->camCache.viewProj, SUN_TILE_MAX, update);
-        }
-#else
-        else {
-            // Only re-render the shadow map when the cached one no longer covers the view (or a unit moved in it)
-            if (moved && p->camCache.valid && UnitsHitMap(d, p->camCache.viewProj)) {
-                p->camCache.valid = false;
-                byUnits = true;
+            R3D_ShadowMovers movers;
+            R3D_SunPush push = {
+                .sun = sun, .tuning = SunTuning(p), .mode = p->rs.shadowMode, .far = p->rs.sunShadowFar, .compact = SunCompact(p),
+                .otherEyes = d->probeCount > 0, .fogSlot = p->rs.fogCacheVoxel > 0.0f, .still = p->capturing,
+                .staticLayers = d->units ? R3D_LAYER_01 : 0,    // (the static casters: the movable units go into the overlay)
+                .movers = SunMovers(d, &movers), .camera = camera, .aspect = aspect, .home = ShadowHome(d), .version = s->version,
+                .owner = d->cache && d->cache->own ? d->cache->sun.map : p->sunShadowBase,
+            };
+            bool fit = p->rs.shadowMode == MS_SHADOW_TILES && p->rs.sunShadowFar && sun.range > 0.0f && !p->sun.farFailed &&
+                       R3D_IsSunFarStale(&p->sun, sun, s->version);
+            if (fit) {
+                R3D_SunFarPlan plan = SunFarPlanMake(p, d, sun.direction, sun.range);
+                R3D_FitSunFar(&p->sun, sun, &plan, s->version);
             }
-            update = p->rs.shadowMode == MS_SHADOW_ALWAYS ||
-                SunShadowNeedsUpdate(&p->camCache, sun.direction, sun.range, camera, aspect, mapSize, s->version);
-            R3D_PushLightEx(sun, SunShadowMap(p, 0, -1, sun.range), update);
+            R3D_SunPushResult r = R3D_PushSunShadows(&p->sun, &push, fit);
+            update = r.drawn > 0;
+            p->shadowFrame |= update;
+            p->stats.sunTileRenders += r.drawn;
+            if (r.overlay) p->stats.movableShadowDraws++;
         }
-#endif
-        p->shadowFrame |= update;
-        if (update && byUnits) p->stats.movableShadowDraws++;
-        else if (update && !cascaded) p->stats.sunTileRenders++;     // (tiles: counted per cascade above)
-        if (over) p->stats.movableShadowDraws++;
     }
     int again = 0;
 #ifdef MS_PATCHED_R3D
@@ -26893,30 +22226,32 @@ void MS_ClearClipBox(MS_Scene *s)
 
 // --- The draws outside the static ones (region "Movable units")
 
-// Its draws (MS_DrawGeometry), one cluster per range, on `layer`; `shadow off` and a 3D snip's clip as
-// DrawBoxRange
-static void BoxDrawDraw(const MS_Private *p, const SceneData *d, const struct BoxDraw *b, R3D_Layer layer)
+// How material m's boxes are drawn
+static R3D_BoxLook BoxLook(const MS_Private *p, const SceneData *d, int m)
 {
-    for (int r = 0; r < b->drawRanges; r++) {
-        int m = b->drawMat[r], c = d->matDefs[m].faceCube;     // (a face layout's cube, else R3D's)
-        R3D_Mesh cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube;
-        R3D_Mesh turn = b->turnMesh ? b->turnMesh[r] : (R3D_Mesh){ 0 };
-        cube.layerMask = turn.layerMask = layer;
-        if (d->materials[m].noShadow) cube.shadowCastMode = turn.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
-        R3D_Material mat = d->materials[m].material;
-        mat.shader = MatDrawShader(d, m);
+    int c = d->matDefs[m].faceCube;     // (a face layout's cube, else R3D's)
+    R3D_BoxLook look = { .material = d->materials[m].material, .cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube,
+                         .instances = d->inst[m], .merged = d->matDefs[m].merge, .noShadow = d->materials[m].noShadow,
+                         .moves = OcclusionMoves(p, m) };
+    look.material.shader = MatDrawShader(d, m);
 #ifdef MONOLITH_EDITOR
-        if (p->clipOn && p->clip->mat[m]) mat.shader = p->clip->mat[m];     // (a 3D snip: MS_SetClipBox)
+    if (p->clipOn && p->clip->mat[m]) look.material.shader = p->clip->mat[m];       // (a 3D snip: MS_SetClipBox)
 #endif
-        R3D_BeginCluster(b->drawBounds[r]);
-        R3D_DrawMeshInstancedEx(cube, mat, b->buf, b->drawFirst[r], b->drawCount[r]);
-        R3D_EndCluster();
-        if (turn.vertexCount > 0) {
-            R3D_BeginCluster(b->turnBounds[r]);
-            R3D_DrawMeshInstancedEx(turn, mat, d->unit, 0, 1);
-            R3D_EndCluster();
-        }
-    }
+    return look;
+}
+
+typedef struct { const MS_Private *p; const SceneData *d; } BoxLookOf;
+
+static R3D_BoxLook BoxLookFor(void *ctx, int group)
+{
+    const BoxLookOf *o = ctx;
+    return BoxLook(o->p, o->d, group);
+}
+
+static void BoxDrawDraw(const MS_Private *p, const SceneData *d, const R3D_LooseBoxes *b, R3D_Layer layer)
+{
+    BoxLookOf of = { p, d };
+    R3D_DrawLooseBoxes(b, BoxLookFor, &of, d->unit, layer);
 }
 
 // The units' draws (MS_DrawGeometry), their buffers written first when a pose (or the preview) changed
@@ -26961,180 +22296,20 @@ static void UnitsDraw(const MS_Private *p, SceneData *d)
     }
 }
 
-// The mesh as a draw that only casts the shadows it casts (R3D patch 30: the camera passes skip
-// SHADOW_CAST_ONLY_*): the full geometry, submitted with the levels in a frame that renders a shadow map
-static R3D_Mesh ShadowOnlyMesh(R3D_Mesh m)
-{
-    switch (m.shadowCastMode) {
-    case R3D_SHADOW_CAST_ON_AUTO: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_AUTO; break;
-    case R3D_SHADOW_CAST_ON_DOUBLE_SIDED: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_DOUBLE_SIDED; break;
-    case R3D_SHADOW_CAST_ON_FRONT_SIDE: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_FRONT_SIDE; break;
-    case R3D_SHADOW_CAST_ON_BACK_SIDE: m.shadowCastMode = R3D_SHADOW_CAST_ONLY_BACK_SIDE; break;
-    default: break;     // already shadow-only, or no shadow (the caller skips the draw)
-    }
-    return m;
-}
-
-// Is something with bounds b in the camera's view? (R3D's own test of a cluster; DRAW_ALL: never asked)
-static inline bool DrawInView(const MS_Private *p, BoundingBox b)
-{
-#ifdef MS_PATCHED_R3D
-    return p->drawPart == DRAW_ALL || R3D_FrustumIntersectsBoundingBox(&p->drawFrustum, b);
-#else
-    (void)p; (void)b;
-    return true;
-#endif
-}
-
-// Can the camera see it: in view and not behind the large boxes. moves: its vertices can leave b. The same
-// answer for DRAW_SEEN and DRAW_LATE: nothing it follows from changes within a frame
-static inline bool DrawSeen(const MS_Private *p, BoundingBox b, bool moves)
-{
-    return DrawInView(p, b) && (p->drawPart == DRAW_ALL || !OcclusionHides(p, b, moves));
-}
-
-// Is a draw with bounds b, for the shadow maps only when shadowOnly, not one of p->drawPart?
-static inline bool DrawSkipped(const MS_Private *p, BoundingBox b, bool moves, bool shadowOnly)
-{
-    if (p->drawPart == DRAW_ALL) return false;
-    const bool camera = !shadowOnly && DrawSeen(p, b, moves);
-    return camera != (p->drawPart == DRAW_SEEN);
-}
-
-// One draw per cell and material. Instanced ones are clusters: R3D tests a cluster against
-// each view's frustum (the camera, the shadow maps) and skips its draw when outside
-static inline void DrawBoxRange(const MS_Private *p, const SceneData *d, const DrawRange *R, bool shadowOnly)
-{
-    bool noShadow = d->materials[R->group].noShadow;
-    if (shadowOnly && noShadow) return;             // (a shadow-only draw of a material without shadows)
-    if (DrawSkipped(p, R->bounds, OcclusionMoves(p, R->group), shadowOnly)) return;
-    R3D_Material mat = d->materials[R->group].material;
-    mat.shader = MatDrawShader(d, R->group);
-#ifdef MONOLITH_EDITOR
-    if (p->clipOn && p->clip->mat[R->group]) mat.shader = p->clip->mat[R->group];     // (a 3D snip: MS_SetClipBox)
-#endif
-    if (!d->matDefs[R->group].merge) {
-        int c = d->matDefs[R->group].faceCube;     // (a face layout's cube, else R3D's)
-        R3D_Mesh cube = c > 0 ? d->faceCubes[c - 1].mesh : p->cube;
-        if (noShadow) cube.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
-        R3D_BeginCluster(R->bounds);
-        R3D_DrawMeshInstancedEx(shadowOnly ? ShadowOnlyMesh(cube) : cube, mat, d->inst[R->group], R->first, R->count);
-        R3D_EndCluster();
-    } else if (R->mesh.vertexCount > 0) {
-        // A merged range is its mesh drawn as one instance at the origin: it stays in R3D's
-        // instanced draw list, sorted like the cubes were (where boxes overlap exactly, the
-        // draw order decides which one shows), and the cluster culls it the same way
-        R3D_Mesh mesh = R->mesh;
-        if (noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
-        R3D_BeginCluster(R->bounds);
-        R3D_DrawMeshInstancedEx(shadowOnly ? ShadowOnlyMesh(mesh) : mesh, mat, d->unit, 0, 1);
-        R3D_EndCluster();
-    }
-}
-
-typedef struct { const MS_Private *p; const SceneData *d; bool cast; } LodDraw;
-
-// A run of level faces: the unit cube's (or the face layout cube's) one face per instance. It casts
-// no shadow: level 0 is submitted to cast in a frame that renders a shadow map
-static void DrawLodRun(void *ctx, const LodRun *run)
-{
-    const LodDraw *D = ctx;
-    const SceneData *d = D->d;
-    if (DrawSkipped(D->p, run->bounds, OcclusionMoves(D->p, run->group), D->cast)) return;
-    R3D_Material mat = d->materials[run->group].material;
-    mat.shader = MatDrawShader(d, run->group);
-    int c = d->matDefs[run->group].faceCube;
-    R3D_Mesh mesh = c > 0 ? d->faceCubes[c - 1].mesh : D->p->cube;
-    if (run->face < 6) {        // (a view into the cube's indices: never unloaded)
-        mesh.indexOffset += 6 * run->face;
-        mesh.indexCount = 6;
-    }
-    if (!D->cast) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
-    else mesh = ShadowOnlyMesh(mesh);       // (streaming: casts for the level 0 that isn't resident)
-    R3D_BeginCluster(run->bounds);
-    R3D_DrawMeshInstancedEx(mesh, mat, run->face < 6 ? d->lod->faces[run->level - 1] : d->lod->turned[run->level - 1],
-                            run->at, run->count);
-    R3D_EndCluster();
-}
-
-// The box draws with the nodes LodSelect chose drawn from their levels, material by material (R3D
-// keeps the order of draws with equal state: where boxes of two materials overlap exactly, the later
-// one shows, with levels as without). shadows: the replaced ranges are submitted too, to cast only (a late
-// draw, or a frame that renders a shadow map without one)
-static void DrawBoxLevels(const MS_Private *p, const SceneData *d, bool shadows)
-{
-    const BoxLevels *L = d->lod;
-    LodDraw D = { p, d, false };
-    int next = 0, group = -1;       // next: the first level mesh of a material not drawn yet
-    for (int r = 0; r < d->boxRangeCount; r++) {
-        const DrawRange *R = &d->boxRanges[r];
-        if (R->group != group) {
-            group = R->group;
-            while (next < L->meshCount && L->meshes[L->order[next]].group < group) next++;
-            int from = next;
-            while (next < L->meshCount && L->meshes[L->order[next]].group == group) next++;
-            if (next > from) {
-                // (a level the camera doesn't see has nothing for a late draw: it casts no shadow)
-                if (p->drawPart != DRAW_LATE) LodRuns(p, L, from, next, false, DrawLodRun, &D);
-                if (shadows && !d->materials[group].noShadow) {
-                    D.cast = true;
-                    LodRuns(p, L, from, next, true, DrawLodRun, &D);
-                    D.cast = false;
-                }
-            }
-        }
-        bool far = false, cast = shadows;
-        if (r < L->rangeCount && L->rangeNode[r] >= 0) {
-            const LodNode *N = &L->nodes[L->rangeNode[r]];
-            far = N->shown || L->nodes[N->parent].shown;
-            cast &= N->ready;       // (else its level 1 casts: above)
-        }
-        DrawRange streamed;
-        if (R->streamed) {
-            streamed = *R;
-            streamed.mesh = L->l0 ? L->l0[r] : (R3D_Mesh){ 0 };
-            R = &streamed;
-        }
-        if (!far) DrawBoxRange(p, d, R, false);
-        else if (cast) DrawBoxRange(p, d, R, true);
-    }
-}
-
 // Models: the same per (file, materials, shadow) group; they go into the sun's shadow tiles
 // too, which are drawn once per map load like for the boxes. shadows: the frame renders a shadow
 // map, so a range drawn from levels casts with its full meshes, submitted to cast only
 static void DrawModelRange(const MS_Private *p, const SceneData *d, DrawRange *R, bool shadows)
 {
     const ModelGroup *G = &d->modelGroups[R->group];
-    R3D_Model model = G->model;
+    const ModelPick *mp = &d->modelPick[G->file];
+    R3D_ModelLook look = { .model = G->model, .instances = G->inst, .castShadow = G->castShadow, .moves = OcclusionModelMoves(p, R->group),
+                           .levels = G->moves || G->painted ? NULL : mp->lod, .own = d->modelFiles[G->file].model.meshes, .scratch = mp->lodScratch };
 #ifdef MONOLITH_EDITOR
-    if (p->clipOn) model.materials = p->clip->groupMats[R->group];     // (a 3D snip: MS_SetClipBox)
+    if (p->clipOn) look.model.materials = p->clip->groupMats[R->group];     // (a 3D snip: MS_SetClipBox)
 #endif
-    R3D_Mesh *levels = NULL;
-    bool inView = DrawInView(p, R->bounds), seen = inView;
-    if (p->drawPart != DRAW_ALL && inView) seen = !OcclusionHides(p, R->bounds, OcclusionModelMoves(p, R->group));
-    if (ModelLevelsOn(p) && inView) {
-        // (a level comes at its distance and goes back to the finer one at 0.9 of it)
-        float dist = ModelLevelDistance(p, R);
-        R->lodDist = Clamp(R->lodDist, dist, dist / LOD_HYSTERESIS);
-        // (behind a wall too: which level shows afterwards doesn't depend on it)
-        if (seen) levels = ModelLevelMeshes(p, d, R, R->lodDist);
-    }
-    // (the camera's draws first; late: what it doesn't see, and the full meshes of what it sees by levels)
-    bool draw = p->drawPart == DRAW_ALL || seen == (p->drawPart == DRAW_SEEN);
-    if (!draw && !(levels && shadows && G->castShadow)) return;
-    R3D_BeginCluster(R->bounds);
-    if (levels && draw) {
-        for (int i = 0; (shadows || p->drawPart == DRAW_SEEN) && i < model.meshCount; i++) levels[i].shadowCastMode = R3D_SHADOW_CAST_DISABLED;
-        model.meshes = levels;
-    }
-    if (draw) R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
-    if (levels && shadows && G->castShadow) {       // (the draw above copied the meshes)
-        for (int i = 0; i < model.meshCount; i++) levels[i] = ShadowOnlyMesh(G->model.meshes[i]);
-        model.meshes = levels;
-        R3D_DrawModelInstancedEx(model, G->inst, R->first, R->count);
-    }
-    R3D_EndCluster();
+    R3D_LevelView view = LodView(p);
+    R3D_DrawModelRange(&p->pass, R, &look, ModelLevelsOn(p) ? &view : NULL, shadows);
 }
 
 // Shapes: one cluster per cell and (piece, material), drawn and shadowed as the material's boxes
@@ -27143,7 +22318,7 @@ static inline void DrawShapeRange(const MS_Private *p, const SceneData *d, const
 {
     const ShapeGroup *G = &d->shapeGroups[R->group];
     const MS_Material *M = &d->materials[G->material];
-    if (!p->shapeMeshLoaded || DrawSkipped(p, R->bounds, OcclusionMoves(p, G->material), false)) return;
+    if (!p->shapeMeshLoaded || R3D_IsDrawSkipped(&p->pass, R->bounds, OcclusionMoves(p, G->material), false)) return;
     R3D_Mesh mesh = p->shapeMesh[G->piece];
     if (M->noShadow) mesh.shadowCastMode = R3D_SHADOW_CAST_DISABLED;
     R3D_Material mat = M->material;
@@ -27162,7 +22337,10 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
 {
     int n = p->drawHiddenCount;
     for (int r = 0; r < d->boxRangeCount; r++)
-        if (r >= n || !p->drawHidden[r]) DrawBoxRange(p, d, &d->boxRanges[r], false);
+        if (r >= n || !p->drawHidden[r]) {
+            R3D_BoxLook look = BoxLook(p, d, d->boxRanges[r].group);
+            R3D_DrawBoxRange(&p->pass, &d->boxRanges[r], &look, d->unit, false);
+        }
     if (p->pv) BoxDrawDraw(p, d, &p->pv->draw, R3D_LAYER_01);
     UnitsDraw(p, (SceneData *)d);
     for (int r = 0; r < d->modelRangeCount; r++)
@@ -27171,24 +22349,19 @@ static void DrawFiltered(MS_Private *p, const SceneData *d)
 }
 #endif
 
-// The static draws of p->drawPart: the boxes, then (after the movable units: the draws keep their order)
+// The static draws of p->pass.part: the boxes, then (after the movable units: the draws keep their order)
 // models and shapes. p->levelsOn: LodSelect chose levels for this frame
 static void DrawStatic(const MS_Private *p, const SceneData *d)
 {
-    if (p->levelsOn) {
-        DrawBoxLevels(p, d, p->drawPart == DRAW_ALL ? p->shadowFrame : p->drawPart == DRAW_LATE);
-        return;
-    }
-    for (int r = 0; r < d->boxRangeCount; r++) {
-        DrawRange R = d->boxRanges[r];
-        if (R.streamed && d->lod && d->lod->l0) R.mesh = d->lod->l0[r];     // (all resident: LodSelect)
-        DrawBoxRange(p, d, &R, false);
-    }
+    BoxLookOf of = { p, d };
+    R3D_LevelView view = LodView(p);
+    R3D_DrawBoxScene(&(R3D_BoxScene){ d->boxRanges, d->boxRangeCount, d->lod, d->unit, BoxLookFor, &of }, &p->pass,
+                     p->levelsOn ? &view : NULL, p->pass.part == R3D_DRAW_ALL ? p->shadowFrame : p->pass.part == R3D_DRAW_LATE);
 }
 
 static void DrawStaticObjects(const MS_Private *p, const SceneData *d)
 {
-    bool shadows = p->drawPart == DRAW_ALL ? p->shadowFrame : p->drawPart == DRAW_LATE;
+    bool shadows = p->pass.part == R3D_DRAW_ALL ? p->shadowFrame : p->pass.part == R3D_DRAW_LATE;
     for (int r = 0; r < d->modelRangeCount; r++) DrawModelRange(p, d, &d->modelRanges[r], shadows);
     for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);
 }
@@ -27200,10 +22373,10 @@ static void DrawLate(void *user)
 {
     MS_Private *p = user;
     if (!p->d) return;
-    p->drawPart = DRAW_LATE;
+    p->pass.part = R3D_DRAW_LATE;
     DrawStatic(p, p->d);
     DrawStaticObjects(p, p->d);
-    p->drawPart = DRAW_ALL;
+    p->pass.part = R3D_DRAW_ALL;
 }
 #endif
 
@@ -27215,9 +22388,10 @@ void MS_DrawGeometry(MS_Scene *s)
     // (the meshes replaced since the last frame: this frame draws their successors)
     for (int i = 0; i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
     p->retiredCount = 0;
-    p->drawPart = DRAW_ALL;
+    p->pass.part = R3D_DRAW_ALL;
 #ifdef MS_PATCHED_R3D
-    if (p->occlusion) p->occlusion->on = false;
+    p->pass.occluders = NULL;
+    if (p->occlusion) p->occlusion->boxes.on = false;
     // Levels built where the box draws were made without them (a live edit, a variation switch, a unit made)
     bool build = !d->lodTried && p->lodScale > 0.0f;
 #ifdef MONOLITH_EDITOR
@@ -27238,17 +22412,18 @@ void MS_DrawGeometry(MS_Scene *s)
 #endif
     // The draws the camera can see now, the rest only if this frame draws a shadow map (DrawLate)
     if (late && d->boxRangeCount + d->modelRangeCount + d->shapeRangeCount > 0) {
-        p->drawPart = DRAW_SEEN;
-        p->drawFrustum = R3D_GetFrustum();
+        p->pass.part = R3D_DRAW_SEEN;
+        p->pass.frustum = R3D_GetFrustum();
         R3D_PushLateDraws(DrawLate, p);
         // (without MS_PushLights there is no camera to go by)
         bool occlusion = p->rs.occlusion && !p->capturing && p->streamPushed;
 #ifdef MONOLITH_EDITOR
         occlusion = occlusion && !p->pv;    // (a transform preview takes boxes out of the draws)
 #endif
-        MO_View view;
-        if (occlusion && p->occlusion && p->occlusion->pause > 0) p->occlusion->pause--;
-        else if (occlusion && OcclusionView(p, &view)) OcclusionBegin(p, d, s->version, &view);
+        R3D_OcclusionView view;
+        if (occlusion && p->occlusion && p->occlusion->boxes.pause > 0) p->occlusion->boxes.pause--;
+        else if (occlusion && R3D_GetFrustumOcclusionView(p->camera, &p->pass.frustum, &view)) OcclusionBegin(p, d, s->version, &view);
+        p->pass.occluders = p->occlusion ? &p->occlusion->boxes : NULL;
     }
 #endif
 #ifdef MONOLITH_EDITOR
@@ -27266,7 +22441,7 @@ void MS_DrawGeometry(MS_Scene *s)
     }
 #endif
 #ifdef MS_PATCHED_R3D
-    OcclusionPays(p);
+    if (p->occlusion) R3D_RateBoxOccluders(&p->occlusion->boxes);
     // Occlusion volume: once per map load (CPU bake + upload; not a pass of this frame)
     if (p->rs.aoVolumeVoxel > 0.0f && p->aoVersion != s->version) {
         if (!BakeOcclusionVolume(p, d, p->rs.aoVolumeVoxel, p->rs.aoVolumeIntensity)) R3D_ClearWorldOcclusion();
@@ -27283,29 +22458,16 @@ void MS_DrawGeometry(MS_Scene *s)
         p->skyLoaded = false;
         p->skyVersion = 0;
     } else if (p->skyAhead) SkyAheadDrop(p);        // (baked for a scene that shows none after all)
-    bool fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->fogCacheVersion != s->version;
+    bool fogBake = SunOn(p) && d->env.sun.shadow && p->rs.sunShadow && p->rs.fogCacheVoxel > 0.0f && p->sun.fogVersion != s->version;
 #ifdef MONOLITH_EDITOR
     // (the fog cache keeps every object: its bake waits while the draw filter hides some)
     if (p->filterOn) fogBake = false;
 #endif
     if (fogBake) {
-        // Fog sun visibility, baked once per map load into a shadow layer this frame doesn't sample: the
-        // other slot of the last cascade (that tile slot is forgotten: it holds the bake map now)
-        bool tiles = p->rs.shadowMode == MS_SHADOW_TILES;
-        int last = 2 * (SunCascades() - 1);
-        int slot = (tiles && p->tiles.current[last / 2] == last + 1) ? last : last + 1;
-        if (tiles && p->sunSlots == 1) slot = 1;      // (no other slot: the bake's own, SunSlotWanted)
-        if (tiles) {
-            p->tiles.tile[slot].valid = false;
-            if (p->tiles.current[last / 2] == slot) p->tiles.current[last / 2] = -1;
-        }
-        BoundingBox region = FogCacheRegion(d, p->rs.fogCacheVoxel);
-        // (the static draws only: the movable units' draws are on another layer, in no static cache)
-        R3D_ShadowMap bake = SunShadowMap(p, slot, -1, d->sunLight.range);     // (its box, not a cascade's: one-map biases)
-        bake.cullMask = R3D_LAYER_01;
-        R3D_BakeFogSunVisibility(bake, SunShadowBoxMatrix(d->sunLight.direction, region, 2.0f, false, 0.0f, NULL),
-                                 region, p->rs.fogCacheVoxel, p->rs.fogCacheSub);
-        p->fogCacheVersion = s->version;
+        // (once per map load. The static draws only: the movable units' draws are on another layer, in no static cache)
+        R3D_SunTuning tuning = SunTuning(p);
+        R3D_BakeSunFog(&p->sun, d->sunLight, &tuning, p->rs.shadowMode, R3D_LAYER_01, FogCacheRegion(d, p->rs.fogCacheVoxel),
+                       p->rs.fogCacheVoxel, p->rs.fogCacheSub, s->version);
         p->stats.fogCacheBakes++;
     }
 #endif
@@ -27336,14 +22498,12 @@ static void UnitsStamp(MS_Scene *s)
     MS_Private *p = s->priv;
     unsigned int old = s->version++;
     if (p->frameVersion == old) p->frameVersion = s->version;   // (not a load: no first-frame log)
-    if (p->tiles.version == old) p->tiles.version = s->version;
-    if (p->sunFarValid && p->sunFarVersion == old) p->sunFarVersion = s->version;
-    if (p->camCache.valid && p->camCache.version == old) p->camCache.version = s->version;
-    if (p->fogCacheVersion && p->fogCacheVersion == old) p->fogCacheVersion = s->version;
+    R3D_CarrySunShadows(&p->sun, old, s->version, NULL, 0, NULL);
+    if (p->sun.fogVersion && p->sun.fogVersion == old) p->sun.fogVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
     if (p->skyVersion && p->skyVersion == old) p->skyVersion = s->version;
 #ifdef MS_PATCHED_R3D
-    for (int i = 0; i < p->probeCount; i++) if (p->probes[i].key.version == old) p->probes[i].key.version = s->version;
+    for (int i = 0; i < p->probes.count; i++) if (p->probes.probes[i].key.version == old) p->probes.probes[i].key.version = s->version;
 #endif
     if (p->code.version && p->code.version == old) p->code.version = s->version;
 #ifdef MONOLITH_EDITOR
@@ -27415,7 +22575,7 @@ int MS_MakeGroupMovable(MS_Scene *s, int group)
     // Its objects leave the occlusion volume and the fog cache: both baked again by the next frame
     if (p->aoVersion) p->aoVersion = 0;
     if (p->skyVersion) p->skyVersion = 0;
-    if (p->fogCacheVersion) p->fogCacheVersion = 0;
+    if (p->sun.fogVersion) p->sun.fogVersion = 0;
     s->movables = d->movables;
     s->movableCount = d->movableCount;
     s->movableEntityList = d->movableEntityList;
@@ -27756,7 +22916,7 @@ static void PieceSetFree(PieceSet *ps)
 // What making a unit of the entities list[0..count) changes in set x (its draw index needed), into *ps.
 // merged: also the merged meshes DrawOutTake may build again (their ranges and those of the merged boxes
 // they touch): needed only when another set owns one of them and is about to replace it (DrawOutTake
-// itself keeps a shared mesh it replaces: DrawOut.sharedOrig)
+// itself keeps a shared mesh it replaces: R3D_BoxCut.shared)
 static void UnitPieces(const SceneData *x, const int *list, int count, bool merged, PieceSet *ps)
 {
     if (!x->gpu) return;
@@ -28163,19 +23323,19 @@ static SceneData *VarMapOwner(SceneData *x, int j, int *k)
 }
 
 // Which of the sun's tile slots set d needs a map of its own in (want); how many
-static int SunSetMaps(const MS_Private *p, const SceneData *d, bool want[SUN_TILE_MAX])
+static int SunSetMaps(const MS_Private *p, const SceneData *d, bool want[R3D_SUN_TILE_MAX])
 {
-    int slots = 2, near = SunCascades(), n = 0;
+    int slots = 2, near = R3D_GetSunCascadeCount(), n = 0;
 #ifdef MS_PATCHED_R3D
     if (p->rs.sunShadow && SunCompact(p)) {
         bool takes = SunFarPlanMake(p, d, d->sunLight.direction, p->rs.shadowRange > 0.0f ? p->rs.shadowRange : d->sunLight.range).takes;
-        slots = SunSlots(p, d, takes);
+        slots = R3D_GetSunSlots(&(R3D_SunPush){ .compact = true, .otherEyes = d->probeCount > 0 }, takes);
         near -= takes;
     }
 #else
     (void)d;
 #endif
-    for (int i = 0; i < SunTileCount(); i++) n += want[i] = p->rs.sunShadow && SunSlotWanted(p, slots, near, i);
+    for (int i = 0; i < R3D_GetSunTileCount(); i++) n += want[i] = p->rs.sunShadow && R3D_IsSunSlotUsed(slots, near, i, p->rs.fogCacheVoxel > 0.0f);
     return n;
 }
 
@@ -28185,7 +23345,7 @@ static void VarFirstCache(MS_Private *p)
 {
     SceneData *ref = p->vs.ref;
     if (!ref || ref->cache || !p->gpu || p->opt.variationCaches != MS_VARIATION_CACHES_KEPT) return;
-    if ((ref->cache = calloc(1, sizeof(struct SetCache)))) SunTilesClear(&ref->cache->tiles);
+    if ((ref->cache = calloc(1, sizeof(struct SetCache)))) R3D_ClearSunTiles(&ref->cache->sun.tiles);
 }
 
 // A set built for assignment a from set `base` (NULL: from the map alone): the map read again (its compiled
@@ -28259,13 +23419,13 @@ static SceneData *VarBuild(MS_Scene *s, const VarAssign *a, SceneData *base)
         } else {
             ok = (d->cache = calloc(1, sizeof(struct SetCache))) != NULL;
             if (!ok) ErrSet("%s: out of memory", d->path);
-            bool want[SUN_TILE_MAX];
+            bool want[R3D_SUN_TILE_MAX];
             SunSetMaps(p, d, want);
-            for (int i = 0; ok && i < SunTileCount(); i++)
-                if (want[i]) d->cache->maps[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
+            for (int i = 0; ok && i < R3D_GetSunTileCount(); i++)
+                if (want[i]) d->cache->sun.map[i] = R3D_LoadShadowMap(R3D_LIGHT_DIR);
             if (ok) {
                 d->cache->own = true;
-                SunTilesClear(&d->cache->tiles);
+                R3D_ClearSunTiles(&d->cache->sun.tiles);
             }
         }
     }
@@ -28316,11 +23476,11 @@ static void VarSetBytes(const SceneData *d, long long *gpu, long long *cpu)
     }
     if (d->cache && d->cache->own && !d->cacheShared) {
 #ifdef MS_PATCHED_R3D
-        long long size = R3D_GetShadowMapSize(d->cache->maps[0]);     // (a cascade layer's size; 0 when never loaded)
+        long long size = R3D_GetShadowMapSize(d->cache->sun.map[0]);     // (a cascade layer's size; 0 when never loaded)
 #else
         long long size = R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE);
 #endif
-        for (int i = 0; i < SunTileCount(); i++) if (d->cache->maps[i].handle) g += size * size * 2;
+        for (int i = 0; i < R3D_GetSunTileCount(); i++) if (d->cache->sun.map[i].handle) g += size * size * 2;
     }
     if (d->gpu && !d->skyBorrowed) {
         long long sky = d->env.skySize, amb = d->env.ambientSize;
@@ -28390,15 +23550,9 @@ static void VarSwitchCaches(MS_Scene *s, unsigned int was, const SceneData *old,
     int boxes;
     LiveStats ls = { 0 };
     // The sun tiles of d's maps when they were drawn for another set than old (their state restored)
-    if (tilesFor != old && p->tiles.version == was) {
+    if (tilesFor != old && p->sun.tiles.version == was) {
         bool known = tilesFor && SunKeysSame(tilesFor, d) && VarDiff(p, tilesFor, d, &boxes);
-        int nd = known ? p->dirtyCount : 0;
-        for (int i = 0; i < SunTileCount(); i++)
-            if (p->tiles.tile[i].valid && (!known || DirtyHitsMap(p, 0, nd, p->tiles.tile[i].viewProj))) p->tiles.tile[i].valid = false;
-        if (p->camCache.valid && p->camCache.version == was && (!known || DirtyHitsMap(p, 0, nd, p->camCache.viewProj)))
-            p->camCache.valid = false;
-        p->tiles.version = s->version;
-        if (p->camCache.valid && p->camCache.version == was) p->camCache.version = s->version;
+        R3D_CarrySunTiles(&p->sun, was, s->version, p->dirty, known ? p->dirtyCount : -1);
     }
     // Light maps (several sets may share one): each map's state is the one recorded when the set it was last
     // drawn for was left (VarLeaveMaps), less where that set and d differ in its range
@@ -28424,13 +23578,10 @@ static void VarSwitchCaches(MS_Scene *s, unsigned int was, const SceneData *old,
     if (!SunKeysSame(old, d)) {
         // (the fog cache is baked with the sun; tiles drawn for old's sun are drawn again)
 #ifdef MS_PATCHED_R3D
-        if (p->fogCacheVersion) p->fogCacheVersion = 0;
+        if (p->sun.fogVersion) p->sun.fogVersion = 0;
 #endif
-        p->sunFarValid = false;     // (one far map for every set: drawn for old's sun)
-        if (tilesFor == old) {
-            for (int i = 0; i < SunTileCount(); i++) p->tiles.tile[i].valid = false;
-            p->camCache.valid = false;
-        }
+        p->sun.farValid = false;     // (one far map for every set: drawn for old's sun)
+        if (tilesFor == old) R3D_TouchSunShadows(&p->sun, NULL, -1);
     }
     p->dirtyCount = 0;
 }
@@ -28455,31 +23606,13 @@ static void VarPublishSet(MS_Scene *s, SceneData *d)
     const SceneData *tilesFor = old;
     if (kept && old->cache != d->cache) {
         if (old->cache) {
-            struct SetCache *c = old->cache;
-            for (int i = 0; i < SunTileCount(); i++) c->maps[i] = p->sunShadow[i];
-            c->tiles = p->tiles;
-            c->camCache = p->camCache;
-            c->tilesValid = p->tiles.version == was;
-            c->camValid = p->camCache.valid && p->camCache.version == was;
-            c->saved = true;
-            c->last = old;
+            R3D_SaveSunState(&p->sun, was, &old->cache->sun);
+            old->cache->last = old;
         }
-        struct SetCache *c = d->cache;
-        for (int i = 0; i < SunTileCount(); i++) p->sunShadow[i] = c && c->own ? c->maps[i] : p->sunShadowBase[i];
-        // (the sun overlays hold the other set's static casters: blend them again)
-        for (int k = 0; k < SUN_CASCADE_MAX; k++) p->sunOverlayTile[k] = -1;
-        if (c && c->saved && c->last) {
-            p->tiles = c->tiles;
-            p->camCache = c->camCache;
-            p->tiles.version = c->tilesValid ? was : 0;
-            if (!c->camValid) p->camCache.valid = false;
-            else p->camCache.version = was;
-            tilesFor = c->last;
-        } else {
-            SunTilesClear(&p->tiles);
-            p->camCache = (SunShadowCache){ 0 };
-            tilesFor = d;
-        }
+        const struct SetCache *c = d->cache;
+        bool held = c && c->sun.saved && c->last;
+        R3D_UseSunState(&p->sun, c && c->own ? c->sun.map : p->sunShadowBase, held ? &c->sun : NULL, was);
+        tilesFor = held ? c->last : d;
     }
     p->d = d;
     // (the other set's streamed meshes go; this one's are built at once)
@@ -28512,7 +23645,7 @@ static void VarFreeMix(MS_Private *p, SceneData *x)
         SceneData *y = k < p->vs.count ? p->vs.sets[k] : p->vs.ref;
         if (y && y->cache && y->cache->last == x) {
             y->cache->last = NULL;
-            y->cache->tilesValid = y->cache->camValid = false;
+            y->cache->sun.tilesValid = y->cache->sun.fitValid = false;
         }
     }
     FreeData(x);
@@ -28775,16 +23908,14 @@ static void VarWarmUp(MS_Scene *s)
         p->rs.lodPixels = detail;
         // (the sun tiles it drew are for its eye above the map: forgotten, so the set's first frame picks its
         // tiles as a load would; the light maps, fog cache and occlusion volume don't depend on the eye)
-        SunTilesClear(&p->tiles);
-        p->camCache = (SunShadowCache){ 0 };
+        R3D_ClearSunShadows(&p->sun);
         warmed++;
         TraceLog(LOG_INFO, "monolith_scene: variation %d \"%s\": a frame for its shader variants in %.1f ms", d->variation,
                  s->variations[d->variation].name, (GetTime() - tf) * 1000.0);
     }
     if (p->d != shown) VarPublishSet(s, shown);
     if (warmed > 0) {
-        SunTilesClear(&p->tiles);     // (REDRAW: the one pair of tiles, drawn for the warm-up eye)
-        p->camCache = (SunShadowCache){ 0 };
+        R3D_ClearSunShadows(&p->sun);     // (REDRAW: the one pair of tiles, drawn for the warm-up eye)
     }
     if (target.id) UnloadRenderTexture(target);
     free(keys);
@@ -28817,7 +23948,7 @@ static void RtWarmUp(MS_Scene *s)
     // (not MS_ApplyEnvironment: the surface variants don't depend on it, and applying it here changed the
     // image of the frames after it on a map with fog and SSIL; R3D's environment is the one before the load)
     R3D_GetEnvironment()->autoExposure.enabled = false;     // (its history would carry into the first frame)
-    unsigned int fogCache = p->fogCacheVersion;
+    unsigned int fogCache = p->sun.fogVersion;
     RtBindAll(d, true);
     p->rs.lodPixels = 0.0f;
     p->warming = true;          // (streaming builds nothing for it)
@@ -28825,9 +23956,8 @@ static void RtWarmUp(MS_Scene *s)
     p->warming = false;
     p->rs.lodPixels = detail;
     RtBindAll(d, false);
-    SunTilesClear(&p->tiles);       // (drawn for the warm-up eye: the first frame picks its tiles as a load does)
-    p->camCache = (SunShadowCache){ 0 };
-    p->fogCacheVersion = fogCache;  // (its bake sits in a tile slot the first frame may draw into: baked again then)
+    R3D_ClearSunShadows(&p->sun);       // (drawn for the warm-up eye: the first frame picks its tiles as a load does)
+    p->sun.fogVersion = fogCache;  // (its bake sits in a tile slot the first frame may draw into: baked again then)
     UnloadRenderTexture(target);
     WarmRestore(p, &keep);
     TraceLog(LOG_INFO, "monolith_scene: runtime paint: shader variants of %d paint alias%s drawn in %.1f ms (a first mark compiles "
@@ -28863,7 +23993,7 @@ static void VarSetStats(const MS_Private *p, const SceneData *d, MS_VariationSta
         if (d->lightShared && d->lightShared[i]) out->shadowMapsShared++;
         else out->shadowMapsOwn++;
     }
-    bool want[SUN_TILE_MAX];
+    bool want[R3D_SUN_TILE_MAX];
     if (d->cache && d->cache->own && !d->cacheShared) out->shadowMapsOwn += SunSetMaps(p, d, want);
     else if (p->gpu && d->env.sun.enabled && d->env.sun.shadow) out->shadowMapsShared += SunSetMaps(p, d, want);
     for (int m = 0; m < d->materialCount; m++) {

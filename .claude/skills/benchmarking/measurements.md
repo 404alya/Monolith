@@ -1030,7 +1030,7 @@ Frames a second of the running app: `docs/android-export.md` §14. The two metho
 
 ## Draws behind large boxes (2026-12-31, machine A)
 
-`docs/code/monolith_occlusion.md`. Machine A: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, on AC power, 1920 x 1006, ultra. **Not a quiet machine:** a Unity editor was open and used about 6 cores and part of the GPU (load average 5 to 7 in the full runs, 10 to 15 in the first part), so absolute times are too high; the pairs were interleaved, their order swapped every time. Base: `aa7a1d2`.
+`submodules/mr3d/docs/occlusion.md`. Machine A: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71.09, AMD Ryzen 7 7435HS, on AC power, 1920 x 1006, ultra. **Not a quiet machine:** a Unity editor was open and used about 6 cores and part of the GPU (load average 5 to 7 in the full runs, 10 to 15 in the first part), so absolute times are too high; the pairs were interleaved, their order swapped every time. Base: `aa7a1d2`.
 
 **What hidden draws cost** (scratch build: per draw a GPU query over all viewpoints of a map says what no pixel shows). Share of the draws / triangles in view that are hidden, and how much of that the finished test finds:
 

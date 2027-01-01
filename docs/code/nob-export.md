@@ -41,7 +41,7 @@ The map package is copied next to the program, so `build/linux/` (or `build/win/
 `BuildWeb`, in this order:
 
 1. **Emscripten's folder** (`EmscriptenDir`): the first `emcc` on `PATH` (links resolved), else `$EMSDK/upstream/emscripten`. `emcc -dumpversion` gives its version; without a working one the build explains how to install it and exits 1.
-2. **Compile** `viewer.c`, `touch.c`, `monolith_scene.c`, `monolith_lod.c`, `monolith_occlusion.c` and the map's code into `build/web-obj/` with the flags of the other targets plus `-std=gnu11` (`EM_JS`) and `-fwasm-exceptions`.
+2. **Compile** `viewer.c`, `touch.c`, `monolith_scene.c`, `monolith_texpack.c` and the map's code into `build/web-obj/` with the flags of the other targets plus `-std=gnu11` (`EM_JS`) and `-fwasm-exceptions`.
 3. **The package** (`PackPackage`): every file the program reads becomes one `--preload-file <file>@/<map>/<path>` argument, in name order. Map text (`.map`), `.md` files and hidden files stay out. Licence texts (by the same name rule as the export) and `ASSETS.md` go to `build/web/LICENSES/<map>/`; the export's `LICENSES/`, Emscripten's licence and musl's go to `build/web/LICENSES/`.
 4. **Link** with `em++` (the flags and why: `BuildWeb`, [web-export.md](../web-export.md) §5) against `prebuilt/web/lib/` when `emscripten-version.txt` there is this Emscripten's version; else, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-web-<version>/`.
 5. **The page** (`WritePage`): `page.html` as `index.html`, with the byte sizes of `index.wasm` and `index.data` (the page checks them) and a hash of the built files, which the page adds to their addresses.
@@ -51,7 +51,7 @@ The map package is copied next to the program, so `build/linux/` (or `build/win/
 `BuildAndroid`, in this order ([android-export.md](../android-export.md) §3 to §7 for the why):
 
 1. **The tools** (`FindAndroidTools`): the NDK (`$ANDROID_NDK_HOME`, else the newest in `$ANDROID_HOME/ndk`; r27 or newer), the build tools (35 or newer) and the platform (35 or newer) of the SDK, a JDK's `jar`, `javac` and `keytool` (`$JAVA_HOME/bin`, else `PATH`). Every missing one is named, then exit 1.
-2. **Compile** `viewer.c`, `android.c`, `touch.c`, `monolith_scene.c`, `monolith_lod.c`, `monolith_occlusion.c`, `monolith_texpack.c`, `monolith_texstream.c` and the map's code into `build/android-obj/` for `aarch64-linux-android26`, with `-std=gnu11 -fPIC`.
+2. **Compile** `viewer.c`, `android.c`, `touch.c`, `monolith_scene.c`, `monolith_texpack.c` and the map's code into `build/android-obj/` for `aarch64-linux-android26`, with `-std=gnu11 -fPIC`.
 3. **Link** `libviewer.so` with `clang++` against `prebuilt/android/lib/` when `ndk-version.txt` there has this NDK's major release; else, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-android-<version>/`.
 4. **Licences** into `build/android/LICENSES/`: the export's, the NDK's, the glue's, the map's.
 5. **The manifest and the icon** (`WriteManifest`), **the assets** (`PackAssets`: `PackPackage`'s files, `files.txt`, the licences).

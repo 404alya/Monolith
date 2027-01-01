@@ -270,7 +270,7 @@ static void ApplyEnvironment(const EffectState *fx)
     if (fx->flip[3]) env->ssil.enabled = !env->ssil.enabled;
     if (fx->flip[4]) env->bloom.mode = env->bloom.mode ? R3D_BLOOM_DISABLED : R3D_BLOOM_MIX;
     MS_RenderSettings rs = MS_GetRenderSettings(scene);
-    rs.sunOn = !fx->flip[5];
+    rs.sunOff = fx->flip[5];
     rs.occlusion = !fx->noOcclusion;
     MS_SetRenderSettings(scene, rs);
     MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
@@ -354,7 +354,7 @@ static int FpsTarget(int cap)
 typedef struct {
     Camera3D camera;
     R3D_Environment env;    // every effect setting (the map's, --ao/--bloom/--fx, toggles 1-5)
-    MS_RenderSettings render;   // toggle 6 (sunOn), shadow mode, fog cache, pre-pass, render scale
+    MS_RenderSettings render;   // toggle 6 (sunOff), shadow mode, fog cache, pre-pass, render scale
     GfxSettings gfx;            // every graphics setting (most also show up in env / render)
     int antiAliasing;           // R3D's AA mode (not part of the environment)
     unsigned int sceneVersion;
@@ -3600,7 +3600,7 @@ static int Run(int argc, char **argv)
                            spec.active ? TextFormat("SPECTATOR  %.1f m/s", spec.speed) : player.fly ? "FLY" : "WALK",
                            TOGGLE_TEXT(env->volumetricFog.enabled, "volFog"), TOGGLE_TEXT(env->fog.mode, "fog"),
                            TOGGLE_TEXT(env->ssao.enabled, "ssao"), TOGGLE_TEXT(env->ssil.enabled, "ssil"),
-                           TOGGLE_TEXT(env->bloom.mode, "bloom"), TOGGLE_TEXT(MS_GetRenderSettings(scene).sunOn, "sun"),
+                           TOGGLE_TEXT(env->bloom.mode, "bloom"), TOGGLE_TEXT(!MS_GetRenderSettings(scene).sunOff, "sun"),
                            TOGGLE_TEXT(vision.flashlight, "light"), TOGGLE_TEXT(vision.nightVision, "night"),
                            MsgNameOr(MS_QualityName(GfxPreset(&gfx)))),
                            12, 10, UI_HUD_LINE, UI_S, UI_TEXT);

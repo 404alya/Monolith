@@ -10,7 +10,7 @@ An exported map runs in a browser on **WebGL 2** (OpenGL ES 3.0 through Emscript
 |---|---|---|
 | C in R3D, what OpenGL ES 3.0 lacks | `R3D_GLES`, defined by `external/gles/glad.h` | That header replaces desktop `glad.h` in an Emscripten or Android build, so every file that uses OpenGL has it. No flag to pass, nothing to mismatch. The Android app takes the same path ([android-export.md](android-export.md)) |
 | C in R3D, what only a browser adds | `R3D_WEB`, defined by the same header under Emscripten | Its own header and the names of its extensions |
-| C in the runtime, what OpenGL ES 3.0 lacks | `MS_GLES` | Set by `__EMSCRIPTEN__` or `__ANDROID__` |
+| C in the runtime, what OpenGL ES 3.0 lacks | `R3D_GLES` | Set by `__EMSCRIPTEN__` or `__ANDROID__` |
 | C in the runtime and the viewer, what belongs to the page | `__EMSCRIPTEN__` | The compiler defines it |
 | GLSL | `GL_ES` | GLSL ES defines it |
 

@@ -2892,7 +2892,7 @@ What phase 1 built, and where it differs from the sections above.
   order can't swap cells.
 - **Meshes** (§9.3): one `FaceCube` per distinct layout per load (`SceneData.faceCubes`, built by
   `BuildFaceCubes` after the materials, freed by `FreeGpu`): R3D's unit cube data with the UVs moved
-  into the cells, and a mesh of it. `BuildBoxMesh` (and so `TurnedFaces` and the preview's
+  into the cells, and a mesh of it. `BuildBoxMesh` (and so `R3D_AppendTurnedBox` and the preview's
   `PreviewRebuildRanges`) takes the material's cube data through `MaterialCube`; instanced draws and
   `PreviewDraw` draw its mesh; the preview's turned-box meshes use it too. A material without the key
   gets R3D's cube data and `p->cube` exactly as before (one extra branch per instanced range draw).
@@ -3278,7 +3278,7 @@ What the shader bake built (`src/surfacebake.c/.h` new, `src/drawmode.c/.h`, one
   &MS_BoxDraw)`: the box's material, the unit cube its boxes are drawn with (R3D's or the face layout's
   cube), and either the material's instance buffer with the box's slot in it (instanced materials:
   `boxOrder`'s run of the material, the order `LoadBoxInstances` filled) or, for a merged material,
-  the model matrix that puts the unit cube where `BuildBoxMesh` / `TurnedFaces` put its faces.
+  the model matrix that puts the unit cube where `BuildBoxMesh` / `R3D_AppendTurnedBox` put its faces.
   Deviation: a merged box is drawn as that transformed cube (`R3D_DrawMeshPro`), not as a mesh of its
   world-space faces: no mesh is allocated in R3D's shared vertex buffer for the bake (the recycled-range
   fix of phase 1 above), and the fragment stage sees the same world positions, normals and UVs (merged

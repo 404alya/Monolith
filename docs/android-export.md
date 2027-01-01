@@ -32,7 +32,7 @@ A browser and a phone both draw with OpenGL ES 3.0 and take the same path throug
 |---|---|---|
 | C in R3D | `R3D_GLES`, defined by `external/gles/glad.h` | what OpenGL ES 3.0 lacks: the browser and Android |
 | C in R3D | `R3D_WEB`, defined by the same header under Emscripten | only what a browser adds: its own header, the names of its extensions |
-| C in the runtime | `MS_GLES`, set by `__EMSCRIPTEN__` or `__ANDROID__` | OpenGL ES 3.0 |
+| C in the runtime | `R3D_GLES`, set by `__EMSCRIPTEN__` or `__ANDROID__` | OpenGL ES 3.0 |
 | C in the viewer | `__ANDROID__` | the app |
 | GLSL | `GL_ES` | GLSL ES defines it |
 
@@ -67,7 +67,7 @@ raylib is built with `PLATFORM=Android` and `OPENGL_VERSION="ES 3.0"`, with chan
 
 1. **Tools.** The NDK, the build tools, the platform and the JDK are looked for (§1). `--package`, `--version` and `--quality` are checked (a wrong one exits 2), `--icon` must be a file.
 2. **Folders.** `build/android/LICENSES/` and `build/android-obj/work/` are emptied.
-3. **Compile** `viewer.c`, `android.c`, `touch.c`, `monolith_scene.c`, `monolith_lod.c`, `monolith_occlusion.c`, `monolith_texpack.c`, `monolith_texstream.c` and the map's `runtime/map.c` (when it has one) with the NDK's `aarch64-linux-android26-clang`: the flags of the other targets plus `-std=gnu11 -fPIC`.
+3. **Compile** `viewer.c`, `android.c`, `touch.c`, `monolith_scene.c`, `monolith_texpack.c` and the map's `runtime/map.c` (when it has one) with the NDK's `aarch64-linux-android26-clang`: the flags of the other targets plus `-std=gnu11 -fPIC`.
 4. **Link** one shared library, `libviewer.so`, with `clang++` (assimp is C++; its C++ library is linked inside). Against `prebuilt/android/lib/` when `ndk-version.txt` there names the same major release as this NDK; otherwise, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-android-<version>/`.
 5. **Licences.** The export's `LICENSES/`, the NDK's notice (`android-ndk.txt`), the glue's (`native_app_glue.txt`) and the map's go to `build/android/LICENSES/`, and into the APK.
 6. **Manifest and icon** are written into the work folder (§4).

@@ -3,7 +3,7 @@
 // same post-processing), so it needs no window and no GPU. The numbers match what the scene
 // runtime gets from R3D_LoadModel: node transforms baked into the vertices, no unit scale.
 #include "inspect.h"
-#include "monolith_lod.h"
+#include <r3d/r3d_lod.h>
 #include <assimp/cimport.h>
 #include <assimp/material.h>
 #include <assimp/metadata.h>
@@ -58,7 +58,7 @@ static void Walk(const struct aiScene *sc, const struct aiNode *node, struct aiM
     for (unsigned c = 0; c < node->mNumChildren; c++) Walk(sc, node->mChildren[c], global, t, meshUse, meshAt);
 }
 
-// The automatic levels of detail of one mesh, with its node's transform applied (runtime/monolith_lod.h)
+// The automatic levels of detail of one mesh, with its node's transform applied (runtime/r3d/r3d_lod.h)
 static void PrintMeshLods(const struct aiMesh *m, unsigned index, struct aiMatrix4x4 at)
 {
     struct aiVector3D *pos = malloc(((size_t)m->mNumVertices + 1)*sizeof *pos);
@@ -73,21 +73,21 @@ static void PrintMeshLods(const struct aiMesh *m, unsigned index, struct aiMatri
             if (m->mFaces[f].mNumIndices == 3)
                 for (int k = 0; k < 3; k++) indices[count++] = m->mFaces[f].mIndices[k];
     }
-    ML_Mesh mesh = {
+    R3D_LodMesh mesh = {
         .positions = pos ? &pos->x : NULL, .positionStride = sizeof *pos,
         .normals = m->mNormals ? &m->mNormals->x : NULL, .normalStride = sizeof *m->mNormals,
         .uvs = m->mTextureCoords[0] ? &m->mTextureCoords[0]->x : NULL, .uvStride = sizeof(struct aiVector3D),
         .vertexCount = (int)m->mNumVertices, .indices = indices, .indexCount = count,
     };
-    ML_Level levels[ML_MAX_LEVELS];
-    int n = pos && indices ? ML_BuildLevels(&mesh, NULL, levels, ML_MAX_LEVELS) : ML_ERR_MEMORY;
+    R3D_LodLevel levels[R3D_LOD_MAX_LEVELS];
+    int n = pos && indices ? R3D_BuildLodLevels(&mesh, NULL, levels, R3D_LOD_MAX_LEVELS) : R3D_LOD_ERR_MEMORY;
     printf("  mesh %u \"%s\": %d triangles", index, m->mName.data, count/3);
-    if (n < 0) printf(": %s\n", n == ML_ERR_MEMORY ? "out of memory" : "broken geometry, no levels");
+    if (n < 0) printf(": %s\n", n == R3D_LOD_ERR_MEMORY ? "out of memory" : "broken geometry, no levels");
     else printf("%s\n", n ? "" : ", no levels");
     for (int i = 0; i < n; i++)
         printf("    level %d: %d triangles, error %.4f m, from %.1f m\n", i + 1, levels[i].indexCount/3, levels[i].error,
-               ML_SwitchDistance(levels[i].error, LOD_PIXELS, LOD_HEIGHT, LOD_FOVY));
-    if (n > 0) ML_FreeLevels(levels, n);
+               R3D_GetLodSwitchDistance(levels[i].error, LOD_PIXELS, LOD_HEIGHT, LOD_FOVY));
+    if (n > 0) R3D_FreeLodLevels(levels, n);
     free(pos);
     free(indices);
 }

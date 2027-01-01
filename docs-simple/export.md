@@ -143,7 +143,7 @@ The export compiles for you. Compile again whenever the map text changes, and wh
 
 ## Using a map in your own program
 
-The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c`, `monolith_lod.h/.c`, `monolith_occlusion.h/.c`, `monolith_texpack.h/.c`, `monolith_texstream.h/.c` and the package folder into your project and call, in this order:
+The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c`, `monolith_texpack.h/.c` and the package folder into your project and call, in this order:
 
 1. `InitWindow`, `R3D_Init`, then `MS_InitRenderer`.
 2. `MS_Load(path, NULL)` with the package folder (it opens the `.mapb`).

@@ -53,7 +53,7 @@ Two things the finished loader had to get right on NVIDIA's driver (measured in 
 - **Define the smallest level first.** Under the same name, a change to another size takes 1.1 to 1.6 ms of calls when level 0 goes first, 0.15 ms in the other order (`r3d_image_update_bc7`).
 - **Keep the staging buffers, in ordinary memory.** Creating or orphaning one takes up to 18 ms, so they are made when a load settles, keep 24 MB and are mapped unsynchronized once their fence has passed. With the usage `GL_STREAM_DRAW` the driver put them into video memory and took 180 ms to move them out at the first upload; `GL_STREAM_READ` begins in ordinary memory.
 
-So a texture keeps its OpenGL name. Materials, aliases, variations and map code hold that name and never notice. Because the GPU time of a 4096 px level is large, a frame uploads at most `TEX_JOB_BYTES` (4 MiB; one larger texture alone). Every change uploads all levels the texture has then, also when it loses some.
+So a texture keeps its OpenGL name. Materials, aliases, variations and map code hold that name and never notice. Because the GPU time of a 4096 px level is large, a frame uploads at most `JOB_BYTES` (4 MiB; one larger texture alone). Every change uploads all levels the texture has then, also when it loses some.
 
 A texture can only start at a level to which its size halves exactly (1000 px: 500, 250, 125). At any other the graphics card would work out other levels than for the whole texture.
 
@@ -66,7 +66,7 @@ Per texture, over everything that uses it: `level = floor(log2(texels per metre 
 - **Texels per metre** is therefore the *lowest* of the mesh's triangles and of its simplified levels, divided by the instance's largest scale. Fewer texels per metre is a stretched texture, and that shows its large levels from farther away. For boxes it follows from the face stretched most, `uv_scale` and `uv_faces`. Triangles without an area don't count. One whose corners share a texture coordinate reads a single point, but it asks for level 0 at any distance, and so does its texture: the coordinate doesn't change across the screen, so the sampler always takes the largest level there is, and another one could have another colour at that point.
 - **Pixels per metre** are those in a corner of the picture, where a pixel covers the smallest angle (2.4 times those in the middle at 60 degrees and 16:9). So turning the camera asks for nothing new.
 - **Filter:** the bound holds for trilinear textures (all there are). Another filter: whole.
-- **Load** for a camera `TXS_AHEAD` (8 m) nearer than it is; **drop** a level only one full level later. Nothing flips at a border.
+- **Load** for a camera `R3D_TEXTURE_STREAM_AHEAD` (8 m) nearer than it is; **drop** a level only one full level later. Nothing flips at a border.
 - **Order:** what is missing the most levels first, then what is ahead before what is behind, then the nearest.
 - **Over the limit:** every texture is asked to do with a little less, in steps of a quarter level, until the sum fits. What needs its levels least loses them first, close things last.
 - **Always resident:** the levels of 64 px and smaller. They stand in until the rest arrives; nothing is ever missing, only blurred.
@@ -151,6 +151,6 @@ R3DAPI int R3D_GetVideoMemory(void);                        // MiB, 0: the drive
 ## 9. Tests
 
 - `tests/unit/texpack_test.c`: write and read; every byte range cut off or changed gives a message, never a crash; an entry with a changed source isn't used.
-- `tests/unit/texstream_test.c`, without a GPU: order, limit, use counts, no flipping at a border. For this the choice of levels is a file of its own, `runtime/monolith_texstream.c/.h`, without OpenGL.
+- `tests/unit/texstream_test.c`, without a GPU: order, limit, use counts, no flipping at a border. For this the choice of levels is a file of its own, MR3D's `r3d_texture_stream.c/.h`, without OpenGL.
 - Shots: with and without a pack, and settled streaming against streaming off: 0 pixels.
 - `--bench-fly` over brick_works and the test map: worst frame not above the build without it, memory under the limit. Result (`.claude/skills/benchmarking/measurements.md`): 15.1 against 14.3 ms on brick_works; on the test map 158 against 214 ms, at a spot that is slow without streaming too.

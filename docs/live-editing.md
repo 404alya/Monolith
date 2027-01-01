@@ -125,7 +125,7 @@ void MS_EditPreviewEnd(MS_Scene *s);
 3. **Move over** the GPU resources that don't depend on objects: textures, shader files and
    aliases, materials, sky, ambient map. Light shadow maps go to the light with the same
    content (`R3D_Light` bytes, shadow, clip); a light without a match gets a new one.
-4. **Boxes.** Build the new cell items and ranges (`MakeCellItem`, sort, `AddRanges`). Hidden
+4. **Boxes.** Build the new cell items and ranges (`R3D_MakeCellItem`, sort, `R3D_AddDrawRanges`). Hidden
    faces: a box's flags depend only on the boxes that touch it, so they are computed for the
    boxes whose grown bounds overlap a dirty box (§3.2) and copied from the old load for the rest
    (matched by box content). A merged range whose key (material, big, cell) existed before with
@@ -171,20 +171,20 @@ edit (which also bumps `s->version`, §3.5) an editor-only step **re-stamps** ea
 new version after invalidating only what the dirty regions reach, so the shared code in the
 game build stays as it is:
 
-- **Sun shadow tiles** (`SunShadowTiles`; one pair per cascade, each with its own tile square): a tile is invalidated when a dirty box, projected into
+- **Sun shadow tiles** (`R3D_SunTiles`; one pair per cascade, each with its own tile square): a tile is invalidated when a dirty box, projected into
   light space, overlaps the tile's ortho square (centre ± radius in light-space x / y). Depth is
   ignored: depth clamp flattens casters toward the sun onto the near plane, so anything in the
   column counts. An invalid current tile is drawn again on the next frame by the existing LRU
   path; the others when the eye reaches them.
-- **Camera-fitted sun map** (`SunShadowCache`, `MS_SHADOW_CAMERA`): invalid when a dirty box
+- **Camera-fitted sun map** (`R3D_SunFit`, `MS_SHADOW_CAMERA`): invalid when a dirty box
   overlaps its light-space square (its `viewProj`).
 - **Point / spot light shadows**: `lightShadowDrawn[i] = false` for each shadowed light whose
   range sphere overlaps a dirty box (and for every light that moved or changed).
 - **Fog sun visibility** (`fogCacheVoxel > 0`): rebaked when a dirty box overlaps the bake's
-  light-space box (`SunShadowBoxMatrix` of the fog region). R3D's bake is whole-region; phase 1
+  light-space box (`R3D_GetSunBoxMatrix` of the fog region). R3D's bake is whole-region; phase 1
   measures it, and only if a rebake on the largest map costs more than ~20 ms does a minimal
   change in MR3D add a sub-region bake.
-- **AO volume** (`aoVolumeVoxel > 0`): the voxels within `AO_DIST_MAX` of a dirty box are
+- **AO volume** (`aoVolumeVoxel > 0`): the voxels within `R3D_BOX_DISTANCE_MAX` of a dirty box are
   recomputed on the CPU from every box near them (collider BVH query; the same per-voxel
   minimum as the full bake, so identical bytes); the editor build keeps the byte grid for that.
   The grid is uploaded again whole (`R3D_SetWorldOcclusion`, a few MB; no R3D change).
@@ -676,7 +676,7 @@ comment becomes "face normal (boxes: their face's, turned with a turned box)".
 ### 11.6 The AO volume and `--bake-surface`
 
 - **AO volume: voxelised by the turned box** (it is cheap): `AoSplatBox` takes an optional
-  `MS_TurnedBox`; the voxels within `AO_DIST_MAX` of its AABB are visited as today, and each
+  `MS_TurnedBox`; the voxels within `R3D_BOX_DISTANCE_MAX` of its AABB are visited as today, and each
   voxel centre is moved into the box's frame (3 dot products) for the same box distance. An
   axis-aligned box splats exactly as now.
 - `--bake-surface` bakes a material's surface shader into textures and doesn't read the boxes:
@@ -851,10 +851,10 @@ box and a model with the line before and after.
   `MS_Private.dirty`, boxes first (the AO volume and the hidden faces look at boxes only).
 - **Hidden faces** (`UploadBoxesLive`): copied from the old load for unchanged boxes that touch no
   changed box; searched again for the others with the same `HideRange` as a load, in an occluder
-  grid that holds only the occluders touching an affected box (`HideGridBuild` got an optional
+  grid that holds only the occluders touching an affected box (`R3D_BuildFaceGrid` got an optional
   skip set). A cell's list then has the same boxes in the same order as in the full grid for every
   box the search visits, so the neighbour order, which decides the piece-count limit, is the
-  same; whether the full grid would exceed `HIDE_ENTRIES_MAX` (then nothing is hidden) is decided
+  same; whether the full grid would exceed `R3D_FACE_GRID_MAX` (then nothing is hidden) is decided
   from the full count. More than 256 changed boxes: the full threaded search. A box whose hidden
   faces changed adds its bounds to the dirty list too (its cells' meshes are rebuilt anyway).
 - **Ranges.** A merged range keeps its mesh when the old range with the same key (material,
@@ -865,14 +865,14 @@ box and a model with the line before and after.
   unless a dirty box reaches it: sun tiles and the camera-fitted map by the NDC x / y of the
   dirty boxes' corners under their `viewProj` (±1.01), point / spot shadows by their range
   sphere (and a moved light gets a new map), the fog cache when the dirty boxes reach the bake's
-  light-space box or its region changed, the AO volume voxel by voxel (`AoUpdate`: one window
-  per changed box, the voxels within `AO_DIST_MAX` of it recomputed from every box with the
+  light-space box or its region changed, the AO volume voxel by voxel (`R3D_UpdateBoxOcclusion`: one window
+  per changed box, the voxels within `R3D_BOX_DISTANCE_MAX` of it recomputed from every box with the
   same `AoSplatBox` as the full bake; more than 16 changed boxes: one window around all of them;
   a changed region or size: the full bake by the next `MS_DrawGeometry`). The first-frame log
   is re-stamped too (it is no load). `BakeOcclusionVolume` was split into `AoLayout`,
-  `AoSplatBox`, `AoByte` and `AoBake` (shared, the same float arithmetic in the same order) with a
-  game-build and an editor-build caller (the editor's keeps the bytes in `MS_Private.aoGrid`);
-  `FindHiddenFaces` into `HideGridBuild` / `HideJobInit` / the threads (the game build passes no
+  `AoSplatBox`, `AoByte` and `R3D_BakeBoxOcclusion` (shared, the same float arithmetic in the same order) with a
+  game-build and an editor-build caller (the editor's keeps the bytes in `MS_Private.ao.grid`);
+  `FindHiddenFaces` into `R3D_BuildFaceGrid` / `HideJobInit` / the threads (the game build passes no
   skip set); `LoadModelFiles` into `LoadModelFile` per file. The game build's behaviour is
   unchanged: every map's shots are pixel-identical to the build before the round (viewpoints, yaw
   sweeps, `--reload-test`) and the box dumps identical.
@@ -1180,7 +1180,7 @@ round's scratch folder `phase3b/`):
   built while nobody asks. `MS_DrawRangeCount` agrees with the load line: `maps/monolith` 351 box draws
   (324 merged meshes with faces, 27 instanced; 469 032 triangles), `pine_forest` 7 box draws (270 triangles)
   and 93 model draws, 744 objects (25 boxes + 719 models), as the inspector's log line shows.
-- **The filter.** `MS_DrawGeometry` became `DrawBoxRange` / `DrawModelRange` (static inline, the same calls in
+- **The filter.** `MS_DrawGeometry` became `R3D_DrawBoxRange` / `DrawModelRange` (static inline, the same calls in
   the same order, shared with the game build) in its old loops, plus, in an editor block, one branch on
   `filterOn` to `DrawFiltered` (the same loops skipping hidden ranges; the transform preview's cubes are
   always drawn). With the filter off the image is the old one (below) and the cost one predictable branch.
@@ -1480,10 +1480,10 @@ dumps and the bundle, §11.7–11.8, are a later step; the controls, §11.10, an
   boxes) and freed in `FreeData`. `TurnedBoxMake` sits in the parser's editor block: the
   compiled reader needs it outside (move it next to `RotationYpr` when the reader uses it).
 - **Entities:** a turned box's `MS_Transform` is centre, size, rotation.
-- **Meshing.** `HideRange` / `HideGridBuild` / `HideTotal` skip turned boxes (no occluder, every
-  face kept). `CellItem.turned` sorts after `big`, and `AddRanges` starts a range when it changes,
+- **Meshing.** `HideRange` / `R3D_BuildFaceGrid` / `R3D_CountFaceGridEntries` skip turned boxes (no occluder, every
+  face kept). `CellItem.turned` sorts after `big`, and `R3D_AddDrawRanges` starts a range when it changes,
   so turned boxes get their own per-cell ranges and the axis-aligned ranges' meshes stay as they
-  were. `TurnedFaces` writes the six faces of a turned box (positions with the shader's
+  were. `R3D_AppendTurnedBox` writes the six faces of a turned box (positions with the shader's
   `M_Rotate3D` arithmetic on the box's quaternion, so a merged face lies where an instanced cube's
   would; normals and tangents turned, UVs as the cube's). `LoadBoxInstances` (shared by
   `UploadBoxes` and `UploadBoxesLive`) gives a material's buffer `R3D_INSTANCE_ROTATION` only when
@@ -1502,7 +1502,7 @@ dumps and the bundle, §11.7–11.8, are a later step; the controls, §11.10, an
   ranges' old/new walk compares `turned` like the cell. Preview: `MS_EditPreviewSet` gives a box
   with a rotation its turned AABB (a turned box's record follows, restored at End), the preview
   buffer always has rotations (identity for the others), and turned boxes of a **merged** material
-  are drawn from a per-range preview mesh built by `TurnedFaces` (their cubes get scale 0): an
+  are drawn from a per-range preview mesh built by `R3D_AppendTurnedBox` (their cubes get scale 0): an
   instanced cube's float normal shades 1–3 levels apart from the merged mesh's SNORM8 normal, so a
   cube preview differed from the commit in up to 1 257 pixels; with the mesh, 0.
 

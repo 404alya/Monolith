@@ -1,8 +1,8 @@
-// `./build.sh test lod`: the mesh levels of detail (runtime/monolith_lod.c) on synthetic meshes: valid output,
+// `./build.sh test lod`: the mesh levels of detail (submodules/mr3d/src/r3d_lod.c) on synthetic meshes: valid output,
 // kept borders and seams, the reported error against the measured one, shading and texture that must not
 // change unreported, determinism, refused input.
-// Extra arguments are ignored. Reference: docs/code/monolith_lod.md
-#include "monolith_lod.h"
+// Extra arguments are ignored. Reference: submodules/mr3d/docs/lod.md
+#include <r3d/r3d_lod.h>
 
 #include <math.h>
 #include <stdbool.h>
@@ -43,9 +43,9 @@ static void Triangle(Build *b, uint32_t x, uint32_t y, uint32_t z)
     b->i[b->n++] = x; b->i[b->n++] = y; b->i[b->n++] = z;
 }
 
-static ML_Mesh Mesh(const Build *b)
+static R3D_LodMesh Mesh(const Build *b)
 {
-    return (ML_Mesh){ .positions = b->p, .normals = b->nrm, .uvs = b->uv, .vertexCount = b->v, .indices = b->i, .indexCount = b->n };
+    return (R3D_LodMesh){ .positions = b->p, .normals = b->nrm, .uvs = b->uv, .vertexCount = b->v, .indices = b->i, .indexCount = b->n };
 }
 
 static void FreeBuild(Build *b) { free(b->p); free(b->uv); free(b->nrm); free(b->i); *b = (Build){ 0 }; }
@@ -122,7 +122,7 @@ static double PointTriangle(const float *p, const float *a, const float *b, cons
 }
 
 // The farthest used input vertex from the level's surface
-static double Deviation(const Build *b, const ML_Level *l)
+static double Deviation(const Build *b, const R3D_LodLevel *l)
 {
     double worst = 0;
     for (int i = 0; i < b->n; i++) {
@@ -138,16 +138,16 @@ static double Deviation(const Build *b, const ML_Level *l)
 }
 
 // Builds the levels and checks what holds for every mesh; measure: compare the error with the deviation
-static int Check(const char *name, const Build *b, const ML_Options *opt, ML_Level *out, bool measure)
+static int Check(const char *name, const Build *b, const R3D_LodOptions *opt, R3D_LodLevel *out, bool measure)
 {
-    ML_Mesh m = Mesh(b);
-    int n = ML_BuildLevels(&m, opt, out, ML_MAX_LEVELS);
-    CHECK(n >= 0, "%s: ML_BuildLevels returned %d", name, n);
+    R3D_LodMesh m = Mesh(b);
+    int n = R3D_BuildLodLevels(&m, opt, out, R3D_LOD_MAX_LEVELS);
+    CHECK(n >= 0, "%s: R3D_BuildLodLevels returned %d", name, n);
     int previous = b->n;
     float error = 0;
     printf("%s: %d triangles ->", name, b->n/3);
     for (int i = 0; i < n; i++) {
-        const ML_Level *l = &out[i];
+        const R3D_LodLevel *l = &out[i];
         CHECK(l->indexCount > 0 && l->indexCount%3 == 0, "%s level %d: %d indices", name, i, l->indexCount);
         CHECK(l->indexCount <= previous*0.8 + 0.5, "%s level %d cuts less than 20 %%", name, i);
         CHECK(l->error >= error, "%s level %d: the error shrinks", name, i);
@@ -173,14 +173,14 @@ static int Check(const char *name, const Build *b, const ML_Options *opt, ML_Lev
         printf(")");
     }
     printf("\n");
-    ML_Level again[ML_MAX_LEVELS];
-    int n2 = ML_BuildLevels(&m, opt, again, ML_MAX_LEVELS);
+    R3D_LodLevel again[R3D_LOD_MAX_LEVELS];
+    int n2 = R3D_BuildLodLevels(&m, opt, again, R3D_LOD_MAX_LEVELS);
     CHECK(n2 == n, "%s: not deterministic (%d, %d levels)", name, n, n2);
     for (int i = 0; i < n && i < n2; i++)
         CHECK(again[i].indexCount == out[i].indexCount && again[i].error == out[i].error &&
               !memcmp(again[i].indices, out[i].indices, (size_t)out[i].indexCount*sizeof(unsigned)),
               "%s level %d: not deterministic", name, i);
-    ML_FreeLevels(again, n2 > 0 ? n2 : 0);
+    R3D_FreeLodLevels(again, n2 > 0 ? n2 : 0);
     return n;
 }
 
@@ -192,7 +192,7 @@ static float *Normals(Build *b)
 }
 
 // Of the level's area that faces up (within 25 degrees), the share whose corner normals do too (5 degrees)
-static double FlatShare(const Build *b, const ML_Level *l)
+static double FlatShare(const Build *b, const R3D_LodLevel *l)
 {
     double all = 0, flat = 0;
     for (int t = 0; t < l->indexCount; t += 3) {
@@ -224,23 +224,23 @@ static double Area(const Build *b, const unsigned *indices, int count)
 
 int main(void)
 {
-    ML_Level out[ML_MAX_LEVELS];
+    R3D_LodLevel out[R3D_LOD_MAX_LEVELS];
     Build b = { 0 };
 
     Sphere(&b, 64, 48);
     int n = Check("sphere", &b, NULL, out, true);
     CHECK(n == 4, "sphere: %d levels", n);
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     Grid(&b, 40, 40, 0, 1, 0, 1);
     n = Check("flat grid", &b, NULL, out, true);
     CHECK(n > 0 && out[n - 1].indexCount/3 <= 160 && out[n - 1].error < 1e-5f, "flat grid: %d levels", n);
-    ML_FreeLevels(out, n);
-    ML_Options few = { .ratios = { 0.0001f }, .ratioCount = 1 };
+    R3D_FreeLodLevels(out, n);
+    R3D_LodOptions few = { .ratios = { 0.0001f }, .ratioCount = 1 };
     n = Check("flat grid to the end", &b, &few, out, true);
     CHECK(n == 1 && out[0].indexCount/3 <= 4 && out[0].error < 1e-5f, "flat grid: not down to the corners");
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // two grids side by side sharing the line x = 1 in position only: uv jumps there
@@ -253,7 +253,7 @@ int main(void)
         for (int k = 0; k < 3; k++) right += b.uv[out[0].indices[t + k]*2] >= 5;
         CHECK(right == 0 || right == 3, "uv seam: a triangle crosses the seam");
     }
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // a cube, flat faces with their own uvs: nothing to gain, nothing damaged
@@ -267,15 +267,15 @@ int main(void)
         Triangle(&b, v[0], v[1], v[2]);
         Triangle(&b, v[0], v[2], v[3]);
     }
-    ML_Options all = { .minTriangles = 1 };
+    R3D_LodOptions all = { .minTriangles = 1 };
     n = Check("cube", &b, &all, out, true);
     CHECK(n == 0, "cube: %d levels", n);
-    ML_FreeLevels(out, n);
-    ML_Mesh bare = Mesh(&b);
+    R3D_FreeLodLevels(out, n);
+    R3D_LodMesh bare = Mesh(&b);
     bare.uvs = NULL;
-    n = ML_BuildLevels(&bare, &all, out, ML_MAX_LEVELS);
+    n = R3D_BuildLodLevels(&bare, &all, out, R3D_LOD_MAX_LEVELS);
     CHECK(n == 0, "smooth cube: %d levels", n);
-    ML_FreeLevels(out, n > 0 ? n : 0);
+    R3D_FreeLodLevels(out, n > 0 ? n : 0);
     FreeBuild(&b);
 
     // 400 small separate quads
@@ -290,7 +290,7 @@ int main(void)
     CHECK(n >= 2, "small quads: %d levels", n);
     for (int i = 0; i < n; i++) CHECK(out[i].error < 0.3f, "small quads: error %g is above a quad's size", out[i].error);
     if (n >= 2) CHECK(out[0].indexCount/3 >= 350, "small quads: level 0 lost too much (%d)", out[0].indexCount/3);
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // 300 blades of grass, 0.3 high and 8 mm wide at most: far away a blade is thinner than a pixel, so what it
@@ -316,7 +316,7 @@ int main(void)
         CHECK(fabs(part - 1) < 0.1 || out[i].error > 0.02f, "grass level %d: covers %.0f %%, error %g", i, part*100,
               out[i].error);
     }
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // the sphere with smooth normals: they follow the surface, so the levels stay as useful as without
@@ -324,7 +324,7 @@ int main(void)
     memcpy(Normals(&b), b.p, (size_t)b.v*3*sizeof(float));
     n = Check("smooth sphere", &b, NULL, out, true);
     CHECK(n >= 3 && out[1].error < 0.05f, "smooth sphere: %d levels, level 2 error %g", n, n > 1 ? out[1].error : -1);
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // a flat slab with a rounded rim, smooth normals: folding the rim onto the top's border moves the surface
@@ -360,16 +360,16 @@ int main(void)
         CHECK(flat > 0.85 || out[i].error > 0.05f, "rounded rim level %d: %.0f %% of the top is flat, error %g",
               i, flat*100, out[i].error);
     }
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // flat, with a texture stretched unevenly: the surface doesn't move, the texture on it does
     Grid(&b, 40, 40, 0, 1, 0, 1);
     for (int i = 0; i < b.v; i++) b.uv[i*2] = b.uv[i*2]*b.uv[i*2];
-    ML_Options one = { .ratios = { 0.02f }, .ratioCount = 1 };
+    R3D_LodOptions one = { .ratios = { 0.02f }, .ratioCount = 1 };
     n = Check("stretched uv", &b, &one, out, true);
     CHECK(n == 0 || out[0].error > 0.001f, "stretched uv: the shift isn't in the error (%g)", n ? out[0].error : -1);
-    ML_FreeLevels(out, n);
+    R3D_FreeLodLevels(out, n);
     FreeBuild(&b);
 
     // degenerate triangles only
@@ -382,20 +382,20 @@ int main(void)
     CHECK(n == 0, "degenerate: %d levels", n);
     FreeBuild(&b);
 
-    ML_Mesh empty = { 0 };
-    CHECK(ML_BuildLevels(&empty, NULL, out, ML_MAX_LEVELS) == 0, "empty input");
+    R3D_LodMesh empty = { 0 };
+    CHECK(R3D_BuildLodLevels(&empty, NULL, out, R3D_LOD_MAX_LEVELS) == 0, "empty input");
     Grid(&b, 10, 10, 0, 1, 0, 1);
     b.i[7] = (uint32_t)b.v;
-    ML_Mesh bad = Mesh(&b);
-    CHECK(ML_BuildLevels(&bad, NULL, out, ML_MAX_LEVELS) == ML_ERR_INPUT, "out-of-range index not refused");
+    R3D_LodMesh bad = Mesh(&b);
+    CHECK(R3D_BuildLodLevels(&bad, NULL, out, R3D_LOD_MAX_LEVELS) == R3D_LOD_ERR_INPUT, "out-of-range index not refused");
     b.i[7] = 0;
     b.p[4] = NAN;
-    CHECK(ML_BuildLevels(&bad, NULL, out, ML_MAX_LEVELS) == ML_ERR_INPUT, "NaN position not refused");
+    CHECK(R3D_BuildLodLevels(&bad, NULL, out, R3D_LOD_MAX_LEVELS) == R3D_LOD_ERR_INPUT, "NaN position not refused");
     bad.indexCount = 4;
-    CHECK(ML_BuildLevels(&bad, NULL, out, ML_MAX_LEVELS) == ML_ERR_INPUT, "count not a multiple of 3");
+    CHECK(R3D_BuildLodLevels(&bad, NULL, out, R3D_LOD_MAX_LEVELS) == R3D_LOD_ERR_INPUT, "count not a multiple of 3");
     FreeBuild(&b);
 
-    CHECK(fabsf(ML_SwitchDistance(0.1f, 1, 1080, 60) - 93.53f) < 0.1f, "switch distance");
+    CHECK(fabsf(R3D_GetLodSwitchDistance(0.1f, 1, 1080, 60) - 93.53f) < 0.1f, "switch distance");
 
     printf(failures ? "lod: %d FAILED\n" : "lod: all passed\n", failures);
     return failures ? 1 : 0;
