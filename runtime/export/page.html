@@ -4,15 +4,21 @@
      plain words what is wrong when something is. Nothing here comes from another server.
      The map's name is filled in by the export; the files' sizes and the build's number by nob.c.
 
-     URL parameters: view=<n>, variation=<n or name>, quality=potato|low|medium|high|ultra.
-     For automatic pictures: shot=1 with width=<px>, height=<px> draws 30 frames and posts the canvas to _shot/frame
-     on the page's own server, with its log (_shot/log, _shot/error) and _shot/done at the end; view=all and
+     URL parameters: view=<n>, variation=<n or name>, quality=potato|low|medium|high|ultra. On a phone these presets are
+     lighter ones and "low" is where it starts; phone-<preset> and desktop-<preset> name one or the other, "map" is the
+     map as written. phone=1 or phone=0 says what the device is, when the page is wrong about it.
+     For automatic pictures: shot=1 with width=<px>, height=<px> draws 30 frames (or frames=<n>) and posts the canvas to
+     _shot/frame on the page's own server, with its log (_shot/log, _shot/error) and _shot/done at the end; view=all and
      variation=all post one picture after the other; time=<seconds> is where the clock of the map's effects stands
-     (0 without it); without=<extension,...> hides WebGL extensions. -->
+     (0 without it); without=<extension,...> hides WebGL extensions.
+
+     The same page runs inside an Android app (./build.sh --android-web, WebApp.java). There an object MonolithApp
+     exists: the log, the pictures and the messages go to it, not to a server. tour=1 is its test: every viewpoint for
+     three seconds, then the end. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>@MAP@</title>
 <link rel="icon" href="data:,">
 <style>
@@ -27,11 +33,13 @@ progress { width: 100%; height: 6px; appearance: none; border: 0; background: #3
 progress::-webkit-progress-bar { background: #333; }
 progress::-webkit-progress-value { background: #ccc; }
 progress::-moz-progress-bar { background: #ccc; }
+#inset { position: fixed; visibility: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 #detail { font: 13px/1.5 ui-monospace, monospace; color: #999; white-space: pre-wrap; }
 </style>
 </head>
 <body>
 <canvas id="canvas" tabindex="0"></canvas>
+<div id="inset"></div>
 <div id="panel" role="status"><div>
 <h1>@MAP@</h1>
 <p id="text"><noscript>This page needs JavaScript to show the map.</noscript></p>
@@ -45,6 +53,9 @@ const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
 const params = new URLSearchParams(location.search);
 const shot = params.get("shot") === "1";
+const app = window.MonolithApp || null;     // the Android app around this page, when there is one
+// A phone or a tablet: its main pointer is a finger, which can't hover
+const phone = params.has("phone") ? params.get("phone") === "1" : !!app || matchMedia("(hover: none) and (pointer: coarse)").matches;
 
 // #region Messages
 
@@ -60,15 +71,17 @@ function fail(text, detail) {
     $("detail").textContent = detail || "";
     $("bar").hidden = true;
     $("panel").hidden = false;
-    if (shot) {
+    if (app) app.failed(text + (detail ? " (" + detail + ")" : ""));
+    else if (shot) {
         post("error", "the page says: " + text + (detail ? " (" + detail + ")" : ""));
         post("done", "");
     }
 }
 
 function failMemory(detail) {
-    fail("The map needs more memory than this browser could give the page. Close other tabs and programs, then " +
-         "reload the page.", detail);
+    fail(app ? "The map needs more memory than this phone could give the app. Close other apps, then start this one again."
+             : "The map needs more memory than this browser could give the page. Close other tabs and programs, then " +
+               "reload the page.", detail);
 }
 
 function failBroken() {
@@ -80,7 +93,7 @@ function failUnexpected(error) {
     const text = String((error && error.message) || error);
     if (broken) failBroken();
     else if (/out of memory|allocation failed|could not allocate|OOM/i.test(text)) failMemory(text);
-    else fail("The viewer stopped because of an error. Reloading the page may help.", text);
+    else fail("The viewer stopped because of an error. " + (app ? "Starting the app again" : "Reloading the page") + " may help.", text);
 }
 
 addEventListener("error", (e) => {
@@ -90,8 +103,9 @@ addEventListener("error", (e) => {
 });
 addEventListener("unhandledrejection", (e) => failUnexpected(e.reason));
 canvas.addEventListener("webglcontextlost", () => {
-    fail("The browser stopped the page's graphics. That happens when the graphics memory is full or the graphics " +
-         "driver restarts. Reload the page.", "WebGL context lost");
+    fail(app ? "Android stopped the app's graphics. That happens when the graphics memory is full. Start the app again."
+             : "The browser stopped the page's graphics. That happens when the graphics memory is full or the graphics " +
+               "driver restarts. Reload the page.", "WebGL context lost");
 });
 
 // #endregion
@@ -101,7 +115,20 @@ canvas.addEventListener("webglcontextlost", () => {
 let posts = Promise.resolve();      // one after the other, so that they arrive in order
 
 function post(kind, body) {
+    if (app) {      // (its log gets every line anyway)
+        if (kind === "done") posts = posts.then(() => app.done());
+        return;
+    }
     posts = posts.then(() => fetch("_shot/" + kind, { method: "POST", body: body })).catch(() => {});
+}
+
+// A picture for the app, as text: its interface takes nothing else
+function pictureText(blob) {
+    return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).replace(/^.*,/, ""));
+        reader.readAsDataURL(blob);
+    });
 }
 
 // WebGL extensions the page is told to do without, to see what it does where they are missing
@@ -113,11 +140,19 @@ function hideExtensions(hidden) {
     gl.getExtension = function (name) { return hidden.includes(name) ? null : get.call(this, name); };
 }
 
-if (shot) {
+if (app || shot) {
     for (const kind of ["log", "info", "warn", "error"]) {
         const original = console[kind].bind(console);
-        console[kind] = (...a) => { post(kind === "error" ? "error" : "log", a.join(" ")); original(...a); };
+        console[kind] = (...a) => {
+            if (app) app.log(kind, a.join(" "));
+            else {
+                post(kind === "error" ? "error" : "log", a.join(" "));
+                original(...a);
+            }
+        };
     }
+}
+if (shot) {
     if (params.has("without")) hideExtensions(params.get("without").split(","));
 }
 
@@ -127,16 +162,43 @@ if (shot) {
 
 const page = {
     width: 0, height: 0, ratio: 1,
-    shotFrames: shot ? 30 : 0,
+    shotFrames: shot ? Math.min(10000, Math.max(1, parseInt(params.get("frames")) || 30)) : 0,
+    tourSeconds: app && params.get("tour") === "1" ? 3 : 0,
+    phone: phone,
+    touching: phone,            // the last thing used was a finger: the program shows its touch controls
+    touches: [],                // what the fingers did since the last frame: { action, id, x, y }
+    touch: null,                // ... the one nextTouch gave
+    nextTouch() {
+        this.touch = this.touches.shift() || null;
+        return this.touch ? this.touch.action : -1;
+    },
+    scale: 1,                   // the canvas's pixels per pixel of the screen
+    setScale(scale) { this.scale = scale; followSize.again(); },
+    // What the camera hole and round corners take away on one side (left, top, right, bottom), in the canvas's pixels
+    inset(side) {
+        const name = ["Left", "Top", "Right", "Bottom"][side];
+        const css = app ? Number(app.insets().split(",")[side]) / devicePixelRatio
+                        : parseFloat(getComputedStyle($("inset"))["padding" + name]);
+        return Math.ceil((css || 0) * this.ratio);
+    },
     effectTime: Math.max(0, Number(params.get("time")) || 0),     // shot mode: the clock of the map's effects stands here
     stopped() {
         if (broken) failBroken();
         return failed;
     },
-    firstFrame() { if (!broken) $("panel").hidden = true; },
+    firstFrame() {
+        if (broken) return;
+        $("panel").hidden = true;
+        if (app) app.ready();
+    },
     sendShot(variation, view) {
         // (toBlob copies the canvas now, while the frame is on it)
         const picture = new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (app) {
+            const name = "variation-" + variation + "-view-" + view + ".png";
+            posts = posts.then(() => picture).then(pictureText).then((data) => app.picture(name, data));
+            return;
+        }
         const url = "_shot/frame?variation=" + variation + "&view=" + view;
         posts = posts.then(() => picture).then((blob) => fetch(url, { method: "POST", body: blob })).catch(() => {});
     },
@@ -157,14 +219,18 @@ function followSize() {
         const side = (name, fallback) => Math.min(16384, Math.max(16, parseInt(params.get(name)) || fallback));
         const width = side("width", 1600), height = side("height", 900);
         canvas.style.cssText = "width:" + width + "px;height:" + height + "px;object-fit:fill";
-        setSize(width, height);
+        followSize.again = () => setSize(width, height);
+        followSize.again();
         return;
     }
-    const measure = () => setSize(canvas.clientWidth * devicePixelRatio, canvas.clientHeight * devicePixelRatio);
+    let screen = [0, 0];
+    const take = (width, height) => { screen = [width, height]; setSize(width * page.scale, height * page.scale); };
+    const measure = () => take(canvas.clientWidth * devicePixelRatio, canvas.clientHeight * devicePixelRatio);
+    followSize.again = () => take(...screen);
     measure();
     new ResizeObserver((entries) => {
         const exact = entries[0].devicePixelContentBoxSize;     // (not in every browser)
-        if (exact) setSize(exact[0].inlineSize, exact[0].blockSize);
+        if (exact) take(exact[0].inlineSize, exact[0].blockSize);
         else measure();
     }).observe(canvas);
     addEventListener("resize", () => { if (!window.ResizeObserverEntry ||
@@ -179,9 +245,39 @@ function followSize() {
 // browser's and doesn't move the camera; the arrows and the space bar don't scroll a page this one is shown in.
 addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.altKey || e.metaKey) e.stopImmediatePropagation();
-    else if (/^(Arrow|Page|Home$|End$| $)/.test(e.key)) e.preventDefault();
+    else {
+        if (/^(Arrow|Page|Home$|End$| $)/.test(e.key)) e.preventDefault();
+        if (/^(Key[WASDEQV]|Arrow|Shift)/.test(e.code)) page.touching = false;     // (not a phone's volume keys)
+    }
 }, true);
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Fingers: the program takes them as events, in the canvas's pixels, once a frame (page.nextTouch). Emscripten would
+// make a mouse of the first one: the older touch events it listens to end here, and with them the mouse events a
+// browser makes from a tap.
+const TOUCH = { pointerdown: 0, pointermove: 1, pointerup: 2, pointercancel: 3 };      // TouchAction (touch.h)
+for (const type in TOUCH) {
+    canvas.addEventListener(type, (e) => {
+        if (e.pointerType !== "touch") {
+            if (type !== "pointercancel" && (type === "pointerdown" || e.movementX || e.movementY)) page.touching = false;
+            return;
+        }
+        page.touching = true;
+        const corner = canvas.getBoundingClientRect();
+        const at = { action: TOUCH[type], id: e.pointerId, x: (e.clientX - corner.left) * page.ratio, y: (e.clientY - corner.top) * page.ratio };
+        // (no frame, no reader: a finger's newest place is enough)
+        const last = page.touches[page.touches.length - 1];
+        if (last && last.action === 1 && at.action === 1 && last.id === at.id) page.touches.pop();
+        if (page.touches.length < 1000) page.touches.push(at);
+    });
+}
+for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+    addEventListener(type, (e) => {
+        if (e.target !== canvas) return;
+        e.stopImmediatePropagation();
+        if (e.cancelable) e.preventDefault();
+    }, { capture: true, passive: false });
+}
 
 // A button held while the pointer leaves the page still reports its release here
 const buttons = new Set();
@@ -192,6 +288,7 @@ canvas.addEventListener("mouseup", (e) => buttons.delete(e.button));
 // A page that loses the focus hears of no release any more: let go of everything (the program releases its keys
 // on this event itself)
 addEventListener("blur", () => {
+    page.touches.push({ action: TOUCH.pointercancel, id: 0, x: 0, y: 0 });
     for (const button of [...buttons]) canvas.dispatchEvent(new MouseEvent("mouseup", { button: button }));
 });
 canvas.addEventListener("pointercancel", () => dispatchEvent(new Event("blur")));
@@ -212,19 +309,23 @@ function browserCanRunIt() {
     // (the bytes: a module with one function that has a try block, as Emscripten writes them)
     const tries = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 8, 1, 6, 0, 6, 64, 25, 11, 11]);
     if (typeof WebAssembly !== "object" || !WebAssembly.validate(tries)) {
-        fail("This browser can't run the viewer: it has no WebAssembly with exception handling. A current version of " +
-             "Firefox, Chrome, Edge or Safari has it.");
+        fail(app ? "This phone's web view is too old for this app. Update \"Android System WebView\" (or Chrome) in Google Play, " +
+                   "then start the app again."
+                 : "This browser can't run the viewer: it has no WebAssembly with exception handling. A current version of " +
+                   "Firefox, Chrome, Edge or Safari has it.");
         return false;
     }
     // The program draws into this same context (a canvas has only one)
     const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: true, stencil: true,
                                              powerPreference: "high-performance" });
     if (!gl) {
-        fail("This browser can't draw the map: WebGL 2 is not available. Hardware acceleration may be switched off in " +
-             "the browser's settings, or the graphics driver is too old for it.");
+        fail(app ? "This phone's web view can't draw the map: it has no WebGL 2. Updating \"Android System WebView\" in Google " +
+                   "Play may help; else the phone's graphics driver is too old."
+                 : "This browser can't draw the map: WebGL 2 is not available. Hardware acceleration may be switched off in " +
+                   "the browser's settings, or the graphics driver is too old for it.");
         return false;
     }
-    if (shot) {
+    if (app || shot) {
         const info = gl.getExtension("WEBGL_debug_renderer_info");
         console.log("renderer: " + gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
         console.log("extensions: " + gl.getSupportedExtensions().join(" "));
@@ -259,8 +360,9 @@ async function download(name, size, progress) {
         return bytes;
     } catch (e) {
         if (e instanceof RangeError) failMemory(e.message);
-        else fail("A file of this page could not be loaded: " + name + ". Reload the page; if that doesn't help, the " +
-                  "file is missing on the server or from another build of the map.", e.message);
+        else fail(app ? "A file of this app could not be read: " + name + ". Install the app again."
+                      : "A file of this page could not be loaded: " + name + ". Reload the page; if that doesn't help, the " +
+                        "file is missing on the server or from another build of the map.", e.message);
         return null;
     }
 }
@@ -313,7 +415,7 @@ async function load() {
     const progress = (bytes) => {
         got += bytes;
         $("bar").value = got / total;
-        $("text").textContent = "Downloading " + (got / MB).toFixed(1) + " of " + (total / MB).toFixed(1) + " MB";
+        $("text").textContent = app ? "Loading the map …" : "Downloading " + (got / MB).toFixed(1) + " of " + (total / MB).toFixed(1) + " MB";
     };
     $("bar").hidden = false;
     progress(0);
@@ -323,8 +425,9 @@ async function load() {
     Module.getPreloadedPackage = () => data.buffer;
     const script = document.createElement("script");
     script.src = "index.js?v=@BUILD@";
-    script.onerror = () => fail("A file of this page could not be loaded: index.js. Reload the page; if that doesn't " +
-                                "help, the file is missing on the server.");
+    script.onerror = () => fail(app ? "A file of this app could not be read: index.js. Install the app again."
+                                    : "A file of this page could not be loaded: index.js. Reload the page; if that doesn't " +
+                                      "help, the file is missing on the server.");
     document.body.appendChild(script);
 }
 

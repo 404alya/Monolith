@@ -8,8 +8,9 @@
 //     --variation <v>    start in the map's variation v: its number (0 is the map as written)
 //                        or its name. Only for a map with `variation` lines
 //     --quality <q>      potato, low, medium, high or ultra (default: the map as written).
-//                        On Android these are presets of their own, lighter ones (default there:
-//                        low); desktop-<q> is the computer's, map the map as written
+//                        On a phone (the app, or the web page there) these are presets of their own,
+//                        lighter ones (default there: low); desktop-<q> is the computer's, map the map
+//                        as written. In a page phone-<q> is the phone's, anywhere
 //     --render-scale <f> draw at this fraction of the window's size, 0.25 to 1, and scale up (default 1):
 //                        what helps most where the GPU is too slow for its screen
 //
@@ -36,8 +37,9 @@
 //
 // In a browser (./build.sh --web) the same file draws into the page page.html: the page turns its URL's
 // parameters into the switches of the same names (?view=2&variation=1&quality=medium), and the browser calls
-// Frame() for every frame. What only the page knows (its size, whether it stopped the viewer) comes through the
-// Page functions below. The window switches don't exist there.
+// Frame() for every frame. What only the page knows (its size, whether it stopped the viewer, the fingers) comes
+// through the Page functions below. The window switches don't exist there. On a phone it is steered by touch, as
+// the app is; the same page is what ./build.sh --android-web puts into an app.
 //
 // On Android (./build.sh --android) it is an app: android.c gives it its files, its screen and its start
 // arguments, touch.c the controls (left thumb moves, right one looks, buttons for the rest). A keyboard
@@ -56,15 +58,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+#define TOUCH_DEVICE                // it may run on a phone: touch controls and the phone's presets
+#include "touch.h"
+#ifndef PHONE_QUALITY
+#define PHONE_QUALITY "low"         // the preset it starts with there (./build.sh --android --quality <preset>)
+#endif
+#endif
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
+#ifdef MS_PATCHED_R3D
+#include <r3d/r3d_core.h>
+#endif
 #elif defined(__ANDROID__)
 #include "android.h"
 #include <r3d/r3d_profiler.h>
 #include <GLES3/gl3.h>
-#ifndef ANDROID_QUALITY
-#define ANDROID_QUALITY "low"       // the preset an app starts with (./build.sh --android --quality <preset>)
-#endif
 #else
 // Declared by hand rather than via <GL/gl.h> / <windows.h> (which clash with raylib): glFinish
 // is in every GL library, glfwGetProcAddress in raylib's window library (GLFW, desktop builds)
@@ -172,16 +181,24 @@ typedef struct {
     int wantWidth, wantHeight;  // the page's size, when the canvas doesn't have it yet
     double resizeAt;            // when the canvas takes it, if it stays the same until then
     bool drawn;                 // the first frame is on the page
+    bool phone;                 // the page is on a phone
+    int keptAgain;              // ... frames until everything the scene keeps is drawn again; 0: done
+    bool touchShown;            // the touch controls are on the picture
+    double tourSeconds;         // a test in an app: each viewpoint for so long, then the end (0: no test)
+    double tourAt;              // ... when the next one is due (0: the first frame isn't drawn yet)
+    int tourFrames;             // ... frames drawn at this one
 #endif
-#ifdef __ANDROID__
+#ifdef TOUCH_DEVICE
     TouchControls touch;
     float unit;                 // screen pixels per dp
+    double layoutAt;            // when to look again for what the camera hole takes away
+#endif
+#ifdef __ANDROID__
     double effectTime;          // shot mode: the clock of the map's own effects
     int shotWidth, shotHeight;  // ... the picture's size
-    double layoutAt;            // when to look again for what the camera hole takes away
     int timeFrames;             // --time: frames to time after the pictures' ones (0: none)
 #endif
-#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+#ifdef TOUCH_DEVICE
     int shotFrames;             // shot mode: frames to draw before a picture is sent (0: no shot mode)
     int shotFrame;              // ... and how many of them are drawn
     bool allViews, allVariations;   // ... view=all, variation=all: one picture after the other
@@ -248,10 +265,14 @@ static void ApplyLook(Viewer *v)
 }
 
 // Shows another variation of the map; its first time builds it (a short pause)
-static void ShowVariation(Viewer *v, int variation)
+static bool ShowVariation(Viewer *v, int variation)
 {
-    if (MS_SetVariation(v->scene, variation)) ApplyLook(v);
-    else TraceLog(LOG_WARNING, "viewer: %s", MS_LastError());
+    if (!MS_SetVariation(v->scene, variation)) { TraceLog(LOG_WARNING, "viewer: %s", MS_LastError()); return false; }
+    ApplyLook(v);
+#ifdef __EMSCRIPTEN__
+    if (v->phone) v->keptAgain = 3;         // (it may bring shaders of its own)
+#endif
+    return true;
 }
 
 // #region The page (only in a browser)
@@ -268,6 +289,16 @@ EM_JS(double, PageEffectTime, (void), { return Module.page.effectTime; });
 EM_JS(int, PageShotFrames, (void), { return Module.page.shotFrames; });
 EM_JS(void, PageSendShot, (int variation, int view), { Module.page.sendShot(variation, view); });
 EM_JS(void, PageShotsDone, (void), { Module.page.shotsDone(); });
+EM_JS(int, PageIsPhone, (void), { return Module.page.phone; });
+EM_JS(void, PageSetScale, (double scale), { Module.page.setScale(scale); });    // pixels to draw per pixel of the screen
+EM_JS(int, PageWantsTouch, (void), { return Module.page.touching; });   // the last thing used was a finger
+EM_JS(int, PageInset, (int side), { return Module.page.inset(side); }); // left, top, right, bottom, in the canvas's pixels
+EM_JS(double, PageTourSeconds, (void), { return Module.page.tourSeconds; });
+// The next thing a finger did since the last call: its TouchAction, or -1 for nothing more
+EM_JS(int, PageNextTouch, (void), { return Module.page.nextTouch(); });
+EM_JS(int, PageTouchId, (void), { return Module.page.touch.id; });
+EM_JS(double, PageTouchX, (void), { return Module.page.touch.x; });
+EM_JS(double, PageTouchY, (void), { return Module.page.touch.y; });
 
 // The canvas follows the page. Every new size makes new render targets, so it is taken only when it has stayed
 // the same for a moment: while a window edge is dragged, the page stretches the last picture instead.
@@ -283,6 +314,7 @@ static void FollowPage(Viewer *v)
         v->resizeAt = 0.0;
         SetWindowSize(w, h);
         MS_ApplyRenderResolution(v->scene, w, h);
+        v->layoutAt = 0.0;
     }
 }
 
@@ -298,7 +330,12 @@ static void NextShot(Viewer *v)
     if (v->allViews && v->view + 1 < v->scene->viewpointCount) v->view++;
     else if (v->allVariations && variation + 1 < MS_VariationCount(v->scene)) {
         if (v->allViews) v->view = 0;
-        ShowVariation(v, variation + 1);
+        if (!ShowVariation(v, variation + 1)) {
+            TraceLog(LOG_ERROR, "viewer: variation %d can't be shown: no more pictures", variation + 1);
+            emscripten_cancel_main_loop();
+            PageShotsDone();
+            return;
+        }
     } else {
         emscripten_cancel_main_loop();
         PageShotsDone();
@@ -307,18 +344,56 @@ static void NextShot(Viewer *v)
     v->cam = FromViewpoint(&v->scene->viewpoints[v->view]);
 }
 
+// A test in an app (./build.sh --android-web), after each frame: every viewpoint of every variation for a few
+// seconds, then the end
+static void NextOnTour(Viewer *v)
+{
+    v->tourFrames++;
+    if (v->tourAt == 0.0) v->tourAt = GetTime() + v->tourSeconds;
+    if (GetTime() < v->tourAt) return;
+    int variation = MS_GetVariation(v->scene);
+    MS_LogGLErrors(LOG_ERROR, "in the test loop");
+    TraceLog(LOG_INFO, "viewer: test loop: variation %d, viewpoint %d: %d frames in %.0f s", variation, v->view + 1,
+             v->tourFrames, v->tourSeconds);
+    if (v->view + 1 < v->scene->viewpointCount) v->view++;
+    else if (variation + 1 < MS_VariationCount(v->scene)) {
+        v->view = 0;
+        if (!ShowVariation(v, variation + 1)) {
+            TraceLog(LOG_ERROR, "viewer: test loop: variation %d can't be shown", variation + 1);   // (ends the app as a crash)
+            emscripten_cancel_main_loop();
+            return;
+        }
+    } else {
+        TraceLog(LOG_INFO, "viewer: test loop done");
+        emscripten_cancel_main_loop();
+        PageShotsDone();
+        return;
+    }
+    v->cam = FromViewpoint(&v->scene->viewpoints[v->view]);
+    v->tourFrames = 0;
+    v->tourAt = GetTime() + v->tourSeconds;
+}
+
+static float ScreenUnit(void) { return (float)PagePixelRatio(); }      // (a CSS pixel is Android's dp)
+static TouchInsets ScreenInsets(void) { return (TouchInsets){ PageInset(0), PageInset(1), PageInset(2), PageInset(3) }; }
+
 #endif
 // #endregion
 
-// #region The app (only on Android)
+// #region Touch (in a browser and on Android)
+#ifdef TOUCH_DEVICE
+
 #ifdef __ANDROID__
+static float ScreenUnit(void) { return AndroidUnit(); }
+static TouchInsets ScreenInsets(void) { return AndroidInsets(); }
+#endif
 
 // Where everything on the screen goes; again when the screen changes
 static void LayOut(Viewer *v)
 {
-    v->unit = AndroidUnit();
+    v->unit = ScreenUnit();
     v->layoutAt = GetTime() + 1.0;
-    TouchLayout(&v->touch, GetScreenWidth(), GetScreenHeight(), v->unit, AndroidInsets(), MS_VariationCount(v->scene) > 1);
+    TouchLayout(&v->touch, GetScreenWidth(), GetScreenHeight(), v->unit, ScreenInsets(), MS_VariationCount(v->scene) > 1);
 }
 
 static void AddTouch(Viewer *v, Input *in)
@@ -330,6 +405,12 @@ static void AddTouch(Viewer *v, Input *in)
     in->step += c.step;
     in->variations += c.variations;
 }
+
+#endif
+// #endregion
+
+// #region The app (only on Android)
+#ifdef __ANDROID__
 
 // A Game Loop test: every viewpoint of every variation on the screen for a few seconds, then the end. An error
 // that the log gets on the way crashes the app, and so fails the test (android.c)
@@ -454,6 +535,13 @@ static void Frame(void *user)
     dt = fminf(dt, 0.1f);       // (a page in the background gets no frames: no leap when it is back)
     look /= (float)PagePixelRatio();
     text = (int)fmaxf(roundf((float)PagePixelRatio()), 1.0f);
+    // The touch controls come and go with what is used: a finger, or the mouse and the keyboard
+    bool touch = PageWantsTouch() && !v->shotFrames;
+    if (touch != v->touchShown) TouchReset(&v->touch);
+    v->touchShown = touch;
+    if (touch && (GetTime() >= v->layoutAt || v->unit != ScreenUnit())) LayOut(v);
+    for (int action; (action = PageNextTouch()) >= 0; )
+        if (touch) TouchEvent(&v->touch, (TouchAction)action, PageTouchId(), (Vector2){ (float)PageTouchX(), (float)PageTouchY() });
 #else
     if (IsWindowResized()) {
         MS_ApplyRenderResolution(scene, GetScreenWidth(), GetScreenHeight());
@@ -468,6 +556,8 @@ static void Frame(void *user)
     dt = fminf(dt, 0.1f);       // (an app in the background gets no frames either)
     if (GetTime() >= v->layoutAt) LayOut(v);    // (turned upside down the size is the same, the hole on the other side)
     AddTouch(v, &in);
+#elif defined(__EMSCRIPTEN__)
+    if (v->touchShown) AddTouch(v, &in);
 #endif
     if (in.step) {
         int n = scene->viewpointCount;
@@ -481,6 +571,7 @@ static void Frame(void *user)
     bool showText = true;
 #ifdef __EMSCRIPTEN__
     showText = !v->shotFrames;
+    if (showText)                   // (a picture is of the map standing still: the same one every time)
 #endif
     MS_UpdateMapCode(scene, dt);    // the map's own code: its steps and its update (nothing without one)
 
@@ -492,6 +583,11 @@ static void Frame(void *user)
         showText = false;
         TouchDraw(&v->touch, scene->viewpoints[v->view].name, MS_VariationName(scene, MS_GetVariation(scene)));
         (void)text;
+#elif defined(__EMSCRIPTEN__)
+        if (v->touchShown) {
+            showText = false;
+            TouchDraw(&v->touch, scene->viewpoints[v->view].name, MS_VariationName(scene, MS_GetVariation(scene)));
+        }
 #endif
         if (showText) {
             DrawText(TextFormat("viewpoint %d/%d: %s", v->view + 1, scene->viewpointCount, scene->viewpoints[v->view].name),
@@ -512,9 +608,17 @@ static void Frame(void *user)
     EndDrawing();
     v->frames++;
 #ifdef __EMSCRIPTEN__
+    if (v->keptAgain > 0) {
+        // Shadow maps and the like are drawn once and kept. Android's web view loses some of what is drawn while
+        // shaders are still being compiled, without an error (seen on a Mali-G52: a dark patch near the camera, trees
+        // without a shadow, until the app was started again). So a phone draws them a second time, two frames later
+        if (--v->keptAgain == 1) MS_DrawKeptAgain(v->scene);    // (in the next frame, the one the page shows)
+        if (v->keptAgain > 0) return;
+    }
     if (!v->drawn) PageFirstFrame();
     v->drawn = true;
     if (v->shotFrames) NextShot(v);
+    else if (v->tourSeconds > 0.0) NextOnTour(v);
 #else
     if (v->opt.glDebug && GetTime() >= v->checkAt) {
         TraceLog(LOG_INFO, "viewer: %d frames in the last 10 s", v->frames);
@@ -568,16 +672,24 @@ int main(int argc, char **argv)
     }
 #ifdef __EMSCRIPTEN__
     v->shotFrames = PageShotFrames();
+    v->tourSeconds = PageTourSeconds();
 #endif
-#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
+#ifdef TOUCH_DEVICE
     if (v->shotFrames && strcmp(viewArg, "all") == 0) { v->allViews = true; viewArg = "1"; }
     if (v->shotFrames && variationArg && strcmp(variationArg, "all") == 0) { v->allVariations = true; variationArg = "0"; }
 #endif
-#ifdef __ANDROID__
+#ifdef TOUCH_DEVICE
     // A phone's own presets, and one of them from the start: a map as written is made for a computer's GPU
-    bool mobile = true;
-    if (!qualityArg) qualityArg = ANDROID_QUALITY;
+#ifdef __EMSCRIPTEN__
+    const bool phone = v->phone = PageIsPhone();
+    if (phone) v->keptAgain = 3;
+#else
+    const bool phone = true;
+#endif
+    bool mobile = phone;
+    if (!qualityArg) qualityArg = phone ? PHONE_QUALITY : "map";
     if (strncmp(qualityArg, "desktop-", 8) == 0) { mobile = false; qualityArg += 8; }
+    else if (strncmp(qualityArg, "phone-", 6) == 0) { mobile = true; qualityArg += 6; }
     else if (strcmp(qualityArg, "map") == 0) qualityArg = NULL;
 #else
     const bool mobile = false;
@@ -647,6 +759,11 @@ int main(int argc, char **argv)
     }
 
 #ifdef __EMSCRIPTEN__
+    // A phone's picture that is only stretched linearly: the canvas gets fewer pixels, and the page stretches it
+    if (mobile && !v->shotFrames && v->hasQuality && v->quality.renderScale < 1.0f && v->quality.upscale == R3D_UPSCALE_LINEAR) {
+        PageSetScale(v->quality.renderScale);
+        v->quality.renderScale = 1.0f;
+    }
     // Not resizable for raylib: it would take the page's size in CSS pixels at every step of a drag (FollowPage
     // does it instead). The browser sets the pace: no frame cap.
     InitWindow(PageWidth(), PageHeight(), MAP_NAME);
@@ -665,6 +782,9 @@ int main(int argc, char **argv)
     if (v->opt.glDebug) MS_BeginGLDebugOutput(glfwGetProcAddress);
 #endif
     MS_SetInitHints(v->scene);
+#if defined(__EMSCRIPTEN__) && defined(MS_PATCHED_R3D)
+    R3D_SetHint(R3D_HINT_PHONE_GPU, phone);     // (the same picture, by the way that is fast there)
+#endif
     if (!R3D_Init(GetScreenWidth(), GetScreenHeight())) {
         Fail("the renderer could not start on this graphics driver (the reason is in the log above)");
         MS_Unload(v->scene);
@@ -695,6 +815,7 @@ int main(int argc, char **argv)
     v->checkAt = GetTime() + 10.0;
 
 #ifdef __EMSCRIPTEN__
+    TouchReset(&v->touch);
     // The browser calls Frame from now on; nothing is freed, the browser drops a closed page whole
     emscripten_set_main_loop_arg(Frame, v, 0, false);
 #elif defined(__ANDROID__)

@@ -45,6 +45,7 @@ cd export/<map>-<stamp>     # or the folder you gave --export
                             #   (Arch: mingw-w64-gcc, Debian / Ubuntu: gcc-mingw-w64)
 ./build.sh --web            # browser -> build/web/, with Emscripten (see below)
 ./build.sh --android        # phone   -> build/android/<map>.apk (see below)
+./build.sh --android-web    # phone   -> build/android-web/<map>.apk, the web page as an app (see below)
 ./build/linux/viewer        # run it
 ```
 
@@ -69,6 +70,8 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory build/web
 
 Open <http://localhost:8000/> to try it. (Opening `index.html` as a file doesn't work; the page tells you so.) To publish it, copy the whole `build/web/` folder to any web host. Keep its `LICENSES/` folder, and credit the files that ask for it (listed in `LICENSES/<name>/ASSETS.md`).
 
+On a phone the page has touch controls (left thumb moves, right thumb looks around) and starts with lighter graphics; `?quality=map` shows the full look.
+
 The keys are the same as on the desktop. Add to the address to start elsewhere: `?view=2`, `?variation=winter`, `?quality=medium` (for slower computers), or several: `?view=2&quality=medium`. The browser needs WebGL 2, as current browsers have (tested in Firefox and Brave); if something is missing, the page says what.
 
 ### As an Android app
@@ -92,6 +95,18 @@ The map is inside the app; it asks for no permissions. On the phone, the left th
 | `--quality <preset>` | how the app looks at the start: `potato`, `low` (default), `medium`, `high`, `ultra`. They are lighter than the computer's presets, and all but `ultra` draw at a lower resolution |
 
 The app is signed with a debug key: good for trying it out, not for a store. For your own key set `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASS` and, when needed, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASS` before building. Keep the key safe and out of your project. Keep `build/android/LICENSES/`, and credit the files that ask for it.
+
+### The web page as an Android app
+
+`./build.sh --android-web` puts the web page into an app. Use it when the normal Android app doesn't run on a phone, or when you don't want to install the NDK. It needs Emscripten and the Android SDK, and takes the same options.
+
+| | `--android` | `--android-web` |
+|---|---|---|
+| Speed | faster | slower, and a longer start |
+| Phones | 64-bit ARM | any processor, with an up-to-date Android System WebView |
+| Size | larger | smaller |
+
+Both apps can be on one phone.
 
 An export keeps working when monolith changes later. To update it, export the map again; don't copy a new runtime or `.mapb` into an old export.
 

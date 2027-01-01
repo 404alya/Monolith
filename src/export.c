@@ -667,9 +667,10 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "| `page.html` | The web page around the viewer (`./build.sh --web`). |\n"
         "| `android.h`, `android.c` | What an Android app needs around the viewer (`./build.sh --android`): its files, "
         "messages on the screen, pause and return. |\n"
-        "| `touch.h`, `touch.c` | Touch controls: a stick, looking around, buttons. |\n"
+        "| `touch.h`, `touch.c` | Touch controls for phones, in the app and in the web page: a stick, looking around, buttons. |\n"
+        "| `WebApp.java` | The app around the web page (`./build.sh --android-web`). |\n"
         "| `build.sh` | Builds the viewer with the bundled R3D in one step (Linux; `--win` for Windows, `--web` for "
-        "the browser, `--android` for phones). |\n"
+        "the browser, `--android` and `--android-web` for phones). |\n"
         "| `nob.c`, `nob.h` | The build itself: `build.sh` compiles `nob.c` (a C program written on the single-header "
         "library `nob.h`) into `build/nob` and runs it. |\n"
         "| `r3d/` | The renderer monolith uses, MR3D (a modified R3D, https://github.com/404alya/MR3D), with the raylib and "
@@ -691,6 +692,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "./build.sh --win          # Windows x86_64 -> build/win/viewer.exe (MinGW-w64 cross-compiler)\n"
         "./build.sh --web          # a web page     -> build/web/ (Emscripten; see \"In a browser\")\n"
         "./build.sh --android      # an Android app -> build/android/%s.apk (Android's SDK and NDK; see \"On Android\")\n"
+        "./build.sh --android-web  # the web page as an app -> build/android-web/%s.apk (Emscripten, Android's SDK)\n"
         "build/linux/viewer        # opens %s (or: build/linux/viewer path/to/another/package)\n"
         "```\n\n"
         "The viewer's window is single-sampled: a 4x multisampled window is presented black on some drivers "
@@ -714,7 +716,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "In the viewer: hold the right mouse button to look around, `W` `A` `S` `D` to move, `E` / `Q` up and down, "
         "`SHIFT` faster, `LEFT` / `RIGHT` for the map's viewpoints (their names are shown at the top; `--view <n>` "
         "starts at viewpoint n). `--quality potato|low|medium|high|ultra` applies a quality preset (below); without it the map "
-        "is drawn as written.\n\n", name, name,
+        "is drawn as written.\n\n", name, name, name,
         libraries ? libraries : "");
     free(libraries);
     free(targets);
@@ -747,6 +749,10 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "name>` in a variation, `?quality=low` (`medium`, `high`, `ultra`) with a quality preset, for slower computers; "
         "several are joined with `&`: `?view=2&quality=medium`. The keys are the same; the right mouse button looks "
         "around. If the browser can't run it, the page says what is missing.\n\n"
+        "**On a phone** the page shows touch controls (the left thumb moves, the right one looks around) and starts with the "
+        "phone's preset `low`; the names of `quality` mean the phone's presets there. `desktop-<preset>` and `phone-<preset>` "
+        "name one or the other anywhere, `map` is the map as written, and `phone=1` or `phone=0` says what the device is if "
+        "the page is wrong about it.\n\n"
         "**Your own program in a browser.** The runtime and R3D build with Emscripten for a program with its own `main` "
         "too. Compile every C file with `emcc` and link with `em++` (assimp is C++), all of it with the Emscripten "
         "version the libraries were built with (`prebuilt/web/lib/emscripten-version.txt`):\n\n"
@@ -793,7 +799,15 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "**Your own program on Android.** Put your code in place of `viewer.c`, or add its files to the list in "
         "`BuildAndroid` (`nob.c`), and keep `android.c`: the example at the top of `android.h` shows the calls in their "
         "order. An ordinary `main` with `while (!WindowShouldClose())` works; the app's files are unpacked at the first start, "
-        "so `fopen` and `MS_Load` find them as on a computer. `touch.h` is optional.\n\n", name, name);
+        "so `fopen` and `MS_Load` find them as on a computer. `touch.h` is optional.\n\n"
+        "**The web page as an app.** `./build.sh --android-web` writes `build/android-web/%s.apk`: it builds the web page "
+        "(above) and packs it, unchanged, into an app that shows it full screen in Android's own web view. One APK runs on "
+        "phones with any processor, it is smaller, and it needs no NDK; without Emscripten it packs a `build/web/` that is "
+        "already there. It is slower than the native app (on that Mali-G52 about 15 frames per second at the default "
+        "`low`, where the native app has 22) and takes longer to start, so prefer `--android` where it runs. It needs Android 8 or newer and "
+        "Android System WebView 95 or newer, which Google Play keeps up to date; the app has no permissions and loads nothing "
+        "from the network. The options and the signing are the same; the package is `monolith.map.<name>.web` by default, so "
+        "both apps can be installed at once.\n\n", name, name, name);
 
     if (MS_VariationCount(s) > 1) {     // a map with variations: the viewer's key and the calls
         fprintf(f, "**Variations.** The map has %d variations, other looks of the same level, all in the compiled map:",
@@ -1637,7 +1651,7 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
     // the templates, nob.h, which nob.c is written on, and the MinGW toolchain file
     if (parts & EXPORT_PART_VIEWER) {
         P->part = PART_VIEWER;
-        static const char *const TEMPLATES[] = { "viewer.c", "android.h", "android.c", "touch.h", "touch.c", "page.html", "build.sh", "nob.c" };
+        static const char *const TEMPLATES[] = { "viewer.c", "android.h", "android.c", "touch.h", "touch.c", "WebApp.java", "page.html", "build.sh", "nob.c" };
         for (int i = 0; i < (int)(sizeof(TEMPLATES) / sizeof(TEMPLATES[0])) && !failed; i++) {
             char *path = MonoStrf("%sruntime/export/%s", rt, TEMPLATES[i]);
             char *text = path ? LoadTemplate(path, name) : NULL;

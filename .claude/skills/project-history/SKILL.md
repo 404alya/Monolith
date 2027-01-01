@@ -473,6 +473,16 @@ The developer wanted exported maps as apps, without a browser. (The web export r
 - **Pictures from the app's own framebuffer, never from the phone's screen,** which can show private things. `phone-shot` starts only `monolith.map.*` apps and never wakes or unlocks a phone.
 - **What cost time:** a shot of a map with code needs the code accepted on the desktop too; a clip box in the plane of a wall looks different on every GPU and first looked like a shadow bug of the phone.
 
+## The web page as an app: `--android-web` (2026-12-31)
+
+The native app needs 64-bit ARM, OpenGL ES 3 and the NDK. The developer wanted a second kind of app that holds the finished web export. Design and numbers: `docs/android-web-export.md`.
+- **There is Java now, one file:** a WebView can only be made and answered from Java. `runtime/export/WebApp.java` is compiled with the JDK and Android's own `d8`; still no Gradle and no androidx, so the few lines of androidx's `WebViewAssetLoader` that it needs are written out. The native app stays without Java of its own.
+- **The page is the same one,** byte for byte `build/web/`: whatever a phone needs (touch, the phone's presets) is in the page, so a phone's browser gets it too. Nothing exists only for the app but the calls to `window.MonolithApp`.
+- **Files are answered from the APK under an https address,** not opened as `file://`, where a page may not fetch its own files. No permission is needed, not even for the network.
+- **The phone's presets are asked for when the program runs** (`R3D_HINT_PHONE_GPU`), not when it is built: one page serves both the computer and the phone.
+- **Shadows that are kept are drawn twice on a phone:** the WebView loses drawing while it compiles shaders. Loading the page twice on the first start was tried and wasn't enough (`pine_forest` stayed wrong).
+- **A WebView isn't the phone's browser:** it checks GL calls with an older part of Chromium, which refuses two things that browsers and OpenGL ES allow.
+
 ## Other AI programs: the program brings the models (2026-12-14)
 
 Everything AI did here ran only on Claude Code. The developer wanted almost every model to work. The design and the evidence are in `docs/ai-programs.md`; the choices behind them:

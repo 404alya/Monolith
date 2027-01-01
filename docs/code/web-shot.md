@@ -45,7 +45,7 @@ The line `renderer: …` names the GPU. For a software renderer (SwiftShader, ll
 
 ## Comparing pictures
 
-Two runs of one build give identical pictures. Brave changes about 500 pixels of every canvas a page reads by 1/255, against fingerprinting: the profile turns that off. Against the desktop (`monolith --shot`, same size) a few thousand pixels differ, nearly all by 1 or 2/255 ([web-export.md](../web-export.md) §8).
+Two runs of one build give identical pictures. Brave changes about 500 pixels of every canvas a page reads by 1/255, against fingerprinting: the profile turns that off. Against the desktop (`monolith --shot`, same size) a few thousand pixels differ, nearly all by 1 or 2/255 ([web-export.md](../web-export.md) §9).
 
 ## Exit codes
 

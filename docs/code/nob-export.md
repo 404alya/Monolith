@@ -12,19 +12,20 @@ The build program of an exported folder ([export.md](export.md)). `--export` cop
 | `./build.sh --win` | Windows x86_64 with MinGW-w64 (the cross-compiler `x86_64-w64-mingw32-gcc`, e.g. from Linux) → `build/win/viewer.exe` |
 | `./build.sh --web` | The browser, with Emscripten → `build/web/` (`index.html`, `.js`, `.wasm`, `.data`, `LICENSES/`): [The web build](#the-web-build) |
 | `./build.sh --android` | An Android app for 64-bit ARM, with Android's SDK and NDK → `build/android/<map>.apk` and `LICENSES/`: [The Android build](#the-android-build) |
-| `./build.sh [--win \| --web \| --android] --from-source` | Builds R3D, raylib and assimp from `r3d/` even when `prebuilt/` has them |
+| `./build.sh --android-web` | The web page as an Android app, with Android's SDK (no NDK) and Emscripten → `build/android-web/<map>.apk` and `LICENSES/`: [The web page as an app](#the-web-page-as-an-app) |
+| `./build.sh [--win \| --web \| --android \| --android-web] --from-source` | Builds R3D, raylib and assimp from `r3d/` even when `prebuilt/` has them |
 
-With `--android` only:
+With `--android` and `--android-web` only:
 
 | Argument | Meaning |
 |---|---|
-| `--package <id>` | The app's name for Android (default `monolith.map.<map>`) |
+| `--package <id>` | The app's name for Android (default `monolith.map.<map>`, with `--android-web` `monolith.map.<map>.web`) |
 | `--label <text>` | The name under the icon (default: the map's name as words) |
 | `--icon <png>` | The icon (default: one written as XML) |
 | `--version <n>` | `versionCode` and `versionName`, a whole number from 1 on (default 1) |
-| `--quality <preset>` | The preset the app starts with: `potato`, `low` (default), `medium`, `high`, `ultra`; compiled into `viewer.c` as `ANDROID_QUALITY` |
+| `--quality <preset>` | The preset the app starts with: `potato`, `low` (default), `medium`, `high`, `ultra`; compiled into `viewer.c` as `PHONE_QUALITY`; with `--android-web` an entry of the manifest that the app passes to the page |
 
-Any other argument, two targets at once, one of these five without `--android`, or a bad `--package`, `--version` or `--quality` exits 2.
+Any other argument, two targets at once, one of these five without an Android target, or a bad `--package`, `--version` or `--quality` exits 2.
 
 ## R3D, raylib and assimp
 
@@ -40,7 +41,7 @@ The map package is copied next to the program, so `build/linux/` (or `build/win/
 `BuildWeb`, in this order:
 
 1. **Emscripten's folder** (`EmscriptenDir`): the first `emcc` on `PATH` (links resolved), else `$EMSDK/upstream/emscripten`. `emcc -dumpversion` gives its version; without a working one the build explains how to install it and exits 1.
-2. **Compile** `viewer.c` and `monolith_scene.c` into `build/web-obj/` with the flags of the other targets plus `-std=gnu11` (`EM_JS`) and `-fwasm-exceptions`.
+2. **Compile** `viewer.c`, `touch.c`, `monolith_scene.c`, `monolith_lod.c`, `monolith_occlusion.c` and the map's code into `build/web-obj/` with the flags of the other targets plus `-std=gnu11` (`EM_JS`) and `-fwasm-exceptions`.
 3. **The package** (`PackPackage`): every file the program reads becomes one `--preload-file <file>@/<map>/<path>` argument, in name order. Map text (`.map`), `.md` files and hidden files stay out. Licence texts (by the same name rule as the export) and `ASSETS.md` go to `build/web/LICENSES/<map>/`; the export's `LICENSES/`, Emscripten's licence and musl's go to `build/web/LICENSES/`.
 4. **Link** with `em++` (the flags and why: `BuildWeb`, [web-export.md](../web-export.md) §5) against `prebuilt/web/lib/` when `emscripten-version.txt` there is this Emscripten's version; else, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-web-<version>/`.
 5. **The page** (`WritePage`): `page.html` as `index.html`, with the byte sizes of `index.wasm` and `index.data` (the page checks them) and a hash of the built files, which the page adds to their addresses.
@@ -54,9 +55,21 @@ The map package is copied next to the program, so `build/linux/` (or `build/win/
 3. **Link** `libviewer.so` with `clang++` against `prebuilt/android/lib/` when `ndk-version.txt` there has this NDK's major release; else, after a failed link, or with `--from-source`, against a CMake build of `r3d/` in `build/r3d-android-<version>/`.
 4. **Licences** into `build/android/LICENSES/`: the export's, the NDK's, the glue's, the map's.
 5. **The manifest and the icon** (`WriteManifest`), **the assets** (`PackAssets`: `PackPackage`'s files, `files.txt`, the licences).
-6. **The APK:** `javac` and `d8` for one empty class (`classes.dex`: Firebase Test Lab refuses an APK without it), `aapt2 compile` and `link`, `jar` for the class, the assets and the library (stored), `zipalign -P 16`, `apksigner` (`SignApk`) → `build/android/<map>.apk`.
+6. **The APK:** `CompileJava` (`javac`, `jar`, `d8`) for one empty class (`classes.dex`: Firebase Test Lab refuses an APK without it), then `PackApk`: `aapt2 compile` and `link`, `jar` for the class, the assets and the library (stored), `zipalign -P 16`, `apksigner` (`SignApk`) → `build/android/<map>.apk`.
 
 The work folder is `build/android-obj/work/`, emptied by every build.
+
+## The web page as an app
+
+`BuildAndroidWeb`, in this order ([android-web-export.md](../android-web-export.md) for the why):
+
+1. **The tools** (`FindAndroidTools`): as above, without the NDK.
+2. **The page:** `BuildWeb`, as `--web`. Without Emscripten a complete `build/web/` that is already there is packed as it is, and the build says so.
+3. **Licences** into `build/android-web/LICENSES/` and the APK: those of `build/web/LICENSES/`.
+4. **The manifest and the icon** (`WriteManifest`): the same as the native app's, but for the activity (`monolith.WebApp`), the start preset, and two entries that keep Android's web view offline (no usage statistics, no Safe Browsing).
+5. **The APK:** `CompileJava` for `WebApp.java`, then `PackApk` without a library → `build/android-web/<map>.apk`. The page's four files are in `assets/web/`.
+
+The work folder is `build/android-web-obj/work/`, emptied by every build.
 
 ## Needs
 
@@ -70,6 +83,7 @@ The work folder is `build/android-obj/work/`, emptied by every build.
 | Arch | `libx11 libxrandr libxinerama libxcursor libxi mesa` |
 
 - `--web`: Emscripten; building from source also cmake and python3.
+- `--android-web`: the Android SDK, a JDK, and Emscripten or a finished `build/web/`.
 - `--android`: the Android SDK and NDK and a JDK; building from source also cmake and python3. No C compiler of the machine is used for the app itself.
 
 ## Environment
@@ -78,12 +92,12 @@ The work folder is `build/android-obj/work/`, emptied by every build.
 
 `EMSDK`: the emsdk folder, where `emcc` is looked for when it isn't on `PATH` (`. <emsdk>/emsdk_env.sh` sets both).
 
-For `--android`:
+For `--android` and `--android-web`:
 
 | Variable | Meaning |
 |---|---|
 | `ANDROID_HOME`, else `ANDROID_SDK_ROOT` | the SDK's folder |
-| `ANDROID_NDK_HOME` | the NDK's folder |
+| `ANDROID_NDK_HOME` | the NDK's folder (`--android` only) |
 | `JAVA_HOME` | the JDK |
 | `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASS`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS` | your own signing key ([android-export.md](../android-export.md) §6). Without `ANDROID_KEYSTORE`: the debug key `$HOME/.android/debug.keystore`, made when missing |
 

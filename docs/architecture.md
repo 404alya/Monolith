@@ -62,7 +62,7 @@ monolith/
 │   ├── monolith/                # the monolith map (kept outside the repository): monolith.map, MAP.md, shaders/, ...
 │   └── pine_forest/             # pine_forest.map, MAP.md, ASSETS.md, models/ (+ sidecars), textures/
 ├── runtime/                     # scene runtime (§4.1): monolith_scene.h/.c, monolith_lod.h/.c, monolith_occlusion.h/.c, monolith_texpack.h/.c, monolith_texstream.h/.c,
-│                                #   export/ (viewer.c, android.h/.c, touch.h/.c, page.html, nob.c + build.sh templates for --export)
+│                                #   export/ (viewer.c, android.h/.c, touch.h/.c, WebApp.java, page.html, nob.c + build.sh templates for --export)
 ├── resources/fonts/             # the editor's fonts (Outfit; Pixelify Sans for titles; SIL OFL 1.1): .ttf sources, licences, ASSETS.md + sidecars
 ├── tools/                       # fetch_asset.py, normalize_model.py, record_asset.py (models and licences);
 │                                #   embed_font.py (resources/fonts -> src/font_outfit.h, src/font_pixelify.h);

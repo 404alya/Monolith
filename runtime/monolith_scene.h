@@ -1350,6 +1350,11 @@ void MS_StreamSettle(MS_Scene *scene);
 // as in materials[] and modelFiles[]; from the next MS_PushLights on, across reloads. False when out of memory
 bool MS_KeepTexturesWhole(MS_Scene *scene, const char *name);
 
+// Everything that is drawn once and then kept (the shadow maps of the sun and the lights, the fog's cache, the sky's
+// light, the reflection probes) is drawn again in the next frame: for a program that can't trust what was drawn so
+// far. Raises the scene's version.
+void MS_DrawKeptAgain(MS_Scene *scene);
+
 // ======================================================================================
 // Variations (monolith's docs/variations.md)
 // ======================================================================================

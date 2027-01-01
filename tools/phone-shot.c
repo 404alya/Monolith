@@ -1,4 +1,5 @@
-// phone-shot: renders one viewpoint of a map's Android app (<export>/build/android/<map>.apk), or with --all every
+// phone-shot: renders one viewpoint of a map's Android app (<export>/build/android/<map>.apk, or the web page as an
+// app, build/android-web/<map>.apk), or with --all every
 // viewpoint of every variation, on a phone connected by USB, and fetches the app's own pictures as PNGs, with the
 // app's log. The only way an app is started on a phone in this repo: only packages named monolith.map.*, never while
 // the phone is locked, no setting changed, no key or touch sent, no picture of the screen. It closes the app at the
@@ -12,8 +13,7 @@
 #include <signal.h>
 #include <sys/prctl.h>
 
-#define PACKAGE_PREFIX "monolith.map."      // the apps ./build.sh --android names itself
-#define ACTIVITY "android.app.NativeActivity"
+#define PACKAGE_PREFIX "monolith.map."      // the apps ./build.sh --android and --android-web name themselves
 #define AFTER_ERROR 10                      // seconds of silence after an error that end the run
 
 typedef struct {
@@ -33,6 +33,7 @@ typedef struct {
     size_t count, capacity;
     int errors;
     bool done, crashed;
+    bool away;                              // the app sent itself to the background, to be brought back
     time_t heard;
 } Shots;
 
@@ -126,13 +127,20 @@ static bool IsOurs(const char *package)
     return true;
 }
 
-// Whether the phone can show an app now: awake and not locked. It is never woken or unlocked from here
-static void NeedOpenPhone(const Options *o)
+// Why the phone can't show an app now (its screen is off, it is locked), or NULL. It is never woken or unlocked from here
+static const char *ClosedPhone(const Options *o)
 {
     const char *power = Shell(o, "dumpsys power | grep mWakefulness="), *window = Shell(o, "dumpsys window | grep isKeyguardShowing");
-    if (!strstr(power, "Awake")) ToolDie(3, "the phone's screen is off: switch it on and unlock it");
-    if (strstr(window, "isKeyguardShowing=true")) ToolDie(3, "the phone is locked: unlock it");
-    if (!strstr(window, "isKeyguardShowing=false")) ToolDie(3, "this phone doesn't say whether it is locked (dumpsys window)");
+    if (!strstr(power, "Awake")) return "the phone's screen is off: switch it on and unlock it";
+    if (strstr(window, "isKeyguardShowing=true")) return "the phone is locked: unlock it";
+    if (!strstr(window, "isKeyguardShowing=false")) return "this phone doesn't say whether it is locked (dumpsys window)";
+    return NULL;
+}
+
+static void NeedOpenPhone(const Options *o)
+{
+    const char *why = ClosedPhone(o);
+    if (why) ToolDie(3, "%s", why);
 }
 
 static void Close(const Options *o) { Shell(o, nob_temp_sprintf("am force-stop %s", o->package)); }
@@ -170,6 +178,7 @@ static void LogLine(Shots *run, const char *line)
         if (n > 0 && !name[n] && name[0] != '.') nob_da_append(run, strdup(name));
     }
     if (ours && strncmp(text, "viewer: shots done", 18) == 0) run->done = true;
+    if (ours && strncmp(text, "viewer: in the background", 25) == 0) run->away = true;
 }
 
 // #endregion
@@ -245,7 +254,7 @@ int main(int argc, char **argv)
     if (o.all && (o.view || o.variation)) Usage();
     if (o.all) o.view = o.variation = "all";
     o.all = (o.view && strcmp(o.view, "all") == 0) || (o.variation && strcmp(o.variation, "all") == 0);
-    if (o.apk && nob_file_exists(o.apk) != 1) ToolDie(1, "no file %s: build the export with ./build.sh --android first", o.apk);
+    if (o.apk && nob_file_exists(o.apk) != 1) ToolDie(1, "no file %s: build the export with ./build.sh --android or --android-web first", o.apk);
     if (!o.adb) o.adb = ToolEnv("ADB", NULL);
     if (!o.adb) o.adb = *ToolEnv("ANDROID_HOME", "") && !ToolInPath("adb") ? nob_temp_sprintf("%s/platform-tools/adb", getenv("ANDROID_HOME")) : "adb";
     if (strchr(o.adb, '/') ? access(o.adb, X_OK) != 0 : !ToolInPath(o.adb))
@@ -290,7 +299,13 @@ int main(int argc, char **argv)
     signal(SIGTERM, OnSignal);
     signal(SIGHUP, OnSignal);
     Close(&o);          // (one of an earlier run would only come to the front, with its old arguments)
-    const char *said = Shell(&o, nob_temp_sprintf("am start -W -n %s/" ACTIVITY " --es args '%s'", o.package, args.items));
+    // What a tap on the icon opens: Android's NativeActivity, or the class of the app that holds the web page
+    const char *activity = Shell(&o, nob_temp_sprintf("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER %s | tail -n 1", o.package));
+    if (strncmp(activity, o.package, strlen(o.package)) != 0 || activity[strlen(o.package)] != '/' || strpbrk(activity, " '\"$;&|<>`\\\n"))
+        ToolDie(1, "%s has nothing to start: %s", o.package, activity);
+    if (o.time && !strstr(activity, "/android.app.NativeActivity"))
+        ToolDie(1, "--time: only an app made with --android times its frames, and %s holds the web page", o.package);
+    const char *said = Shell(&o, nob_temp_sprintf("am start -W -n %s --es args '%s'", activity, args.items));
     const char *process = Shell(&o, nob_temp_sprintf("pidof %s", o.package));
     int pid = atoi(process);
     if (!pid && !strstr(said, "Status: ok")) { Close(&o); ToolDie(1, "the app did not start: %s", said); }
@@ -314,7 +329,8 @@ int main(int argc, char **argv)
     time_t checked = t0.tv_sec;
     Nob_String_Builder text = {0};
     bool late = false, silent = false, gone = false, ended = false;
-    while (!run.done && !run.crashed && !gStop && !late && !silent && !ended) {
+    const char *closed = NULL;      // the phone was locked, or its screen went off, on the way
+    while (!run.done && !run.crashed && !gStop && !late && !silent && !ended && !closed) {
         struct pollfd p = { .fd = pipes[0], .events = POLLIN };
         poll(&p, 1, 200);
         clock_gettime(CLOCK_MONOTONIC, &t);
@@ -336,6 +352,13 @@ int main(int argc, char **argv)
                 run.heard = t.tv_sec;
             }
         } else if (gone) ended = true;          // (its last lines were read)
+        // An app may not come back by itself. Started again it is the same one: it only comes to the front
+        if (run.away) {
+            run.away = false;
+            sleep(2);
+            closed = ClosedPhone(&o);
+            if (!closed) Shell(&o, nob_temp_sprintf("am start -n %s", activity));
+        }
         if (t.tv_sec - checked >= 2) {
             checked = t.tv_sec;
             gone = !*Shell(&o, nob_temp_sprintf("pidof %s", o.package));
@@ -363,6 +386,7 @@ int main(int argc, char **argv)
     nob_cmd_free(cmd);
 
     if (gStop) ToolDie(1, "stopped");
+    if (closed) ToolDie(3, "%s", closed);
     if (run.crashed) ToolDie(1, "the app crashed (see above)");
     if (late) ToolDie(1, "the app was not done after %d s (--timeout)", o.timeout);
     if (run.errors) ToolDie(1, "%d error%s in the app's log", run.errors, run.errors == 1 ? "" : "s");

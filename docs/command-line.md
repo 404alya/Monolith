@@ -211,7 +211,7 @@ Without `--shot` or `--bench` a test binary refuses to run. `build/tools/bench-e
 |---|---|
 | `--view <n>` | Start at viewpoint n (default 1) |
 | `--variation <n\|name>` | Start in a variation (0 or no switch: the map as written) |
-| `--quality potato\|low\|medium\|high\|ultra` | A quality preset (no switch: the map as written). The Android app has presets of its own under these names ([android-export.md](android-export.md) §8) |
+| `--quality potato\|low\|medium\|high\|ultra` | A quality preset (no switch: the map as written). The Android apps and the web page on a phone have presets of their own under these names ([android-export.md](android-export.md) §8, [android-web-export.md](android-web-export.md) §5) |
 | `--render-scale <f>` | Draw at this fraction of the window's size, 0.25 to 1, and scale up (default 1) |
 | `--msaa`, `--no-msaa`, `--vsync`, `--fps <n>`, `--finish`, `--gl-debug` | Window settings for a GPU or driver that misbehaves (top of `viewer.c`) |
 

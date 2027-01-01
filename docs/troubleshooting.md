@@ -52,6 +52,10 @@ Short version for people: [docs-simple/troubleshooting.md](../docs-simple/troubl
 
 **`./build.sh --android` says that the NDK, the build tools, the platform or a Java development kit is missing.** Install them (Android Studio: Settings, Android SDK: a platform 35 or newer, the build tools 35 or newer, "NDK (Side by side)" r27 or newer), then set `ANDROID_HOME` to the SDK's folder and `JAVA_HOME` to a JDK (Android Studio has one in `jbr/`).
 
+**`./build.sh --android-web` says that Emscripten is missing.** It builds the web page first. Install Emscripten ([export.md](export.md)), or copy a finished `build/web/` of the same map into the export: then it packs that one.
+
+**The app says that Android System WebView is missing or too old.** Only the app around the web page (`--android-web`) needs it. Update or enable "Android System WebView" in Google Play; on some phones Chrome does this job.
+
 **The phone doesn't take the app.** `adb devices` must show it as `device` (USB debugging on, this computer allowed on its screen); some phones also ask before each install. An app signed with another key can't replace an installed one: uninstall it first (`adb uninstall <package>`; its unpacked files go with it). The app needs a 64-bit ARM processor and Android 8.0 or newer.
 
 **The app shows a message and doesn't start.** The message says why; BACK closes it. `adb logcat -s viewer raylib` has the whole log ([android-export.md](android-export.md) §10).

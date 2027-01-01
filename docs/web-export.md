@@ -94,24 +94,32 @@ Link with `em++` (assimp is C++). A game with its own `main` uses the same list.
 
 - A **blended** material with 4 samplers of its own needs 17 in one fragment shader; WebGL 2 guarantees 16. Where the browser offers no more, that material's variant computes the small BRDF table instead of reading it (at most 13/255 on a test material). No map in `maps/` has one.
 - A canvas is never drawn smaller than 64 × 64 (R3D's image levels).
-- Tested on one machine (§8), and `tests/phone` once on an Android phone (Mali-G52, Brave 159, 2026-12-30: no error, the picture the app of [android-export.md](android-export.md) draws). Windows, macOS, other GPUs and Safari are not tested; the limits of a Mac (16 textures) and of a phone (4 render targets) were imitated in the browser here.
+- Tested on one machine (§9), and `tests/phone` once on an Android phone (Mali-G52, Brave 159, 2026-12-30: no error, the picture the app of [android-export.md](android-export.md) draws). Windows, macOS, other GPUs and Safari are not tested; the limits of a Mac (16 textures) and of a phone (4 render targets) were imitated in the browser here.
 - On a phone without `EXT_depth_clamp` the shadow pass writes `gl_FragDepth`, which is slow on its GPU. Moving the corners in the vertex shader instead is fast and wrong: large casters across a cascade's near plane lose their shadow (R3D patch 67).
 - The sun's shadow map size is limited by the GPU's texture size (WebGL 2 guarantees only 2048; desktop GPUs have 16384 or more).
 
-## 7. The page's shot mode and `web-shot`
+## 7. On a phone
+
+The page takes a device for a phone when its main pointer is a finger that can't hover (`(hover: none) and (pointer: coarse)`); `phone=1` or `phone=0` in the address decides it by hand.
+
+- **It starts with the phone preset `low`** (`MS_QualityPresetMobile`), not with the map as written. A page published before 2026-12-31 looks different on phones once it is built again: lower resolution, no fog. `quality=map` shows the map as written.
+- **Touch controls**, those of the Android app: the left thumb moves, the right one looks around. A computer with a touch screen gets them from the first touch until the mouse or a movement key is used.
+- The presets' names, what each means, how fingers reach the program and what R3D does differently: [android-web-export.md](android-web-export.md) §4 and §5. On a computer the pictures are the same as before, pixel for pixel.
+
+## 8. The page's shot mode and `web-shot`
 
 `build/tools/web-shot <export>/build/web --view <n> --out <png>` serves the folder on 127.0.0.1, starts a browser headless with a fresh profile under the scratch folder (`~/tmp-work`), and exits 1 on a timeout, an error in the page or a rejected WebGL call. No other program or command starts a browser.
 
 | URL parameter | Meaning |
 |---|---|
-| `view`, `variation`, `quality` | As the desktop viewer's switches. Without `quality` the map is drawn as written. In shot mode `view=all` and `variation=all` go through all of them |
+| `view`, `variation`, `quality` | As the desktop viewer's switches. Without `quality` the map is drawn as written (on a phone: §7). In shot mode `view=all` and `variation=all` go through all of them |
 | `time` | The clock of the map code's effects stands at this many seconds. In shot mode it stands at 0 without it. |
-| `shot=1` | Shot mode: draw 30 frames at `width` × `height`, send the canvas, stop |
+| `shot=1` | Shot mode: draw 30 frames (`frames=<n>`: n) at `width` × `height`, send the canvas, stop. The map's own code is not updated, so that a map with moving parts gives the same picture every time (as `monolith --shot`) |
 | `without=EXT_a,EXT_b` | Shot mode only: hide these extensions from the page (tests the fallbacks) |
 
 In shot mode, and only there, the page posts to its own server: `_shot/log` and `_shot/error` (one line each; an error fails the run), `_shot/frame?variation=<v>&view=<n>` (the canvas as PNG), `_shot/done`. The WebGL renderer's name is in the log, so a software renderer is noticed.
 
-## 8. Results (2026-12-12)
+## 9. Results (2026-12-12)
 
 RTX 4050 Laptop GPU, driver 615.71.09, Linux, 1600 × 900, `ultra`. Every viewpoint in every variation, each in a page of its own, against the desktop shot: **92 pictures, no WebGL or shader error.** The worst picture of each package, of 1 440 000 pixels, in Brave 153 (Chromium, ANGLE on OpenGL ES):
 

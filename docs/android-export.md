@@ -1,6 +1,6 @@
 # Android export
 
-How an exported map runs as an Android app: the design, the build and its limits. The short build steps: [export.md](export.md#on-android). The test tool: [code/phone-shot.md](code/phone-shot.md). R3D's side: the MR3D commits "Run on WebGL 2", "Run on Android phones with four render targets" and "Run on Android as a native app".
+How an exported map runs as a native Android app (the web page as an app, slower but for more phones: [android-web-export.md](android-web-export.md)): the design, the build and its limits. The short build steps: [export.md](export.md#on-android). The test tool: [code/phone-shot.md](code/phone-shot.md). R3D's side: the MR3D commits "Run on WebGL 2", "Run on Android phones with four render targets" and "Run on Android as a native app".
 
 `./build.sh --android` in the export writes `build/android/<map>.apk`: the exported viewer as an app for 64-bit ARM phones, drawing with **OpenGL ES 3.0**, with the map inside it.
 

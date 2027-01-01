@@ -118,6 +118,7 @@ The image is pixel-identical with `--limit-gpu 4 --limit-vram 1500` (two views) 
 
 `build/tools/phone-shot <apk> --view 1 --quality <preset> --size 2400 1080 --frames 4 --time 5` (`docs/code/phone-shot.md`): `n` frames, each until `glFinish`, on the developer's connected and unlocked phone.
 - **Trust only the frame times.** A GPU that draws in tiles works on several passes at once: the profiler's numbers per pass overlap and add up to more than the frame. To see what a pass costs, build one app with it and one without.
+- **The web page as an app** can't time its frames (`--time` is refused: a page can't wait for the GPU). Count what reaches the screen instead: `adb shell dumpsys SurfaceFlinger --latency` of the app's own layer over several seconds, for both kinds of app.
 - **Heat:** note the battery's temperature (`dumpsys battery`), let the phone cool below about 35 °C between runs, alternate A and B.
 - **Mind what a switch overrides:** `--render-scale` replaces the preset's own resolution, `desktop-<preset>` is the computer's preset.
 - Rebuild the Android libraries (`./build.sh --android`) and export again before you time a change: an old library in `prebuilt/` gives the same number for every variant.

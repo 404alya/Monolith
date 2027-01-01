@@ -11,7 +11,7 @@ Measurement history and the reasoning behind the engine's caches and trade-off k
 | **A** | Laptop: NVIDIA GeForce RTX 4050 Laptop GPU, driver 615.71, AMD Ryzen 7 7435HS (CPU recorded 2026-10-24, same GPU and driver), CachyOS (Linux), picom compositor | everything up to 2026-10-13, editor UI font, CPU profile (2026-10-25), nsys geometry pass (2026-10-27), paint layer (2026-11-04), draws behind large boxes (2026-12-31) |
 | **B** | NVIDIA GeForce GTX 1660 Ti, Intel i5-10400F (desktop) | box culling, collider BVH (2026-10-20), hysteria first test (2026-11-27), levels of detail and streaming (2026-12-24) |
 | **C** | Laptop (plugged in): Intel HD Graphics 5500 (Broadwell GT2, integrated, unified memory), Mesa 25.0.7 (25.2.8 from 2026-11-05), Intel i5-5300U, Ubuntu 24.04 (Linux 6.8), 1366 × 768 display | integrated-GPU diagnosis (2026-10-26), GPU per program (2026-10-27), native resolution and volumetric fog (2026-11-05), voxel-test at low (2026-11-14) |
-| **D** | Phone: realme RMX3710, Mali-G52 MC2 (draws in tiles), OpenGL ES 3.2, Android 15, 2400 x 1080 | Android export (2026-12-30) |
+| **D** | Phone: realme RMX3710, Mali-G52 MC2 (draws in tiles), OpenGL ES 3.2, Android 15, 2400 x 1080 | Android export (2026-12-30), the web page as an app (2026-12-31) |
 
 When you add a section, start it with the machine: the bench report's *Setup* table (GPU, driver, CPU, system, resolution), or a new row in this table.
 
@@ -1004,6 +1004,14 @@ Frames a second of the running app: `docs/android-export.md` §14. The two metho
 - Not tried: a simpler renderer for phones (one forward pass with few lights, a simple shadow, fog in the same pass).
 
 **The desktop is unchanged** (machine A, driver 615.71.09, pine_forest, ultra, full runs, 3 interleaved pairs, before -> after): 3.951 -> 3.978, 4.289 -> 4.147, 4.592 -> 4.664 ms (+0.7, -3.3, +1.6 %; both sides slowed down over the session).
+
+## The web page as an Android app (2026-12-31, machine D; the browser on machine A)
+
+`tests/phone`, viewpoint 1, 2400 x 1080, WebView 159, below 36 °C, one round (`low`: two): frames a second as the compositor counts them over 12 s, native / web app: potato 29.1 / 16.2, low 22.7, 21.5 / 15.3, 15.0, medium 15.0 / 9.3, high 8.2 / 4.5, ultra 3.3 / 2.1. Memory and start-up: `docs/android-web-export.md` §8.
+
+**The web page on a computer** (Brave, 1920 x 869, the map as written, median ms between frames, 5 interleaved pairs, other programs on the GPU at the same time), before -> after: `tests/phone` 8.9 -> 8.0, pine_forest 7.3 -> 7.5. Runs of one page vary by up to 5 ms, so this rules out only a large slowdown.
+
+**Not measured:** what R3D's copies of image levels cost in the WebView (there is no version without them that draws right).
 
 ## Lamps out of view: no shadow redraws for moving units (2026-12-31, machine A)
 

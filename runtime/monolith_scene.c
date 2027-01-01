@@ -16267,6 +16267,16 @@ static void LodRuns(const MS_Private *p, const BoxLevels *L, int from, int to, b
         }
 }
 
+void MS_DrawKeptAgain(MS_Scene *s)
+{
+    if (!s || !s->priv) return;
+    MS_Private *p = s->priv;
+    SceneData *d = p->d;
+    for (int i = 0; d->lightShadowDrawn && i < d->lightCount; i++) d->lightShadowDrawn[i] = false;
+    p->probeSettle = true;      // (every side at once)
+    s->version++;       // (the other caches are keyed on it)
+}
+
 // #endregion
 
 // #region Draws behind large boxes

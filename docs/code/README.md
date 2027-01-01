@@ -77,7 +77,7 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 | [shotids.md](shotids.md) | `src/shotids.c`: a colour per object |
 | [shotsheet.md](shotsheet.md) | `src/shotsheet.c`: the sheet, and the difference of two pictures |
 | [web-shot.md](web-shot.md) | `tools/web-shot.c`: pictures of a web export from a headless browser |
-| [phone-shot.md](phone-shot.md) | `tools/phone-shot.c`: pictures of an Android export from a phone connected by USB |
+| [phone-shot.md](phone-shot.md) | `tools/phone-shot.c`: pictures of an Android export (either kind of app) from a phone connected by USB |
 | [weakpc.md](weakpc.md) | `tools/weakpc.c`: a bench or shot run under CPU, memory, GPU and VRAM limits |
 | [old-monolith.md](old-monolith.md) | `tools/old-monolith.c`: build an older monolith |
 | [todo.md](todo.md) | `tools/todo.c`: the developer's task list |

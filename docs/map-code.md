@@ -270,7 +270,7 @@ A failed reload keeps the old map, and the code notices nothing.
 | `char` isn't taken to be signed | it is unsigned on 64-bit ARM |
 | No `timespec_get` | Android has it only from version 10 on, and the app starts on 8.0 |
 
-- **No touch controls for map code.** The app's buttons are the viewer's own, and map code gets none. Code that waits for a key works only with a keyboard or a gamepad. A touch also reads as raylib's left mouse button.
+- **No touch controls for map code.** The buttons of the apps and of the web page on a phone are the viewer's own, and map code gets none. Code that waits for a key works only with a keyboard or a gamepad. A touch also reads as raylib's left mouse button.
 - **A game** compiles `<name>/runtime/map.c` with its own sources, once per map, and calls `MS_AttachMapCode` with that map's `MS_MapCode_<ident>()`.
 - **Names:** two packages whose names give the same `<ident>` (`a-b` and `a_b`) can't be in one game: the linker refuses. In `maps/` the id header's check (§8) reports it earlier. After a package is renamed, its `MS_MAP_CODE(...)` line has to be changed; the build's message says to what.
 
