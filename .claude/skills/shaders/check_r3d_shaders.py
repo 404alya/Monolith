@@ -57,6 +57,16 @@ VARIANTS = {
                             ['STAGE_FRAG', 'GEOMETRY', 'GEOMETRY_FADE']],
     'scene/forward.frag': [['STAGE_FRAG', 'FORWARD', 'LIGHTS'], ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'R3D_NO_BRDF_LUT'], ['STAGE_FRAG', 'PROBE', 'PROBE_FORWARD', 'LIGHTS'],
                            ['STAGE_FRAG', 'FORWARD', 'LIGHTS', 'FOG_BANKS']],   # FOG_BANKS: local patch 62
+    'scene/lit.frag': [['STAGE_FRAG', 'FORWARD', a] + v for a in ('R3D_NO_ALPHA_TEST', 'LIT_ALPHA') for v in (
+                           [], ['LIT_SUN'], ['LIT_LAMPS'], ['LIT_SUN', 'LIT_LAMPS', 'LIT_SKY_VIS'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_SKY_VIS', 'LIT_SHADOW_SPOT'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_SKY_VIS', 'LIT_SKY_EDGES'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_LAMP_MORE', 'LIT_SKY_VIS'], ['LIT_SUN', 'LIT_LAMPS', 'LIT_LAMP_MORE', 'LIT_LAMP_FADES', 'LIT_SKY_VIS'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_LAMP_MORE', 'LIT_LAMP_FADES', 'LIT_SKY_VIS', 'LIT_SKY_EDGES', 'LIT_SHADOW_SPOT', 'LIT_SHADOW_OMNI', 'LIT_OMNI_0', 'LIT_OMNI_1', 'LIT_OMNI_2', 'LIT_OMNI_3'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_SKY_VIS', 'LIT_SKY_EDGES', 'LIT_SHADOW_SPOT', 'LIT_SHADOW_OMNI', 'LIT_OMNI_0', 'LIT_OMNI_1', 'LIT_OMNI_2', 'LIT_OMNI_3'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_SKY_VIS', 'LIT_SHADOW_SPOT', 'LIT_SHADOW_OMNI', 'LIT_OMNI_0', 'LIT_OMNI_1', 'LIT_OMNI_2', 'LIT_OMNI_3'],
+                           ['LIT_SUN', 'LIT_LAMPS', 'LIT_SKY_VIS', 'FOG_BANKS', 'LIT_SHADOW_SPOT', 'LIT_SHADOW_OMNI', 'LIT_OMNI_0', 'LIT_OMNI_1'])],
+    'scene/skybox.frag': [[], ['SKY_FOG']],
     'scene/unlit.frag': [['STAGE_FRAG', 'UNLIT'], ['STAGE_FRAG', 'UNLIT', 'FOG_BANKS'], ['STAGE_FRAG', 'PROBE', 'PROBE_UNLIT']],
     'scene/depth.frag': [['STAGE_FRAG', 'DEPTH']],
     'scene/depth_cube.frag': [['STAGE_FRAG', 'DEPTH_CUBE']],
@@ -79,6 +89,8 @@ def sampler_limit(rel, defines, user_code):
     forward_banks_fit) to leave out the BRDF table or the fog banks. A sampler more there changes both."""
     if rel == 'scene/forward.frag':
         return 15 if 'FOG_BANKS' in defines else 12 if 'R3D_NO_BRDF_LUT' in defines else 13
+    if rel == 'scene/lit.frag':     # (lit_features_fit in r3d_shader.c leaves out shadows for a material's own)
+        return MAX_SAMPLERS
     if rel.startswith('scene/') or (rel == 'post/screen.frag' and not user_code):
         return MAX_SAMPLERS - MATERIAL_SAMPLERS
     return MAX_SAMPLERS
