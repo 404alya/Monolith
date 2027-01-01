@@ -1,0 +1,18 @@
+monolith 4
+material "default" albedo 180 180 180 roughness 0.9 metalness 0
+material "stone" albedo 150 110 90 roughness 0.85
+env sun.enabled on
+env sun.direction 0.4 -0.7 0.1
+env sun.shadow on
+env sun.range 100
+env shadow.size 8192
+env fog.mode disabled
+env volumetricFog.enabled off
+spawn 0 0 8 180
+viewpoint "Arm swung out" -60 8 75 -60 0 0
+viewpoint "From above" 0 45 60 -40 0 0
+box -200 -1 -200 200 0 200
+use "stone"
+box -2 0 -2 2 6 2
+group "arm" pivot 0 0 0
+box 50 0 -3 56 5 3

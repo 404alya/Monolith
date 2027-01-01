@@ -1055,3 +1055,29 @@ Leaving out exactly the hidden ones took `liminal_voxel` (views 60, 104, 6, 33) 
 - **Without the pause** (`OcclusionPays`) it cost 0.4 to 0.5 ms of CPU for next to nothing on `hysteria`, `pine_forest` and `brick_works` (+0.3 to +0.6 ms a frame in screening runs).
 - **Buffer and boxes** (`liminal_voxel`, view 60, draws found hidden): 128 x 64 1 024, 256 x 128 1 743, 512 x 256 1 752 at 2.5 times the cost; 128 boxes 716, 256 1 743, 512 1 784, 1 024 1 865.
 - What is hidden and not found stands behind many small boxes together, or has bounds much larger than itself.
+
+## Sun shadow maps: reserved at once, compact layout (2026-12-31, machine A)
+
+`shadow.size` 8192, 4 cascades. **Whole process, MiB of video memory** (`nvidia-smi`, first viewpoint). The new code saves without the setting too: the layers are reserved in one step instead of grown, and none exist while the sun shadow is off.
+
+| Map | Before | New, `shadow_compact` off | On | Sun shadow off, before / new |
+|---|---:|---:|---:|---:|
+| `monolith` | 1103 | 901 | 737 | 963 / 701 |
+| `hysteria` | 1011 | 886 | 722 | 852 / 590 |
+| `pine_forest` | 830 | 836 | 678 | 830 / 540 |
+
+**Time:** full runs (600 frames a view), three views, 3 interleaved rounds before / off / on, ms per frame, paired differences to before. No measurable difference:
+
+| Map | Before | Off | On |
+|---|---:|---|---|
+| `monolith` | 4.763 | -0.021 / +0.014 / +0.048 | -0.013 / +0.011 / +0.032 |
+| `hysteria` | 4.627 | +0.084 / +0.002 / +0.015 | +0.064 / +0.017 / +0.027 |
+| `pine_forest` | 4.776 | -0.014 / +0.008 / +0.021 | +0.032 / +0.004 / +0.016 |
+| `brick_works` | 6.557 | -0.022 / +0.004 / -0.036 | -0.039 / +0.006 / -0.002 |
+| `liminal_voxel` | 12.844 | (-1.217) / +0.061 / +0.605 | (-1.140) / +0.023 / +0.029 |
+
+- The first round's "before" run on `liminal_voxel` was slow by itself (the brackets): not a gain.
+- **Flights** (`--bench-fly`, 2 rounds, worst frame in ms): `liminal_voxel` 33.0, 33.1 / 34.0, 33.6 / 33.8, 33.8; `brick_works` 11.3, 11.5 / 11.2, 11.6 / 11.2, 11.3. Tiles drawn: 162 in all three, and 11 / 11 / 10.
+- **Load times** the same within their spread.
+- **One tile per cascade needs probe pictures kept out of the camera's tiles:** a prototype without that drew 855 tiles instead of 64 on another flight over `liminal_voxel`, with worst frames of 50 to 56 ms.
+- **The look, on against off** (pixels off by more than 8 / 24 of 255, worst view found): `monolith` 1213 / 0, `hysteria` 64 / 0, `pine_forest` 2 / 0, `brick_works` 684 / 8.

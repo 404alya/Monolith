@@ -890,6 +890,12 @@ typedef struct {
     bool sunShadowFar;      // default true: past sun.range one map of the whole content shadows the sun-lit
                             // surfaces (R3D patch 50; the tiles mode with MS_PATCHED_R3D; one more shadow
                             // layer of VRAM, drawn once per load). false: no sun shadows past the range
+    bool sunShadowCompact;  // default false; true: about half the VRAM for the sun's shadow maps (tiles mode
+                            // with MS_PATCHED_R3D): one tile per cascade instead of two, and the far map
+                            // serves the last cascade too where it holds every caster and is fine
+                            // enough (reflection probes are then lit through it), with slightly
+                            // softer shadow edges there. false: two tiles per cascade, which draws fewer tiles
+                            // again when the eye goes back and forth over a cell border
     float shadowRange;      // > 0: shadow distance in m (10..2000) instead of the map's sun.range; 0 = the map's
     float shadowSoftness;   // > 0: PCF softness instead of the map's sun.softness; 0 = the map's
     // Level of detail of the merged box meshes (and, later, of models): far from the camera a map's
@@ -954,6 +960,7 @@ typedef struct {
     // Sun shadow
     bool sunShadow;
     bool sunShadowFar;              // the far map past the range (MS_RenderSettings.sunShadowFar)
+    bool sunShadowCompact;          // fewer shadow layers (MS_RenderSettings.sunShadowCompact)
     int shadowSize;                 // px, 0 = the map's shadow.size (an R3D init hint, see above)
     int shadowCascades;             // 1..4, 0 = the map's shadow.cascades (an R3D init hint): fewer cascades
                                     // cost less per pixel, near shadows get coarser

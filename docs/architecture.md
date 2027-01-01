@@ -305,7 +305,7 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 
 | What | Where | Format and size | Lifetime |
 |---|---|---|---|
-| Sun shadow maps (2 static tiles per cascade, 4 cascades by default) | `MS_Load` (`R3D_LoadShadowMap(R3D_LIGHT_DIR)` × 2C layers); R3D `r3d_light.c` (DIR growth 2) | 2C layers × M² × 2 B (DEPTH16), M = round16(S / sqrt(C)): the same 2 S² as the old two maps, so **~268 MiB at 8192** (any C), ~67 MiB at 4096, ~1 GiB at 16384; plus min/max tiles and mid map (RG32F) | Scene lifetime; the size is an init hint, so changing it restarts the renderer (`RestartRenderer` in `main.c`) |
+| Sun shadow maps (static tiles per cascade and the far map, 4 cascades by default) | `SunMapsReady`, at the first push of the sun with a shadow, all layers in one allocation (`R3D_ReserveShadowMaps`) | layers × M² × 2 B (DEPTH16), M = round16(S / sqrt(C)); at 8192 and 4 cascades 32 MiB a layer. Compact layout (`shadow_compact`, off by default): C layers where the far map serves the last cascade (**128 MiB**), else C + 1 (160 MiB; a level with probes 2C + 1). Two tiles per cascade: 2C + 1 (288 MiB). A quarter of that at 4096; plus min/max tiles and mid map (RG32F), and one layer per cascade a movable unit reaches | Until the sun shadow is switched off or the scene is unloaded; the size is an init hint, so changing it restarts the renderer (`RestartRenderer` in `main.c`) |
 | Shadowed point light | `UploadGpu` (`OmniShadowSizes`, `R3D_LoadShadowMapSized`); R3D omni cube arrays, one per size tier (2048, 1024, 512, 256), growth 1 (patches 21, 34) | 6 × size² × 2 B: **48 MiB at 2048**, 12 / 3 / 0.75 MiB; full size while all of them fit in 512 MiB, else sized by reach (2 cm per texel) and halved to fit | Per load; the arrays never shrink, and after a hot reload they hold the old and new layers (96 MiB for one full-size light) |
 | Shadowed spot light | same; R3D spot array, growth 4 | 2048² × 2 B = 8 MiB per layer, **32 MiB on the first** | Per load; never shrinks |
 | Render targets (G-buffer, lighting, scene ping-pong, HW depth) | R3D `r3d_target.c` (table at the top) | ~109 MiB at 1080p; scales with the render resolution | Allocated on first use, resized with the resolution |
@@ -328,7 +328,7 @@ are arithmetic from the formats and sizes in the code, **not measurements**; "10
 | Frame-reuse cache | `LoadSceneCache` in `main.c` | RGBA8 + depth at window size (~8 MiB + depth at 1080p) | Created on first unchanged frame; kept until exit |
 | `--shot` / headless target, submit target | `main.c` | RGBA8 + depth at window size | `--shot`: run lifetime; submit: per request |
 
-**A map with variations** holds one set per variation it has built (all of them at load with `MS_VARIATIONS_PREBUILD`), plus the mix of group and entity choices; a set owns only the pieces that differ from the set it was built from (merged meshes of changed cells, instance buffers of changed instances, the maps of changed lights, a sky whose keys differ) and, with `MS_VARIATION_CACHES_KEPT` and a sun or casters that differ, its own 2 sun tiles (**~268 MiB at 8192**, ~67 MiB at 4096): a variation that only swaps materials or changes colours costs almost nothing. Model files, textures and shader programs are the first set's. `MS_GetVariationStats` reports each set's own and shared pieces and its own GPU and CPU bytes; `tests/variations` (shadow.size 4096): see [variations.md](variations.md) *Stream B*.
+**A map with variations** holds one set per variation it has built (all of them at load with `MS_VARIATIONS_PREBUILD`), plus the mix of group and entity choices; a set owns only the pieces that differ from the set it was built from (merged meshes of changed cells, instance buffers of changed instances, the maps of changed lights, a sky whose keys differ) and, with `MS_VARIATION_CACHES_KEPT` and a sun or casters that differ, its own sun tiles (compact layout: 3 or 4 layers, **96 or 128 MiB at 8192**): a variation that only swaps materials or changes colours costs almost nothing. Model files, textures and shader programs are the first set's. `MS_GetVariationStats` reports each set's own and shared pieces and its own GPU and CPU bytes; `tests/variations` (shadow.size 4096): see [variations.md](variations.md) *Stream B*.
 
 A hot reload builds the new map's GPU state completely before freeing the old one (the swap at
 the end of `LoadBytes`; R3D caches instance buffer names), so during a reload the per-load rows
@@ -339,8 +339,6 @@ above are held twice.
 What the code allocates beyond what it uses, largest first. None of these is fixed yet, except
 the omni growth (R3D patch 21: one shadowed point light used to reserve 192 MiB).
 
-- **Sun shadow maps with the sun shadow off.** `MS_Load` allocates all the sun's tiles (both per cascade)
-  unconditionally; with `sun.shadow off` or the panel's sun shadow off they are never drawn. ~268 MiB at 8192.
 - **Model textures under map materials.** R3D uploads every texture of a model file; a slot
   the map overrides with its own material (or `inherit albedo`, which keeps only the albedo)
   leaves the file's other textures unused on the GPU. R3D has no import flag to skip them.

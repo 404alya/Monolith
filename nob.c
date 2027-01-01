@@ -1447,6 +1447,12 @@ static const UnitTest UNIT_TESTS[] = {
         // with build/linux/monolith (hidden windows only: --shot and the dumps), every switch, group and entity
         // variation against a direct load or the flattened mix, in both build and both cache modes. Needs
         // ./build.sh first; the editor's runtime (it reads the package's text for its viewpoints)
+        .name = "sunshadow",
+        .sources = (const char *[]){"tests/unit/sunshadow_test.c", NULL},
+        .game = true,
+        .args = (const char *[]){"{root}", "{out}", NULL},
+    },
+    {
         .name = "variations",
         .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", "runtime/monolith_lod.c", "runtime/monolith_occlusion.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
