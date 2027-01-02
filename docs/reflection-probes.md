@@ -52,7 +52,7 @@ filters the cubemap for each roughness, as it does for the ambient map.
 - **When:** after a load, and again after whatever changes the picture: hot reload, a live edit, a variation switch, the sky, the lights, a graphics setting that changes the
   scene. The key is the scene's version, as for the other static caches, without the version steps of moved units.
 - **Spread over frames:** one face per frame, the probes nearest to the eye first. Until its first capture is done a probe doesn't count, and it fades in over a quarter of a second; a
-  probe being taken again keeps its old picture until the new one is complete. In the first frame after a load, and after `MS_StreamSettle` (`--shot`, standing bench
+  probe being taken again keeps its old picture until the new one is complete. In the first frame after a load (also a scene's very first one, which otherwise comes early), and after `MS_StreamSettle` (`--shot`, standing bench
   views), the nearest 16 are taken at once.
 
 ## 3. The lookup
@@ -121,5 +121,3 @@ A probe costs only where a map has one, so an existing map's picture and cost do
 | a map without probes | none | it runs the ambient program without them |
 
 Taking the nine right after a load adds half a second to it; later a probe is spread over six frames.
-
-Built without `MS_PATCHED_R3D` the runtime reads the statement and draws no probes.

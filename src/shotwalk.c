@@ -20,7 +20,7 @@ typedef struct {
 
 void SettleTextures(void)
 {
-    if (MS_GetRenderSettings(scene).textureStreaming) MS_StreamSettle(scene);
+    if (MS_GetRenderSettings(scene).textureStreaming || MS_GetStreamStats(scene).pending > 0) MS_StreamSettle(scene);
 }
 
 // The picture at `camera` with the levels at `lodPixels` (MS_RenderSettings.lodPixels; 0: off)

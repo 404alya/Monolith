@@ -1,8 +1,8 @@
 // monolith_scene -- load, draw, collide with and pick a monolith map package in any
-// raylib + R3D program. C11; depends only on raylib (raymath, rlgl) and R3D.
+// raylib + MR3D program. C11; depends only on raylib (raymath, rlgl) and MR3D, monolith's renderer
+// (https://github.com/404alya/MR3D); the original R3D doesn't have what it calls.
 //
-// It reads a map's compiled form, <name>.mapb (monolith's docs/compiled-map.md). Compile with
-// -DMS_PATCHED_R3D against monolith's patched R3D; without it only upstream R3D APIs are used.
+// It reads a map's compiled form, <name>.mapb (monolith's docs/compiled-map.md).
 // Scene contents are read-only for callers and MS_Unload frees everything the runtime owns; one
 // scene can be drawn at a time per R3D context.
 // Reference (overview, minimal use): monolith's docs/code/monolith_scene.md (in the monolith
@@ -249,7 +249,7 @@ typedef struct {
     bool shadow;
     MS_Ref ref;
     bool clip;                  // `clip x0 y0 z0 x1 y1 z1`: the light only reaches points in clipBox
-    BoundingBox clipBox;        //   (world space; needs the patched R3D, ignored with upstream R3D)
+    BoundingBox clipBox;        //   (world space)
     float depthBias, slopeBias; // `depthBias` / `slopeBias`: the shadow map's biases (R3D_ShadowMap's units:
                                 //   metres for a point light); < 0 = R3D's default for the light type
 } MS_LightDef;
@@ -298,7 +298,7 @@ typedef struct {
 
 // A `fogbank` line: a soft patch of mist with a place and a size (docs/fog-banks.md). Its footprint is an
 // ellipse of size.x x size.z around `position`, the middle of its floor; it is densest at the floor and
-// fades to nothing before its border. Drawn by MS_PushLights and R3D_End with the patched R3D only.
+// fades to nothing before its border. Drawn by MS_PushLights and R3D_End.
 typedef struct {
     Vector3 position;
     Vector3 size;               // m, each above 0
@@ -312,7 +312,7 @@ typedef struct {
 } MS_FogBank;
 
 // A `probe` line: a reflection probe (docs/reflection-probes.md). Surfaces in its box take from a picture,
-// taken once from its eye, the reflections that the screen can't give. With the patched R3D only.
+// taken once from its eye, the reflections that the screen can't give.
 typedef struct {
     Vector3 position;           // the middle of the box's floor
     Vector3 size;               // m, each above 0
@@ -964,7 +964,7 @@ unsigned int MS_ProbeGeneration(const MS_Scene *scene);
 // The parts, for use inside your own R3D_Begin*/R3D_End. aspect = target width / height.
 // MS_DrawGeometry submits R3D clusters (R3D_BeginCluster / R3D_EndCluster, one per map cell,
 // so R3D frustum-culls the level): don't call it between your own BeginCluster and EndCluster.
-// It queues what the camera sees; R3D_End asks for the rest when a shadow map needs it (patched R3D),
+// It queues what the camera sees; R3D_End asks for the rest when a shadow map needs it,
 // so load, reload or unload the scene only after R3D_End.
 // MS_PushLights also sets the distance fog for the camera's position when the map has `fogzone`
 // lines (MS_FogZone): change R3D's fog after MS_ApplyEnvironment as usual; the zones blend from it.
@@ -1221,7 +1221,7 @@ typedef struct {
     bool on;                        // streaming: false when everything is kept (off, or after an edit)
     int nodes, nodesResident;       // level 1 nodes, and those whose level 0 meshes are all in video memory
     double residentMB[3];           // merged box geometry in video memory: level 0, level 1, level 2
-    int pending;                    // meshes wanted and not built yet, lights to draw again, and texturesPending
+    int pending;                    // meshes wanted and not built yet, shadow maps to draw, and texturesPending
     int built, released;            // meshes, this frame
     double ms;                      // time the builds took this frame
     unsigned int generation;        // changes whenever what is in video memory does
@@ -1232,8 +1232,9 @@ typedef struct {
     double textureUploadMB;         // uploaded this frame
 } MS_StreamStats;
 MS_StreamStats MS_GetStreamStats(const MS_Scene *scene);
-// The next MS_PushLights builds all that is wanted at once (a screenshot, a measured view); a load's
-// first frame does so by itself
+// The next MS_PushLights builds all that is wanted at once (a screenshot, a measured view). Without it the first frame
+// after MS_Load comes early: it has the nearest lamps' shadows and the textures it could load in a tenth of a second, and
+// the next frames bring the rest (until then a lamp shines without its shadow).
 void MS_StreamSettle(MS_Scene *scene);
 // For a program (or a map's code) that draws with a material or a model file of the scene itself: its textures are
 // kept whole, texture streaming doesn't know where they are seen. name: the material's name or the model file's path,

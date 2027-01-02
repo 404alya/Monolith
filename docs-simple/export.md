@@ -21,7 +21,7 @@ Before your first export, run `./build.sh` (and `./build.sh --win` for Windows, 
 | `page.html` | the web page around the viewer |
 | the Android and touch files | what the viewer needs to run as an app on a phone |
 | `build.sh`, `nob.c`, `nob.h`, `cmake/` | the one-step build |
-| `r3d/`, `prebuilt/` | the patched R3D the map was made with, and its libraries already built |
+| `r3d/`, `prebuilt/` | MR3D, the renderer the map was made with, and its libraries already built |
 | `LICENSES/`, `README.md` | licence texts, and a README with the build steps |
 
 ### Faster loading: a texture pack
@@ -129,7 +129,7 @@ monolith --map maps/<name> --export game/assets --export-only map
 
 `--export-only` takes a comma list (`runtime,map`). `--export` can be given several times in one command (each with its own `--export-only`); the command is all or nothing. A folder that isn't empty is refused unless you add `--export-overwrite`: then only the paths the export writes are replaced, and the old ones are moved (not deleted) to `<dir>.replaced-<date>_<time>/` next to it, so you can trash that folder once the new files work.
 
-Keep the runtime and the map from the same monolith: a runtime reads only compiled maps of its own version. Build against the patched R3D with `-DMS_PATCHED_R3D`; against upstream R3D, without it (the export's README explains).
+Keep the runtime and the map from the same monolith: a runtime reads only compiled maps of its own version. Build against the R3D of the same export (`r3d/`): it is MR3D, and the original R3D can't be used instead.
 
 ## Compiled maps
 
@@ -143,7 +143,7 @@ The export compiles for you. Compile again whenever the map text changes, and wh
 
 ## Using a map in your own program
 
-The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c`, `monolith_texpack.h/.c` and the package folder into your project and call, in this order:
+The exported `viewer.c` is the complete example; [examples](../examples/README.md) has more (a small game, live editing, entities, doors, variations). Copy `monolith_scene.h/.c` and the package folder into your project and call, in this order:
 
 1. `InitWindow`, `R3D_Init`, then `MS_InitRenderer`.
 2. `MS_Load(path, NULL)` with the package folder (it opens the `.mapb`).

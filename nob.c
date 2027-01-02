@@ -1205,7 +1205,7 @@ static const char *LIBRARY_INCLUDES[] = {
 //   defines   NULL-terminated extra -D flags ("-DMONOLITH_EDITOR": the runtime as the editor has it)
 //   includes  NULL-terminated -I folders, relative to the repo root ("runtime", "src")
 //   r3d       links R3D, raylib and assimp from $R3D_DIR/build-linux (needs ./build.sh first) and adds
-//             -DMS_PATCHED_R3D and their include folders, as monolith does
+//             their include folders, as monolith does
 //   game      needs build/linux/monolith (the prepare step runs it); both r3d and game print "run ./build.sh
 //             first" when what they need is missing
 //   env       NULL-terminated "NAME=value" set for the run (after ASAN_OPTIONS; "{root}" is replaced)
@@ -1216,7 +1216,7 @@ static const char *LIBRARY_INCLUDES[] = {
 //   prepare   optional: runs before the compile (build helpers, copy data) and may append run arguments
 //             (they come first, before args); returns false when it failed (it prints why)
 // The flags are written in the order the old scripts gave them to the compiler: UNIT_FLAGS, then
-// -DMS_PATCHED_R3D (r3d), defines, R3D's and raylib's -I (r3d), includes, sources, -o, libraries (r3d).
+// defines, R3D's and raylib's -I (r3d), includes, sources, -o, libraries (r3d).
 // To add a test: write tests/unit/<name>_test.c and add an entry below.
 typedef struct UnitTest UnitTest;
 struct UnitTest {
@@ -1254,7 +1254,7 @@ static const UnitTest UNIT_TESTS[] = {
         // into build/unit/compiled/ and compiled there with monolith --compile (PrepareCompiled), each run
         // through the test; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "compiled",
-        .sources = (const char *[]){"tests/unit/compiled_test.c", "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/compiled_test.c", "runtime/monolith_scene.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
@@ -1266,7 +1266,7 @@ static const UnitTest UNIT_TESTS[] = {
         // error messages of the map-text parser (tests/unit/parse_error_test.c), against the runtime as the
         // editor has it (MONOLITH_EDITOR: the parser); the folder it may write in is build/unit/parse_error/
         .name = "parse_error",
-        .sources = (const char *[]){"tests/unit/parse_error_test.c", "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/parse_error_test.c", "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1276,8 +1276,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the id header of a map's code and the `macro` key (tests/unit/map_ids_test.c): names, clashes, parts;
         // it writes small packages into build/unit/map_ids/
         .name = "map_ids",
-        .sources = (const char *[]){"tests/unit/map_ids_test.c", "src/mapids.c", "src/msg.c", "runtime/monolith_scene.c",
-                                    "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/map_ids_test.c", "src/mapids.c", "src/msg.c", "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1287,7 +1286,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the walking physics against turned boxes (tests/unit/collision_test.c): src/player.c's PlayerStep
         // on a noGpu load of tests/rotated, with the editor's runtime (it parses the map text)
         .name = "collision",
-        .sources = (const char *[]){"tests/unit/collision_test.c", "src/player.c", "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/collision_test.c", "src/player.c", "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1298,7 +1297,7 @@ static const UnitTest UNIT_TESTS[] = {
         // {out}. Extra arguments (<package> <from x y z> <to x y z> [straight] [jump]) walk there instead
         .name = "walkroute",
         .sources = (const char *[]){"tests/unit/walkroute_test.c", "src/walkroute.c", "src/walksearch.c", "src/player.c", "src/msg.c",
-                                    "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+                                    "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1310,8 +1309,7 @@ static const UnitTest UNIT_TESTS[] = {
         // extra arguments (other model files) go to the test. The GPU driver's own allocations at context
         // creation are suppressed by tools/lsan.supp (any-frame rule).
         .name = "paintunwrap",
-        .sources = (const char *[]){"tests/unit/paintunwrap_test.c", "src/paintunwrap.c", "runtime/monolith_scene.c",
-                                    "runtime/monolith_texpack.c", "{out}/xatlas.o", NULL},
+        .sources = (const char *[]){"tests/unit/paintunwrap_test.c", "src/paintunwrap.c", "runtime/monolith_scene.c", "{out}/xatlas.o", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1336,7 +1334,7 @@ static const UnitTest UNIT_TESTS[] = {
         // its scratch files go into {out}
         .name = "drawsettings",
         .sources = (const char *[]){"tests/unit/drawsettings_test.c", "src/drawsettings.c", "src/drawkeys.c",
-                                    "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+                                    "runtime/monolith_scene.c", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
         .args = (const char *[]){"{out}", NULL},
@@ -1345,7 +1343,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the runtime's enum-to-name functions (tests/unit/enum_names_test.c): a distinct name for every
         // level and the name -> level round trip; the runtime as a game has it (no MONOLITH_EDITOR)
         .name = "enum_names",
-        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/enum_names_test.c", "runtime/monolith_scene.c", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
         .game = true,
@@ -1359,12 +1357,13 @@ static const UnitTest UNIT_TESTS[] = {
         .libs = (const char *[]){"-lm", NULL},
     },
     {
-        // the texture pack's reader and writer (runtime/monolith_texpack.c, tests/unit/texpack_test.c;
-        // docs/code/monolith_texpack.md): written and read back, cut off everywhere, every byte of its header and
+        // the texture pack's reader and writer (submodules/mr3d/src/r3d_texture_pack.c, r3d_prepared_mesh.c, tests/unit/texpack_test.c;
+        // submodules/mr3d/docs/texture_pack.md): written and read back, cut off everywhere, every byte of its header and
         // index changed; then which entries a load takes, with changed and missing images (the test includes
         // monolith_scene.c for that: no window). Its scratch files go into build/unit/texpack/
         .name = "texpack",
-        .sources = (const char *[]){"tests/unit/texpack_test.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/texpack_test.c", "submodules/mr3d/src/r3d_texture_pack.c",
+                                    "submodules/mr3d/src/r3d_prepared_mesh.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1390,8 +1389,7 @@ static const UnitTest UNIT_TESTS[] = {
         // the camera list of --shot-list (src/shotlist.c, tests/unit/shotlist_test.c): good lines, and the
         // file:line: message of every kind of bad one; the folder it may write in is build/unit/shotlist/
         .name = "shotlist",
-        .sources = (const char *[]){"tests/unit/shotlist_test.c", "src/shotlist.c", "src/words.c", "runtime/monolith_scene.c",
-                                    "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/shotlist_test.c", "src/shotlist.c", "src/words.c", "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", "src", NULL},
         .r3d = true,
@@ -1456,7 +1454,7 @@ static const UnitTest UNIT_TESTS[] = {
         // outline on every face direction, the first stroke on a grid writes paint_filter nearest, a grouped
         // face's target line. Needs ./build.sh first; the editor's runtime (it parses the map text)
         .name = "paintgrid",
-        .sources = (const char *[]){"tests/unit/paintgrid_test.c", "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/paintgrid_test.c", "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1474,7 +1472,7 @@ static const UnitTest UNIT_TESTS[] = {
     },
     {
         .name = "variations",
-        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", "runtime/monolith_texpack.c", NULL},
+        .sources = (const char *[]){"tests/unit/variations_test.c", "runtime/monolith_scene.c", NULL},
         .defines = (const char *[]){"-DMONOLITH_EDITOR", NULL},
         .includes = (const char *[]){"runtime", NULL},
         .r3d = true,
@@ -1963,7 +1961,7 @@ static int BuildWindows(int argc, char **argv)
     // Include paths: R3D's headers, its generated config header (build dir), raylib's, assimp's (source and
     // generated config; --inspect-model reads models through assimp, src/inspect.c), assimp's zlib (the PNG
     // writer, src/png.c). R3D_BUILD_TYPE_NAME: shown in bench reports. -I runtime: the scene runtime's header;
-    // MS_PATCHED_R3D: the runtime may use monolith's R3D patches; MONOLITH_EDITOR: the editor build of the
+    // MONOLITH_EDITOR: the editor build of the
     // runtime. Then the sources (src/*.c but launcher.c and classifier.c, runtime/*.c in glob order) and the xatlas
     // object.
     // -s: strip the symbols (a smaller .exe). -static: libgcc, libstdc++ (assimp) and winpthread are linked
@@ -1979,7 +1977,7 @@ static int BuildWindows(int argc, char **argv)
                    nob_temp_sprintf("-I%s/external/assimp/contrib/zlib", gR3dDir),
                    nob_temp_sprintf("-I%s/external/assimp/contrib/zlib", r3dWin),
                    "-DR3D_BUILD_TYPE_NAME=\"Release\"",
-                   nob_temp_sprintf("-I%s/runtime", gRoot), "-DMS_PATCHED_R3D", "-DMONOLITH_EDITOR");
+                   nob_temp_sprintf("-I%s/runtime", gRoot), "-DMONOLITH_EDITOR");
     // The Windows build is the view-only editor (MONOLITH_EDITING 0, src/common.h): the launcher and its AI
     // classifier (POSIX, Linux only) are left out, with their table of AI programs (aiprogram.c); launcher.h gives the stubs it links against.
     Nob_Cmd sources = {0};
@@ -2344,7 +2342,7 @@ static int BuildLinux(int argc, char **argv)
     // src/main.c): where bench reports go, the maps, F12's screenshots, the repo (requests, the coordinator)
     // and R3D's sources; the R3D build type for bench reports. Their values keep their double quotes: C string
     // literals.
-    // -I runtime: the scene runtime's header; MS_PATCHED_R3D: the runtime may use monolith's R3D patches;
+    // -I runtime: the scene runtime's header;
     // MONOLITH_EDITOR: the editor build of the runtime.
     Nob_Cmd defines = {0};
     nob_cmd_append(&defines,
@@ -2356,7 +2354,7 @@ static int BuildLinux(int argc, char **argv)
                    // (mapcode.c compiles a map's own code against the headers of this R3D)
                    nob_temp_sprintf("-DR3D_BUILD_PATH=\"%s/\"", r3dLinux),
                    nob_temp_sprintf("-DR3D_BUILD_TYPE_NAME=\"%s\"", buildType),
-                   nob_temp_sprintf("-I%s/runtime", gRoot), "-DMS_PATCHED_R3D", "-DMONOLITH_EDITOR");
+                   nob_temp_sprintf("-I%s/runtime", gRoot), "-DMONOLITH_EDITOR");
 
     // monolith: every C file (src/*.c, runtime/*.c in glob order) compiled into its own object with the flags,
     // include paths and defines above (CompileObjects: in parallel, only what is out of date), then one link
@@ -2444,7 +2442,7 @@ static int BuildLinux(int argc, char **argv)
         nob_da_append_many(&ex, cflags.items, cflags.count);
         nob_cmd_append(&ex, nob_temp_sprintf("-I%s/include", gR3dDir),
                        nob_temp_sprintf("-I%s/external/raylib/raylib/include", r3dLinux),
-                       nob_temp_sprintf("-I%s/runtime", gRoot), "-DMS_PATCHED_R3D");
+                       nob_temp_sprintf("-I%s/runtime", gRoot));
         struct { const char *define, *file; } examples[] = {
             {NULL, "examples/01_minimal/main.c"},
             {"-DHARNESS_MAIN_NO_ARGS", "examples/02_existing_project/before.c"},
@@ -2473,7 +2471,7 @@ static int BuildLinux(int argc, char **argv)
             ENTRY_BEGIN();
             nob_cmd_append(&e, cc);
             nob_da_append_many(&e, UNIT_FLAGS, NOB_ARRAY_LEN(UNIT_FLAGS));
-            nob_cmd_append(&e, "-DMS_PATCHED_R3D", nob_temp_sprintf("-I%s/include", gR3dDir),
+            nob_cmd_append(&e, nob_temp_sprintf("-I%s/include", gR3dDir),
                            nob_temp_sprintf("-I%s/external/raylib/raylib/include", r3dLinux),
                            nob_temp_sprintf("-I%s/runtime", gRoot));
             for (const char **d = t->defines; d && *d; d++) nob_cmd_append(&e, *d);
@@ -3071,7 +3069,7 @@ static const char *UnitSubst(const char *s, const char *out, const char *each)
     return r;
 }
 
-// The compile of one test: UNIT_FLAGS, -DMS_PATCHED_R3D, the entry's defines, R3D's and raylib's -I, the
+// The compile of one test: UNIT_FLAGS, the entry's defines, R3D's and raylib's -I, the
 // entry's -I folders, the sources, -o <binary>, R3D's libraries (the order the scripts gave them; r3d parts
 // only when the entry links R3D). Returns the command (the caller runs and frees it).
 static Nob_Cmd UnitCompileCommand(const UnitTest *t, const char *out, const char *binary)
@@ -3080,7 +3078,6 @@ static Nob_Cmd UnitCompileCommand(const UnitTest *t, const char *out, const char
     Nob_Cmd cmd = {0};
     nob_cmd_append(&cmd, Env("CC", "clang"));
     nob_da_append_many(&cmd, UNIT_FLAGS, NOB_ARRAY_LEN(UNIT_FLAGS));
-    if (t->r3d) nob_cmd_append(&cmd, "-DMS_PATCHED_R3D");
     for (const char **d = t->defines; d && *d; d++) nob_cmd_append(&cmd, *d);
     if (t->r3d) {
         nob_cmd_append(&cmd, nob_temp_sprintf("-I%s/include", gR3dDir),

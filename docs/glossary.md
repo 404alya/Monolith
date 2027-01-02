@@ -76,7 +76,7 @@ Terms used across these pages, in alphabetical order.
 
 **MR3D:** monolith's own version of R3D (https://github.com/404alya/MR3D, the git submodule `submodules/mr3d`).
 
-**Patch N, R3D patch N:** what older notes call a change of ours to R3D, from when they were numbered. Each is a commit of MR3D now: [the table](../.claude/skills/project-history/r3d-patch-numbers.md). Features marked so don't work with upstream R3D.
+**Patch N, R3D patch N:** what older notes call a change of ours to R3D, from when they were numbered. Each is a commit of MR3D now: [the table](../.claude/skills/project-history/r3d-patch-numbers.md).
 
 **Pivot:** the point an object or a group turns about, written in the map as a world point (`pivot x y z`) or a point of the object's own box (`pivot edge -x -z`: a door's hinge edge, which follows the door when it is resized, moved or turned); without one, the object's centre (a model: its position) or the group's bounds centre ([map-format.md](map-format.md) §2.2).
 

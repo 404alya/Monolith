@@ -438,6 +438,9 @@ static inline void HarnessBegin(Camera3D camera)
 
 static inline bool HarnessDraw(MS_Scene *scene, Camera3D camera, RenderTexture target)
 {
+    static const MS_Scene *settled;
+    if (scene != settled) MS_StreamSettle(scene);       // (pictures and times of the finished scene, not of its first frames)
+    settled = scene;
     if (!harnessBench.report || harness.done) return MS_Draw(scene, camera, target.id ? target : harness.target);
 
     // Bench mode: the first scene drawn is the one measured, with the bench's camera

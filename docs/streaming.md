@@ -19,15 +19,15 @@ Measured on an RTX 4050 Laptop (6 GB), 1600 x 900, single load runs on a busy ma
 
 - **Beside the compiled map, not inside it.** A `.mapb` is read as one block and may have at most 256 MB; brick_works' textures are 1.4 GiB.
 - **Written by a program with a GPU:** BC7 is made by a shader (`compress_bc7`), and `--compile` has no OpenGL. New mode `--pack-textures <out.mapt> --map <package>` (hidden window). `--export … --texture-pack` adds it to an export. Without the flag an export is byte for byte as before: the pack can be larger than the source images.
-- **The same bytes a load makes today:** the pack stores what `compress_bc7` returned, read back. So a picture with a pack equals one without it. The bytes alone aren't enough for that: draws are sorted by their textures' OpenGL names, so the upload also takes names as a compressing load does ([code/monolith_texpack.md](code/monolith_texpack.md)).
+- **The same bytes a load makes today:** the pack stores what `compress_bc7` returned, read back. So a picture with a pack equals one without it. The bytes alone aren't enough for that: draws are sorted by their textures' OpenGL names, so the upload also takes names as a compressing load does ([texture_pack.md](../submodules/mr3d/docs/texture_pack.md)).
 - **Only textures that a load compresses** are in it. `filter nearest`, data samplers, paint atlases and images under 128 px load as today.
 - **Phones and browsers** have no BC7 and ignore the pack; their exports leave it out. ASTC or ETC2 would need an encoder of our own: later.
 
-Layout, little-endian, checked like a compiled map (magic, version, file size, every offset and size before use); in full: [code/monolith_texpack.md](code/monolith_texpack.md):
+Layout, little-endian, checked like a compiled map (magic, version, file size, every offset and size before use); in full: [texture_pack.md](../submodules/mr3d/docs/texture_pack.md):
 
 | Part | Content |
 |---|---|
-| header | magic, `TPK_VERSION`, byte-order tag, entry count, offsets, file size, hash of the header and index |
+| header | magic, `R3D_TEXTURE_PACK_VERSION`, byte-order tag, entry count, offsets, file size, hash of the header and index |
 | data | per texture its levels, **smallest first**: the small levels are one read, each larger one is the next piece |
 | index | per texture: key (string), colour or not, solid or not, width, height, level count, the image's pixel format, its source files' size and FNV-1a 64 hash, offset of each level (its size follows from the texture's) |
 
@@ -83,11 +83,23 @@ One worker thread, one queue, two staging buffers.
 3. Main thread, a later frame: unmaps, defines the texture's levels, puts a fence behind it. The buffer is free again when the fence has passed.
 
 - **Shared textures** are one entry with many users. Textures are freed with their scene data as before; closing its pack first ends the worker.
-- **All at once** (first frame, `MS_StreamSettle`, a probe, switching off): the job under way is finished, then everything is read on several threads and uploaded in the same frame.
+- **All at once** (`MS_StreamSettle`, a reload, a probe, switching off): the job under way is finished, then everything is read on several threads and uploaded in the same frame.
+- **A scene's first frame** does this for a tenth of a second only, what misses most first; the next frames bring the rest as in play (below).
 - **A read that fails** (file gone, cut off): one log line, the texture keeps the levels it has and isn't asked for again.
 - **Without threads or BC7** (browser, phone): no streaming; the setting has no effect there.
 - **Unload, reload, quit:** the queue is emptied and the worker joined before any texture is freed.
 
+
+### A scene's first frames
+
+Measured on an RTX 4050 Laptop, texture streaming on, files in memory / not in memory:
+
+| Map | To the first picture before | Now | Everything in view there |
+|---|---|---|---|
+| bigmap | 45 s | 3.3 s / 3.8 s | 8 s after the first picture |
+| brick_works | 7.8 s / 8.4 s | 1.9 s / 2.5 s | 3 s after it |
+
+The first picture differs from the finished one in 0.6 % of its pixels (brick_works) and in none (bigmap). On a map with hundreds of lamps one early frame takes half a second: the first shadow map in a new, large texture array makes the driver prepare all of it.
 ## 6. Who needs what
 
 | Use | What it does |
@@ -97,7 +109,7 @@ One worker thread, one queue, two staging buffers.
 | Draws behind large boxes | needs "solid": stored in the index |
 | Variations | the sets share textures; users of every built set count |
 | Reflection probes, other pictures (`capturing`) | settle first, for the probe's position; release nothing |
-| `--shot` and every further picture of its run (`--shot-list`, `--shot-views`, `--shot-walk`, `--walk-to`), standing bench views, first frame of a load | `MS_StreamSettle`: everything wanted is there before the picture |
+| `--shot` and every further picture of its run (`--shot-list`, `--shot-views`, `--shot-walk`, `--walk-to`), standing bench views | `MS_StreamSettle`: everything wanted is there before the picture |
 | Paint | atlases aren't in the pack; a painted material draws with a shader, so its other textures stay whole |
 | `MS_TextureUpdate` and live images | the texture leaves the streamer and stays whole |
 | `--bake-surface`, `--export` | load whole |

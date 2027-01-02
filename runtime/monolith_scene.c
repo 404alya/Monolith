@@ -8,12 +8,19 @@
 //
 // Editor builds also parse the text itself (region "Parser") and write the compiled form. The
 // .map format (every statement and key) is in the reference above.
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L     // fileno, fstat, st_mtim
+#endif
+#include <sys/stat.h>
+#endif
 #endif
 
 #include "monolith_scene.h"
 #include <r3d/r3d_lod.h>
 #include <r3d/r3d_occlusion.h>
-#include "monolith_texpack.h"
+#include <r3d/r3d_prepared_mesh.h>
+#include <r3d/r3d_texture_pack.h>
 #include <r3d/r3d_texture_stream.h>
 #include <r3d/r3d_texture.h>
 #include <raymath.h>
@@ -320,7 +327,8 @@ typedef struct {
     int meshCount;
     // Levels of the meshes (region "Levels of the model files"); lodPending: not built yet
     bool lodPending;
-    float *uvDensity;           // per mesh: how little its texture coordinates change per metre (MeshUvDensity), 0:
+    R3D_Importer *file;         // imported by a read without the GPU and not uploaded yet (CheckModelFiles), else NULL
+    float *uvDensity;           // per mesh: how little its texture coordinates change per metre (R3D_GetMeshUvDensity), 0:
                                 // not known. NULL: the map has no texture pack
     R3D_MeshLevels *lod;        // per mesh, NULL = no mesh of the file has a level
     R3D_Mesh *lodScratch;       // meshCount of the model: what one draw call takes
@@ -951,6 +959,10 @@ struct MS_Private {
     unsigned int texLoads;
     char **texKeep;
     int texKeepCount, texKeepCap;
+    // A scene's first load: its first frame doesn't wait for everything (MS_PushLights). openVersion: of the scene then
+    bool opening, openLogged;
+    unsigned int openVersion;
+    double openStart;
     bool streamFrozen, streamSettle, streamPushed, streamBudgetLogged, streamFailLogged, streamLogged, warming;
     Vector3 viewDir;
     MS_StreamStats stream;
@@ -1050,12 +1062,10 @@ struct MS_Private {
         bool updated, texted;                   // the program called MS_UpdateMapCode (or the others) / MS_DrawMapCode2D
         bool warnedDriver, warnedCalls, warnedChain;
     } code;
-#ifdef MS_PATCHED_R3D
     R3D_FogBank *bankPush;                      // this frame's fog banks for R3D (PushFogBanks)
     int bankPushCap;
     R3D_ProbeSet probes;                        // region "Reflection probes": of the scene shown
     R3D_BoxLevels *probeLevels;                 // whose choice ProbeEnd brings back
-#endif
     bool probeSettle, capturing;                // take all at once; a side is being drawn now
     bool warnedShadowSize;                      // the shadow.size vs. R3D hint warning, once
     bool warnedShadowCascades;                  // the shadow.cascades vs. R3D hint warning, once
@@ -1068,10 +1078,8 @@ struct MS_Private {
     bool lodOrtho, shadowFrame;
     bool levelsOn;                              // the frame draws from levels (LodSelect in MS_DrawGeometry)
     R3D_DrawPass pass;                          // which of the static draws a call queues, and the camera's view of them
-#ifdef MS_PATCHED_R3D
     Camera3D camera;                            // of the last MS_PushLights
     struct Occlusion *occlusion;                // region "Draws behind large boxes" (NULL until its first use)
-#endif
     double frameStart;                          // time of its last call
     // Fog zones (ApplyFogZones): the fog values the zones blend from and the ones they last wrote
     // into R3D's environment. When the environment no longer holds what was written, something
@@ -1100,18 +1108,13 @@ static void CodePollShaders(MS_Scene *s);
 static void UnitsStamp(MS_Scene *s);
 #endif
 
-
 // The movable units (region "Movable units"), used by the load and the caches before it
-#ifdef MS_PATCHED_R3D
 static void UnitsRestContent(const SceneData *d, BoundingBox *r);
-#endif
 static bool UnitsRecords(SceneData *d, int first);
 static bool UnitsGpu(SceneData *d, int first);
 static void UnitsFreeGpu(SceneData *d);
 static void LodFree(SceneData *d);
-#ifdef MS_PATCHED_R3D
 static void OcclusionFree(MS_Private *p);
-#endif
 static void UnitsFreeOverlays(SceneData *d);
 static void UnitsFree(SceneData *d);
 
@@ -1335,7 +1338,7 @@ static char *ReadWholeFile(const char *path, long maxBytes, int *size, bool repo
 }
 
 #ifdef MONOLITH_EDITOR
-// A hash of n bytes going on from h, eight at a time (only compared within one run: never stored)
+// A hash of n bytes going on from h, eight at a time (only for file stamps in packs, and within one run)
 static unsigned long long QuickHash(unsigned long long h, const void *data, size_t n)
 {
     const unsigned char *p = data;
@@ -1348,7 +1351,29 @@ static unsigned long long QuickHash(unsigned long long h, const void *data, size
     return Fnv1a64Update(h, p, n);
 }
 
-// Map text + the bytes of every other watched file: changes when any file of the package does
+#define HASH_WHOLE_MAX  (1 << 20)   // bytes: a larger file (a texture, a model) counts by its size and time
+
+// An open file's size and the time it was last written (seconds, and nanoseconds where the system has them)
+static bool FileStamp(FILE *f, const char *path, long long out[3])
+{
+#ifdef _WIN32
+    (void)f;
+    out[0] = GetFileLength(path);
+    out[1] = GetFileModTime(path);
+    out[2] = 0;
+#else
+    (void)path;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0) return false;
+    out[0] = (long long)st.st_size;
+    out[1] = (long long)st.st_mtim.tv_sec;
+    out[2] = (long long)st.st_mtim.tv_nsec;
+#endif
+    return true;
+}
+
+// Map text + the bytes of every other watched file: changes when any file of the package does. Reading the large ones
+// took most of a big map's load; one that is only touched reloads the map once
 static unsigned long long CombinedHash(const char *text, int size, char *const *files, int count)
 {
     unsigned long long h = QuickHash(FNV_OFFSET, text, (size_t)size);
@@ -1356,6 +1381,12 @@ static unsigned long long CombinedHash(const char *text, int size, char *const *
         h = Fnv1a64Update(h, files[i], strlen(files[i]) + 1);
         FILE *f = fopen(files[i], "rb");
         if (!f) { h = Fnv1a64Update(h, "\1missing", 8); continue; }
+        long long id[3];
+        if (FileStamp(f, files[i], id) && id[0] > HASH_WHOLE_MAX) {
+            h = QuickHash(h, id, sizeof(id));
+            fclose(f);
+            continue;
+        }
         unsigned char buf[65536];
         size_t n;
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0) h = QuickHash(h, buf, n);
@@ -1808,7 +1839,6 @@ static const SkyKeyDef SKY_KEYS[] = {
     KS("sunEnergy", T_F, sunEnergy),
 };
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
-
 
 // How many values each enum key type has (compiled maps store the index): taken from the enums, so a
 // value added to one of them must get its name below (the asserts)
@@ -3442,7 +3472,6 @@ static Vector2 Unorm16Uv(Vector2 t)
     float u = fminf(fmaxf(t.x, 0.0f), 1.0f), v = fminf(fmaxf(t.y, 0.0f), 1.0f);
     return (Vector2){ floorf(u * 65535.0f + 0.5f) / 65535.0f, floorf(v * 65535.0f + 0.5f) / 65535.0f };
 }
-
 
 static R3D_Vertex g_shapeVert[SHAPE_V_TOTAL];
 static Vector3 g_shapeNormal[SHAPE_V_TOTAL];        // (the float normals: triangle winding)
@@ -10327,7 +10356,6 @@ static unsigned char *WriteCompiled(const SceneData *d, int *outSize)
 // ======================================================================================
 // #region Caches follow the map (.claude/skills/lighting-fog-shadows/r3d-pitfalls.md 3)
 // ======================================================================================
-#ifdef MS_PATCHED_R3D   // only the static tiles and the fog bake use these
 // "Ground-like" boxes (a slab much wider than it is tall, >= 100 m across) are left out of
 // the bounds the caches are placed by: a big ground plane would put the play area's centre
 // and the fog cache region in the middle of nowhere.
@@ -10589,7 +10617,6 @@ static bool CmAddSky(unsigned char **file, int *size, const SceneData *d)
     return grown || MS_SetError("%s: out of memory", d->path);
 }
 #endif
-#endif
 
 // #endregion
 
@@ -10597,7 +10624,6 @@ static bool CmAddSky(unsigned char **file, int *size, const SceneData *d)
 // #region Sun shadow: static world-fixed tiles, camera-fitted fallback (the former shadow.c)
 // ======================================================================================
 
-#ifdef MS_PATCHED_R3D
 #define SUN_FAR_SLAB        0.01f   // m the top of a ground-like object rises above the lowest ground to count as a caster
 
 // The compact layout of the sun's maps (MS_RenderSettings.sunShadowCompact): one tile per cascade instead of
@@ -10643,8 +10669,6 @@ static R3D_SunFarPlan SunFarPlanMake(const MS_Private *p, const SceneData *d, Ve
     R3D_FitSunFarPlan(&all, sunDir, range, ground);
     return all.takes ? all : own;
 }
-
-#endif
 
 // #endregion
 
@@ -11447,31 +11471,28 @@ static bool ParseScene(SceneData *d, char *text, int size, const MS_MapFileText 
 // Whether R3D stores the textures loaded from now on compressed (R3D patch 61)
 static void TextureCompression(bool on)
 {
-#ifdef MS_PATCHED_R3D
     R3D_SetTextureCompression(on);
-#else
-    (void)on;
-#endif
 }
 
 // ======================================================================================
 // #region Texture pack
 // ======================================================================================
-// <name>.mapt beside the map (monolith_texpack.h): the textures a load would compress, as R3D stored them when the
+// <name>.mapt beside the map (MR3D's r3d_texture_pack.h): the textures a load would compress, as R3D stored them when the
 // pack was written, so the picture is the same with it and without it. A texture that isn't in the pack, or was made
 // from another image than the one there now, loads from its image; so does everything when the pack is damaged.
 //
 // An entry's key is the texture's package path; for a texture of a model file it is the model's package path, '|' and
 // the key R3D gives it (R3D_TextureSource: the kind of map and the images it is made of).
 
-#ifdef MS_PATCHED_R3D
+#define PACK_LEVELS_KEY "levels"    // (no texture's: R3D's keys have a '|' of their own)
 #define PACK_AHEAD      8           // textures of model files read ahead of their upload, and the threads for it
 
 // A file that textures of the pack were made from, as it is now
 typedef struct {
     char *path;
     unsigned long long pathHash, size, hash;    // (hash: 0 when only the size counts)
-    bool read, found;
+    unsigned long long stamp;                   // which file it is and when it last changed; 0: the system doesn't say
+    bool looked, read, found;                   // size and stamp are known; the hash too; it is there
 } PackSource;
 
 // Per entry: its sources (indices, -1: none known), whether it can be used (0: not known yet, 1: yes, -1: no),
@@ -11485,7 +11506,7 @@ typedef struct { int entry; unsigned char *levels; } PackItem;
 typedef struct { Texture2D tex; TextureFilter filter; int entry, first; bool replaced; } PackTexture;
 
 struct TexturePack {
-    TPK_Pack file;
+    R3D_TexturePack file;
     char *path;
     PackSource *sources;
     int sourceCount, sourceCap;
@@ -11560,23 +11581,50 @@ static bool PackSourcesOf(struct TexturePack *T, const char *root, const char *k
     return ok && U->sourceCount > 0;
 }
 
-typedef struct { PackSource *sources; int *todo; } PackReadJob;
+typedef struct { PackSource *sources; int *todo; bool hash; } PackReadJob;
 
-// A source's size, and in a program that edits maps the hash of its bytes (on any thread)
+// A source's size and stamp, or the hash of its bytes (on any thread)
 static void PackSourceRead(void *ctx, int i)
 {
     PackReadJob *J = ctx;
     PackSource *S = &J->sources[J->todo[i]];
+#ifdef MONOLITH_EDITOR
+    if (J->hash) {
+        S->found = S->found && FileHash(S->path, &S->hash);
+        return;
+    }
+#endif
     FILE *f = fopen(S->path, "rb");
     if (!f) return;
     long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+#ifdef MONOLITH_EDITOR
+#ifndef _WIN32
+    // (the time of the last change can't be set, unlike the time of writing that copying tools set back)
+    struct stat st;
+    if (fstat(fileno(f), &st) == 0) {
+        long long id[5] = { (long long)st.st_dev, (long long)st.st_ino, (long long)st.st_size, (long long)st.st_ctim.tv_sec, (long long)st.st_ctim.tv_nsec };
+        S->stamp = QuickHash(FNV_OFFSET, id, sizeof(id)) | 1;
+    }
+#endif
+#endif
     fclose(f);
     S->found = size >= 0;
     S->size = size >= 0 ? (unsigned long long)size : 0;
-#ifdef MONOLITH_EDITOR
-    S->found = S->found && FileHash(S->path, &S->hash);
-#endif
 }
+
+#ifdef MONOLITH_EDITOR
+// The stamps of an entry's sources together, 0: one isn't known
+static unsigned long long PackStamp(const struct TexturePack *T, const PackUse *U)
+{
+    unsigned long long h = FNV_OFFSET;
+    for (int k = 0; k < U->sourceCount; k++) {
+        const PackSource *S = &T->sources[U->source[k]];
+        if (!S->found || S->stamp == 0) return 0;
+        h = Fnv1a64Update(h, &S->stamp, sizeof(S->stamp));
+    }
+    return U->sourceCount > 0 ? h : 0;
+}
+#endif
 
 // The sources of an entry together: the size of all, and the file's hash or, of several, the hash of their hashes
 static bool PackSum(const struct TexturePack *T, const PackUse *U, unsigned long long *size, unsigned long long *hash)
@@ -11592,17 +11640,20 @@ static bool PackSum(const struct TexturePack *T, const PackUse *U, unsigned long
     return U->sourceCount > 0;
 }
 
-// Reads the sources of n uses that weren't read yet, on several threads. False when out of memory
-static bool PackReadSources(struct TexturePack *T, PackUse *const *uses, int n)
+// Looks at the sources of n uses (their size and stamp) or, with `hash`, reads them too: those that weren't yet, on
+// several threads. False when out of memory
+static bool PackReadSources(struct TexturePack *T, PackUse *const *uses, int n, bool hash)
 {
-    PackReadJob J = { .sources = T->sources, .todo = malloc(sizeof(int) * (size_t)(T->sourceCount > 0 ? T->sourceCount : 1)) };
+    if (hash && !PackReadSources(T, uses, n, false)) return false;
+    PackReadJob J = { .hash = hash, .sources = T->sources, .todo = malloc(sizeof(int) * (size_t)(T->sourceCount > 0 ? T->sourceCount : 1)) };
     if (!J.todo) return false;
     int count = 0;
     for (int i = 0; i < n; i++)
         for (int k = 0; k < uses[i]->sourceCount; k++) {
             PackSource *S = &T->sources[uses[i]->source[k]];
-            if (!S->read) J.todo[count++] = uses[i]->source[k];
-            S->read = true;
+            bool *done = hash ? &S->read : &S->looked;
+            if (!*done) J.todo[count++] = uses[i]->source[k];
+            *done = true;
         }
     WorkRun(count, 1, PackSourceRead, &J);
     free(J.todo);
@@ -11620,16 +11671,26 @@ static void PackCheck(SceneData *d, const int *entries, int n)
         PackUse *U = &T->use[entries[i]];
         if (U->usable == 0 && PackSourcesOf(T, d->root, T->file.entries[entries[i]].key, U)) uses[count++] = U;
     }
-    if (PackReadSources(T, uses, count))
-        for (int i = 0; i < count; i++) {
-            const TPK_Entry *e = &T->file.entries[uses[i] - T->use];
-            unsigned long long size, hash;
-            bool same = PackSum(T, uses[i], &size, &hash) && size == e->sourceSize;
+    if (!PackReadSources(T, uses, count, false)) count = 0;
 #ifdef MONOLITH_EDITOR
-            same = same && hash == e->sourceHash;
+    // Files that are still the very ones the pack was made from need no reading; the others are compared by their bytes
+    int changed = 0;
+    for (int i = 0; i < count; i++) {
+        unsigned long long now = PackStamp(T, uses[i]);
+        if (now != 0 && now == T->file.entries[uses[i] - T->use].sourceStamp) uses[i]->usable = 1;
+        else uses[changed++] = uses[i];
+    }
+    count = PackReadSources(T, uses, changed, true) ? changed : 0;
 #endif
-            uses[i]->usable = same ? 1 : -1;
-        }
+    for (int i = 0; i < count; i++) {
+        const R3D_TexturePackEntry *e = &T->file.entries[uses[i] - T->use];
+        unsigned long long size, hash;
+        bool same = PackSum(T, uses[i], &size, &hash) && size == e->sourceSize;
+#ifdef MONOLITH_EDITOR
+        same = same && hash == e->sourceHash;
+#endif
+        uses[i]->usable = same ? 1 : -1;
+    }
     free(uses);
 }
 
@@ -11638,7 +11699,7 @@ static void PackClose(SceneData *d)
     struct TexturePack *T = d->pack;
     if (!T) return;
     if (T->streamer) TexForget(T->streamer);
-    TPK_Close(&T->file);
+    R3D_CloseTexturePack(&T->file);
     for (int i = 0; i < T->sourceCount; i++) free(T->sources[i].path);
     free(T->sources);
     free(T->use);
@@ -11662,7 +11723,7 @@ static struct TexturePack *PackOf(SceneData *d)
         PackClose(d);
         return NULL;
     }
-    const char *wrong = TPK_Open(&T->file, T->path);
+    const char *wrong = R3D_OpenTexturePack(&T->file, T->path);
     if (!wrong && !(T->use = calloc((size_t)(T->file.count > 0 ? T->file.count : 1), sizeof(PackUse)))) wrong = "out of memory";
     if (wrong) {
         TraceLog(LOG_WARNING, "monolith_scene: texture pack %s: %s: the textures are loaded from their images", T->path, wrong);
@@ -11677,7 +11738,7 @@ static struct TexturePack *PackOf(SceneData *d)
 static int PackFind(SceneData *d, const char *key, bool isColor)
 {
     struct TexturePack *T = PackOf(d);
-    int e = T ? TPK_Find(&T->file, key, isColor) : -1;
+    int e = T ? R3D_FindTexturePackEntry(&T->file, key, isColor) : -1;
     if (e < 0) return -1;
     if (T->use[e].usable == 0) PackCheck(d, &e, 1);
     if (T->use[e].usable == 1) return e;
@@ -11690,17 +11751,17 @@ static int PackFind(SceneData *d, const char *key, bool isColor)
 // The first level a load reads of an entry: with texture streaming only the small ones, the first frame gets what it needs
 static int PackFirst(const SceneData *d, int entry)
 {
-    const TPK_Entry *e = &d->pack->file.entries[entry];
+    const R3D_TexturePackEntry *e = &d->pack->file.entries[entry];
     return d->texSmall ? R3D_GetTextureStreamTop(e->width, e->height, e->levels) : 0;
 }
 
 // The levels of an entry from PackFirst on (heap), NULL when they can't be read. From any thread
 static unsigned char *PackRead(const SceneData *d, int entry)
 {
-    const TPK_Pack *file = &d->pack->file;
+    const R3D_TexturePack *file = &d->pack->file;
     int first = PackFirst(d, entry), last = file->entries[entry].levels - 1;
-    unsigned char *levels = malloc(TPK_RangeSize(&file->entries[entry], first, last));
-    if (levels && TPK_Read(file, entry, first, last, levels)) return levels;
+    unsigned char *levels = malloc(R3D_GetTexturePackRangeSize(&file->entries[entry], first, last));
+    if (levels && R3D_ReadTexturePackLevels(file, entry, first, last, levels)) return levels;
     free(levels);
     return NULL;
 }
@@ -11714,13 +11775,9 @@ static Texture2D PackUpload(SceneData *d, int entry, const unsigned char *levels
         T->readFailed = true;
         return (Texture2D){ 0 };
     }
-    const TPK_Entry *e = &T->file.entries[entry];
     if (!MS_RESERVE(T->loaded, T->loadedCap, T->loadedCount + 1)) return (Texture2D){ 0 };
     int first = PackFirst(d, entry);
-    size_t offsets[TPK_LEVELS_MAX] = { 0 };
-    for (int l = 0; l < e->levels; l++) offsets[l] = (size_t)(e->offset[l] - e->offset[e->levels - 1]);
-    Texture2D tex = R3D_LoadTextureBC7(e->width, e->height, first, e->levels, levels, offsets, wrap, filter, e->isColor);
-    tex.format = e->format;
+    Texture2D tex = R3D_LoadTextureFromPack(&T->file, entry, first, levels, wrap, filter);
     if (tex.id) T->loaded[T->loadedCount++] = (PackTexture){ .tex = tex, .filter = filter, .entry = entry, .first = first };
     return tex;
 }
@@ -11743,6 +11800,7 @@ static void PackModelsStart(SceneData *d)
         size_t len = strlen(d->modelFiles[f].path);
         for (int e = 0; e < T->file.count; e++) {
             const char *key = T->file.entries[e].key;
+            if (T->file.entries[e].dataSize > 0) continue;
             if (T->use[e].item == 0 && strncmp(key, d->modelFiles[f].path, len) == 0 && key[len] == '|') {
                 entries[n++] = e;
                 T->use[e].item = -1;        // (listed; a file named twice)
@@ -11777,13 +11835,30 @@ static void PackModelsStop(SceneData *d)
 // The model file whose textures R3D asks for or tells of
 typedef struct { SceneData *d; const char *path; } PackModel;
 
-// The pack's key of a model's texture (heap; NULL when out of memory)
-static char *PackModelKey(const PackModel *M, const char *key)
+// The pack's key of something that belongs to a model file (heap; NULL when out of memory)
+static char *PackKeyOf(const char *model, const char *key)
 {
-    size_t size = strlen(M->path) + 1 + strlen(key) + 1;
+    size_t size = strlen(model) + 1 + strlen(key) + 1;
     char *s = malloc(size);
-    if (s) snprintf(s, size, "%s|%s", M->path, key);
+    if (s) snprintf(s, size, "%s|%s", model, key);
     return s;
+}
+
+static char *PackModelKey(const PackModel *M, const char *key) { return PackKeyOf(M->path, key); }
+
+// The levels of a model file's meshes as the pack has them (region "Levels of the model files"; heap), NULL: none
+static void *PackLevels(SceneData *d, const char *model, size_t *size)
+{
+    struct TexturePack *T = PackOf(d);
+    char *key = T ? PackKeyOf(model, PACK_LEVELS_KEY) : NULL;
+    int e = key ? R3D_FindTexturePackEntry(&T->file, key, false) : -1;
+    free(key);
+    if (e < 0 || T->file.entries[e].dataSize == 0) return NULL;
+    *size = T->file.entries[e].dataSize;
+    void *data = malloc(*size);
+    if (data && R3D_ReadTexturePackData(&T->file, e, data)) return data;
+    free(data);
+    return NULL;
 }
 
 // R3D_TextureSource: a model file's texture from the pack
@@ -11812,32 +11887,21 @@ static bool PackSupply(void *ctx, const char *key, TextureWrap wrap, TextureFilt
 static bool ImageSolid(const Image *img, int x0, int y0, int x1, int y1);
 
 // The pack being written (MS_PackTextures), else NULL: every load then adds the textures it compressed
-static struct PackOut { TPK_Writer w; struct TexturePack made; } *packOut;
+static struct PackOut { R3D_TexturePackWriter w; struct TexturePack made; } *packOut;
 
 static void PackAdd(const char *root, const char *key, Texture2D tex, bool isColor, bool solid)
 {
-    TPK_Writer *w = &packOut->w;
-    int levels = R3D_GetTextureLevelsBC7(tex);
-    if (levels <= 0 || w->error || TPK_WriteHas(w, key, isColor)) return;
+    R3D_TexturePackWriter *w = &packOut->w;
+    if (R3D_GetTextureLevelsBC7(tex) <= 0 || w->error || R3D_IsInTexturePack(w, key, isColor)) return;
     PackUse U = { 0 }, *use = &U;
-    TPK_Entry e = { .key = key, .isColor = isColor, .solid = solid, .width = tex.width, .height = tex.height, .levels = levels,
-                    .format = tex.format };
-    if (!PackSourcesOf(&packOut->made, root, key, &U) || !PackReadSources(&packOut->made, &use, 1) ||
+    R3D_TexturePackEntry e = { .key = key, .isColor = isColor, .solid = solid };
+    if (!PackSourcesOf(&packOut->made, root, key, &U) || !PackReadSources(&packOut->made, &use, 1, true) ||
         !PackSum(&packOut->made, &U, &e.sourceSize, &e.sourceHash)) {
         TraceLog(LOG_WARNING, "monolith_scene: texture pack: %s: its image can't be read: not in the pack", key);
         return;
     }
-    size_t size = TPK_RangeSize(&e, 0, levels - 1), at = 0;
-    unsigned char *data = malloc(size);
-    bool ok = data != NULL;
-    for (int l = levels - 1; ok && l >= 0; l--) {
-        size_t n = TPK_LevelSize(e.width, e.height, l);
-        ok = R3D_ReadTextureBC7(tex, l, data + at, n);
-        at += n;
-    }
-    if (ok) TPK_WriteAdd(w, &e, data);
-    else w->error = data ? "a texture cannot be read back from the graphics card" : "out of memory";
-    free(data);
+    e.sourceStamp = PackStamp(&packOut->made, &U);
+    R3D_AddTextureToPack(w, &e, tex);
 }
 
 // A map texture was loaded
@@ -11851,7 +11915,7 @@ static void PackTell(void *ctx, const char *key, Texture2D texture, bool isColor
 {
     const PackModel *M = ctx;
     char *full = PackModelKey(M, key);
-    if (full && !TPK_WriteHas(&packOut->w, full, isColor)) {
+    if (full && !R3D_IsInTexturePack(&packOut->w, full, isColor)) {
         // (whether every texel is opaque: from the texture itself, R3D has let go of the image)
         Image img = isColor ? LoadImageFromTexture(texture) : (Image){ 0 };
         PackAdd(M->d->root, full, texture, isColor, img.data && ImageSolid(&img, 0, 0, img.width, img.height));
@@ -11860,13 +11924,24 @@ static void PackTell(void *ctx, const char *key, Texture2D texture, bool isColor
     free(full);
 }
 
+static bool PackWriting(void) { return packOut != NULL; }
+
+// The levels of a model file's meshes into the pack being written
+static void PackTookLevels(const char *model, const void *data, size_t size)
+{
+    char *key = PackKeyOf(model, PACK_LEVELS_KEY);
+    if (!key) packOut->w.error = "out of memory";
+    else if (!packOut->w.error && !R3D_IsInTexturePack(&packOut->w, key, false)) R3D_AddTexturePackData(&packOut->w, key, data, size);
+    free(key);
+}
+
 bool MS_PackTextures(const char *mapPath, const char *outPath, MS_PackStats *stats)
 {
     ErrClear();
     if (stats) *stats = (MS_PackStats){ 0 };
     if (!R3D_IsTextureBC7Supported()) return ErrSet("%s: this graphics card has no BC7 textures", outPath);
     struct PackOut out = { 0 };
-    const char *wrong = TPK_WriteBegin(&out.w, outPath);
+    const char *wrong = R3D_BeginTexturePack(&out.w, outPath);
     MS_Scene *s = NULL;
     if (!wrong) {
         // (every variation, for the textures only some of them use)
@@ -11876,17 +11951,19 @@ bool MS_PackTextures(const char *mapPath, const char *outPath, MS_PackStats *sta
         MS_Unload(s);
     }
     bool loaded = s != NULL || wrong;       // (a failed load has set the error)
-    wrong = TPK_WriteEnd(&out.w, s != NULL);
+    wrong = R3D_EndTexturePack(&out.w, s != NULL);
     for (int i = 0; i < out.made.sourceCount; i++) free(out.made.sources[i].path);
     free(out.made.sources);
     if (!loaded) return false;
 
     // Read again as a load reads it
-    TPK_Pack check = { 0 };
-    if (!wrong) wrong = TPK_Open(&check, outPath);
+    R3D_TexturePack check = { 0 };
+    if (!wrong) wrong = R3D_OpenTexturePack(&check, outPath);
     if (wrong) return ErrSet("%s: %s", outPath, wrong);
-    if (stats) *stats = (MS_PackStats){ .textures = check.count, .bytes = (long long)check.size };
-    TPK_Close(&check);
+    int textures = 0;
+    for (int e = 0; e < check.count; e++) textures += check.entries[e].dataSize == 0;
+    if (stats) *stats = (MS_PackStats){ .textures = textures, .bytes = (long long)check.size };
+    R3D_CloseTexturePack(&check);
     return true;
 }
 #endif
@@ -11900,43 +11977,11 @@ static void PackModelBegin(PackModel *M, SceneData *d, const char *path)
     R3D_SetTextureSink(path && packOut ? PackTell : NULL, M);
 #endif
 }
-#else
-// An R3D without BC7 textures: no pack
-typedef struct { int none; } PackModel;
-static void PackClose(SceneData *d) { (void)d; }
-static int PackFind(SceneData *d, const char *key, bool isColor) { (void)d; (void)key; (void)isColor; return -1; }
-static unsigned char *PackRead(const SceneData *d, int entry) { (void)d; (void)entry; return NULL; }
-static Texture2D PackUpload(SceneData *d, int entry, const unsigned char *levels, TextureWrap wrap, TextureFilter filter)
-{
-    (void)d; (void)entry; (void)levels; (void)wrap; (void)filter;
-    return (Texture2D){ 0 };
-}
-static void PackModelsStart(SceneData *d) { (void)d; }
-static void PackModelsStop(SceneData *d) { (void)d; }
-static void PackModelBegin(PackModel *M, SceneData *d, const char *path) { (void)M; (void)d; (void)path; }
-#ifdef MONOLITH_EDITOR
-static void PackTook(const SceneData *d, const char *rel, Texture2D tex, bool isColor, bool solid)
-{
-    (void)d; (void)rel; (void)tex; (void)isColor; (void)solid;
-}
-bool MS_PackTextures(const char *mapPath, const char *outPath, MS_PackStats *stats)
-{
-    (void)mapPath;
-    (void)stats;
-    return ErrSet("%s: this R3D has no BC7 textures", outPath);
-}
-#endif
-#endif
 
 // Whether an entry's texture is known to be opaque
 static bool PackSolid(const SceneData *d, int entry)
 {
-#ifdef MS_PATCHED_R3D
     return d->pack->file.entries[entry].solid;
-#else
-    (void)d; (void)entry;
-    return false;
-#endif
 }
 
 // The options of a load that say how textures are stored and where they come from. A set of a map with variations
@@ -12036,20 +12081,18 @@ static bool TexturePacked(const SceneData *d, bool data, int filter)
 static void PackFindImages(SceneData *d, struct ImageJob *J)
 {
     size_t rootLen = strlen(d->root);
-#ifdef MS_PATCHED_R3D
     int *entries = NULL, n = 0;
     for (int i = 0; i < J->count; i++) {
         const ImageItem *I = &J->items[i];
         struct TexturePack *T = TexturePacked(d, I->data, I->filter) ? PackOf(d) : NULL;
         if (!T || (!entries && !(entries = calloc((size_t)J->count, sizeof(int))))) continue;
-        int e = TPK_Find(&T->file, I->path + rootLen, I->isColor);
+        int e = R3D_FindTexturePackEntry(&T->file, I->path + rootLen, I->isColor);
         bool listed = e < 0;
         for (int k = 0; k < n && !listed; k++) listed = entries[k] == e;
         if (!listed) entries[n++] = e;
     }
     if (entries) PackCheck(d, entries, n);
     free(entries);
-#endif
     for (int i = 0; i < J->count; i++) {
         ImageItem *I = &J->items[i];
         if (TexturePacked(d, I->data, I->filter)) I->entry = PackFind(d, I->path + rootLen, I->isColor);
@@ -12296,6 +12339,7 @@ static void FreeModelPick(ModelPick *mp)
     free(mp->triAt);
     free(mp->meshTri);
     free(mp->uvDensity);
+    R3D_UnloadImporter(mp->file);
     free(mp->lod);
     free(mp->lodScratch);
     memset(mp, 0, sizeof(*mp));
@@ -12376,71 +12420,43 @@ static void BuildModelPick(MS_ModelFile *F, ModelPick *mp, bool surface)
 
 #define MODEL_LOD_THREADS 8         // at most (with the calling thread)
 
-typedef struct { int file, mesh, levels; float ms, uvDensity; R3D_LodLevel level[MODEL_LEVELS]; } LodJob;
-typedef struct { const SceneData *d; LodJob *jobs; int count; atomic_int next; } LodJobs;
+typedef struct { int file, mesh; float ms; R3D_PreparedMesh made; } LodJob;
+typedef struct { void *data; size_t size; } StoredLevels;             // of a model file, in the pack
+typedef struct { const SceneData *d; LodJob *jobs; StoredLevels *stored; int count; atomic_int next; } LodJobs;
 
-// How little the texture coordinates of these triangles change per metre: per triangle the direction they change most
-// in, and of those the smallest. A pixel on them then spans at least that much of a texture (texture streaming).
-// Triangles without an area are never drawn and don't count; one whose corners share a coordinate makes it 0
-static float MeshUvDensity(const R3D_MeshData *md, const uint32_t *indices, int count)
-{
-    double least = INFINITY;
-    for (int t = 0; t + 2 < count; t += 3) {
-        const R3D_Vertex *v[3] = { &md->vertices[indices[t]], &md->vertices[indices[t + 1]], &md->vertices[indices[t + 2]] };
-        Vector2 uv[3] = { R3D_UnpackTexCoord(v[0]->texcoord), R3D_UnpackTexCoord(v[1]->texcoord), R3D_UnpackTexCoord(v[2]->texcoord) };
-        double a[3] = { (double)v[1]->position.x - v[0]->position.x, (double)v[1]->position.y - v[0]->position.y,
-                        (double)v[1]->position.z - v[0]->position.z };
-        double b[3] = { (double)v[2]->position.x - v[0]->position.x, (double)v[2]->position.y - v[0]->position.y,
-                        (double)v[2]->position.z - v[0]->position.z };
-        double aa = a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
-        if (!(aa > 0.0)) continue;
-        // (in the triangle's plane: x along its first edge, y across it)
-        double length = sqrt(aa), along = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / length;
-        double height2 = b[0] * b[0] + b[1] * b[1] + b[2] * b[2] - along * along;
-        if (!(height2 > 1e-14 * aa)) continue;
-        double height = sqrt(height2);
-        double ux = ((double)uv[1].x - uv[0].x) / length, vx = ((double)uv[1].y - uv[0].y) / length;
-        double uy = ((double)uv[2].x - uv[0].x - along * ux) / height, vy = ((double)uv[2].y - uv[0].y - along * vx) / height;
-        // (the larger singular value of the 2 x 2 matrix)
-        double p = ux * ux + uy * uy, q = vx * vx + vy * vy, r = ux * vx + uy * vy;
-        double most = sqrt(0.5 * (p + q + sqrt((p - q) * (p - q) + 4.0 * r * r)));
-        if (most < least) least = most;
-    }
-    return least < INFINITY ? (float)least : 0.0f;
-}
-
-// The levels of one mesh, from its CPU data (on any thread)
-static void ModelLodJob(const SceneData *d, LodJob *J)
+// One mesh, from the pack or from its CPU data (on any thread). S: its file's data in the pack
+static void ModelLodJob(const SceneData *d, LodJob *J, StoredLevels S)
 {
     double start = GetTime();
-    const R3D_MeshData *md = &d->modelFiles[J->file].model.meshData[J->mesh];
-    Vector3 *normals = malloc(sizeof(Vector3) * (size_t)md->vertexCount);
-    Vector2 *uvs = malloc(sizeof(Vector2) * (size_t)md->vertexCount);
-    if (normals && uvs) {
-        for (int v = 0; v < md->vertexCount; v++) {
-            normals[v] = R3D_UnpackNormal(md->vertices[v].normal);
-            uvs[v] = R3D_UnpackTexCoord(md->vertices[v].texcoord);
-        }
-        R3D_LodMesh mesh = { .positions = &md->vertices[0].position.x, .positionStride = sizeof(R3D_Vertex),
-                         .normals = &normals->x, .normalStride = sizeof(Vector3), .uvs = &uvs->x,
-                         .uvStride = sizeof(Vector2), .vertexCount = md->vertexCount, .indices = md->indices,
-                         .indexCount = md->indexCount };
-        J->levels = R3D_BuildLodLevels(&mesh, NULL, J->level, MODEL_LEVELS);
-    }
-    if (d->pack) {
-        J->uvDensity = MeshUvDensity(md, md->indices, md->indexCount);
-        for (int k = 0; k < J->levels; k++)
-            if (J->level[k].indexCount > 0) J->uvDensity = fminf(J->uvDensity, MeshUvDensity(md, J->level[k].indices, J->level[k].indexCount));
-    }
-    free(normals);
-    free(uvs);
+    bool full = d->pack != NULL;
+#ifdef MONOLITH_EDITOR
+    full = full || PackWriting();
+#endif
+    J->made = R3D_PrepareMesh(&d->modelFiles[J->file].model.meshData[J->mesh], J->mesh, S.data, S.size, full);
     J->ms = (float)((GetTime() - start) * 1000.0);
 }
+
+#ifdef MONOLITH_EDITOR
+// The levels of one file's meshes into the pack being written
+static void ModelLodStore(const SceneData *d, const LodJob *jobs, int count)
+{
+    size_t size = 0;
+    R3D_PreparedMesh *meshes = malloc(sizeof(R3D_PreparedMesh) * (size_t)count);
+    for (int j = 0; meshes && j < count; j++) meshes[j] = jobs[j].made;
+    void *data = meshes ? R3D_StoreMeshes(meshes, count, &size) : NULL;
+    if (data) PackTookLevels(d->modelFiles[jobs[0].file].path, data, size);     // (else built at every load, as without a pack)
+    free(data);
+    free(meshes);
+}
+#endif
 
 static void *ModelLodThread(void *arg)
 {
     LodJobs *L = arg;
-    for (int j; (j = atomic_fetch_add(&L->next, 1)) < L->count;) ModelLodJob(L->d, &L->jobs[j]);
+    for (int j; (j = atomic_fetch_add(&L->next, 1)) < L->count;) {
+        StoredLevels S = L->stored ? L->stored[L->jobs[j].file] : (StoredLevels){ 0 };
+        ModelLodJob(L->d, &L->jobs[j], S);
+    }
     return NULL;
 }
 
@@ -12464,16 +12480,16 @@ static void ModelLodUpload(SceneData *d, LodJob *J)
         }
     }
     int total = md->indexCount;
-    for (int k = 0; k < J->levels; k++) total += J->level[k].indexCount;
+    for (int k = 0; k < J->made.levels; k++) total += J->made.level[k].indexCount;
     uint32_t *all = malloc(sizeof(uint32_t) * (size_t)total);
     if (!all) return;
     memcpy(all, md->indices, sizeof(uint32_t) * (size_t)md->indexCount);
-    MeshLod L = { .levels = J->levels };
-    for (int k = 0, at = md->indexCount; k < J->levels; k++) {
+    MeshLod L = { .levels = J->made.levels };
+    for (int k = 0, at = md->indexCount; k < J->made.levels; k++) {
         L.at[k] = at;
-        L.count[k] = J->level[k].indexCount;
-        L.error[k] = J->level[k].error;
-        if (L.count[k] > 0) memcpy(all + at, J->level[k].indices, sizeof(uint32_t) * (size_t)L.count[k]);
+        L.count[k] = J->made.level[k].indexCount;
+        L.error[k] = J->made.level[k].error;
+        if (L.count[k] > 0) memcpy(all + at, J->made.level[k].indices, sizeof(uint32_t) * (size_t)L.count[k]);
         at += L.count[k];
     }
     R3D_MeshData data = *md;
@@ -12504,8 +12520,13 @@ static void ModelLevelsBuild(SceneData *d)
             *J = (LodJob){ .file = f, .mesh = k };
         }
     }
+    StoredLevels *stored = count > 0 ? calloc((size_t)d->modelFileCount, sizeof(StoredLevels)) : NULL;
+    for (int j = 0; stored && j < count; j++) {
+        StoredLevels *S = &stored[jobs[j].file];
+        if (j == 0 || jobs[j - 1].file != jobs[j].file) S->data = PackLevels(d, d->modelFiles[jobs[j].file].path, &S->size);
+    }
     if (count > 0) {
-        LodJobs L = { .d = d, .jobs = jobs, .count = count };
+        LodJobs L = { .d = d, .jobs = jobs, .stored = stored, .count = count };
         atomic_init(&L.next, 0);
         pthread_t thread[MODEL_LOD_THREADS - 1];
         int threads = 0;
@@ -12520,15 +12541,22 @@ static void ModelLevelsBuild(SceneData *d)
         long long tris[MODEL_LEVELS] = { 0 }, full = d->modelFiles[f].triangleCount;
         int levels = 0;
         float ms = 0.0f;
+        bool built = false;
+#ifdef MONOLITH_EDITOR
+        int end = j;
+        while (end < count && jobs[end].file == f) end++;
+        if (end > j && PackWriting()) ModelLodStore(d, &jobs[j], end - j);
+#endif
         for (; j < count && jobs[j].file == f; j++) {
             LodJob *J = &jobs[j];
             ms += J->ms;
+            built = built || !J->made.stored;
             ModelPick *mp = &d->modelPick[f];
             if (d->pack && !mp->uvDensity) mp->uvDensity = calloc((size_t)m->meshCount, sizeof(float));
-            if (mp->uvDensity) mp->uvDensity[J->mesh] = J->uvDensity;
-            if (J->levels <= 0) continue;
+            if (mp->uvDensity) mp->uvDensity[J->mesh] = J->made.uvDensity;
+            if (J->made.levels <= 0) continue;
             ModelLodUpload(d, J);
-            if (J->levels > levels) levels = J->levels;
+            if (J->made.levels > levels) levels = J->made.levels;
         }
         for (int k = 0; d->modelPick[f].lod && k < levels; k++)
             for (int i = 0; i < m->meshCount; i++) {
@@ -12537,8 +12565,9 @@ static void ModelLevelsBuild(SceneData *d)
                             : L->count[k < L->levels ? k : L->levels - 1]) / 3;
             }
         if (d->modelPick[f].lod)
-            TraceLog(LOG_INFO, "monolith_scene: model %s: %d levels, %lld triangles, level 1 %lld, coarsest %lld, built in %.0f ms",
-                     d->modelFiles[f].path, levels, full, tris[0], levels > 0 ? tris[levels - 1] : full, ms);
+            TraceLog(LOG_INFO, "monolith_scene: model %s: %d levels, %lld triangles, level 1 %lld, coarsest %lld, %s in %.0f ms",
+                     d->modelFiles[f].path, levels, full, tris[0], levels > 0 ? tris[levels - 1] : full,
+                     built ? "built" : "from the pack", ms);
         d->modelPick[f].lodPending = false;
         if (m->meshData && !(d->filePaint && d->filePaint[f].keepData))
             for (int i = 0; i < m->meshCount; i++) {
@@ -12546,8 +12575,9 @@ static void ModelLevelsBuild(SceneData *d)
                 memset(&m->meshData[i], 0, sizeof(m->meshData[i]));
             }
     }
-    for (int j = 0; j < count; j++)
-        if (jobs[j].levels > 0) R3D_FreeLodLevels(jobs[j].level, jobs[j].levels);
+    for (int j = 0; j < count; j++) R3D_UnloadPreparedMesh(&jobs[j].made);
+    for (int f = 0; stored && f < d->modelFileCount; f++) free(stored[f].data);
+    free(stored);
     free(jobs);
 }
 
@@ -12573,7 +12603,10 @@ static bool LoadModelFile(SceneData *d, int i)
     PackModel ask;
     TextureCompression(d->packTextures);
     PackModelBegin(&ask, d, F->path);
-    F->model = R3D_LoadModelEx(full, R3D_IMPORT_RETAIN_MESH_DATA);
+    R3D_Importer *file = d->modelPick[i].file ? d->modelPick[i].file : R3D_LoadImporter(full, R3D_IMPORT_RETAIN_MESH_DATA);
+    d->modelPick[i].file = NULL;
+    if (file) F->model = R3D_LoadModelFromImporter(file);
+    R3D_UnloadImporter(file);
     PackModelBegin(&ask, d, NULL);
     TextureCompression(false);
     if (F->model.meshCount <= 0 || !F->model.meshes) {
@@ -12582,18 +12615,34 @@ static bool LoadModelFile(SceneData *d, int i)
     }
     F->loaded = true;
     F->bounds = F->model.aabb;
+    d->modelPick[i].lodPending = true;
+    if (d->filePaint) PaintLoadUnwrap(d, i);
+    return true;
+}
+
+static void ModelPickWork(void *ctx, int i)
+{
+    SceneData *d = ctx;
 #ifdef MONOLITH_EDITOR
     bool surface = true;
 #else
     bool surface = d->rtPaint;          // (surface picking on models: only with runtime paint)
 #endif
-    BuildModelPick(F, &d->modelPick[i], surface);
-    d->modelPick[i].lodPending = true;
-    if (d->filePaint) PaintLoadUnwrap(d, i);
-    TraceLog(LOG_INFO, "monolith_scene: model %s: %d meshes, %d triangles, %d materials, size %.3f x %.3f x %.3f",
-             F->path, F->model.meshCount, F->triangleCount, F->model.materialCount, F->bounds.max.x - F->bounds.min.x,
-             F->bounds.max.y - F->bounds.min.y, F->bounds.max.z - F->bounds.min.z);
-    return true;
+    if (d->modelPick[i].lodPending) BuildModelPick(&d->modelFiles[i], &d->modelPick[i], surface);
+}
+
+// What follows from the triangles of the files loaded since the last call (LoadModelFile): picking and the levels
+static void ModelFilesFinish(SceneData *d)
+{
+    WorkRun(d->modelFileCount, 1, ModelPickWork, d);
+    for (int i = 0; i < d->modelFileCount; i++) {
+        const MS_ModelFile *F = &d->modelFiles[i];
+        if (!d->modelPick[i].lodPending) continue;
+        TraceLog(LOG_INFO, "monolith_scene: model %s: %d meshes, %d triangles, %d materials, size %.3f x %.3f x %.3f",
+                 F->path, F->model.meshCount, F->triangleCount, F->model.materialCount, F->bounds.max.x - F->bounds.min.x,
+                 F->bounds.max.y - F->bounds.min.y, F->bounds.max.z - F->bounds.min.z);
+    }
+    ModelLevelsBuild(d);
 }
 
 // Loads every model file of `d` (GPU). On failure: "map:line: message"
@@ -12603,7 +12652,7 @@ static bool LoadModelFiles(SceneData *d)
     PackModelsStart(d);
     for (int i = 0; ok && i < d->modelFileCount; i++) ok = LoadModelFile(d, i);
     PackModelsStop(d);
-    if (ok) ModelLevelsBuild(d);
+    if (ok) ModelFilesFinish(d);
     return ok;
 }
 
@@ -12626,22 +12675,8 @@ static bool BorrowModelFiles(SceneData *d)
 }
 
 // noGpu loads (the peek before R3D_Init, reading a map without a window) don't upload models, but a
-// broken model file must still fail the load the way the GPU load would. So every model
-// file is imported here with assimp on the CPU (no GL) and dropped: the same call and
-// post-processing flags as R3D_LoadImporter (r3d_importer.c: POST_PROCESS_BASELINE +
-// aiProcess_GenNormals, the flags R3D_LoadModelEx(.., R3D_IMPORT_RETAIN_MESH_DATA) uses), the
-// same failure test, plus "no meshes" (R3D's model takes scene->mNumMeshes meshes; the GPU
-// load fails on 0, e.g. a text file named .obj). assimp is declared by hand: its headers
-// aren't on every include path the runtime is built with, but it is always linked (R3D
-// needs it). Only the first three members of the C struct aiScene are read (unchanged since
-// assimp 3).
-struct MS_AiScenePrefix { unsigned int mFlags; void *mRootNode; unsigned int mNumMeshes; };
-extern const struct MS_AiScenePrefix *aiImportFile(const char *file, unsigned int flags);
-extern void aiReleaseImport(const struct MS_AiScenePrefix *scene);
-extern const char *aiGetErrorString(void);
-#define MS_AI_IMPORT_FLAGS (0x1u | 0x2u | 0x8u | 0x20u | 0x1000u | 0x8000u | 0x40000u | 0x800000u)
-#define MS_AI_SCENE_FLAGS_INCOMPLETE 0x1u
-
+// broken model file must still fail the load the way the GPU load would. So every model file is imported
+// here (no OpenGL). The imported files are kept: an upload of this read (MS_Upload) takes them from here.
 // On failure: "map:line: message" (the GPU load's wording)
 static bool CheckModelFiles(SceneData *d)
 {
@@ -12649,15 +12684,12 @@ static bool CheckModelFiles(SceneData *d)
         const MS_ModelFile *F = &d->modelFiles[i];
         char full[MS_PATH_MAX + MS_PATH_MAX];
         snprintf(full, sizeof(full), "%s%s", d->root, F->path);
-        const struct MS_AiScenePrefix *sc = aiImportFile(full, MS_AI_IMPORT_FLAGS);
-        bool ok = sc && sc->mRootNode && !(sc->mFlags & MS_AI_SCENE_FLAGS_INCOMPLETE) && sc->mNumMeshes > 0;
-        if (!ok) TraceLog(LOG_WARNING, "monolith_scene: model %s: %s", full, !sc || !sc->mRootNode || (sc->mFlags & MS_AI_SCENE_FLAGS_INCOMPLETE)
-                                                                         ? aiGetErrorString() : "no meshes in the file");
-        if (sc) aiReleaseImport(sc);
-        if (!ok) {
-            ErrSet(MODEL_LOAD_ERROR, SrcName(d, F->file), F->line, F->path);
-            return false;
-        }
+        R3D_Importer *file = d->modelPick[i].file ? d->modelPick[i].file : R3D_LoadImporter(full, R3D_IMPORT_RETAIN_MESH_DATA);
+        d->modelPick[i].file = file;
+        if (R3D_GetImporterMeshCount(file) > 0) continue;
+        if (file) TraceLog(LOG_WARNING, "monolith_scene: model %s: no meshes in the file", full);
+        ErrSet(MODEL_LOAD_ERROR, SrcName(d, F->file), F->line, F->path);
+        return false;
     }
     return true;
 }
@@ -12826,7 +12858,6 @@ static inline bool KeepDrawIndex(const SceneData *d)
     return d->movableCount > 0 || d->var.count > 0;
 #endif
 }
-
 
 // Model instances items[0..) of one group, sorted as its buffer, whose ranges are first .. the last
 // range so far: each instance's slot and range (nothing when the index isn't kept)
@@ -13389,7 +13420,6 @@ static void KeepBoxIndex(SceneData *d, const CellItem *items, int n, unsigned ch
     }
 }
 
-
 // The boxes as items to draw (those with a material), sorted by material, then cell (the order of
 // their draws); *anyMerge: one of them has a merged material
 static int BoxCellItems(const SceneData *d, CellItem *items, bool *anyMerge)
@@ -13462,7 +13492,6 @@ static bool UploadBoxes(SceneData *d)
             int visible = 0;
             for (int k = 0; k < R->count; k++) visible += 6 - __builtin_popcount(hidden[in[k].index] & 63u);
             R->tris = 2 * visible;
-#ifdef MS_PATCHED_R3D
             // The level 0 of boxes the levels hold is streamed (region "Streaming of level 0"): not built
             // here. A map with movable units takes boxes out of these meshes at the load: all built
             if (!in->big && visible > 0 && d->movableCount == 0 && !d->units) {
@@ -13471,17 +13500,12 @@ static bool UploadBoxes(SceneData *d)
                 d->boxMeshCount++;
                 continue;
             }
-#endif
             faces += visible;
             J.range[meshes] = r;
             J.first[meshes++] = at + R->first;
         }
     }
-#ifdef MS_PATCHED_R3D   // (R3D patch 57)
     if (ok && faces > 0 && faces < INT_MAX / 6) R3D_ReserveMeshBuffers((int)faces * 4, (int)faces * 6);
-#else
-    (void)faces;
-#endif
     // Then what is uploaded, in material order (the meshes' places in R3D's buffers follow it)
     Ahead ahead;
     t0 = GetTime();
@@ -13684,8 +13708,6 @@ void MS_DrawKeptAgain(MS_Scene *s)
 // Nothing is written in the map. The rest of the draws, their shadows, their levels and what is streamed stay as they
 // are. A new way of taking a box out of the static draws must be seen by OcclusionBegin.
 
-#ifdef MS_PATCHED_R3D
-
 struct Occlusion {
     R3D_BoxOccluders boxes;
     unsigned char *moves;               // per material, then per model group: its vertices can leave the bounds
@@ -13783,15 +13805,6 @@ static inline bool OcclusionModelMoves(const MS_Private *p, int group)
     const struct Occlusion *O = p->occlusion;
     return !O || !O->boxes.on || group < 0 || group >= O->groupCount || O->moves[O->materialCount + group];
 }
-
-#else
-
-// (upstream R3D has no late draws: everything is drawn)
-static inline bool OcclusionHides(const MS_Private *p, BoundingBox b, bool moves) { (void)p; (void)b; (void)moves; return false; }
-static inline bool OcclusionMoves(const MS_Private *p, int material) { (void)p; (void)material; return true; }
-static inline bool OcclusionModelMoves(const MS_Private *p, int group) { (void)p; (void)group; return true; }
-
-#endif
 
 // #endregion
 
@@ -14014,7 +14027,10 @@ MS_StreamStats MS_GetStreamStats(const MS_Scene *s)
 // PUBLIC API
 void MS_StreamSettle(MS_Scene *s)
 {
-    if (s && s->priv) ((MS_Private *)s->priv)->streamSettle = ((MS_Private *)s->priv)->probeSettle = true;
+    MS_Private *p = s ? s->priv : NULL;
+    if (!p) return;
+    p->streamSettle = p->probeSettle = p->openLogged = true;
+    p->opening = false;
 }
 
 // #endregion
@@ -14034,9 +14050,9 @@ void MS_StreamSettle(MS_Scene *s)
 //   - colour textures with transparent texels under an alpha test: shadow maps sample them at a size of their own
 //
 // MR3D's r3d_texture_streamer.c has a worker thread call TexRead, and uploads a few MiB a frame.
-// What needs a finished picture (the first frame, MS_StreamSettle, a probe) loads all that is wanted at once.
+// What needs a finished picture (MS_StreamSettle, a reload, a probe) loads all that is wanted at once; a scene's very
+// first frame only for TEX_OPENING seconds.
 
-#ifdef MS_PATCHED_R3D
 #define TEX_BUDGET_MB       1024        // the automatic limit when the driver doesn't say how much memory there is
 
 struct TexStreamer {
@@ -14051,7 +14067,7 @@ static bool TexRead(void *ctx, void *pack, int i, int first, unsigned char *to)
     (void)ctx;
     const struct TexturePack *T = pack;
     int entry = T->loaded[i].entry;
-    return TPK_Read(&T->file, entry, first, T->file.entries[entry].levels - 1, to);
+    return R3D_ReadTexturePackLevels(&T->file, entry, first, T->file.entries[entry].levels - 1, to);
 }
 
 static void TexLoaded(void *ctx, void *pack, int i, int first, size_t bytes, bool ok)
@@ -14169,7 +14185,7 @@ static bool TexCollectShapes(struct TexStreamer *t, const SceneData *x)
     float unit[SHAPE_PIECE_COUNT];
     for (int k = 0; k < SHAPE_PIECE_COUNT; k++) {
         R3D_MeshData md = ShapePieceData(k);
-        unit[k] = MeshUvDensity(&md, md.indices, md.indexCount);
+        unit[k] = R3D_GetMeshUvDensity(&md, md.indices, md.indexCount);
     }
     for (int i = 0; i < x->shapeCount; i++) {
         const MS_Shape *S = &x->shapes[i];
@@ -14254,7 +14270,7 @@ static bool TexCollect(MS_Private *p, bool whole)
         struct TexturePack *T = x ? x->pack : NULL;
         for (int i = 0; ok && T && i < T->loadedCount; i++) {
             const PackTexture *of = &T->loaded[i];
-            const TPK_Entry *e = &T->file.entries[of->entry];
+            const R3D_TexturePackEntry *e = &T->file.entries[of->entry];
             if (of->replaced) continue;
             T->streamer = t;
             // (sampled without smaller levels, or by a filter not reckoned with: whole)
@@ -14319,6 +14335,7 @@ static void TexReplaced(MS_Private *p, unsigned int id)
 #endif
 
 // The frame's textures, from the camera of this MS_PushLights. rw, rh: the size it is drawn at
+#define TEX_OPENING 0.1
 static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int rh, bool settle)
 {
     MS_StreamStats *st = &p->stream;
@@ -14339,7 +14356,8 @@ static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int 
         double limit = (p->rs.textureBudgetMB > 0 ? p->rs.textureBudgetMB : t->autoMB) * 1048576.0;
         R3D_TextureStreamCamera c = R3D_GetTextureStreamCamera(camera, aspect, rw, rh);
         // (a probe's picture drops nothing the camera wants)
-        st->texturesPending = R3D_UpdateTextureStreamer(t->r, &c, limit, settle, p->capturing);
+        double seconds = !settle ? 0.0 : p->opening && !p->capturing ? TEX_OPENING : INFINITY;
+        st->texturesPending = R3D_UpdateTextureStreamer(t->r, &c, limit, seconds, p->capturing);
         st->pending += st->texturesPending;
     }
     if (st->textureUploadMB > 0.0) st->generation++;
@@ -14349,10 +14367,10 @@ static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int 
         const SceneData *x = TexSet(p, k);
         for (int i = 0; x && x->pack && i < x->pack->loadedCount; i++) {
             const PackTexture *of = &x->pack->loaded[i];
-            const TPK_Entry *e = &x->pack->file.entries[of->entry];
+            const R3D_TexturePackEntry *e = &x->pack->file.entries[of->entry];
             if (of->replaced) continue;
-            st->textureMB += (double)TPK_RangeSize(e, of->first, e->levels - 1) / 1048576.0;
-            st->textureFullMB += (double)TPK_RangeSize(e, 0, e->levels - 1) / 1048576.0;
+            st->textureMB += (double)R3D_GetTexturePackRangeSize(e, of->first, e->levels - 1) / 1048576.0;
+            st->textureFullMB += (double)R3D_GetTexturePackRangeSize(e, 0, e->levels - 1) / 1048576.0;
         }
     }
     int whole = 0;
@@ -14367,9 +14385,6 @@ static void TexUpdate(MS_Private *p, Camera3D camera, float aspect, int rw, int 
                  st->textureMB, st->textureFullMB, all->limit / 1048576.0, all->textureCount, whole, all->userCount);
     }
 }
-#else
-#define TexFreeze(p) ((void)(p))
-#endif
 
 // PUBLIC API
 bool MS_KeepTexturesWhole(MS_Scene *s, const char *name)
@@ -14876,14 +14891,9 @@ static void PaintDemote(SceneData *d, int material, int ownAtlas)
 // i + 1 whether it draws with that shader or with its paint version, and a material without one
 // keeps 0 when it draws with the paint version of the empty shader. So the draw order (and which of
 // two coplanar faces shows) doesn't depend on paint or on the order live edits made the aliases.
-// Without the patched R3D the order is the aliases' creation order (a load's: material order).
 static void ShaderSortKey(R3D_SurfaceShader *shader, unsigned int key)
 {
-#ifdef MS_PATCHED_R3D
     R3D_SetSurfaceShaderSortKey(shader, key);   // (R3D patch 27)
-#else
-    (void)shader; (void)key;
-#endif
 }
 
 // The texture a runtime-paint alias without an atlas samples (docs/painting.md 19.2): 1 x 1
@@ -15348,9 +15358,7 @@ static void MaterialDrawMode(SceneData *d, int i)
     // which for the instanced unit cube are the cube at the origin, so a mesh would be lit differently.
     // Those that also never discard can hide another box's face (see FindHiddenFaces)
     D->merge = !D->instanced && !needsCube && m->cullMode == R3D_CULL_BACK && m->transparencyMode == R3D_TRANSPARENCY_OPAQUE;
-#ifdef MS_PATCHED_R3D   // R3D patch 28; upstream R3D always pre-passes
     m->noDepthPrepass = D->noPrepass;
-#endif
     D->solid = D->merge && !cutout && m->billboardMode == R3D_BILLBOARD_DISABLED && m->albedo.color.a == 255 &&
                m->alphaCutoff <= 1.0f;
     D->occluder = D->solid && !D->maps[MAP_ALBEDO];
@@ -15368,12 +15376,7 @@ static void MaterialDrawMode(SceneData *d, int i)
 // `size`: a point light's cube side from OmniShadowSizes (0: R3D's own size)
 static R3D_ShadowMap LoadLightShadow(const MS_LightDef *L, int size)
 {
-#ifdef MS_PATCHED_R3D
     R3D_ShadowMap m = R3D_LoadShadowMapSized(L->light.type, size);
-#else
-    (void)size;
-    R3D_ShadowMap m = R3D_LoadShadowMap(L->light.type);
-#endif
     if (L->depthBias >= 0.0f) m.depthBias = L->depthBias;
     if (L->slopeBias >= 0.0f) m.slopeBias = L->slopeBias;
     return m;
@@ -15384,7 +15387,6 @@ static R3D_ShadowMap LoadLightShadow(const MS_LightDef *L, int size)
 // two minutes). sizes: OmniShadowSizes, or NULL
 static void ReserveLightShadows(const SceneData *d, const int *sizes, const bool *need)
 {
-#ifdef MS_PATCHED_R3D
     for (int i = 0; i < d->lightCount; i++) {
         if (!need[i]) continue;
         R3D_LightType type = d->lights[i].light.type;
@@ -15397,9 +15399,6 @@ static void ReserveLightShadows(const SceneData *d, const int *sizes, const bool
         }
         if (first && count > 1) R3D_ReserveShadowMapsSized(type, size, count);
     }
-#else
-    (void)d; (void)sizes; (void)need;
-#endif
 }
 
 // Each shadowed point light's cube size (R3D_FitOmniShadowSizes: all of them within a budget), 0 for every other light;
@@ -15408,7 +15407,6 @@ static int *OmniShadowSizes(const SceneData *d)
 {
     size_t n = d->lightCount > 0 ? (size_t)d->lightCount : 1;
     int *sizes = calloc(n, sizeof(int));
-#ifdef MS_PATCHED_R3D
     float *reach = calloc(n, sizeof(float));
     if (sizes && reach) {
         for (int i = 0; i < d->lightCount; i++) {
@@ -15423,7 +15421,6 @@ static int *OmniShadowSizes(const SceneData *d)
         sizes = NULL;
     }
     free(reach);
-#endif
     return sizes;
 }
 
@@ -15602,9 +15599,7 @@ static bool UploadGpu(SceneData *d)
         FreeGpu(d);
         return false;
     }
-#ifdef MS_PATCHED_R3D
     LodBuild(d);    // (after the units left the static draws)
-#endif
     d->times.groups = (GetTime() - t0) * 1000.0;
     return true;
 }
@@ -16647,14 +16642,12 @@ static void WarnHints(MS_Private *p, const SceneData *d)
         TraceLog(LOG_WARNING, "monolith_scene: shadow.size %d is not the R3D hint %d (it applies at R3D_Init: "
                  "MS_SetInitHints before it, or restart)", d->env.sun.shadowSize, R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE));
     }
-#ifdef MS_PATCHED_R3D   // R3D patch: the cascade hint (upstream R3D has none)
     if (!p->warnedShadowCascades && R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES) != d->env.sun.shadowCascades) {
         p->warnedShadowCascades = true;
         TraceLog(LOG_WARNING, "monolith_scene: shadow.cascades %d is not the R3D hint %d (it applies at R3D_Init: "
                  "MS_SetInitHints before it, or restart)", d->env.sun.shadowCascades,
                  R3D_GetHint(R3D_HINT_SHADOW_DIR_CASCADES));
     }
-#endif
 }
 
 // What follows a load once its scene data is shown (and its variation is the scene's: VarSetsStart)
@@ -16747,6 +16740,9 @@ static bool LoadBytes(MS_Scene *s, const char *mapPath, char *bytes, int size)
     p->d = d;
     p->streamFrozen = p->streamPushed = p->streamBudgetLogged = p->streamFailLogged = p->streamLogged = false;   // (streams again)
     p->streamSettle = true;
+    p->opening = old == NULL;           // (a reload shows the old scene until all of the new one is there)
+    p->openLogged = false;
+    p->openVersion = 0;
     p->texFrozen = p->texLogged = false;
     p->texLoads++;
     p->probeSettle = p->probeSettle || p->probes.count == 0;      // (a new map starts with its probes; a reload keeps the pictures it has until the new ones are there)
@@ -16795,9 +16791,7 @@ static bool LoadPath(MS_Scene *s, const char *path)
 static void GpuBegin(MS_Private *p)
 {
     p->cube = R3D_GenMeshCube(1.0f, 1.0f, 1.0f);
-#ifdef MS_PATCHED_R3D
     R3D_SetDepthPrepass(p->rs.depthPrepass);
-#endif
 }
 
 // ... and after it: the scene's summary in the log
@@ -16805,20 +16799,16 @@ static void GpuEnd(MS_Scene *s)
 {
     MS_Private *p = s->priv;
     int mapSize = R3D_GetShadowLayerSize(R3D_LIGHT_DIR), cascades = R3D_GetSunCascadeCount();
-#ifdef MS_PATCHED_R3D
     float fitRadius = R3D_GetSunCascade(s->sun.light.range, cascades, 0).radius;   // (the finest cascade)
-#endif
     TraceLog(LOG_INFO, "monolith_scene: %s: %d boxes (%d draws, %d merged meshes: %lld of %lld triangles drawn, %.0f ms), %d models (%d files, %d draws), %d groups, %d materials, %d lights; sun shadow %d px, %d cascade(s), %.2f cm texels (cascade 0)",
              s->path, s->boxCount, p->d->boxRangeCount, p->d->boxMeshCount, p->d->boxTrisDrawn, 12LL * s->boxCount, p->d->mergeMs,
              s->modelCount, s->modelFileCount, p->d->modelRangeCount, s->groupCount, s->materialCount, s->lightCount, mapSize,
              cascades, 100.0f * 2.0f * fitRadius / (float)mapSize);
-#ifdef MS_PATCHED_R3D
     for (int k = 1; k < cascades; k++) {
         R3D_SunCascade g = R3D_GetSunCascade(s->sun.light.range, cascades, k);
         TraceLog(LOG_INFO, "monolith_scene: sun cascade %d: to %.1f m, %.2f cm texels", k, g.end,
                  100.0f * 2.0f * g.radius / (float)mapSize);
     }
-#endif
 }
 
 MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
@@ -16833,20 +16823,11 @@ MS_Scene *MS_Load(const char *path, const MS_LoadOptions *opt)
     s->priv = p;
     if (opt) p->opt = *opt;
     p->gpu = !p->opt.noGpu;
-#ifdef MS_PATCHED_R3D
     p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_TILES, .fogCacheSub = 2, .depthPrepass = true,
                                  .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
                                  .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18,
                                  .occlusion = true };
-#else
-    p->rs = (MS_RenderSettings){ .shadowMode = MS_SHADOW_CAMERA, .fogCacheSub = 2, .depthPrepass = true,
-                                 .renderScale = 1.0f, .upscale = R3D_UPSCALE_BICUBIC, .aoVolumeIntensity = 1.0f,
-                                 .sunShadow = true, .sunShadowFar = true, .lodPixels = 1.0f, .streaming = true, .effectDetail = 3, .fogBankSteps = 18,
-                                 .occlusion = true };
-#endif
-#ifdef MS_PATCHED_R3D
     p->rs.textureStreaming = p->opt.textureStreaming;
-#endif
     R3D_InitSunShadows(&p->sun);
     if (p->gpu) GpuBegin(p);
     if (!LoadPath(s, path)) {
@@ -16864,10 +16845,8 @@ bool MS_Upload(MS_Scene *s, const MS_LoadOptions *opt)
     MS_LoadOptions was = p->opt;
     p->opt = opt ? *opt : (MS_LoadOptions){ 0 };
     p->opt.noGpu = false;
-#ifdef MS_PATCHED_R3D
     p->opt.textureStreaming |= p->rs.textureStreaming;
     p->rs.textureStreaming = p->opt.textureStreaming;
-#endif
     p->gpu = true;
     GpuBegin(p);
 
@@ -16947,9 +16926,7 @@ void MS_Unload(MS_Scene *s)
         free(p->retired);
         if (p->vs.ref) VarSetsFree(&p->vs, NULL);     // (a map with variations: every set, the shown one too)
         else FreeData(p->d);
-#ifdef MS_PATCHED_R3D
         TexFree(p);
-#endif
         for (int i = 0; i < p->texKeepCount; i++) free(p->texKeep[i]);
         free(p->texKeep);
         free(p->dirty);
@@ -16958,22 +16935,16 @@ void MS_Unload(MS_Scene *s)
         for (int i = 0; i < p->madeCount; i++) free(p->madeGroups[i]);
         free(p->madeGroups);
         free(p->cmBytes);
-#ifdef MS_PATCHED_R3D
         free(p->bankPush);
         ProbesFree(p);
         OcclusionFree(p);
-#endif
-#ifdef MS_PATCHED_R3D
         SkyAheadDrop(p);
         // The fog bake is R3D-global: without this, the next scene drawn in this R3D context
         // would sample this scene's sun visibility (R3D frees the volume itself at R3D_Close)
         if (p->gpu) R3D_ClearSunFog(&p->sun);
-#endif
         if (p->gpu) {
-#ifdef MS_PATCHED_R3D
             if (p->aoVersion) R3D_ClearWorldOcclusion();
             if (p->skyLoaded) R3D_ClearSkyVisibility();
-#endif
             R3D_UnloadSunMaps(p->sunShadowBase);
             R3D_UnloadSunShadows(&p->sun);
             R3D_UnloadMesh(p->cube);
@@ -17180,9 +17151,7 @@ bool MS_Compile(const char *mapPath, const char *outPath)
     // The package check a noGpu load makes (model files included), then the compiled bytes read
     // back as a game would (relative to the source's package folder): what compiles, loads
     if (ok) ok = FinishLoad(d, &(MS_LoadOptions){ .noGpu = true }, false, &(VarAssign){ 0 });
-#ifdef MS_PATCHED_R3D
     if (ok) ok = CmAddSky(&out, &outSize, d);
-#endif
     FreeData(d);
     if (ok) {
         SceneData *r = calloc(1, sizeof(*r));
@@ -17225,11 +17194,9 @@ void MS_EndGLDebugOutput(void) { R3D_EndGLDebugOutput(); }
 void MS_SetInitHints(const MS_Scene *s)
 {
     R3D_SetHint(R3D_HINT_SHADOW_DIR_SIZE, s->sun.shadowSize);
-#ifdef MS_PATCHED_R3D
     R3D_SetHint(R3D_HINT_SHADOW_DIR_CASCADES, s->sun.shadowCascades);
     R3D_SetHint(R3D_HINT_SHADOW_DIR_WIDE_TAPS, s->sun.shadowTaps);     // (R3D patch 44)
     SkyAheadStart(s->priv);
-#endif
 }
 
 // #endregion
@@ -17256,7 +17223,6 @@ void MS_SetInitHints(const MS_Scene *s)
 // is sampled through an overlay, a copy of the static depth with the units drawn on top (the patched
 // R3D's R3D_PushLightShadowOver), drawn again only when a unit in it moved (MS_PushLights: SunPushUnits,
 // LightPushUnits), so a pose draws no static map again and a unit that stands still costs nothing.
-// Without the patched R3D the maps a moved unit reaches are drawn again in full.
 
 #define UNIT_LAYER  R3D_LAYER_02    // the units' draws (the static ones are on R3D_LAYER_01, R3D's default)
 
@@ -17568,7 +17534,6 @@ struct Units {
     int *shapeObj, *shapeDraw, *shapeSlot, shapeObjCount;   // (shape pieces: shape * SHAPE_PIECES_MAX + k)
 };
 
-#ifdef MS_PATCHED_R3D   // (the caches that use it need the patched R3D)
 // The rest bounds of the units' objects (boxes and shapes but ground-like ones, models) into *r, for
 // ContentBounds: the caches' regions are laid out as if every unit stood at rest
 static void UnitsRestContent(const SceneData *d, BoundingBox *r)
@@ -17587,7 +17552,6 @@ static void UnitsRestContent(const SceneData *d, BoundingBox *r)
         r->max = Vector3Max(r->max, b.max);
     }
 }
-#endif
 
 // The rest copies of units first .. movableCount - 1 (made at load for `movable` lines, then for each
 // group unit): their objects' records, a turned-box record kept for each axis-aligned box (in use only
@@ -18601,7 +18565,6 @@ static void LiveBorrowFree(LiveBorrow *B)
     memset(B, 0, sizeof(*B));
 }
 
-
 // --- Boxes: the draws of d, keeping old's meshes and instance buffers where nothing changed
 
 // The paint key a box of material m is drawn with in x (0: none; a material without paint draws none)
@@ -18881,7 +18844,6 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
             st->lightShadowsDirty++;
         }
     }
-#ifdef MS_PATCHED_R3D
     if (p->sun.fogVersion && p->sun.fogVersion == oldVersion) {
         bool keep = !fogAo;
         if (fogAo) {
@@ -18922,11 +18884,6 @@ static void Restamp(MS_Scene *s, unsigned int oldVersion, const SceneData *old, 
         }
         if (keep) p->skyVersion = s->version;   // else baked in full by the next MS_DrawGeometry
     }
-#else
-    (void)old;
-    (void)dirtyBoxes;
-    (void)fogAo;
-#endif
 }
 
 // #endregion
@@ -19185,7 +19142,6 @@ static void LiveRelease(SceneData *x, bool isNew, const SceneData *d, const Live
     }
 }
 
-
 // The paint meshes of d's painted model files: old's when d took the file over and they were built
 // from the same unwrap (or both from own UVs), else built (stats: paintMeshFiles). False when out of
 // memory (the last error says so).
@@ -19431,7 +19387,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
                 if (d->filePaint) PaintLiveUnwrap(p, d, i, old, B.fileFrom[i]);
             } else ok = LoadModelFile(d, i);
         }
-        if (ok) ModelLevelsBuild(d);
+        if (ok) ModelFilesFinish(d);
         st.modelsMs = (GetTime() - tm) * 1000.0;
     }
     if (ok) ok = ResolveModels(d);
@@ -19495,22 +19451,11 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
     }
 
     // The paint layer: a material whose paint changed (it started or stopped drawing paint, or its
-    // atlas, filter or atlas size changed) gets its shader alias again (PLAN_PAINT). With the
-    // patched R3D every alias carries its material's sort key (ShaderSortKey), so the draw order
-    // stays a load's. Without it R3D draws in the order the aliases were made (their serial), which
-    // must stay a load's (material order), or coplanar faces of two materials could swap: so the
-    // materials after it that have a shader get their alias again too.
+    // atlas, filter or atlas size changed) gets its shader alias again (PLAN_PAINT). Every alias
+    // carries its material's sort key (ShaderSortKey), so the draw order stays a load's.
     if (ok && p->gpu && !full) {
-        bool after = false;
         for (int i = 0; i < old->materialCount; i++) {
-#ifdef MS_PATCHED_R3D
-            bool again = !PaintSigSame(old, d, i);
-            (void)after;
-#else
-            bool again = !PaintSigSame(old, d, i) || (after && (d->materials[i].shader || d->matDefs[i].painted));
-#endif
-            if (!again) continue;
-            after = true;
+            if (PaintSigSame(old, d, i)) continue;
             if (!matRebuild && !(matRebuild = calloc((size_t)d->materialCount, 1))) {
                 ErrSet("%s: out of memory", d->path);
                 ok = false;
@@ -19602,9 +19547,7 @@ MS_ReloadResult MS_EditSetText(MS_Scene *s, const MS_MapFileText *files, int cou
             int size = shadowSizes ? shadowSizes[j] : 0;
             d->lightShadowDrawn[j] = false;
             if (i >= 0 && (!old->lights[i].shadow || !old->lightShadow[i].handle)) i = B.lightFrom[j] = -1;
-#ifdef MS_PATCHED_R3D
             if (i >= 0 && size > 0 && R3D_GetShadowMapSize(old->lightShadow[i]) != size) i = B.lightFrom[j] = -1;
-#endif
             if (i >= 0) {
                 d->lightShadow[j] = old->lightShadow[i];
                 d->lightShadowDrawn[j] = LightMapKeeps(old, i);
@@ -20205,11 +20148,9 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
     BoxLevels *L = d->lod;
     for (int n = 0; L && n < L->nodeCount; n++) L->nodes[n].far = L->nodes[n].shown = false;
     bool lod = LodSelect(p, L, false);
-#ifdef MS_PATCHED_R3D
     R3D_OcclusionView view = R3D_GetCameraOcclusionView(camera);
     view.halfWidth = view.halfHeight * aspect;
     bool shown = OcclusionBegin(p, d, s->version, &view);
-#endif
     for (int r = 0; r < d->boxRangeCount; r++) {
         const DrawRange *R = &d->boxRanges[r];
         bool merged = d->matDefs[R->group].merge, seen = InView(&f, R->bounds);
@@ -20252,9 +20193,7 @@ MS_ViewCost MS_ViewDrawCost(MS_Scene *s, Camera3D camera, float aspect, int rend
         levelTris += n;
         CountHidden(p, &c, R->bounds, OcclusionMoves(p, d->shapeGroups[R->group].material), n);
     }
-#ifdef MS_PATCHED_R3D
     if (shown) p->occlusion->boxes.on = false;
-#endif
     c.draws += draws;
     c.triangles += tris;
     c.levelDraws += draws;
@@ -20551,11 +20490,8 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
         TexEntry *e = &d->textures[i];
         if (strcmp(e->path, full) != 0 || e->tex.width != img->width || e->tex.height != img->height) continue;
         bool solid = e->solid && ImageSolid(img, x0, y0, x1, y1);
-#ifdef MS_PATCHED_R3D
         if (solid != e->solid && p->occlusion) p->occlusion->d = NULL;
-#endif
         e->solid = solid;
-#ifdef MS_PATCHED_R3D
         // (a compressed texture takes no rectangle: the whole image, uncompressed from now on)
         if (e->packed) {
             TexReplaced(p, e->tex.id);
@@ -20564,7 +20500,6 @@ bool MS_TextureUpdate(MS_Scene *s, const char *rel, const Image *img, Rectangle 
             e->packed = false;
             continue;
         }
-#endif
         const void *rows = PackRect(p, img, x0, y0, x1 - x0, y1 - y0, e->tex.format);
         if (!rows) continue;
         // (a paint atlas is premultiplied on the GPU; the image stays straight alpha)
@@ -20805,7 +20740,6 @@ void MS_PaintUnwrapFree(MS_PaintUnwrap *u)
 
 // #endregion
 #endif
-
 
 // ======================================================================================
 // #region Map code (monolith's docs/map-code.md)
@@ -21290,11 +21224,7 @@ bool MS_BakeCoverMap(const MS_Scene *s, const MS_CoverOptions *options, MS_Cover
     const MS_CoverOptions o = options ? *options : (MS_CoverOptions){ 0 };
     if (!d || !s->priv->gpu) return ErrSet("%s: MS_BakeCoverMap: the scene isn't on the GPU", s->path);
     double t0 = GetTime();
-#ifdef MS_PATCHED_R3D
     BoundingBox b = o.hasRegion ? o.region : d->env.skyLightRegionSet ? d->env.skyLightRegion : ContentBounds(d);
-#else
-    BoundingBox b = o.hasRegion ? o.region : d->env.skyLightRegionSet ? d->env.skyLightRegion : d->bounds;
-#endif
     const float around = o.margin > 0.0f ? o.margin : 2.0f, finest = o.cell > 0.0f ? o.cell : 0.25f;
     const int most = o.maxCells > 0 ? o.maxCells : 4096;
     CoverGrid G = { .shear = o.lean };
@@ -21362,13 +21292,11 @@ void MS_ApplyEnvironment(const MS_Scene *s)
     *env = d->env.env;
     env->background.sky = d->sky;
     env->ambient.map = d->ambientMap;
-#ifdef MS_PATCHED_R3D   // R3D patch 13; upstream R3D has no density fade
     env->volumetricFog.fadeStart = d->env.vfogFadeStart;
     env->volumetricFog.fadeEnd = d->env.vfogFadeEnd;
     // patch 15's transmittance integral assumes the fade-in ends before the fade-out starts
     env->volumetricFog.fadeNear = d->env.vfogFadeEnd > 0.0f && d->env.vfogFadeNear > d->env.vfogFadeStart
                                 ? d->env.vfogFadeStart : d->env.vfogFadeNear;
-#endif
 }
 
 MS_RenderSettings MS_GetRenderSettings(const MS_Scene *s)
@@ -21379,15 +21307,7 @@ MS_RenderSettings MS_GetRenderSettings(const MS_Scene *s)
 void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
 {
     MS_Private *p = s->priv;
-#ifndef MS_PATCHED_R3D
-    if (rs.shadowMode == MS_SHADOW_TILES) rs.shadowMode = MS_SHADOW_CAMERA;
-    rs.fogCacheVoxel = 0.0f;
-    rs.aoVolumeVoxel = 0.0f;
-#endif
     rs = R3D_CheckRenderSettings(rs);
-#ifndef MS_PATCHED_R3D
-    rs.textureStreaming = false;
-#endif
     p->opt.textureStreaming = rs.textureStreaming;      // (what the next load of the scene starts with)
     MS_RenderSettings old = p->rs;
     p->rs = rs;
@@ -21397,7 +21317,6 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
         // the other path rendered something else into the layers
         R3D_ForgetSunShadows(&p->sun);
     }
-#ifdef MS_PATCHED_R3D
     if (p->gpu && rs.depthPrepass != old.depthPrepass) R3D_SetDepthPrepass(rs.depthPrepass);
     if (p->gpu && (rs.fogCacheVoxel != old.fogCacheVoxel || rs.fogCacheSub != old.fogCacheSub))
         R3D_ClearSunFog(&p->sun);
@@ -21405,7 +21324,6 @@ void MS_SetRenderSettings(MS_Scene *s, MS_RenderSettings rs)
         if (p->aoVersion) R3D_ClearWorldOcclusion();
         p->aoVersion = 0;   // re-baked by the next MS_DrawGeometry
     }
-#endif
 }
 
 void MS_ApplyRenderResolution(const MS_Scene *s, int outW, int outH)
@@ -21536,7 +21454,6 @@ static void ApplyFogZones(MS_Private *p, Vector3 eye)
     p->fogZoneWrote = true;
 }
 
-#ifdef MS_PATCHED_R3D
 // --- Shadows of the movable units (R3D patch 35): a map a unit stands in is sampled as an overlay, its
 // static depth (`base`, drawn from the static casters as before: R3D_LAYER_01) plus the units' draws
 // (UNIT_LAYER) on top. The overlay is drawn again only when a unit in that map moved, the base was drawn,
@@ -21650,7 +21567,6 @@ static unsigned char LightPushUnits(SceneData *d, int i, R3D_Light light, R3D_Sh
     R3D_PushLightEx(light, over, false);
     return 1;
 }
-#endif
 
 // The smallest of 1000 x 2^n m (n <= 5) that reaches the farthest corner of the bounds from the eye
 void MS_FitClipPlanes(MS_Scene *s, Camera3D camera)
@@ -21674,21 +21590,16 @@ void MS_FitClipPlanes(MS_Scene *s, Camera3D camera)
 // doubles and modulo the noise's period, so that it stays fine after days
 bool MS_FogBanksMoving(const MS_Scene *s)
 {
-#ifdef MS_PATCHED_R3D
     const SceneData *d = s->priv->gpu ? s->priv->d : NULL;
     for (int i = 0; d && i < d->fogBankCount; i++) {
         const MS_FogBank *b = &d->fogBanks[i];
         if (!Gone(d->fogBankGone, i) && b->density > 0.0f && b->noise > 0.0f && Vector3LengthSqr(b->drift) > 0.0f) return true;
     }
-#else
-    (void)s;
-#endif
     return false;
 }
 
 static void PushFogBanks(const MS_Scene *s)
 {
-#ifdef MS_PATCHED_R3D
     MS_Private *p = s->priv;
     const SceneData *d = p->d;
     if (d->fogBankCount == 0 || !MS_RESERVE(p->bankPush, p->bankPushCap, d->fogBankCount)) return;
@@ -21706,14 +21617,9 @@ static void PushFogBanks(const MS_Scene *s)
         };
     }
     if (n > 0) R3D_PushFogBanks(p->bankPush, n, p->rs.fogBankSteps);
-#else
-    (void)s;
-#endif
 }
 
 // #region Reflection probes (docs/reflection-probes.md; R3D patch 64)
-
-#ifdef MS_PATCHED_R3D
 
 // MR3D takes and shows the pictures (r3d/r3d_probe_set.h); here is what it asks of the scene
 
@@ -21809,23 +21715,55 @@ unsigned int MS_ProbeGeneration(const MS_Scene *s)
     return s && s->priv ? ((const MS_Private *)s->priv)->probes.generation : 0;
 }
 
-#else
-
-int MS_UpdateProbes(MS_Scene *s, Camera3D camera)
-{
-    (void)s; (void)camera;
-    return 0;
-}
-
-unsigned int MS_ProbeGeneration(const MS_Scene *s)
-{
-    (void)s;
-    return 0;
-}
-
-#endif
-
 // #endregion
+
+#define LAMPS_OPENING   8       // the shadow maps of lamps in view that the first frame of a scene draws
+#define LAMPS_A_FRAME   2       // ... and that each later one draws, until all of them are
+
+typedef struct { int count, all, index[LAMPS_OPENING]; float dist[LAMPS_OPENING]; } Lamps;
+
+// The lamps in view, or those out of view, whose shadow maps aren't drawn yet: the `most` nearest to the eye, and how
+// many there are
+static Lamps LampsUndrawn(const SceneData *d, const R3D_Frustum *view, Vector3 eye, bool inView, int most)
+{
+    Lamps l = { 0 };
+    for (int i = 0; i < d->lightCount; i++) {
+        const R3D_Light *L = &d->lights[i].light;
+        if (!d->lights[i].shadow || !d->lightShadow[i].handle || d->lightShadowDrawn[i] || L->type == R3D_LIGHT_DIR || Gone(d->lightGone, i))
+            continue;
+        if (R3D_FrustumIntersectsSphere(view, L->position, L->range) != inView) continue;
+        l.all++;
+        float dist = Vector3Distance(eye, L->position) - L->range;
+        int k = l.count;
+        while (k > 0 && l.dist[k - 1] > dist) k--;
+        if (k >= most) continue;
+        if (l.count < most) l.count++;
+        for (int j = l.count - 1; j > k; j--) {
+            l.index[j] = l.index[j - 1];
+            l.dist[j] = l.dist[j - 1];
+        }
+        l.index[k] = i;
+        l.dist[k] = dist;
+    }
+    return l;
+}
+
+// A scene's first frames (p->opening), so that its first one comes early: it loads the textures that miss most for
+// TEX_OPENING seconds and draws the shadow maps of the nearest lamps. The other lamps shine without a shadow until
+// theirs is drawn, a few a frame. It ends when all are drawn, and with any change of the scene: what is stale by an edit
+// is drawn at once. first: in the scene's first frame. Returns whether lamps wait
+static bool OpeningFrame(const MS_Scene *s, double now, bool *first)
+{
+    MS_Private *p = s->priv;
+    if (!p->opening || p->capturing || p->warming) return false;
+    *first = p->openVersion == 0;
+    if (*first) {
+        p->openVersion = s->version;
+        p->openStart = now;
+    }
+    p->opening = p->openVersion == s->version;
+    return p->opening;
+}
 
 bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
 {
@@ -21834,9 +21772,7 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     bool update = false;
     ApplyFogZones(p, camera.position);
     PushFogBanks(s);
-#ifdef MS_PATCHED_R3D
     PushProbes(s, camera.position);
-#endif
     // The first frames after a load compile the shader variants they draw with (some only in the
     // second frame): the first two are logged, each from this call to the next one (the whole
     // frame, its present included)
@@ -21856,15 +21792,13 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
     }
     if (!p->capturing) p->frameStart = now;
     p->viewPos = camera.position;
-#ifdef MS_PATCHED_R3D
     p->camera = camera;
-#endif
     MS_FitClipPlanes(s, camera);    // (for a program that didn't call it before R3D_Begin: the next frame's)
     p->shadowFrame = false;
     int rw = 0, rh = 0;
     R3D_GetResolution(&rw, &rh);
     LodCamera(p, camera, rh);
-#ifdef MS_PATCHED_R3D
+    bool opening, first = false;
     {
         // Level 0 streaming for this camera, before anything it casts into is drawn
         p->viewDir = Vector3Subtract(camera.target, camera.position);
@@ -21873,26 +21807,21 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             range = p->rs.shadowRange > 0.0f ? p->rs.shadowRange : d->sunLight.range;
             near = R3D_GetSunCascade(range, R3D_GetSunCascadeCount(), 0).end;
         }
+        opening = OpeningFrame(s, now, &first);
         bool settle = p->streamSettle || p->capturing;
         if (!p->warming && !p->capturing) p->streamSettle = false;
         StreamUpdate(p, d, range, near, settle);
         TexUpdate(p, camera, aspect, rw, rh, settle);
     }
-#else
-    (void)StreamUpdate;     // (levels and streaming need the patched R3D)
-#endif
-    // Movable units (region "Movable units"). With the patched R3D a map a unit stands in is sampled as an
+    // Movable units (region "Movable units"). A map a unit stands in is sampled as an
     // overlay: its static depth (static casters only, drawn when stale as before) plus the units, drawn
-    // again only when a unit there moved (SunPushUnits, R3D patch 35). Without it the maps a moved unit
-    // reaches are drawn again in full.
+    // again only when a unit there moved (SunPushUnits, R3D patch 35).
     struct Units *u = d->units;
     bool moved = u && u->anyMoved;
-#ifdef MS_PATCHED_R3D
     // R3D patch 54: where the ambient pass looks the sun shadow up (the map's sun.normalOffset, 0 without one)
     R3D_SetSunNormalOffset(d->env.sun.normalOffset);
     // R3D patch 55: the lamps' dim fill (the map's light.fill, 0 without one), for the lights pushed below
     R3D_SetLightFill(d->env.lightFill);
-#endif
     if (SunOn(p)) {
         R3D_Light sun = d->sunLight;
         ApplySunZones(d, camera.position, &sun);     // (a fog zone's sun.color / sun.energy)
@@ -21923,12 +21852,16 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         }
     }
     int again = 0;
-#ifdef MS_PATCHED_R3D
     R3D_Frustum view = R3D_GetFrustum();    // (of this R3D_Begin: the one R3D culls the lights with)
-#endif
+    Lamps due = { 0 }, next = { 0 };
+    if (opening) due = LampsUndrawn(d, &view, camera.position, true, first ? LAMPS_OPENING : LAMPS_A_FRAME);
+    if (!p->capturing && due.all <= due.count) next = LampsUndrawn(d, &view, camera.position, false, 1);
+    int ahead = next.count > 0 ? next.index[0] : -1;
+    if (opening && due.all == 0 && next.all == 0) p->opening = false;
     for (int i = 0; i < d->lightCount; i++) {
         const MS_LightDef *L = &d->lights[i];
         if (Gone(d->lightGone, i)) continue;    // (left out by only / except)
+        bool fresh = !d->lightShadowDrawn[i];   // (never drawn, while the scene opens)
         if (d->lightStale && d->lightStale[i]) {    // (streaming: level 0 arrived in its reach)
             if (again < STREAM_LIGHTS) {
                 d->lightShadowDrawn[i] = false;
@@ -21937,12 +21870,10 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             } else p->stream.pending++;
         }
         R3D_Light light = L->light;
-#ifdef MS_PATCHED_R3D
         // Clip box (patch 16): keeps an unshadowed light out of the room below / beside it
         light.clip = L->clip;
         light.clipMin = L->clipBox.min;
         light.clipMax = L->clipBox.max;
-#endif
         if (!L->shadow || !d->lightShadow[i].handle) { R3D_PushLight(light); continue; }
         bool dir = L->light.type == R3D_LIGHT_DIR;
         // Static scene: point / spot shadows are drawn once (a unit's own light: again where it moved);
@@ -21950,14 +21881,25 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         bool draw = !d->lightShadowDrawn[i] || dir;
         bool byUnit = u && u->lightMoved && u->lightMoved[i];
         R3D_ShadowMap base = d->lightShadow[i];
-#ifdef MS_PATCHED_R3D
-        // A map only a unit made stale waits while the camera can't see the light's range: such a light lights no
-        // pixel, so it isn't pushed, and what moved is remembered (lightMoved, lightMissed) for its next push in
-        // view. A map stale for another reason (a load, an edit, streaming) is drawn out of view too.
+        // A stale map waits while the camera can't see the light's range: such a light lights no pixel, so it isn't
+        // pushed, and what moved is remembered (lightMoved, lightMissed) for its next push in view. Of those stale for
+        // another reason than a unit (a load, an edit, streaming) one a frame is drawn ahead, so that turning around
+        // doesn't draw them all at once.
         bool hit = !dir && u && u->lightMissed && (u->lightMissed[i] || (moved && UnitsHitSphere(d, light.position, light.range)));
-        if (!dir && (byUnit || (hit && !draw)) && !R3D_FrustumIntersectsSphere(&view, light.position, light.range)) {
-            if (u->lightMissed) u->lightMissed[i] = hit;
+        bool wait = byUnit || (draw ? i != ahead : hit);
+        if (!dir && wait && !R3D_FrustumIntersectsSphere(&view, light.position, light.range)) {
+            if (u && u->lightMissed) u->lightMissed[i] = hit;
             continue;
+        }
+        if (opening && fresh && !dir && !byUnit) {
+            bool its = false;
+            for (int k = 0; k < due.count; k++) its = its || due.index[k] == i;
+            if (!its && i != ahead) {
+                if (u && u->lightMissed) u->lightMissed[i] = hit;
+                p->stream.pending++;
+                R3D_PushLight(light);
+                continue;
+            }
         }
         // (a probe's picture is drawn without the units: the next frame of the camera still has to draw them)
         bool keep = p->capturing && !dir;
@@ -21974,15 +21916,9 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
             if (pushed != 3 && draw && !byUnit) p->stats.lightShadowRenders++;
             continue;
         }
-#else
-        if (u && u->lightMoved) u->lightMoved[i] = 0;
-        if (moved && !dir && !draw && UnitsHitSphere(d, L->light.position, L->light.range)) draw = byUnit = true;
-#endif
         R3D_PushLightEx(light, base, draw);
         d->lightShadowDrawn[i] = true;
-#ifdef MS_PATCHED_R3D
         if (keep && byUnit) d->lightShadowDrawn[i] = false;
-#endif
         p->shadowFrame |= draw;
         if (draw && !dir) {
             if (byUnit) {
@@ -21992,6 +21928,10 @@ bool MS_PushLights(MS_Scene *s, Camera3D camera, float aspect)
         }
     }
     if (moved) UnitsMovedClear(d);
+    if (!p->openLogged && !p->capturing && !p->warming && p->openVersion == s->version && p->stream.pending == 0) {
+        p->openLogged = true;
+        TraceLog(LOG_INFO, "monolith_scene: everything in view is there %.0f ms after the first frame began", (now - p->openStart) * 1000.0);
+    }
     return update;
 }
 
@@ -22203,9 +22143,7 @@ int MS_SetClipBox(MS_Scene *s, BoundingBox box)
         R3D_SetSurfaceShaderUniform(a, "ms_clipMax", &mx);
     }
     // The depth pre-pass draws depth without the user code, so outside fragments would stay in it
-#ifdef MS_PATCHED_R3D
     R3D_SetDepthPrepass(false);
-#endif
     p->clipOn = true;
     return c->uncut;
 }
@@ -22215,9 +22153,7 @@ void MS_ClearClipBox(MS_Scene *s)
     MS_Private *p = s->priv;
     if (!p->clipOn) return;
     p->clipOn = false;
-#ifdef MS_PATCHED_R3D
     R3D_SetDepthPrepass(p->rs.depthPrepass);
-#endif
 }
 
 // #endregion
@@ -22366,7 +22302,6 @@ static void DrawStaticObjects(const MS_Private *p, const SceneData *d)
     for (int r = 0; r < d->shapeRangeCount; r++) DrawShapeRange(p, d, &d->shapeRanges[r]);
 }
 
-#ifdef MS_PATCHED_R3D
 // R3D_End asks for them when the frame renders a shadow map (R3D_PushLateDraws): the static draws that
 // MS_DrawGeometry left out
 static void DrawLate(void *user)
@@ -22378,7 +22313,6 @@ static void DrawLate(void *user)
     DrawStaticObjects(p, p->d);
     p->pass.part = R3D_DRAW_ALL;
 }
-#endif
 
 void MS_DrawGeometry(MS_Scene *s)
 {
@@ -22389,7 +22323,6 @@ void MS_DrawGeometry(MS_Scene *s)
     for (int i = 0; i < p->retiredCount; i++) R3D_UnloadMesh(p->retired[i]);
     p->retiredCount = 0;
     p->pass.part = R3D_DRAW_ALL;
-#ifdef MS_PATCHED_R3D
     p->pass.occluders = NULL;
     if (p->occlusion) p->occlusion->boxes.on = false;
     // Levels built where the box draws were made without them (a live edit, a variation switch, a unit made)
@@ -22425,7 +22358,6 @@ void MS_DrawGeometry(MS_Scene *s)
         else if (occlusion && R3D_GetFrustumOcclusionView(p->camera, &p->pass.frustum, &view)) OcclusionBegin(p, d, s->version, &view);
         p->pass.occluders = p->occlusion ? &p->occlusion->boxes : NULL;
     }
-#endif
 #ifdef MONOLITH_EDITOR
     if (p->filterOn) DrawFiltered(p, d);    // the render inspector's draw filter
     else {
@@ -22440,7 +22372,6 @@ void MS_DrawGeometry(MS_Scene *s)
 #ifdef MONOLITH_EDITOR
     }
 #endif
-#ifdef MS_PATCHED_R3D
     if (p->occlusion) R3D_RateBoxOccluders(&p->occlusion->boxes);
     // Occlusion volume: once per map load (CPU bake + upload; not a pass of this frame)
     if (p->rs.aoVolumeVoxel > 0.0f && p->aoVersion != s->version) {
@@ -22470,7 +22401,6 @@ void MS_DrawGeometry(MS_Scene *s)
                        p->rs.fogCacheVoxel, p->rs.fogCacheSub, s->version);
         p->stats.fogCacheBakes++;
     }
-#endif
     if (!p->capturing) CodeDraw(s);
 }
 
@@ -22502,9 +22432,7 @@ static void UnitsStamp(MS_Scene *s)
     if (p->sun.fogVersion && p->sun.fogVersion == old) p->sun.fogVersion = s->version;
     if (p->aoVersion && p->aoVersion == old) p->aoVersion = s->version;
     if (p->skyVersion && p->skyVersion == old) p->skyVersion = s->version;
-#ifdef MS_PATCHED_R3D
     for (int i = 0; i < p->probes.count; i++) if (p->probes.probes[i].key.version == old) p->probes.probes[i].key.version = s->version;
-#endif
     if (p->code.version && p->code.version == old) p->code.version = s->version;
 #ifdef MONOLITH_EDITOR
     if (p->clip && p->clip->version == old) p->clip->version = s->version;
@@ -22774,10 +22702,8 @@ static bool SunKeysSame(const SceneData *a, const SceneData *b)
                 memcmp(&a->sunLight.direction, &b->sunLight.direction, sizeof(Vector3)) == 0 &&
                 a->env.fogRegionSet == b->env.fogRegionSet &&
                 (!a->env.fogRegionSet || memcmp(&a->env.fogRegion, &b->env.fogRegion, sizeof(BoundingBox)) == 0);
-#ifdef MS_PATCHED_R3D
     Vector3 ha = ShadowHome(a), hb = ShadowHome(b);
     same = same && memcmp(&ha, &hb, sizeof(Vector3)) == 0;
-#endif
     return same;
 }
 
@@ -23198,9 +23124,7 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
         int i = lightFrom[j], size = shadowSizes ? shadowSizes[j] : 0;
         const R3D_Light *L = &d->lights[j].light;
         bool take = i >= 0 && b->lights[i].shadow && b->lightShadow && b->lightShadow[i].handle;
-#ifdef MS_PATCHED_R3D
         if (take && size > 0 && R3D_GetShadowMapSize(b->lightShadow[i]) != size) take = false;
-#endif
         if (take && !redraw)
             take = L->type == R3D_LIGHT_DIR ? !DirtyAll(p) && nd == 0 : !DirtyHitsSphere(p, 0, nd, L->position, L->range);
         if (take) {
@@ -23217,11 +23141,7 @@ static bool SetUpload(MS_Scene *s, SceneData *d, bool mix, LiveStats *ls)
     if (ok) ok = UploadSky(d);
     if (ok) ok = BuildModelGroups(d) && BuildShapeGroups(d);
     if (ok && d->units) ok = SetOwnForUnits(d, d->movableEntityList, d->movableEntityCount) && UnitsGpu(d, 0);
-#ifdef MS_PATCHED_R3D
     if (ok) LodShare(d, b);
-#else
-    (void)LodShare;
-#endif
 
     // Colliders and their BVH: the base's when they are the same (neither has movable units, which move theirs)
     int nb = 0, nn = 0;
@@ -23326,15 +23246,11 @@ static SceneData *VarMapOwner(SceneData *x, int j, int *k)
 static int SunSetMaps(const MS_Private *p, const SceneData *d, bool want[R3D_SUN_TILE_MAX])
 {
     int slots = 2, near = R3D_GetSunCascadeCount(), n = 0;
-#ifdef MS_PATCHED_R3D
     if (p->rs.sunShadow && SunCompact(p)) {
         bool takes = SunFarPlanMake(p, d, d->sunLight.direction, p->rs.shadowRange > 0.0f ? p->rs.shadowRange : d->sunLight.range).takes;
         slots = R3D_GetSunSlots(&(R3D_SunPush){ .compact = true, .otherEyes = d->probeCount > 0 }, takes);
         near -= takes;
     }
-#else
-    (void)d;
-#endif
     for (int i = 0; i < R3D_GetSunTileCount(); i++) n += want[i] = p->rs.sunShadow && R3D_IsSunSlotUsed(slots, near, i, p->rs.fogCacheVoxel > 0.0f);
     return n;
 }
@@ -23467,19 +23383,11 @@ static void VarSetBytes(const SceneData *d, long long *gpu, long long *cpu)
     for (int k = 0; k < d->shapeGroupCount; k++) if (!d->shapeGroups[k].instShared) g += 40LL * d->shapeGroups[k].count;
     for (int i = 0; d->lightShadow && i < d->lightCount; i++) {
         if (!d->lightShadow[i].handle || (d->lightShared && d->lightShared[i])) continue;
-#ifdef MS_PATCHED_R3D
         long long size = R3D_GetShadowMapSize(d->lightShadow[i]);
-#else
-        long long size = R3D_GetHint(d->lights[i].light.type == R3D_LIGHT_OMNI ? R3D_HINT_SHADOW_OMNI_SIZE : R3D_HINT_SHADOW_SPOT_SIZE);
-#endif
         g += (d->lights[i].light.type == R3D_LIGHT_OMNI ? 6LL : 1LL) * size * size * 2;
     }
     if (d->cache && d->cache->own && !d->cacheShared) {
-#ifdef MS_PATCHED_R3D
         long long size = R3D_GetShadowMapSize(d->cache->sun.map[0]);     // (a cascade layer's size; 0 when never loaded)
-#else
-        long long size = R3D_GetHint(R3D_HINT_SHADOW_DIR_SIZE);
-#endif
         for (int i = 0; i < R3D_GetSunTileCount(); i++) if (d->cache->sun.map[i].handle) g += size * size * 2;
     }
     if (d->gpu && !d->skyBorrowed) {
@@ -23577,9 +23485,7 @@ static void VarSwitchCaches(MS_Scene *s, unsigned int was, const SceneData *old,
     Restamp(s, was, old, boxes, true, false, &ls);
     if (!SunKeysSame(old, d)) {
         // (the fog cache is baked with the sun; tiles drawn for old's sun are drawn again)
-#ifdef MS_PATCHED_R3D
         if (p->sun.fogVersion) p->sun.fogVersion = 0;
-#endif
         p->sun.farValid = false;     // (one far map for every set: drawn for old's sun)
         if (tilesFor == old) R3D_TouchSunShadows(&p->sun, NULL, -1);
     }

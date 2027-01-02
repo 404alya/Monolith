@@ -360,7 +360,7 @@ Only the interactive editor reads the default settings file: `--shot`, `--bench`
 | `--export <dir>` | write the map as a self-contained folder and exit without opening a window (see below); repeatable |
 | `--export-only <parts>` | only these parts (`map`, `runtime`, `viewer`, `r3d`, `licences`, comma list) of the `--export` before it |
 | `--export-overwrite` | the `--export` before it may write into a non-empty folder, replacing only its own paths |
-| `--texture-pack` | the `--export` before it (with the map part) also writes the map's texture pack, in a hidden window ([monolith_texpack.md](monolith_texpack.md)) |
+| `--texture-pack` | the `--export` before it (with the map part) also writes the map's texture pack, in a hidden window ([texture-pack.md](../texture-pack.md)) |
 | `--bake-surface <material> <out-prefix>` | bake a material of the map into a tile and exit (see below) |
 | `--compile <out>` | compile the map's text (`--map` or the default) into the compiled map `<out>` (`<name>.mapb`, [compiled-map.md](../compiled-map.md)), the file games load, and exit without a window. Checks the package like `--dump-boxes`; the same text always gives the same bytes. Paths in it are package-relative: write it into the package folder |
 | `--pack-textures <out.mapt>` | write the map's texture pack (`packtextures.c`) in a hidden window and exit: 0 written, 1 not |

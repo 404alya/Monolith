@@ -1,6 +1,6 @@
 // Writes texture packs (<name>.mapt): the map is loaded whole in a hidden window, because its textures are
 // compressed on the graphics card, and the runtime reads them back (MS_PackTextures).
-// Reference: docs/code/monolith_texpack.md
+// Reference: docs/texture-pack.md
 
 #include "packtextures.h"
 

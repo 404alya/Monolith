@@ -809,8 +809,8 @@ static void Object(const Nob_Cmd *flags, const char *source, const char *obj)
 }
 
 // The runtime's objects for one flag set (editor: -DMONOLITH_EDITOR, the runtime with hot reload): registers
-// them and appends their paths to <objects>: runtime/monolith_scene.c, monolith_texpack.c
-// and the extra sources (Linux: src/glibc_compat.c), compiled with $CC CFLAGS INCLUDES -DMS_PATCHED_R3D [-DMONOLITH_EDITOR], the flags the
+// them and appends their paths to <objects>: runtime/monolith_scene.c
+// and the extra sources (Linux: src/glibc_compat.c), compiled with $CC CFLAGS INCLUDES [-DMONOLITH_EDITOR], the flags the
 // link command compiled them with when they were sources on it. <out>-obj/runtime/ or runtime-editor/.
 static void RuntimeObjects(bool editor, bool runtime, Nob_Cmd *objects)
 {
@@ -818,13 +818,11 @@ static void RuntimeObjects(bool editor, bool runtime, Nob_Cmd *objects)
     nob_cmd_append(&flags, gCc);
     nob_da_append_many(&flags, gCflags.items, gCflags.count);
     nob_da_append_many(&flags, gIncludes.items, gIncludes.count);
-    nob_cmd_append(&flags, "-DMS_PATCHED_R3D");
     if (editor) nob_cmd_append(&flags, "-DMONOLITH_EDITOR");
     const char *dir = nob_temp_sprintf("%s-obj/%s", gOutDir, editor ? "runtime-editor" : "runtime");
     Nob_Cmd sources = {0};
     if (runtime)
-        nob_cmd_append(&sources, nob_temp_sprintf("%s/runtime/monolith_scene.c", gRoot),
-                                nob_temp_sprintf("%s/runtime/monolith_texpack.c", gRoot));
+        nob_cmd_append(&sources, nob_temp_sprintf("%s/runtime/monolith_scene.c", gRoot));
     nob_da_append_many(&sources, gExtraSrc.items, gExtraSrc.count);
     for (size_t i = 0; i < sources.count; i++) {
         const char *base = strrchr(sources.items[i], '/') + 1;
@@ -870,12 +868,11 @@ static const char *Example(const char *dir, const char *prog, const char *mainFi
     const char *obj = nob_temp_sprintf("%s-obj/%s/%s.o", gOutDir, dir, prog);
     const char *exe = nob_temp_sprintf("%s/%s%s", progDir, prog, gExe);
 
-    // compile: $CC CFLAGS INCLUDES -DMS_PATCHED_R3D <flags> HARNESS -c <main> -o <obj>
+    // compile: $CC CFLAGS INCLUDES <flags> HARNESS -c <main> -o <obj>
     Nob_Cmd cmd = {0};
     nob_cmd_append(&cmd, gCc);
     nob_da_append_many(&cmd, gCflags.items, gCflags.count);
     nob_da_append_many(&cmd, gIncludes.items, gIncludes.count);
-    nob_cmd_append(&cmd, "-DMS_PATCHED_R3D");
     for (const char **f = flags; *f; f++) nob_cmd_append(&cmd, *f);
     nob_da_append_many(&cmd, gHarness.items, gHarness.count);
     Object(&cmd, mainFile, obj);
@@ -886,19 +883,18 @@ static const char *Example(const char *dir, const char *prog, const char *mainFi
         nob_cmd_append(&cmd, gCc);
         nob_da_append_many(&cmd, gCflags.items, gCflags.count);
         nob_da_append_many(&cmd, gIncludes.items, gIncludes.count);
-        nob_cmd_append(&cmd, "-DMS_PATCHED_R3D", "-Wno-unused-parameter");
+        nob_cmd_append(&cmd, "-Wno-unused-parameter");
         const char *mapObj = nob_temp_sprintf("%s-obj/%s/package_code.o", gOutDir, dir);
         Object(&cmd, mapCode, mapObj);
         nob_cmd_append(&objects, mapObj);
     }
     RuntimeObjects(editor, runtime, &objects);
 
-    // link: $CC CFLAGS INCLUDES -DMS_PATCHED_R3D [-DMONOLITH_EDITOR] <obj> [runtime] <extra> -o <exe> LIBS
+    // link: $CC CFLAGS INCLUDES [-DMONOLITH_EDITOR] <obj> [runtime] <extra> -o <exe> LIBS
     cmd.count = 0;
     nob_cmd_append(&cmd, gCc);
     nob_da_append_many(&cmd, gCflags.items, gCflags.count);
     nob_da_append_many(&cmd, gIncludes.items, gIncludes.count);
-    nob_cmd_append(&cmd, "-DMS_PATCHED_R3D");
     if (editor) nob_cmd_append(&cmd, "-DMONOLITH_EDITOR");
     nob_da_append_many(&cmd, objects.items, objects.count);
     nob_cmd_append(&cmd, "-o", exe);

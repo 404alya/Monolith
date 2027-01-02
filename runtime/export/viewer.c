@@ -67,9 +67,7 @@
 #endif
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
-#ifdef MS_PATCHED_R3D
 #include <r3d/r3d_core.h>
-#endif
 #elif defined(__ANDROID__)
 #include "android.h"
 #include <r3d/r3d_profiler.h>
@@ -782,7 +780,7 @@ int main(int argc, char **argv)
     if (v->opt.glDebug) MS_BeginGLDebugOutput(glfwGetProcAddress);
 #endif
     MS_SetInitHints(v->scene);
-#if defined(__EMSCRIPTEN__) && defined(MS_PATCHED_R3D)
+#if defined(__EMSCRIPTEN__)
     R3D_SetHint(R3D_HINT_PHONE_GPU, phone);     // (the same picture, by the way that is fast there)
 #endif
     if (!R3D_Init(GetScreenWidth(), GetScreenHeight())) {
@@ -810,6 +808,9 @@ int main(int argc, char **argv)
 #endif
 #ifdef __EMSCRIPTEN__
     if (v->shotFrames) MS_SetEffectTime(v->scene, PageEffectTime());
+#endif
+#ifdef TOUCH_DEVICE
+    if (v->shotFrames) MS_StreamSettle(v->scene);   // (its pictures are of the finished scene)
 #endif
     v->cam = FromViewpoint(&v->scene->viewpoints[v->view]);
     v->checkAt = GetTime() + 10.0;

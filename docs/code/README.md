@@ -37,7 +37,8 @@ These pages are not part of an export: the exported `monolith_scene.c` / `.h`, `
 |---|---|
 | [lod.md](../../submodules/mr3d/docs/lod.md) | MR3D's `r3d_lod.c` and `.h`: automatic mesh levels of detail (quadric edge collapse onto existing vertices), its API and limits |
 | [occlusion.md](../../submodules/mr3d/docs/occlusion.md) | MR3D's `r3d_occlusion.c` and `.h`: which draws stand completely behind large boxes (a small depth buffer on the CPU), its rules and limits |
-| [monolith_texpack.md](monolith_texpack.md) | `runtime/monolith_texpack.c` and `.h`: the texture pack `<name>.mapt` (textures as the graphics card stores them, for a fast load), its format, keys and use by the runtime; `src/packtextures.c`, which writes it |
+| [texture-pack.md](../texture-pack.md) | The texture pack `<name>.mapt`: what a map's pack holds, its keys and when an entry counts; `src/packtextures.c`, which writes it |
+| [texture_pack.md](../../submodules/mr3d/docs/texture_pack.md) | MR3D's `r3d_texture_pack.c`/`.h` and `r3d_prepared_mesh.c`/`.h`: the pack's format, reader and writer, and stored simplified meshes |
 | [texture_stream.md](../../submodules/mr3d/docs/texture_stream.md) | MR3D's `r3d_texture_stream.c` and `.h`: which levels of its textures a scene needs from where the camera is (texture streaming), and how the runtime loads them |
 | [monolith_scene.md](monolith_scene.md) | `runtime/monolith_scene.c` and `.h`: overview, minimal use, and the complete `.map` format reference (authoritative) |
 | [nob-export.md](nob-export.md) | `runtime/export/nob.c`: the build program shipped in every export (Linux, Windows, web, Android) |

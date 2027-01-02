@@ -107,5 +107,3 @@ The edit mode's operations and the edit script (`--apply-edits`, `--edit-script`
 A bank has no surface, so a click in the view can't select it: select its line, its id or its group. Selected,
 it shows its box, and the edit mode moves, turns and scales it like any object.
 `--dump-scene` and `--dump-scene-diff` list a `fogbank` line per bank.
-
-Built without `MS_PATCHED_R3D` the runtime reads the statement and draws no banks.

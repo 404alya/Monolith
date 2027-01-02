@@ -80,7 +80,6 @@ The libraries (`prebuilt/web/lib/`) and the program are built with the **same Em
 |---|---|---|
 | `-fwasm-exceptions` | libraries and program | yes |
 | no `-pthread` | libraries and program | yes |
-| `-DMS_PATCHED_R3D` | program | |
 | `-sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sUSE_GLFW=3` | | yes |
 | `-sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=1MB` | | yes |
 

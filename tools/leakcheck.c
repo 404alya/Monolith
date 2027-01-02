@@ -515,14 +515,13 @@ int main(int argc, char **argv)
             Nob_Cmd cmd = {0};
             nob_cmd_append(&cmd, ToolEnv("CC", "clang"), "-std=c11", "-Wall", "-Wextra",
                            "-Wno-missing-field-initializers", "-g", "-O1", "-fno-omit-frame-pointer",
-                           nob_temp_sprintf("-fsanitize=%s", san), "-DMS_PATCHED_R3D", "-DMONOLITH_EDITOR",
+                           nob_temp_sprintf("-fsanitize=%s", san), "-DMONOLITH_EDITOR",
                            nob_temp_sprintf("-I%s/include", r3d),
                            nob_temp_sprintf("-I%s/external/raylib/raylib/include", libDir),
                            nob_temp_sprintf("-I%s/runtime", root), nob_temp_sprintf("-I%s/src", root),
                            nob_temp_sprintf("%s/tests/unit/paintunwrap_test.c", root),
                            nob_temp_sprintf("%s/src/paintunwrap.c", root),
-                           nob_temp_sprintf("%s/runtime/monolith_scene.c", root),
-                           nob_temp_sprintf("%s/runtime/monolith_texpack.c", root), xatlas, "-o", unwrapBin,
+                           nob_temp_sprintf("%s/runtime/monolith_scene.c", root), xatlas, "-o", unwrapBin,
                            nob_temp_sprintf("-L%s/lib", libDir), "-lr3d", "-lraylib", "-lassimp", "-lzlibstatic",
                            "-l:libstdc++.a", "-lgcc_s", "-lGL", "-lm", "-lpthread", "-ldl");
             int status = ToolRun(&cmd, (ToolIo){0});

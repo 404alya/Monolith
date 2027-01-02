@@ -654,8 +654,6 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "| `monolith_scene.h`, `monolith_scene.c` | The scene runtime: loads and draws the package, and answers "
         "collision and ray queries against it. C11, depends only on raylib (raymath, rlgl) and R3D. monolith draws "
         "its maps with the same code. |\n"
-        "| `monolith_texpack.h`, `monolith_texpack.c` | Reads a texture pack (`<map>.mapt`), for the runtime. C11 and the "
-        "system's file calls only. |\n"
         "| `viewer.c` | A plain example program: opens a window, loads the package, flies the camera and switches "
         "between the map's viewpoints. |\n"
         "| `page.html` | The web page around the viewer (`./build.sh --web`). |\n"
@@ -699,7 +697,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "top of `viewer.c`.\n\n"
         "%s"
         "The map package is copied next to the program, so `build/linux/` (or `build/win/`) can be moved as it is. "
-        "The build defines `MS_PATCHED_R3D` because the R3D in `r3d/` is monolith's patched copy.\n\n"
+        "The renderer in `r3d/` is MR3D, monolith's own (https://github.com/404alya/MR3D); the original R3D can't be used instead.\n\n"
         "Needs a C compiler (and the C++ runtime assimp uses) and on Linux the OpenGL / X11 libraries. Building R3D "
         "from source also needs cmake 3.22 or newer, python3 (R3D turns its shaders into C headers while building), "
         "a C++ compiler, and on Linux the X11 / OpenGL development headers raylib uses (Debian / Ubuntu: `libx11-dev "
@@ -752,10 +750,10 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "version the libraries were built with (`prebuilt/web/lib/emscripten-version.txt`):\n\n"
         "```sh\n"
         "F=\"-O2 -fwasm-exceptions\"                # the libraries are built so: needed in every compile and the link\n"
-        "for c in main monolith_scene monolith_texpack; do\n"
-        "  emcc -std=gnu11 $F -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src -c $c.c -o $c.o\n"
+        "for c in main monolith_scene; do\n"
+        "  emcc -std=gnu11 $F -I. -Ir3d/include -Ir3d/external/raylib/src -c $c.c -o $c.o\n"
         "done\n"
-        "em++ $F main.o monolith_scene.o monolith_texpack.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
+        "em++ $F main.o monolith_scene.o -o game.html -Lprebuilt/web/lib -lr3d -lraylib -lassimp -lzlibstatic \\\n"
         "  -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sUSE_GLFW=3 -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB \\\n"
         "  -sSTACK_SIZE=1MB --preload-file %s --exclude-file '*.map' --exclude-file '*.mapt' --exclude-file '*.md'\n"
         "```\n\n"
@@ -840,7 +838,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
 
     fprintf(f,
         "## Use the map in your own program\n\n"
-        "Add `monolith_scene.c` and `monolith_texpack.c` to your sources, this folder to the include path and ship the `%s/` folder with the "
+        "Add `monolith_scene.c` to your sources, this folder to the include path and ship the `%s/` folder with the "
         "program (`MS_Load` on the folder opens its `.mapb`; the `.map` can stay behind). The scene only renders and "
         "answers queries: the window, the main loop, the camera, the player and the physics stay yours.\n\n"
         "```c\n"
@@ -913,7 +911,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
 
     fprintf(f,
         "### Building it into your project\n\n"
-        "With this folder's R3D (recommended: the full look, see \"Patched vs. upstream R3D\"), e.g. in CMake with "
+        "With MR3D, the renderer in this folder's `r3d/`, e.g. in CMake with "
         "this folder copied to `external/monolith/` of your project:\n\n"
         "```cmake\n"
         "set(R3D_RAYLIB_VENDORED ON CACHE BOOL \"\")             # raylib and assimp from r3d/external\n"
@@ -921,56 +919,18 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "set(ASSIMP_BUILD_ZLIB ON CACHE BOOL \"\")\n"
         "set(R3D_BUILD_EXAMPLES OFF CACHE BOOL \"\")\n"
         "add_subdirectory(external/monolith/r3d)\n"
-        "add_executable(game main.c external/monolith/monolith_scene.c external/monolith/monolith_texpack.c)\n"
+        "add_executable(game main.c external/monolith/monolith_scene.c)\n"
         "target_include_directories(game PRIVATE external/monolith)\n"
-        "target_compile_definitions(game PRIVATE MS_PATCHED_R3D)  # this R3D is the patched one\n"
         "target_link_libraries(game PRIVATE r3d raylib)\n"
         "```\n\n"
         "or, from this folder, against the prebuilt static libraries (`prebuilt/linux/lib`; after a build from "
         "source: `build/r3d-linux/lib`):\n\n"
         "```sh\n"
-        "cc -std=c11 -O2 -DMS_PATCHED_R3D -I. -Ir3d/include -Ir3d/external/raylib/src main.c monolith_scene.c monolith_texpack.c -o game \\\n"
+        "cc -std=c11 -O2 -I. -Ir3d/include -Ir3d/external/raylib/src main.c monolith_scene.c -o game \\\n"
         "   -Lprebuilt/linux/lib -lr3d -lraylib -lassimp -lzlibstatic -lstdc++ -lGL -lm -lpthread -ldl\n"
         "# Windows (MinGW-w64, prebuilt/win/lib): ... -lr3d -lraylib -lassimp -lzlibstatic -lstdc++ "
         "-lopengl32 -lgdi32 -lwinmm -lshell32 -static\n"
-        "```\n\n"
-        "**With your own R3D** (https://github.com/Bigfoot71/r3d) instead: the same lines against your R3D tree and its "
-        "build folder, **without** `MS_PATCHED_R3D` (the runtime then uses upstream R3D's APIs only; the image "
-        "differences are listed below). Define `MS_PATCHED_R3D` only when building against the R3D in `r3d/`. "
-        "(`-lzlibstatic` only if your R3D bundles zlib, `ASSIMP_BUILD_ZLIB=ON`; a shared R3D build needs just "
-        "`-lr3d -lraylib`.)\n\n");
-
-    fprintf(f,
-        "## Patched vs. upstream R3D\n\n"
-        "The R3D in `r3d/` is MR3D, monolith's modified R3D (https://github.com/404alya/MR3D: its commits say what "
-        "changed and why). The runtime compiles against both:\n\n"
-        "| | `-DMS_PATCHED_R3D` (`r3d/`) | upstream R3D |\n|---|---|---|\n"
-        "| Sun shadow | static world-fixed shadow tiles, one pair per cascade (`env shadow.cascades`, default 4), drawn once per map load (`R3D_PushLightFixedShadow`, patches 7, 41) | "
-        "R3D's camera-fitted map, re-rendered when it no longer covers the view (`R3D_PushLightEx`) |\n"
-        "| Depth pre-pass | on (`MS_RenderSettings.depthPrepass`, patch 6): expensive surface shaders run once per pixel | "
-        "not available: same image, more GPU time with overdraw |\n"
-        "| Level of detail (`MS_RenderSettings.lodPixels`) | far merged box meshes leave out boxes too small to be seen; "
-        "the shadows are cast by the full geometry (patch 30) | the full geometry is always drawn (the image of `lodPixels` 0) |\n"
-        "| Draws behind walls (`MS_RenderSettings.occlusion`) | what stands completely behind the map's large boxes isn't drawn for the camera | "
-        "always drawn: same image |\n"
-        "| Fog cache (`fogCacheVoxel`) | optional baked fog sun visibility (patch 8) | not available (off) |\n"
-        "| Occlusion volume (`aoVolumeVoxel`) | optional baked world-space AO for the ambient light (patch 11) | not available (off) |\n"
-        "| Sky light (`env skyLight.*`) | the ambient light dimmed where little sky is seen, a volume baked at load (patch 52) | not available (the ambient light is the same everywhere) |\n"
-        "| Post passes | bloom composite folded into tonemapping, FXAA writes the final target, depth pyramid only as deep as used (patch 10) | same image, ~0.25 ms more GPU |\n\n"
-        "What that means for the image, honestly:\n\n"
-        "- **Same image:** patches 2, 3, 6 and 10 skip work whose result is discarded (0 pixels differ).\n"
-        "- **Slightly different:** patch 7 vs. the camera-fitted map: a few hundred pixels per 26 test shots differ "
-        "by more than 2/255 (16-bit depth rounding). Patch 9 (fog march): rounding level, a handful of pixels > 2/255.\n"
-        "- **Visibly different when the camera turns:** patch 4. Upstream fades the volumetric-fog shadow, the fog's "
-        "transmittance, the distance fog and the sun-shadow fade by *view depth*, so the same spot looks different at "
-        "the centre and at the edge of the screen (fog thinner toward the edges, a sunlit opening that glows in the "
-        "centre and dims at the edge). With upstream R3D expect ~0.3%% of pixels to differ by more than 8/255 from "
-        "monolith, up to ~70/255 in fog-heavy views at the screen edge.\n"
-        "- **Broken on AMD / Intel GPUs:** patch 1. Upstream's volumetric fog shaders fail to compile on strict GLSL "
-        "drivers (a uniform member named `length`); NVIDIA accepts them. Upstream builds lose volumetric fog there "
-        "unless that bug is fixed upstream.\n"
-        "- Later patches (light clip boxes, the volumetric fog distance fade and fade-in) are ignored by upstream R3D: "
-        "maps that use them look different there.\n\n");
+        "```\n\n");
 
     fprintf(f,
         "## Graphics quality presets\n\n"
@@ -982,8 +942,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "same names for phones and tablets. Apply it with `MS_ApplyQuality(scene, &q)` right after "
         "every `MS_ApplyEnvironment(scene)`, then `MS_ApplyRenderResolution(scene, w, h)`; `q.shadowSize`, "
         "`q.shadowCascades` and `q.shadowTaps` are R3D init hints, so put them into the load options with "
-        "`MS_QualityLoadOptions(&q, &opt)` for the peek load before `R3D_Init` and for the real load. Lower presets need the patched R3D for the baked parts (fog cache, occlusion volume); with "
-        "upstream R3D they fall back to the plain passes.\n\n");
+        "`MS_QualityLoadOptions(&q, &opt)` for the peek load before `R3D_Init` and for the real load.\n\n");
 
     fprintf(f,
         "## Sun shadow and depth clamp\n\n"
@@ -1002,7 +961,7 @@ static char *MakeReadme(const MS_Scene *s, const char *name, const char *ident, 
         "- uthash: BSD licence, `LICENSES/uthash.txt`; tinycthread (zlib licence) and the glad loader carry theirs in "
         "their sources under `r3d/external/`\n"
         "- nob.h: MIT licence or public domain (Unlicense), `LICENSES/nob.txt` (the licence text at the end of `nob.h`)\n"
-        "- The scene runtime (`monolith_scene.h/.c`, `monolith_texpack.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
+        "- The scene runtime (`monolith_scene.h/.c`), `viewer.c`, `page.html`, `build.sh` and `nob.c` are part of monolith: MIT licence, `LICENSES/monolith.txt`\n\n"
         "The map's own files, from `%s/ASSETS.md` (the package's record of every external file; keep it with the "
         "package and credit CC-BY assets as listed):\n\n", name);
     WriteAssets(f, assetsPath);
@@ -1625,8 +1584,7 @@ static bool PlanJob(Job *J, const MS_Scene *s, const char *rt, const char *r3d)
     // --- The runtime without its editor parts
     if (parts & EXPORT_PART_RUNTIME) {
         P->part = PART_RUNTIME;
-        static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c", "monolith_texpack.h",
-                                          "monolith_texpack.c" };
+        static const char *const RT[] = { "monolith_scene.h", "monolith_scene.c" };
         for (size_t i = 0; i < sizeof(RT) / sizeof(RT[0]) && !failed; i++) {
             char *textPath = MonoStrf("%sruntime/%s", rt, RT[i]);
             char *text = textPath ? LoadFileText(textPath) : NULL;

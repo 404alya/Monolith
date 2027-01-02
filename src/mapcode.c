@@ -339,7 +339,7 @@ static bool HaveHeaders(void)
 }
 
 static const char *const FLAGS[] = {    // (as an export's build program compiles it)
-    "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-O2", "-fPIC", "-DMS_PATCHED_R3D",
+    "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-O2", "-fPIC",
 };
 #define FLAG_COUNT ((int)(sizeof(FLAGS) / sizeof(FLAGS[0])))
 

@@ -29,7 +29,7 @@ Region "Streaming of level 0" in `runtime/monolith_scene.c`. Levels 1 and 2 of t
 - **Radius:** a node loads inside 1.25 x the distance level 1 takes over (at least the sun shadows' range) and is released beyond 1.5 x. So `lod_pixels` sets the radius too; `off` keeps everything.
 - **Budget:** 1 ms of building a frame, nearest first, what is ahead before what is behind. 2 ms gave visibly more slow frames. `stream_budget` caps the megabytes; when it cuts into the level 1 distance, level 1 is drawn closer than its error allows (logged once).
 - **Never a hole:** until all meshes of a node are there its level 1 draws, and casts its shadow. A lamp whose reach gains level 0 draws its shadow again.
-- **Settling:** a load's first frame, `--shot` and standing bench views build all they need at once (`MS_StreamSettle`); `--bench-fly` streams as in play.
+- **Settling:** a reload, `--shot` and standing bench views build all they need at once (`MS_StreamSettle`); `--bench-fly` streams as in play. The first frame after `MS_Load` has all its box meshes, but only the nearest lamps' shadows and some textures.
 - **Editing:** whatever reads or edits level 0 meshes calls `StreamAll` first: all resident, no streaming until the next load. New code that touches `DrawRange.mesh` of a merged range must do the same: a streamed range's mesh is empty.
 - **Watch it:** `MS_GetStreamStats`, the log line `streaming on: ...` and the *Streaming* line of the bench report.
 
